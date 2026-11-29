@@ -203,13 +203,22 @@ it.each([
   const ids = ['pan', 'nosr', 'sc'];
   const isGf07 = satellite.includes('GF07');
   const bodyIndex = isGf07 ? 0 : 2;
+  if (isGf07) {
+    vi.mocked(apiSceneTiffFiles).mockResolvedValue([
+      { id: 'cloud', name: serial + '_Cloud.TIF', kind: null, suffix: '', viewerRole: 'other',
+        size_bytes: 3, srcRev: 'cloud', mtime_ms: 1, readOnly: true },
+      { id: 'serial-ori', name: serial + '_ori.tif', kind: 'product', suffix: 'ori', viewerRole: 'stage',
+        size_bytes: 3, srcRev: 'serial-ori', mtime_ms: 1, readOnly: true },
+    ]);
+  }
   vi.mocked(sourceFingerprint).mockImplementation(async file => ({ name: file.name, size: file.size, samples: ['a','b','c'] }));
   vi.mocked(apiResolveScene).mockImplementation(async (_cfg, query) => {
     if (!('name' in query)) throw new Error('Expected the browser file selection request');
     const index = names.indexOf(query.name);
     if (index !== 2) expect(query.anchor).toEqual([scene]);
     return { row: { id: ids[index], name: names[index], W: 100, H: 100, srcRev: ids[index] },
-      resolved: { dir: scene, sr_capable: index === bodyIndex, read_only: index !== bodyIndex,
+      ...(isGf07 ? { discovery: 'gf07-grant' } : {}),
+      resolved: { dir: scene, input_name: names[index], sr_capable: index === bodyIndex, read_only: index !== bodyIndex,
         kind: index === 1 ? 'nosr' : isGf07 && index === 2 ? 'product' : 'input',
         suffix: isGf07 && index === 2 ? 'SC' : '',
         viewer_role: index === 1 && isGf07 ? 'reference' : index === 0 && !isGf07 ? 'other' : 'stage' } } as SceneResolveResult;
@@ -228,7 +237,8 @@ it.each([
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     if (url.endsWith('/assets')) {
       const id = JSON.parse(String(init?.body)).sceneId;
-      return Response.json({ id, name: names[ids.indexOf(id)], W: 100, H: 100, sourceRev: id, uploaded: false });
+      return Response.json({ id, name: id === 'cloud' ? serial + '_Cloud.TIF' : names[ids.indexOf(id)],
+        W: 100, H: 100, sourceRev: id, uploaded: false });
     }
     return url.includes('/preview?') ? new Response('jpg') : new Response(null, { status: 404 });
   }));
@@ -241,11 +251,17 @@ it.each([
   } else {
     store.addFiles(files, 'A');
   }
-  await vi.waitFor(() => expect(root.querySelector('[data-e2e=import-type-panel]')?.textContent).toContain('3 张 · 3 类'));
+  await vi.waitFor(() => expect(root.querySelector('[data-e2e=import-type-panel]')?.textContent)
+    .toContain(isGf07 ? '4 张 · 3 类' : '3 张 · 3 类'));
   expect(store.recs).toHaveLength(0);
   expect(vi.mocked(apiResolveScene).mock.calls.map(([, query]) => 'name' in query ? query.name : query.path))
     .toEqual([names[2], names[0], names[1]]);
   const panel = root.querySelector('[data-e2e=import-type-panel]')!;
+  if (isGf07) {
+    // Discovery still contributes an extra product card to the type chooser.
+    const product = panel.querySelector<HTMLInputElement>('input[value=product]')!.closest('label')!;
+    expect(product.textContent).toContain('· 2');
+  }
   panel.querySelector<HTMLInputElement>('input[value=product]')!.click();
   await vi.waitFor(() => expect(panel.querySelector('button[type=submit]')?.textContent).toContain('导入 2 张'));
   panel.querySelector<HTMLButtonElement>('button[type=submit]')!.click();
