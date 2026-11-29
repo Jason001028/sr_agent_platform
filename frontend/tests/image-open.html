@@ -9,7 +9,11 @@ import {useViewerStore} from '/src/stores/viewer.ts';import {sourceFingerprint} 
 import {useScenesStore} from '/src/stores/scenes.ts';
 import {useAutoTourStore} from '/src/stores/autoTour.ts';
 import {createPreviewAsset} from '/src/lib/imageOpen.ts';
+import {TileScheduler} from '/src/lib/tileScheduler.ts';
+import {TileRenderer} from '/src/lib/tileRenderer.ts';
+import {installButtonPress} from '/src/lib/buttonPress.ts';
 import '/src/style.css';
+if(new URLSearchParams(location.search).has('tileAudit'))window.tileAuditClasses={TileScheduler,TileRenderer};
 window.__SR_CFG__={apiBase:'http://127.0.0.1:8766',staticBase:''};
 const pinia=createPinia();setActivePinia(pinia);const store=useViewerStore();
 const requests=[];const nativeFetch=window.fetch.bind(window);
@@ -31,4 +35,5 @@ watch(()=>store.imageLoad.stage,stage=>{const f=window.imageOpenTest;if(f.pauseA
 createApp({render:()=>h('main',{style:'display:flex;flex-direction:column;height:100vh'},[
   h(Toolbar),h(SettingsPanel),h('section',{style:'display:flex;min-height:0;flex:1'},[h(FileList),h(TifCanvas,{},()=>h(DecodeOverlay))])
 ])}).use(pinia).mount('#root');
+installButtonPress(document.querySelector('main'));
 </script></body></html>

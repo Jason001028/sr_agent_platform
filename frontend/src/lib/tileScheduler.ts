@@ -4,6 +4,9 @@ import { loadTile } from './tileSource';
 import type { DecodedTile, TileSource } from './tileSource';
 import { ImageOpenError } from './imageOpen';
 
+const WARM_IDLE_MS = 150;
+const VISIBLE = 1;
+
 export interface TilePane {
   source: TileSource;
   rect: PaneRect;
@@ -58,11 +61,21 @@ export function tileRequests(pane: TilePane, dpr: number, previous?: number, dir
   const fade = previous !== undefined && previous !== level ? 200 : direction.x || direction.y ? 120 : 160;
   for (let y = Math.max(0, y0 - 1); y <= Math.min(Math.ceil(height / span) - 1, y1 + 1); y++) {
     for (let x = Math.max(0, x0 - 1); x <= Math.min(Math.ceil(width / span) - 1, x1 + 1); x++) {
-      const visible = x >= x0 && x <= x1 && y >= y0 && y <= y1;
-      const ahead = (direction.x < 0 && x < x0) || (direction.x > 0 && x > x1)
-        || (direction.y < 0 && y < y0) || (direction.y > 0 && y > y1);
-      const distance = Math.hypot(x + .5 - cx, y + .5 - cy);
-      const priority = (visible ? 0 : ahead ? 2 : 4) + distance / (1 + distance);
+      const sideX = x < x0 ? -1 : Number(x > x1);
+      const sideY = y < y0 ? -1 : Number(y > y1);
+      const visible = !sideX && !sideY;
+      if (!visible && level !== 0) continue;
+      const ahead = sideX * direction.x > 0 || sideY * direction.y > 0;
+      const distance = visible ? Math.hypot(x + .5 - cx, y + .5 - cy) : Math.hypot(
+        Math.max(0, left / span - x - .5, x + .5 - right / span),
+        Math.max(0, top / span - y - .5, y + .5 - bottom / span),
+      );
+      const tier = visible ? 0 : sideX && sideY ? (ahead ? 5 : 6) : ahead ? 2 : sideX ? 3 : 4;
+      const proximity = distance / (1 + distance);
+      const priority = tier + (tier === 2
+        ? .65 * (1 - Math.abs(sideX * direction.x + sideY * direction.y) / (Math.abs(direction.x) + Math.abs(direction.y)))
+          + .35 * proximity
+        : proximity);
       requests.push({ key: `${source.key}/${level}/${x}/${y}`, source, level, x, y, priority, fade });
     }
   }
@@ -76,39 +89,41 @@ export class TileScheduler {
   private demand = new Map<string, TileRequest>();
   private pending = new Map<string, { controller: AbortController; prefetch: boolean }>();
   private failed = new Set<string>();
-  private sources = new Map<string, TileSource>();
+  private sources = new Set<string>();
   private protected = new Set<string>();
   private disposed = false;
+  private warmAt = 0;
+  private warmTimer: ReturnType<typeof setTimeout> | undefined;
   private retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private retries = new Map<string, number>();
 
   constructor(private frame: () => void, private budget = 128 * 1024 ** 2,
     private concurrency = 6, private read = loadTile) {}
 
-  update(requests: TileRequest[], sources: TileSource[], protectedKeys: Set<string>) {
+  update(requests: TileRequest[], sources: TileSource[], protectedKeys: Set<string>, viewportChanged = false) {
     const next = new Map<string, TileRequest>();
     for (const request of requests) {
       if ((next.get(request.key)?.priority ?? Infinity) > request.priority) next.set(request.key, request);
     }
-    if (this.sources.size !== sources.length || sources.some(source => this.sources.get(source.asset.id)?.key !== source.key)) {
-      const preserve = new Set(sources.map(source => source.key));
-      this.sources = new Map(sources.map(source => [source.asset.id, source]));
-      for (const [key, value] of this.cache) if (!preserve.has(value.sourceKey)) this.release(key, value);
+    const activeSources = new Set(sources.map(source => source.key));
+    if (activeSources.size !== this.sources.size || [...activeSources].some(key => !this.sources.has(key))) {
+      this.sources = activeSources;
+      for (const [key, value] of this.cache) if (!activeSources.has(value.sourceKey)) this.release(key, value);
+    }
+    if (viewportChanged || [...next].some(([key, request]) => request.priority < VISIBLE
+      && (this.demand.get(key)?.priority ?? Infinity) >= VISIBLE)) {
+      this.resetWarmup();
     }
     for (const [key, request] of next) {
-      if (request.priority < 1 && (this.demand.get(key)?.priority ?? 0) >= 1 && !this.retryTimers.has(key)) {
+      if (request.priority < VISIBLE && (this.demand.get(key)?.priority ?? 0) >= VISIBLE && !this.retryTimers.has(key)) {
         this.failed.delete(key);
         this.retries.delete(key);
       }
     }
     this.demand = next;
     this.protected = protectedKeys;
-    const visiblePending = requests.some(req => req.priority < 1 && !this.cache.has(req.key)
-      && !this.failed.has(req.key) && !this.pending.has(req.key));
-    for (const [key, { controller, prefetch }] of this.pending) {
-      const request = next.get(key);
-      if (!request || (visiblePending && request.priority >= 1)
-        || (prefetch && request.level === 0 && request.priority < 1)) controller.abort();
+    for (const [key, { controller }] of this.pending) {
+      if (!next.has(key)) controller.abort();
     }
     for (const key of this.failed) if (!next.has(key)) this.failed.delete(key);
     for (const [key, timer] of this.retryTimers) {
@@ -134,46 +149,105 @@ export class TileScheduler {
   }
 
   private trim() {
-    for (const [key, entry] of this.cache) {
+    if (this.bytes <= this.budget) return;
+    for (const entry of this.evictable(0)) {
       if (this.bytes <= this.budget) break;
-      if (!this.protected.has(key) && (this.demand.get(key)?.priority ?? Infinity) >= 1) this.release(key, entry);
+      this.release(entry.key, entry);
     }
   }
 
-  private pump() {
-    if (this.disposed || this.pending.size >= this.concurrency) return;
-    const work = [...this.demand.values()].filter(request =>
-      !this.cache.has(request.key) && !this.pending.has(request.key) && !this.failed.has(request.key))
-      .sort((a, b) => a.priority - b.priority);
-    for (const request of work) {
-      if (this.pending.size >= this.concurrency) break;
-      const { key, source, level, x, y } = request;
-      const prefetch = request.priority >= 1;
-      if (prefetch && this.bytes + 512 * 512 * 4 > this.budget) break;
-      const controller = new AbortController();
-      this.pending.set(key, { controller, prefetch });
-      void this.read(source, level, x, y, controller.signal, prefetch).then(decoded => {
-        const current = this.demand.get(key);
-        if (controller.signal.aborted || !current || this.sources.get(source.asset.id)?.key !== source.key) {
-          decoded.bitmap.close();
-          return;
-        }
-        this.bytes += decoded.bitmap.width * decoded.bitmap.height * 4;
-        this.retries.delete(key);
-        this.cache.set(key, { ...decoded, key, sourceKey: source.key, ready: performance.now(),
-          fade: current.priority < 1 ? current.fade : 0 });
-        this.trim();
-        this.peakBytes = Math.max(this.peakBytes, this.bytes);
-        this.frame();
-      }).catch(error => {
-        if (controller.signal.aborted) return;
-        this.failed.add(key);
-        if ((this.demand.get(key)?.priority ?? Infinity) < 1) this.retryVisible(key, error);
-      }).finally(() => {
-        this.pending.delete(key);
-        this.pump();
-      });
+  private evictable(priorityFloor: number) {
+    return [...this.cache.values()].filter(entry => {
+      const priority = this.demand.get(entry.key)?.priority ?? Infinity;
+      return !this.protected.has(entry.key) && priority >= VISIBLE && priority > priorityFloor;
+    })
+      .sort((a, b) => (this.demand.get(b.key)?.priority ?? Number.MAX_VALUE)
+        - (this.demand.get(a.key)?.priority ?? Number.MAX_VALUE));
+  }
+
+  private warmRoom(request: TileRequest, bytes: number, evict = false) {
+    if (this.bytes + bytes <= this.budget) return true;
+    const entries = this.evictable(request.priority);
+    let available = this.budget - this.bytes;
+    const victims: CachedTile[] = [];
+    for (const entry of entries) {
+      available += entry.bitmap.width * entry.bitmap.height * 4;
+      victims.push(entry);
+      if (available < bytes) continue;
+      if (evict) for (const victim of victims) this.release(victim.key, victim);
+      return true;
     }
+    return false;
+  }
+
+  private resetWarmup() {
+    clearTimeout(this.warmTimer);
+    this.warmTimer = undefined;
+    this.warmAt = 0;
+  }
+
+  private pump() {
+    if (this.disposed) return;
+    const missing = [...this.demand.values()].filter(request => !this.cache.has(request.key));
+    const visible = missing.filter(request => request.priority < VISIBLE);
+    const available = (request: TileRequest) => !this.pending.has(request.key) && !this.failed.has(request.key);
+    if (visible.length) {
+      this.resetWarmup();
+      const slots = this.concurrency - this.pending.size;
+      if (!slots) return;
+      const work = visible.filter(available)
+        .sort((a, b) => Number(a.level !== 0) - Number(b.level !== 0) || a.priority - b.priority);
+      for (const request of work.slice(0, slots)) this.start(request, false);
+      return;
+    }
+    if (this.pending.size >= this.concurrency || [...this.pending.values()].some(task => task.prefetch)) return;
+    const next = missing.filter(available).sort((a, b) => a.priority - b.priority).find(request => {
+      const { source: { info }, x, y, level } = request;
+      const step = 2 ** level, span = info.tileSize * step;
+      const w = Math.ceil(Math.min(span, info.width - x * span) / step);
+      const h = Math.ceil(Math.min(span, info.height - y * span) / step);
+      return this.warmRoom(request, w * h * 4);
+    });
+    if (!next) return;
+    const now = performance.now();
+    this.warmAt ||= now + WARM_IDLE_MS;
+    if (now < this.warmAt) {
+      this.warmTimer ??= setTimeout(() => {
+        this.warmTimer = undefined;
+        this.pump();
+      }, Math.ceil(this.warmAt - now));
+      return;
+    }
+    this.start(next, true);
+  }
+
+  private start(request: TileRequest, prefetch: boolean) {
+    const { key, source, level, x, y } = request;
+    const controller = new AbortController();
+    this.pending.set(key, { controller, prefetch });
+    void this.read(source, level, x, y, controller.signal, prefetch).then(decoded => {
+      const current = this.demand.get(key);
+      const bytes = decoded.bitmap.width * decoded.bitmap.height * 4;
+      if (controller.signal.aborted || !current || !this.sources.has(source.key)
+        || (current.priority >= VISIBLE && !this.warmRoom(current, bytes, true))) {
+        decoded.bitmap.close();
+        return;
+      }
+      this.bytes += bytes;
+      this.retries.delete(key);
+      this.cache.set(key, { ...decoded, key, sourceKey: source.key, ready: performance.now(),
+        fade: !prefetch && current.priority < VISIBLE ? current.fade : 0 });
+      this.trim();
+      this.peakBytes = Math.max(this.peakBytes, this.bytes);
+      this.frame();
+    }).catch(error => {
+      if (controller.signal.aborted) return;
+      this.failed.add(key);
+      if ((this.demand.get(key)?.priority ?? Infinity) < VISIBLE) this.retryVisible(key, error);
+    }).finally(() => {
+      this.pending.delete(key);
+      this.pump();
+    });
   }
 
   private retryVisible(key: string, error: unknown) {
@@ -185,7 +259,7 @@ export class TileScheduler {
     this.retries.set(key, attempts + 1);
     this.retryTimers.set(key, setTimeout(() => {
       this.retryTimers.delete(key);
-      if ((this.demand.get(key)?.priority ?? Infinity) < 1) {
+      if ((this.demand.get(key)?.priority ?? Infinity) < VISIBLE) {
         this.failed.delete(key);
         this.pump();
       }
@@ -194,6 +268,7 @@ export class TileScheduler {
 
   close() {
     this.disposed = true;
+    this.resetWarmup();
     for (const timer of this.retryTimers.values()) clearTimeout(timer);
     this.retryTimers.clear();
     for (const { controller } of this.pending.values()) controller.abort();

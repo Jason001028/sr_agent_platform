@@ -19,6 +19,8 @@ vi.mock('../../lib/localDecodeWorker', () => ({ decodeLocalFile: vi.fn() }));
 import Toolbar from '../../components/Toolbar.vue';
 import CompareBar from '../../components/CompareBar.vue';
 import FileList from '../../components/FileList.vue';
+import SettingsPanel from '../../components/SettingsPanel.vue';
+import { IMPORT_TYPES_KEY } from '../../lib/importTypes';
 import { apiResolveScene, apiSceneTiffFiles, fetchDropSceneJpg, fetchSceneJpg, apiSceneSiblings } from '../../lib/api';
 import type { SceneResolveResult, SceneSiblings } from '../../lib/api';
 import { sourceFingerprint } from '../../lib/local_preview';
@@ -48,7 +50,7 @@ beforeEach(() => {
       { kind: 'nosr' as const, id: 'nosr', name: 'selected_NOSR.tif' } ].map(it => ({ ...it, exists: true, W: 100, H: 100,
         hasPreview: false, previewDiv: null, jpgUrl: null, rel: null, sizeBytes: 3, mtime: null })) } satisfies SceneSiblings));
   root = document.createElement('div'); document.body.append(root);
-  app = createApp({ render: () => h('div', [h(Toolbar), h(CompareBar), h(FileList)]) }); app.use(pinia); app.mount(root);
+  app = createApp({ render: () => h('div', [h(Toolbar), h(CompareBar), h(FileList), h(SettingsPanel)]) }); app.use(pinia); app.mount(root);
 });
 afterEach(() => { useViewerStore().stopImageLoad(); app.unmount(); root.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
@@ -194,7 +196,7 @@ it.each([
   ['JL1KF01A', 'PAN', 'PAN_NOSR.tif', 'picker'],
   ['KF02B04', 'PAN', 'PAN_NOSR.tif', 'drop'],
   ['JL1KF02B01', 'MSS', 'MSS_NOSR.tif', 'drop'],
-])('uses %s %s to link short names through %s (%s)', async (satellite, product, nosr, entrance) => {
+])('verifies %s %s short names with the production anchor before offering %s (%s)', async (satellite, product, nosr, entrance) => {
   const serial = `${satellite}_PMS_20261120110901_200554604_102_0039_001_L1_${product}`;
   const scene = '/DiskArray/' + serial;
   const names = [`${product}.tif`, nosr, serial + '.tif'];
@@ -212,6 +214,17 @@ it.each([
         suffix: isGf07 && index === 2 ? 'SC' : '',
         viewer_role: index === 1 && isGf07 ? 'reference' : index === 0 && !isGf07 ? 'other' : 'stage' } } as SceneResolveResult;
   });
+  vi.mocked(apiSceneSiblings).mockImplementation(async (_cfg, sid, suffix) => ({
+    sceneId: sid, lqPath: scene, suffix: suffix ?? 'SC', suffixFrom: 'query', div: 4,
+    productCandidates: [], nosrCandidates: [],
+    items: [
+      { kind: 'input' as const, id: ids[bodyIndex], name: names[bodyIndex] },
+      { kind: 'nosr' as const, id: 'nosr', name: names[1] },
+      ...(suffix === 'old' ? [] : [{ kind: 'product' as const, id: isGf07 ? 'sc' : 'sr',
+        name: isGf07 ? names[2] : serial + '_sr.tif' }]),
+    ].map(item => ({ ...item, exists: true, W: 100, H: 100, srcRev: item.id,
+      hasPreview: false, previewDiv: null, jpgUrl: null, rel: null, sizeBytes: 3, mtime: null })),
+  }));
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     if (url.endsWith('/assets')) {
       const id = JSON.parse(String(init?.body)).sceneId;
@@ -228,12 +241,107 @@ it.each([
   } else {
     store.addFiles(files, 'A');
   }
-  await vi.waitFor(() => expect(store.recs.filter(rec => rec.thumb)).toHaveLength(3));
+  await vi.waitFor(() => expect(root.querySelector('[data-e2e=import-type-panel]')?.textContent).toContain('3 张 · 3 类'));
+  expect(store.recs).toHaveLength(0);
   expect(vi.mocked(apiResolveScene).mock.calls.map(([, query]) => 'name' in query ? query.name : query.path))
     .toEqual([names[2], names[0], names[1]]);
+  const panel = root.querySelector('[data-e2e=import-type-panel]')!;
+  panel.querySelector<HTMLInputElement>('input[value=product]')!.click();
+  await vi.waitFor(() => expect(panel.querySelector('button[type=submit]')?.textContent).toContain('导入 2 张'));
+  panel.querySelector<HTMLButtonElement>('button[type=submit]')!.click();
+  await vi.waitFor(() => expect(store.recs).toHaveLength(2));
   expect(store.recs.find(rec => rec.sceneId === ids[bodyIndex])).toMatchObject({ lqPath: scene, stageKind: 'input' });
   expect(store.recs.find(rec => rec.sceneId === 'nosr')).toMatchObject({ lqPath: null, stageLabel: 'NOSR' });
-  expect(store.recs.find(rec => rec.sceneId === (isGf07 ? 'sc' : 'pan'))?.lqPath).toBeNull();
+  expect(store.recs.every(rec => !!rec.card && !rec.thumb)).toBe(true);
+  expect(store.activeRec).toBeNull();
+  expect(JSON.parse(localStorage.getItem(IMPORT_TYPES_KEY)!)).toEqual(['input', 'nosr']);
+  expect(vi.mocked(fetchSceneJpg)).not.toHaveBeenCalled();
+});
+
+it('serializes batches, skips a missing remembered type, and edits preferences through Settings', async () => {
+  const store = useViewerStore();
+  const first = 'GF07A03_A_L1_PAN', second = 'KF02B04_B_L1_PAN', third = 'GF07A03_C_L1_PAN';
+  vi.mocked(apiResolveScene).mockImplementation(async (_cfg, query) => {
+    const prefix = 'name' in query ? query.name.replace(/\.tif$/, '') : query.path.split('/').at(-1)!;
+    return { row: { id: prefix, name: prefix + '.tif', W: 100, H: 100, srcRev: prefix },
+      resolved: { dir: '/DiskArray/' + prefix, sr_capable: true, kind: 'input' } } as SceneResolveResult;
+  });
+  vi.mocked(apiSceneSiblings).mockImplementation(async (_cfg, sid, suffix) => ({
+    sceneId: sid, lqPath: '/DiskArray/' + sid, suffix: suffix ?? 'sr', suffixFrom: 'query',
+    div: 4, productCandidates: [], nosrCandidates: [],
+    items: [{ kind: 'input' as const, id: sid }, ...(sid === second ? [] : [
+      { kind: 'product' as const, id: sid + (suffix === 'old' ? '_old' : '_sr') },
+    ])].map(item => ({ ...item, name: item.id + '.tif', exists: true, W: 100, H: 100,
+      srcRev: item.id, sizeBytes: 3, hasPreview: false, previewDiv: null, jpgUrl: null, rel: null, mtime: null })),
+  }));
+  store.addFiles(new File(['raw'], first + '.tif'));
+  store.addFiles(new File(['raw'], second + '.tif'));
+  await vi.waitFor(() => expect(store.importPanel?.subtitle).toBe('GF 系列 · 3 张 · 3 类'));
+  store.confirmImportPanel([], true);
+  expect(store.recs).toHaveLength(0);
+  store.confirmImportPanel(['input', 'old'], true);
+  await vi.waitFor(() => expect(store.recs.map(rec => rec.sceneId)).toEqual([first, first + '_old', second]));
+  expect(store.importPanel).toBeNull();
+  expect(store.toast).toBe('已导入 1 张');
+  expect(JSON.parse(localStorage.getItem(IMPORT_TYPES_KEY)!)).toEqual(['input', 'old']);
+  store.setSettingsOpen(true);
+  await vi.waitFor(() => expect(root.textContent).toContain('导入偏好'));
+  [...root.querySelectorAll('button')].find(button => button.textContent?.trim() === '导入偏好')!.click();
+  await vi.waitFor(() => expect(store.importPanel?.mode).toBe('settings'));
+  expect(store.importPanel?.selected).toEqual(['input', 'old']);
+  store.confirmImportPanel(['product'], true);
+  expect(store.recs).toHaveLength(3);
+  store.addFiles([new File(['raw'], third + '.tif'), new File(['raw'], third + '.tif')]);
+  await vi.waitFor(() => expect(store.recs.map(rec => rec.sceneId)).toEqual([first, first + '_old', second, third + '_sr']));
+  expect(store.recs.at(-1)?.enterDelay).toBeUndefined();
+  expect(store.activeRec).toBeNull();
+});
+
+it('cancels a batch and refuses companions returned for the wrong verified directory', async () => {
+  const store = useViewerStore();
+  vi.mocked(apiResolveScene).mockResolvedValue({ row: { id: 'body', name: 'PAN.tif', W: 20, H: 20, srcRev: 'body-rev' },
+    resolved: { dir: '/DiskArray/JXGF07A01_A_L1_PAN', sr_capable: true, kind: 'input' } } as SceneResolveResult);
+  store.addFiles(new File(['raw'], 'JXGF07A01_A_L1_PAN.tif'));
+  await vi.waitFor(() => expect(store.importPanel?.options.map(o => o.key)).toEqual(['input']));
+  store.cancelImportPanel();
+  expect(store.recs).toHaveLength(0);
+  expect(localStorage.getItem(IMPORT_TYPES_KEY)).toBeNull();
+  store.addFiles(new File(['raw'], 'JXGF07A01_A_L1_PAN.tif'));
+  await vi.waitFor(() => expect(store.importPanel?.mode).toBe('batch'));
+  store.confirmImportPanel(['input'], false);
+  await vi.waitFor(() => expect(store.recs.map(rec => rec.sceneId)).toEqual(['body']));
+  expect(localStorage.getItem(IMPORT_TYPES_KEY)).toBeNull();
+});
+
+it('does not reopen a stale import after clearing the workspace during verification', async () => {
+  const store = useViewerStore();
+  let finish!: (result: SceneResolveResult) => void;
+  vi.mocked(apiResolveScene).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  store.addFiles(new File(['raw'], 'GF07A03_stale_L1_PAN.tif'));
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+  store.clearRecs();
+  finish({ row: { id: 'stale', name: 'PAN.tif', W: 40, H: 40, srcRev: 'stale' },
+    resolved: { dir: '/DiskArray/GF07A03_stale_L1_PAN', sr_capable: true, kind: 'input' } } as SceneResolveResult);
+  await Promise.resolve();
+  expect(apiSceneSiblings).not.toHaveBeenCalled();
+  expect(store.importPanel).toBeNull();
+  expect(store.recs).toHaveLength(0);
+});
+
+it('verifies an absolute path from the picker component before applying the saved preference', async () => {
+  const store = useViewerStore();
+  const scene = '/DiskArray/KF02B04_native_L1_PAN';
+  const fingerprint = { name: 'PAN.tif', size: 3, samples: ['a', 'b', 'c'] };
+  localStorage.setItem(IMPORT_TYPES_KEY, '["input"]');
+  vi.mocked(apiResolveScene).mockResolvedValue({ row: { id: 'native', name: 'PAN.tif', W: 40, H: 40, srcRev: 'rev' },
+    resolved: { dir: scene, sr_capable: true, kind: 'input' } } as SceneResolveResult);
+  await store.importPickerAssets([{ id: 'asset', uploaded: false, name: 'PAN.tif', size: 3,
+    W: 40, H: 40, sourceRev: 'rev', serverPath: scene + '/PAN.tif', fingerprint }]);
+  expect(apiResolveScene).toHaveBeenCalledWith(expect.anything(),
+    { path: scene + '/PAN.tif', source_fingerprint: fingerprint }, expect.anything());
+  expect(store.recs.map(rec => rec.sceneId)).toEqual(['native']);
+  expect(store.importPanel).toBeNull();
+  expect(store.activeRec).toBeNull();
 });
 
 it('discards a discovery response after the workspace is cleared', async () => {

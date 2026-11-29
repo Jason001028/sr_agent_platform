@@ -14,7 +14,8 @@ export function tileAxis(start: number, span: number, pixels: number, step: numb
 }
 
 interface Camera {
-  key: string; level: number; ox: number; oy: number; scale: number; levelChanged: number; time: number;
+  key: string; level: number; left: number; top: number; scale: number; width: number; height: number;
+  dpr: number; levelChanged: number; time: number;
   moved: boolean;
 }
 type TileCoverage = 'pending' | 'fading' | 'opaque';
@@ -35,31 +36,34 @@ export class TileRenderer {
     const pins = new Set<string>();
     const wanted: ReturnType<typeof tileRequests>['requests'] = [];
     let cached: CachedTile[] | undefined;
+    let viewportChanged = false;
     this.layers.clear();
     for (const [id, pane] of panes) {
       const prior = this.cameras.get(id);
       const cameraKey = pane.source.baseKey ?? pane.source.key;
       const old = prior?.key === cameraKey ? prior : undefined;
-      const { ox, oy, scale } = pane.view;
-      const dx = old && old.scale === scale ? old.ox - ox : 0;
-      const dy = old && old.scale === scale ? old.oy - oy : 0;
-      const movement = Math.hypot(dx, dy);
-      if (movement > 0 && old) this.recent.set(id, {
-        at: now, x: dx, y: dy, speed: movement * 1000 / Math.max(8, now - old.time),
+      const { rect, source: { info }, view: { scale } } = pane;
+      const s = rasterTransform(pane.view, pane.tw, pane.th, info.width, info.height, rect.w, rect.h, dpr);
+      const left = -s.ox / s.x, top = -s.oy / s.y;
+      const sameScale = old?.scale === scale && old.dpr === dpr;
+      const dx = sameScale ? left - old.left : 0;
+      const dy = sameScale ? top - old.top : 0;
+      const panned = dx !== 0 || dy !== 0;
+      if (!sameScale) this.recent.delete(id);
+      if (panned && old) this.recent.set(id, {
+        at: now, x: dx, y: dy, speed: Math.hypot(dx * s.x, dy * s.y) * 1000 / Math.max(8, now - old.time),
       });
-      const last = this.recent.get(id);
-      const direction = old?.scale === scale && last && now - last.at < 120 ? last : undefined;
+      const direction = this.recent.get(id);
       const { level, requests } = tileRequests(pane, dpr, old?.level, direction, Math.floor(96 / panes.size));
       const levelChanged = old && old.level !== level ? now : old?.levelChanged ?? -Infinity;
-      const moved = !!old && (old.moved || old.scale !== scale || dx !== 0 || dy !== 0);
-      this.cameras.set(id, { key: cameraKey, level, ox, oy, scale, levelChanged, time: now, moved });
-      const s = rasterTransform(pane.view, pane.tw, pane.th, pane.source.info.width, pane.source.info.height,
-        pane.rect.w, pane.rect.h, dpr);
-      const span = pane.source.info.tileSize * 2 ** level;
+      const moved = !!old && (old.moved || !sameScale || panned);
+      viewportChanged ||= !sameScale || panned || old.width !== rect.w || old.height !== rect.h;
+      this.cameras.set(id, { key: cameraKey, level, left, top, scale, width: rect.w, height: rect.h,
+        dpr, levelChanged, time: now, moved });
+      const span = info.tileSize * 2 ** level;
       const intersects = (start: number, end: number, offset: number, size: number) =>
         Math.round(start * dpr) < Math.round(end * dpr)
         && Math.round(end * dpr) > offset * dpr && Math.round(start * dpr) < (offset + size) * dpr;
-      const { rect, source: { info } } = pane;
       const visible = requests.filter(req => req.priority < 1
         && intersects(rect.x + s.ox + req.x * span * s.x,
           rect.x + s.ox + Math.min((req.x + 1) * span, info.width) * s.x, rect.x, rect.w)
@@ -69,6 +73,9 @@ export class TileRenderer {
         const tile = this.scheduler.cache.get(req.key);
         return tile ? [tile] : [];
       });
+      if (panned && level === 0 && old?.level === level) {
+        for (const tile of target) tile.fade = 0;
+      }
       const opaque = (entry: CachedTile) => reducedMotion || now - entry.ready >= entry.fade;
       const complete = target.length === visible.length && target.every(opaque);
       const fallback = complete ? [] : (cached ??= [...this.scheduler.cache.values()]).filter(entry => {
@@ -87,8 +94,9 @@ export class TileRenderer {
         pins.add(tile.key);
         this.scheduler.touch(tile);
       }
-      for (const request of requests) {
-        if (pane.source.display === 'binary' || reducedMotion || (direction && direction.speed >= 1000)) request.fade = 0;
+      for (const request of [...visible, ...requests.filter(req => req.priority >= 1)]) {
+        if (pane.source.display === 'binary' || reducedMotion
+          || (direction && now - direction.at < 120 && direction.speed >= 1000)) request.fade = 0;
         else if (now - levelChanged < 220) request.fade = 200;
         wanted.push(request);
       }
@@ -104,11 +112,12 @@ export class TileRenderer {
     }
     for (const id of this.cameras.keys()) {
       if (!panes.has(id)) {
+        viewportChanged = true;
         this.cameras.delete(id);
         this.recent.delete(id);
       }
     }
-    this.scheduler.update(wanted, sources, pins);
+    this.scheduler.update(wanted, sources, pins, viewportChanged);
   }
 
   status(id: string) {

@@ -27,6 +27,7 @@ STRETCH_VERSION = "source-tone-u16-stratified-v2"
 TILE_RULE = "grid-nearest-area-png-v3"
 TILE_HEADERS = ["ETag", "X-SR-Tile", "X-SR-Raster-Window", "Retry-After"]
 CACHE_CONTROL = "private, no-cache"
+LOW_PRIORITY = 2
 WINDOW_ERRORS = (RasterReadError, RuntimeError, PreviewError, OSError)
 
 
@@ -59,6 +60,7 @@ class ImageTiles:
         self.workers = workers
         self.running = set()
         self.background = 0
+        self.low_priority_running = 0
         self.dispatch_scheduled = False
         self.closing = False
         self.max_pending = max_pending
@@ -127,13 +129,17 @@ class ImageTiles:
                 return
             key, job = ready
             background = job.priority > 0
-            if background and self.background >= max(1, self.workers - 1):
+            # Neighbour warmups and stats share one worker across viewers.
+            low_priority = job.priority >= LOW_PRIORITY
+            if (background and self.background >= max(1, self.workers - 1)
+                    or low_priority and self.low_priority_running):
                 return
             batch = self._batch(key, job, pending)
             for _, item in batch:
                 item.started = True
             self.background += background
-            self.running.add(asyncio.create_task(self._run(batch, background)))
+            self.low_priority_running += low_priority
+            self.running.add(asyncio.create_task(self._run(batch, job.priority)))
 
     def _batch(self, key, job, pending):
         # Join already queued horizontal L0 neighbours at the same priority.
@@ -160,7 +166,7 @@ class ImageTiles:
                 break
         return batch
 
-    async def _run(self, batch, background):
+    async def _run(self, batch, priority):
         try:
             loop = asyncio.get_running_loop()
             keys = [key for key, job in batch]
@@ -179,7 +185,8 @@ class ImageTiles:
                 job.result.exception()  # Last consumer may already have disconnected.
             else:
                 job.result.set_result(result)
-        self.background -= background
+        self.background -= priority > 0
+        self.low_priority_running -= priority >= LOW_PRIORITY
         self.running.remove(asyncio.current_task())
         self._schedule()
 
@@ -396,7 +403,7 @@ def add_tile_routes(router, service):
 
     @router.get("/assets/{ident}/tiles/stats")
     async def stats(ident: str, request: Request, band: int = Query(1, ge=1)):
-        return await service.serve(request, (ident, "stats", band), priority=2)
+        return await service.serve(request, (ident, "stats", band), priority=LOW_PRIORITY)
 
     @router.get("/assets/{ident}/tiles/{level}/{tile_x}/{tile_y}")
     async def tile(ident: str, level: int, tile_x: int, tile_y: int, request: Request,
@@ -412,7 +419,7 @@ def add_tile_routes(router, service):
         validators = frozenset(tag.strip().removeprefix("W/") for tag in
                                request.headers.get("If-None-Match", "").split(",") if tag.strip())
         prefetch = request.headers.get("X-SR-Tile-Priority") == "prefetch"
-        priority = 2 if prefetch else 0 if level == 0 else 1
+        priority = LOW_PRIORITY if prefetch else 0 if level == 0 else 1
         return await service.serve(request, (ident, "tile", band, level, tile_x, tile_y, tone, sampling, validators),
                                    priority=priority)
 

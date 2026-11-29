@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onBeforeUnmount } from 'vue';
 import { createPickerSession, pickerState, waitPicker } from '../lib/imageOpen';
-import type { PickerState } from '../lib/imageOpen';
+import type { PickerState, PreviewAsset } from '../lib/imageOpen';
 import { LoadControl, isLoadAbort } from '../lib/loadControl';
 import { useViewerStore } from '../stores/viewer';
 const emit=defineEmits<{browse:[]}>();
@@ -25,12 +25,16 @@ async function launch(event:MouseEvent){
   if(!session.value||pending.value){event.preventDefault();return;}
   const selected=session.value;session.value=null;dialog.value?.close();pending.value=true;error.value='';
   control=new LoadControl();paused.value=false;
+  const assets: PreviewAsset[] = [];
   try{
     await waitPicker(selected.token,control,(state:PickerState)=>{
-      label.value=state.files.length?state.files.map(file=>`${file.name}：${file.state==='error'?'失败':file.state==='ready'?'服务端 JPG 准备中':Math.floor(file.received/file.size*100)+'% 已上传'}`).join('；'):'等待 Windows 文件选择框；未弹出时请停止并升级组件';
-    },asset=>store.openPreviewAsset(asset));
+      label.value=state.files.length?state.files.map(file=>`${file.name}：${file.state==='error'?'失败':file.state==='ready'?'已就绪':Math.floor(file.received/file.size*100)+'% 已上传'}`).join('；'):'等待 Windows 文件选择框；未弹出时请停止并升级组件';
+    },async asset=>{ assets.push(asset); });
   }catch(e){if(!isLoadAbort(e))error.value=e instanceof Error?e.message:String(e);}
-  finally{pending.value=false;control=null;}
+  finally{
+    if (!control.signal.aborted && assets.length) void store.importPickerAssets(assets);
+    pending.value=false;control=null;
+  }
 }
 onBeforeUnmount(()=>{generation++;control?.stop();if(session.value)void pickerState(session.value.token,'cancelled').catch(()=>{});});
 defineExpose({open});

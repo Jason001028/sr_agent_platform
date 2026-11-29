@@ -149,24 +149,96 @@ it('backs off a visible tile after repeated 503s, honors Retry-After and cancels
   }
 });
 
-it('reissues a native prefetch as foreground once it becomes visible', async () => {
-  const signals: AbortSignal[] = [];
-  const read = vi.fn((_source, _level, _x, _y, signal: AbortSignal, _prefetch?: boolean) => {
-    signals.push(signal);
-    if (signals.length > 1) return Promise.resolve(decoded());
-    return new Promise<DecodedTile>((_, reject) =>
-      signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true }));
-  });
-  const scheduler = new TileScheduler(vi.fn(), 4 * 1024 ** 2, 1, read);
+it('waits for visible tiles and idle time, then promotes a running warm tile without a second read', async () => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+  const completions: Array<(value: DecodedTile) => void> = [];
+  const read = vi.fn<typeof loadTile>(() => new Promise(resolve => completions.push(resolve)));
+  const scheduler = new TileScheduler(vi.fn(), 4 * 1024 ** 2, 3, read);
   try {
-    const request = tileRequests(pane(), 1).requests.find(r => r.priority < 1)!;
-    scheduler.update([{ ...request, priority: 2 }], [source], new Set());
-    scheduler.update([request], [source], new Set());
-    await vi.waitFor(() => expect(scheduler.cache.has(request.key)).toBe(true));
-    expect(signals[0].aborted).toBe(true);
-    expect(read.mock.calls.map(args => args.at(5))).toEqual([true, false]);
+    const demand = tileRequests(pane(), 1).requests;
+    const first = demand.find(r => r.priority < 1)!;
+    const warm = demand.filter(r => r.priority >= 1).sort((a, b) => a.priority - b.priority)[0];
+    scheduler.update(demand, [source], new Set());
+    await vi.advanceTimersByTimeAsync(500);
+    expect(read.mock.calls.map(args => args[5])).toEqual([false]);
+    completions[0](decoded());
+    await vi.advanceTimersByTimeAsync(149);
+    expect(read).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(read.mock.calls.map(args => [args[2], args[3], args[5]])).toEqual([[first.x, first.y, false], [warm.x, warm.y, true]]);
+    const newVisible = { ...warm, priority: .1 };
+    scheduler.update([...demand, newVisible, newVisible], [source], new Set(), true);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(read.mock.calls[1][4].aborted).toBe(false);
+    completions[1](decoded(0, warm.x, warm.y));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(scheduler.cache.get(warm.key)?.fade).toBe(0);
   } finally {
     scheduler.close();
+    vi.useRealTimers();
+  }
+});
+
+it('orders the clipped L0 ring by leading faces, then columns, rows and corners', () => {
+  const center = pane(-1024, -1024);
+  const warm = (direction?: {x: number; y: number}) => tileRequests(center, 1, undefined, direction).requests
+    .filter(r => r.priority >= 1).sort((a, b) => a.priority - b.priority).map(r => [r.x, r.y]);
+  expect(warm()).toEqual([[1, 2], [3, 2], [2, 1], [2, 3], [1, 1], [3, 1], [1, 3], [3, 3]]);
+  expect(warm({x: 0, y: -5})[0]).toEqual([2, 1]);
+  expect(warm({x: 5, y: 0})[0]).toEqual([3, 2]);
+  expect(tileRequests(pane(), 1).requests.filter(r => r.priority >= 1)).toHaveLength(3);
+  expect(tileRequests(pane(0, 0, .5), 1).requests.every(r => r.priority < 1)).toBe(true);
+});
+
+it('keeps useful work on a small pan and resets the warm delay as the camera moves', async () => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+  const read = vi.fn<typeof loadTile>().mockImplementation((_source, level, x, y, _signal, prefetch) =>
+    prefetch ? new Promise(() => {}) : Promise.resolve(decoded(level, x, y)));
+  const scheduler = new TileScheduler(vi.fn(), undefined, 6, read);
+  const first = tileRequests(pane(), 1).requests;
+  try {
+    scheduler.update(first, [source], new Set());
+    await vi.advanceTimersByTimeAsync(100);
+    scheduler.update(first, [source], new Set(), true);
+    await vi.advanceTimersByTimeAsync(149);
+    expect(read).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(read).toHaveBeenCalledTimes(2);
+    const signal = read.mock.calls[1][4];
+    scheduler.update(tileRequests(pane(-128), 1).requests, [source], new Set(), true);
+    expect(signal.aborted).toBe(false);
+    scheduler.update(tileRequests(pane(-8192), 1).requests, [source], new Set(), true);
+    expect(signal.aborted).toBe(true);
+  } finally {
+    scheduler.close();
+    vi.useRealTimers();
+  }
+});
+
+it('reclaims history then corners for warm faces while preserving both visible tiles', async () => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+  const read = vi.fn<typeof loadTile>((_source, level, x, y) => Promise.resolve(decoded(level, x, y)));
+  const unit = 1024 ** 2;
+  const scheduler = new TileScheduler(vi.fn(), 4 * unit, 6, read);
+  const visible = (x: number) => tileRequests(pane(-512 * x), 1).requests.find(r => r.priority < 1)!;
+  const left = visible(1), right = visible(2), old = visible(3), corner = visible(4), ahead = visible(5), ordinary = visible(6);
+  try {
+    scheduler.update([left, right, old, corner], [source], new Set());
+    await vi.advanceTimersByTimeAsync(0);
+    const oldBitmap = scheduler.cache.get(old.key)!.bitmap;
+    const cornerBitmap = scheduler.cache.get(corner.key)!.bitmap;
+    scheduler.update([left, right, { ...corner, priority: 6 }, { ...ahead, priority: 2 },
+      { ...ordinary, priority: 3 }], [source], new Set([left.key, right.key]));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect([...scheduler.cache.keys()]).toEqual([left.key, right.key, ahead.key, ordinary.key]);
+    expect(scheduler.peakBytes).toBe(4 * unit);
+    expect(oldBitmap.close).toHaveBeenCalledOnce();
+    expect(cornerBitmap.close).toHaveBeenCalledOnce();
+    expect(read.mock.calls).toHaveLength(6);
+  } finally {
+    scheduler.close();
+    vi.useRealTimers();
   }
 });
 
@@ -280,5 +352,25 @@ it('counts the short edge tile without requiring coverage beyond the image', () 
   renderer.draw(ctx, 'A', 1, 1, true);
   expect(drawImage).toHaveBeenCalledWith(expect.anything(), 0, 0, 323, 302, 32, 0, 323, 302);
   expect(renderer.presentation('A')).toMatchObject({ visible: 1, drawn: 1, readyLOD: 0 });
+  renderer.scheduler.close();
+});
+
+it('paints already decoded L0 at full opacity on the first panned frame across a boundary', () => {
+  const renderer = new TileRenderer(vi.fn());
+  const seed = (x: number, fade: number) => {
+    const key = `${source.key}/0/${x}/0`;
+    renderer.scheduler.cache.set(key, { ...decoded(0, x), key, sourceKey: source.key, ready: 100, fade });
+  };
+  seed(0, 160);
+  seed(1, 0);
+  renderer.update(new Map([['A', pane()]]), [source], 110, 1, false);
+  renderer.update(new Map([['A', pane(-64)]]), [source], 120, 1, false);
+  const opacity: number[] = [];
+  const ctx = { globalAlpha: 1, save() {}, restore() {}, beginPath() {}, rect() {}, clip() {},
+    drawImage(this: { globalAlpha: number }) { opacity.push(this.globalAlpha); },
+  } as unknown as CanvasRenderingContext2D;
+  expect(renderer.draw(ctx, 'A', 120, 1, false)).toBe(false);
+  expect(opacity).toEqual([1, 1]);
+  expect(renderer.presentation('A')).toMatchObject({ readyLOD: 0, visible: 2, drawn: 2 });
   renderer.scheduler.close();
 });

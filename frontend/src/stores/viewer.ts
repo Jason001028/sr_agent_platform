@@ -82,6 +82,10 @@ import { createPreviewAsset, uploadPreviewFile, fetchAssetTile, fetchAssetTileSt
 import { bootstrapTileLevel, openTileSource, overviewDiv, tileDisplayKey, TILE_OVERVIEW_EDGE, withTileDisplay } from '../lib/tileSource';
 import type { TileSource } from '../lib/tileSource';
 import type { PreviewAsset } from '../lib/imageOpen';
+import { IMPORT_TYPES, importFamily, readImportTypes, saveImportTypes, SHORT_IMPORT_TIFF } from '../lib/importTypes';
+import type { ImportType } from '../lib/importTypes';
+import { importRevisionKey, isImportCandidate, prepareImportBatch } from '../lib/viewerImport';
+import type { ImportCard, ImportSource } from '../lib/viewerImport';
 import type { LocalPixels, LocalSourceInfo } from '../lib/localDecodeWorker';
 import { wholeJpegFits } from '../lib/progressivePreview';
 import type { PreviewFrame } from '../lib/progressivePreview';
@@ -2308,10 +2312,153 @@ export const useViewerStore = defineStore('viewer', () => {
   /** 选文件 / 拖入：TIF 走解码管线，.jpg/.jpeg 走显示就绪图片管线（§4.6）。
    *  `side` 只在分屏下由拖放位置给出（落在左半是 'A'、右半是 'B'）；选文件对话框、
    *  场景快捷入口、以及任何别的调用都不给 → 落活动侧。 */
+  const importPanel = shallowRef<{
+    mode: 'batch' | 'settings'; subtitle: string; selected: ImportType[];
+    options: { key: ImportType; label: string; count: number | null }[];
+  } | null>(null);
+  const importSubmitting = ref(false);
+  const importError = ref('');
+  let reviewImport: {
+    promise: Promise<boolean>; finish: (confirmed: boolean) => void;
+    commit?: (types: ImportType[]) => number;
+  } | null = null;
+  let importQueue = Promise.resolve();
+  let importRequest: AbortController | null = null;
+
+  function showImportPanel(panel: NonNullable<typeof importPanel.value>, commit?: (types: ImportType[]) => number) {
+    sidebarCollapsed.value = false;
+    let finish!: (confirmed: boolean) => void;
+    const promise = new Promise<boolean>(resolve => { finish = resolve; });
+    reviewImport = { promise, finish, commit };
+    importPanel.value = panel;
+    return promise;
+  }
+
+  function finishImportPanel(confirmed: boolean) {
+    reviewImport?.finish(confirmed);
+    reviewImport = null;
+    importPanel.value = null;
+    importSubmitting.value = false;
+    importError.value = '';
+  }
+
+  async function confirmImportPanel(types: ImportType[], remember: boolean) {
+    const panel = importPanel.value;
+    const review = reviewImport;
+    if (!panel || !review || importSubmitting.value) return;
+    const selected = panel.options.map(option => option.key).filter(key => types.includes(key));
+    if (!selected.length) return;
+    importError.value = '';
+    importSubmitting.value = true;
+    if ((panel.mode === 'settings' || remember) && !saveImportTypes(selected)) {
+      importError.value = panel.mode === 'settings' ? '未能保存本机导入偏好，请重试' : '未能保存本机偏好，可取消记住后重试';
+      importSubmitting.value = false;
+      return;
+    }
+    try {
+      const count = await review.commit?.(selected);
+      if (reviewImport !== review) return;
+      if (count !== undefined) showToast('已导入 ' + count + ' 张');
+      finishImportPanel(true);
+    } catch (error) {
+      if (reviewImport !== review) return;
+      importError.value = error instanceof Error ? error.message : '导入失败，请重试';
+      importSubmitting.value = false;
+    }
+  }
+
+  function cancelImportPanel() {
+    if (!importSubmitting.value) finishImportPanel(false);
+  }
+
+  function openImportPreferences() {
+    setSettingsOpen(false);
+    sidebarCollapsed.value = false;
+    if (importPanel.value) return;
+    void showImportPanel({ mode: 'settings', subtitle: '',
+      selected: readImportTypes() ?? IMPORT_TYPES.map(option => option.key),
+      options: IMPORT_TYPES.map(option => ({ ...option, count: null })),
+    });
+  }
+
+  function newImportCards(cards: readonly ImportCard[]) {
+    const ids = new Set(recs.value.map(rec => rec.sceneId));
+    const revisions = new Set(recs.value.map(rec => importRevisionKey(rec.sceneDir, rec.srcRev)).filter(Boolean));
+    return cards.filter(({ row, meta }) => !ids.has(row.id)
+      && !revisions.has(importRevisionKey(meta.sceneDir, row.srcRev)));
+  }
+
+  function commitImportBatch(cards: readonly ImportCard[], types: readonly ImportType[], animate: boolean) {
+    const selected = newImportCards(cards).filter(card => types.includes(card.type));
+    selected.forEach(({ row, meta, discovered }, index) => {
+      const id = insertSceneCard(meta, row, undefined, true, animate ? cascadeDelay(index, selected.length) : undefined);
+      const rec = recs.value.find(item => item.id === id)!;
+      rec.srcRev = row.srcRev;
+      if (discovered) {
+        rec.discoveredTiff = true;
+        rec.viewerRole = 'stage';
+        rec.status = '待打开';
+      }
+    });
+    return selected.length;
+  }
+
+  function queueImportBatch(sources: ImportSource[], anchor: string | null, side?: 'A' | 'B', listOnly = false) {
+    const workspace = workspaceVersion.value;
+    const unique = [...new Set(sources)];
+    importQueue = importQueue.then(async () => {
+      if (workspace !== workspaceVersion.value) return;
+      const request = new AbortController();
+      importRequest = request;
+      try {
+        const batch = await prepareImportBatch(unique, anchor, request.signal);
+        if (request.signal.aborted) return;
+        const smart = batch.cards.length > 0;
+        const cards = newImportCards(batch.cards);
+        if (cards.length && reviewImport) await reviewImport.promise;
+        if (request.signal.aborted) return;
+        const saved = readImportTypes();
+        if (cards.length && !saved) {
+          const options = IMPORT_TYPES.map(option => ({
+            ...option, count: cards.filter(card => card.type === option.key).length,
+          })).filter(option => option.count > 0);
+          const families = [...new Set(cards.map(card => card.family))].sort().join(' / ');
+          const confirmed = await showImportPanel({ mode: 'batch',
+            subtitle: `${families} 系列 · ${cards.length} 张 · ${options.length} 类`,
+            options, selected: options.map(option => option.key),
+          }, types => commitImportBatch(cards, types, true));
+          if (!confirmed || request.signal.aborted) return;
+        } else if (smart) {
+          showToast('已导入 ' + commitImportBatch(cards, saved ?? [], false) + ' 张');
+        }
+        const files = batch.ordinary.filter((source): source is File => source instanceof File);
+        if (files.length) addOrdinaryFiles(files, side, listOnly || smart, anchor);
+        for (const asset of batch.ordinary) {
+          if (request.signal.aborted) break;
+          if (!(asset instanceof File)) await openPreviewAsset(asset, smart);
+        }
+      } finally {
+        if (importRequest === request) importRequest = null;
+      }
+    }).catch(error => {
+      if (!isLoadAbort(error)) showErr(error instanceof Error ? error.message : String(error));
+    });
+    return importQueue;
+  }
+
   function addFiles(fileList: FileList | File[] | File, side?: 'A' | 'B', listOnly = false) {
-    const files = Array.isArray(fileList)
-      ? fileList
-      : Array.from(fileList instanceof File ? [fileList] : fileList);
+    const files = Array.from(fileList instanceof File ? [fileList] : fileList);
+    const anchor = sceneDirOf(side ? recForSide(side) : activeRec.value) ?? lastSceneDir;
+    if (files.some(file => file.size > 0 && isImportCandidate(file, anchor))) {
+      void queueImportBatch(files, anchor, side, listOnly);
+    } else addOrdinaryFiles(files, side, listOnly, anchor);
+  }
+
+  function importPickerAssets(assets: PreviewAsset[]) {
+    return queueImportBatch(assets, sceneDirOf(activeRec.value) ?? lastSceneDir);
+  }
+
+  function addOrdinaryFiles(files: File[], side: 'A' | 'B' | undefined, listOnly: boolean, anchor: string | null) {
     const { tifs, imgs } = classifyImages(files);
     if (!tifs.length && !imgs.length) {
       showErr('没有识别到影像文件（支持 .tif/.tiff/.jpg/.jpeg）');
@@ -2327,18 +2474,15 @@ export const useViewerStore = defineStore('viewer', () => {
     const dupOf = (f: File): ViewerRec | undefined =>
       recs.value.find((r) => r.file.name === f.name && (r.previewAsset?r.size:r.file.size) === f.size);
     const queued: {id?:number;file?:File}[]=[];
-    const anchor = sceneDirOf(side ? recForSide(side) : activeRec.value) ?? lastSceneDir;
     if (listOnly) {
       readableTifs.forEach(file => { if (!dupOf(file)) openOne(file, anchor); });
       readableImgs.forEach(file => { if (!dupOf(file)) openOne(file, anchor, 'img'); });
       return;
     }
-    const shortCompanion = /^(?:PAN|MSS)(?:_[a-z0-9]+)*\.tiff?$/i;
-    const productionFiles = readableTifs.filter(file =>
-      /^(?:(?:JX)?GF07[A-Z0-9]*|(?:JL[0-9]+)?KF[0-9][A-Z0-9]*)_.*_(?:PAN|MSS)\.tiff?$/i.test(file.name));
+    const productionFiles = readableTifs.filter(file => importFamily(file.name));
     // A browser picker provides names only. In a single-scene selection the
     // verified production file can anchor the short names in that same batch.
-    const sceneFile = productionFiles.length === 1 && readableTifs.some(file => shortCompanion.test(file.name))
+    const sceneFile = productionFiles.length === 1 && readableTifs.some(file => SHORT_IMPORT_TIFF.test(file.name))
       ? productionFiles[0] : undefined;
     let sceneFileId: number | undefined;
     if (sceneFile) {
@@ -2357,7 +2501,7 @@ export const useViewerStore = defineStore('viewer', () => {
       for(const item of queued){
         if(item.id!==undefined){
           const rec=recs.value.find(row=>row.id===item.id);if(!rec)return;
-          if (verifiedScene && shortCompanion.test(rec.name)) rec.dropAnchor = verifiedScene;
+          if (verifiedScene && SHORT_IMPORT_TIFF.test(rec.name)) rec.dropAnchor = verifiedScene;
           await activate(item.id,side);
           if(!recs.value.includes(rec)||rec.status.startsWith('已停止'))return;
           if (item.id === sceneFileId && rec.serverSourceVerified) verifiedScene = rec.sceneDir ?? null;
@@ -2722,9 +2866,10 @@ export const useViewerStore = defineStore('viewer', () => {
     if (rec.tileDisplay !== 'binary') associatePreviewAsset(rec,asset);
   }
 
-  async function openPreviewAsset(asset:PreviewAsset):Promise<void> {
+  async function openPreviewAsset(asset:PreviewAsset, listOnly = false):Promise<void> {
     const existing=recs.value.find(rec=>rec.previewAsset?.id===asset.id);
     if(existing){
+      if (listOnly) return;
       await activate(existing.id);
       const source = await openTileSource(asset);
       if (source && recs.value.includes(existing) && existing.previewAsset?.id === asset.id
@@ -2738,6 +2883,7 @@ export const useViewerStore = defineStore('viewer', () => {
       W:asset.W,H:asset.H,probe:null,thumb:null,src:null,srcw:0,srch:0,nbands:0,invert:false,stats:null,
       route:null,sceneId:null,lqPath:null,layout:'',status:'等待服务端 JPG…',statusCls:'',paintedMode:null,maskRois:null,token:0,previewAsset:markRaw(asset)};
     recs.value.push(rec);
+    if (listOnly) return;
     try{await activate(rec.id);}catch(error){if(!isLoadAbort(error))failRec(rec,error);throw error;}
   }
 
@@ -3025,7 +3171,7 @@ export const useViewerStore = defineStore('viewer', () => {
    *  **不 activate、不弹遮罩、不 warmZoom、不碰 busy** —— 批量几十张，任何一样都会
    *  把界面锁住或把用户的视野抢走。其余字段按「打开过」的口径一次填足（尺寸、字节数、
    *  环节标签都在），列表里看着是一张齐了的卡，只有小图横幅是占位。 */
-  function insertSceneCard(meta: SceneOpenMeta, row: SceneRow, afterId?: number, strictIdentity = false): number {
+  function insertSceneCard(meta: SceneOpenMeta, row: SceneRow, afterId?: number, strictIdentity = false, enterDelay?: number): number {
     const dup = strictIdentity ? recs.value.find(r => r.sceneId === meta.sceneId) : findRecByMeta(meta);
     if (dup) {
       if(meta.previewPanSize)dup.previewPanSize=meta.previewPanSize;
@@ -3056,7 +3202,7 @@ export const useViewerStore = defineStore('viewer', () => {
     // 只占一次淡入，免得凭空一跳。
     const at = afterId == null ? -1 : recs.value.findIndex((r) => r.id === afterId);
     if (at >= 0) { rec.enterDelay = strictIdentity ? undefined : 0; recs.value.splice(at + 1, 0, rec); }
-    else recs.value.push(rec);
+    else { rec.enterDelay = enterDelay; recs.value.push(rec); }
     if (meta.W && meta.H) noteSceneDir(rec);
     return rec.id;
   }
@@ -3606,6 +3752,8 @@ export const useViewerStore = defineStore('viewer', () => {
    *  返回清掉几张（调用方报给用户）。 */
   function clearRecs(): number {
     imageLoadOwner?.control.stop();
+    importRequest?.abort();
+    finishImportPanel(false);
     workspaceVersion.value++;
     // 收藏的卡留下：一键解析是「换一批看」，而收藏是用户明确要留住的那几张。
     const keep = recs.value.filter((r) => r.fav);
@@ -5542,7 +5690,9 @@ export const useViewerStore = defineStore('viewer', () => {
     imageLoad, pauseImageLoad, resumeImageLoad, stopImageLoad, downloadLocalPreview,
     sidebarCollapsed, busy, srBusy,
     // 文件 / 解码
-    addFiles, removeRec, activate, openSceneJpg, fetchTiledSceneOverview, openLocalImage, openPreviewAsset, displayImageRefresh,
+    addFiles, importPickerAssets, importPanel, importSubmitting, importError,
+    openImportPreferences, confirmImportPanel, cancelImportPanel,
+    removeRec, activate, openSceneJpg, fetchTiledSceneOverview, openLocalImage, openPreviewAsset, displayImageRefresh,
     // 左侧列表工具条：收藏（置顶）/ 多选 / 批量清理 / 撤回
     recsOrdered, favCount, selectMode, selectedIds, isSelected,
     toggleSelectMode, toggleSelected, clearSelection,

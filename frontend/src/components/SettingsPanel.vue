@@ -154,6 +154,10 @@ onUnmounted(() => window.removeEventListener('keydown', onKey));
 
       <div class="set-title">设置</div>
 
+      <div class="set-row">
+        <button type="button" class="set-clear" @click="store.openImportPreferences()">导入偏好</button>
+      </div>
+
       <div class="set-row" data-e2e="set-image-picker">
         <span class="set-line">影像路径组件（可选）</span>
         <div class="set-note">默认使用普通文件选择。需要读取真实路径、优先直读盘阵时，可手动下载安装组件。</div>

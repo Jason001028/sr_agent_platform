@@ -493,6 +493,106 @@ def test_background_work_leaves_admission_and_execution_for_visible_l0():
         loop.close()
 
 
+def test_viewers_share_one_prefetch_worker_and_visible_requests_keep_priority():
+    async def run():
+        service = ImageTiles(None, workers=4)
+        entered, release = Event(), Event()
+        calls = []
+
+        def render(key):
+            calls.append(key)
+            if key == "warm-running":
+                entered.set()
+                assert release.wait(5)
+            return key
+
+        service.render = render
+        try:
+            first = asyncio.create_task(service.serve(PendingRequest(), ("warm-running",), priority=2))
+            assert await asyncio.to_thread(entered.wait, 5)
+            stale = PendingRequest()
+            queued = asyncio.create_task(service.serve(stale, ("warm-abandoned",), priority=2))
+            await asyncio.sleep(0)
+            assert await service.serve(PendingRequest(), ("visible-other-user",), priority=0) == "visible-other-user"
+            assert not service.jobs[("warm-abandoned",)].started
+            stale.disconnected.set()
+            assert (await queued).status_code == 499
+
+            warm = asyncio.create_task(service.serve(PendingRequest(), ("warm-promoted",), priority=2))
+            await asyncio.sleep(0)
+            assert not service.jobs[("warm-promoted",)].started
+            assert await service.serve(PendingRequest(), ("warm-promoted",), priority=0) == "warm-promoted"
+            assert await warm == "warm-promoted"
+            assert calls == ["warm-running", "visible-other-user", "warm-promoted"]
+            release.set()
+            assert await first == "warm-running"
+        finally:
+            release.set()
+            await service.close()
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(run())
+    finally:
+        loop.close()
+
+
+def test_disconnected_running_native_jobs_keep_both_worker_slots():
+    async def run():
+        service = ImageTiles(None, workers=2)
+        entered = {key: Event() for key in ("old-a", "old-b", "current")}
+        release = Event()
+
+        def render(key):
+            entered[key].set()
+            if key.startswith("old"):
+                assert release.wait(5)
+            return key
+
+        service.render = render
+        try:
+            for key in ("old-a", "old-b"):
+                request = PendingRequest()
+                old = asyncio.create_task(service.serve(request, (key,), priority=0))
+                assert await asyncio.to_thread(entered[key].wait, 5)
+                request.disconnected.set()
+                assert (await old).status_code == 499
+            current = asyncio.create_task(service.serve(PendingRequest(), ("current",), priority=0))
+            await asyncio.sleep(0)
+            assert len(service.running) == 2
+            assert service.jobs[("current",)].started is False
+            assert not entered["current"].is_set()
+            release.set()
+            assert await asyncio.wait_for(current, 5) == "current"
+            assert not service.jobs
+        finally:
+            release.set()
+            await service.close()
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(run())
+    finally:
+        loop.close()
+
+
+def test_expired_asset_rejects_even_a_cached_or_conditional_tile(gdal, image_api, monkeypatch):
+    from types import SimpleNamespace
+    from backend.services import image_open
+
+    data, client, manager = image_api
+    source = data / "expired.tif"
+    tifffile.imwrite(source, np.ones((513, 513), dtype=np.uint16))
+    asset = manager.asset(source)
+    url = "/api/image-open/assets/" + asset["id"] + "/tiles/0/0/0"
+    cached = client.get(url)
+    assert cached.status_code == 200
+    expires = manager.metadata(asset["id"])["expires"]
+    monkeypatch.setattr(image_open, "time", SimpleNamespace(time=lambda: expires + 1))
+    expired = client.get(url, headers={"If-None-Match": cached.headers["ETag"]})
+    assert expired.status_code == 410
+
+
 def test_conditional_tile_skips_cold_png_and_checks_geometry_and_revision(gdal, image_api, monkeypatch):
     data, client, manager = image_api
     source = data / "conditional.tif"

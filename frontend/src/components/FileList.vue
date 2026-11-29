@@ -22,6 +22,7 @@ import { useChatShot } from '../composables/useChatShot.js';
 import { SHOT_MAX_COUNT } from '../lib/chatShot.js';
 import { isIntermediateStage } from '../lib/stage.js';
 import FileListTools from './FileListTools.vue';
+import ImportTypePanel from './ImportTypePanel.vue';
 import FileListSpotlight from './FileListSpotlight.vue';
 import FileThumb from './FileThumb.vue';
 import FileListCard from './FileListCard.vue';
@@ -140,7 +141,10 @@ onMounted(() => {
   document.addEventListener('visibilitychange', syncDemoVisibility);
 });
 onUnmounted(() => document.removeEventListener('visibilitychange', syncDemoVisibility));
-const showExamples = computed(() => !store.recsOrdered.length && !store.busy && !store.overlay.visible && store.panes.every(p => !p.rec));
+const showExamples = computed(() => !store.importPanel && !store.recsOrdered.length && !store.busy && !store.overlay.visible && store.panes.every(p => !p.rec));
+watch(() => store.importPanel, panel => {
+  if (panel && scrollEl.value) scrollEl.value.scrollTop = 0;
+});
 watch(showExamples, () => { demoHovered.value = false; });
 const demoPan = `${import.meta.env.BASE_URL}demo_pan.webp`;
 const demoNosr = `${import.meta.env.BASE_URL}demo_nosr.webp`;
@@ -329,6 +333,7 @@ function linkTitle(rec: ViewerRec): string {
     <!-- 场景聚焦遮罩的零高度锚点：必须是滚动容器的首个子元素（见组件头注释）。 -->
     <FileListSpotlight :viewport="scrollEl" :el-for="itemEl" :revision="spotRevision" />
     <FileListTools />
+    <ImportTypePanel />
     <div v-if="showExamples" class="demo-list" :class="{ 'demo-paused': demoPaused || demoHovered || store.sidebarCollapsed }" aria-label="影像示例" @pointermove="hoverDemoCard" @pointerleave="demoHovered = false">
       <FileListCard v-for="example in examples" :key="example.name" class="demo-card" :class="example.stage === 'PAN' ? 'demo-pan' : 'demo-nosr'" inert :draggable="false" aria-disabled="true">
         <template #thumbnail><FileThumb :size="96" :preview-src="example.src" :detail-src="example.stage === 'NOSR' ? demoPan : undefined" /></template>

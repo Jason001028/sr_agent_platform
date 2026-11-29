@@ -22,7 +22,9 @@ from backend.tests import allowed_roots_env
 
 fixture=root/'.e2e/fixtures/image-open-api';data=fixture/'data';data.mkdir(parents=True,exist_ok=True)
 source=data/'native-source.tif'
-Image.fromarray(np.arange(2300*2300,dtype=np.uint16).reshape(2300,2300)).save(source)
+tile_audit = os.environ.get('SR_E2E_TILE_AUDIT') == '1'
+if not tile_audit or not source.exists():
+    Image.fromarray(np.arange(2300*2300,dtype=np.uint16).reshape(2300,2300)).save(source)
 large = Path(os.environ['SR_E2E_TILE_SOURCE']).resolve() if os.environ.get('SR_E2E_TILE_SOURCE') else None
 env=allowed_roots_env(data, *([large.parent] if large else []));env.update(
     SR_IMAGE_CACHE_ROOT=os.environ.get('SR_E2E_IMAGE_CACHE',str(fixture/'cache')),SR_PREVIEW_ROOTS='')
@@ -34,7 +36,12 @@ async def lifespan(app):
     await app.state.image_open.tiles.close()
     await app.state.heavy_work.close()
 app=FastAPI(lifespan=lifespan);app.state.heavy_work=HeavyWork();app.state.image_open=ImageOpen()
-app.add_middleware(CORSMiddleware,allow_origins=['*'],allow_methods=['*'],allow_headers=['*'],expose_headers=['X-SR-Image-W','X-SR-Image-H','X-SR-Preview-W','X-SR-Preview-H','X-SR-Preview-Plan',*TILE_HEADERS])
+exposed = ['X-SR-Image-W','X-SR-Image-H','X-SR-Preview-W','X-SR-Preview-H','X-SR-Preview-Plan',*TILE_HEADERS]
+if tile_audit:
+    exposed.append('X-Tile-Audit-Job')
+    from tile_audit_probe import install
+    install(app)
+app.add_middleware(CORSMiddleware,allow_origins=['*'],allow_methods=['*'],allow_headers=['*'],expose_headers=exposed)
 
 
 @app.middleware('http')
@@ -78,4 +85,4 @@ def no_business_scene(body: dict):
         return dict(row=dict(id=scene_id_abs(large),name=large.name,W=49475,H=49454,srcRev=source_revision(large)),
                     resolved=dict(dir=str(large.parent),sr_capable=False,preview_only=True,read_only=True,kind="input"))
     raise HTTPException(404,'fixture: source has no production scene')
-uvicorn.run(app,host='127.0.0.1',port=8766,log_level='warning')
+uvicorn.run(app,host='127.0.0.1',port=int(os.environ.get('SR_E2E_IMAGE_PORT', '8766')),log_level='warning')

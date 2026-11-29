@@ -59,7 +59,7 @@ const progressLabel = computed(() => {
 
   <!-- toast -->
   <Transition name="notice-fade">
-    <div v-if="store.toast" class="toast">{{ store.toast }}</div>
+    <div v-if="store.toast" class="toast" role="status">{{ store.toast }}</div>
   </Transition>
 
   <!-- 错误条 -->
