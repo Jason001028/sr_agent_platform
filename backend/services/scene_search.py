@@ -131,6 +131,13 @@ def gf07_tiff_stage(directory: Path, source: Path, body: Path) -> Optional[tuple
     return None
 
 
+def is_scene_mask_tiff(directory: Path, source: Path) -> bool:
+    scene = directory.name.lower()
+    return source.suffix.lower() in ('.tif', '.tiff') and source.stem.lower() in (
+        'pan_mask', f'{scene}_mask', f'{scene}_pan_mask',
+    )
+
+
 def kf_tiff_parent_stems(name: str) -> list[str]:
     """Candidate scene stems for a production-named KF stage TIFF."""
     if not _KF_SCENE_RE.match(name):

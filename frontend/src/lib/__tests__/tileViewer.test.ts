@@ -180,15 +180,43 @@ it('waits for visible tiles and idle time, then promotes a running warm tile wit
   }
 });
 
-it('orders the clipped L0 ring by leading faces, then columns, rows and corners', () => {
+it('extends L0 to six tiles along the dominant movement axis and prioritizes the first three', () => {
   const center = pane(-1024, -1024);
   const warm = (direction?: {x: number; y: number}) => tileRequests(center, 1, undefined, direction).requests
     .filter(r => r.priority >= 1).sort((a, b) => a.priority - b.priority).map(r => [r.x, r.y]);
   expect(warm()).toEqual([[1, 2], [3, 2], [2, 1], [2, 3], [1, 1], [3, 1], [1, 3], [3, 3]]);
   expect(warm({x: 0, y: -5})[0]).toEqual([2, 1]);
   expect(warm({x: 5, y: 0})[0]).toEqual([3, 2]);
+  expect(warm({x: 2, y: -5})).toHaveLength(9);
+  expect(warm({x: 2, y: -5}).slice(0, 2)).toEqual([[2, 1], [2, 0]]);
+  expect(warm({x: 5, y: 2})).toHaveLength(13);
+  expect(warm({x: 5, y: 2}).slice(0, 3)).toEqual([[3, 2], [4, 2], [5, 2]]);
+  expect(warm({x: 5, y: 2}).slice(-3)).toEqual([[6, 2], [7, 2], [8, 2]]);
+  expect(warm({x: 2, y: 5}).slice(0, 3)).toEqual([[2, 3], [2, 4], [2, 5]]);
+  expect(tileRequests(pane(), 1, undefined, {x: -5, y: 0}).requests.filter(r => r.priority >= 1)).toHaveLength(3);
   expect(tileRequests(pane(), 1).requests.filter(r => r.priority >= 1)).toHaveLength(3);
-  expect(tileRequests(pane(0, 0, .5), 1).requests.every(r => r.priority < 1)).toBe(true);
+  expect(tileRequests(pane(0, 0, .5), 1, undefined, {x: 5, y: 0}).requests.every(r => r.priority < 1)).toBe(true);
+});
+
+it('prepares three leading tiles after visible decode and waits before dispatching other prefetches', async () => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+  const read = vi.fn<typeof loadTile>(async (_src, level, x, y) => decoded(level, x, y));
+  const scheduler = new TileScheduler(vi.fn(), undefined, 6, read);
+  try {
+    const demand = tileRequests(pane(-1024, -1024), 1, undefined, { x: 1, y: 0 }).requests;
+    scheduler.update(demand, [source], new Set(), true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read.mock.calls.map(args => [args[2], args[3], args[5]])).toEqual([
+      [2, 2, false], [3, 2, true], [4, 2, true], [5, 2, true],
+    ]);
+    await vi.advanceTimersByTimeAsync(149);
+    expect(read).toHaveBeenCalledTimes(4);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(scheduler.cache.has(`${source.key}/0/8/2`)).toBe(true);
+  } finally {
+    scheduler.close();
+    vi.useRealTimers();
+  }
 });
 
 it('keeps useful work on a small pan and resets the warm delay as the camera moves', async () => {

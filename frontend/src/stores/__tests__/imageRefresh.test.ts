@@ -91,6 +91,25 @@ it('keys unread by real source revision and only marks read after successful dis
   expect(store.entries[2]?.unread).toBe(true); expect(store.unreadCount).toBe(1);
   expect(state.viewer.recs).toHaveLength(2); // Same filename, new revision; no duplicate record.
 });
+it('gives a clicked new result priority over an in-flight warmup', async () => {
+  const store = useImageRefreshStore(); store.start(); store.accept(result());
+  let warmSignal: AbortSignal | undefined;
+  vi.mocked(fetchImageRefreshPreview).mockImplementationOnce((_result, signal) => new Promise((_resolve, reject) => {
+    warmSignal = signal;
+    signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+  }));
+  store.setVisible([2]);
+  expect(warmSignal?.aborted).toBe(false);
+  vi.mocked(apiImageRefresh).mockImplementationOnce(async () => {
+    expect(warmSignal?.aborted).toBe(true);
+    store.setVisible([2]);
+    expect(fetchImageRefreshPreview).toHaveBeenCalledTimes(1);
+    return result();
+  });
+  expect(await store.open(2)).toBe(true);
+  expect(fetchImageRefreshPreview).toHaveBeenCalledTimes(2);
+  expect(state.viewer.displayImageRefresh).toHaveBeenCalledOnce();
+});
 it('restores viewed versions on reload and counts actual versions in a group', async () => {
   localStorage.setItem('sr.imageRefresh.read.v1', JSON.stringify(['product|path-100-1']));
   const store = useImageRefreshStore(); store.accept(result());

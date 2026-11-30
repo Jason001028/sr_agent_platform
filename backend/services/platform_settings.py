@@ -1,8 +1,7 @@
 """平台级设置：服务端 SQLite 持久化，所有客户端机器共用一份。
 
 与 `localStorage` 里的本机偏好分开：这些值改一次，连到同一后端的其它机器
-（刷新页面 / 重新打开设置面板后）也看到同一份。目前只有「真分辨率长边上限」，
-但表是 key/value，加下一项不用再动 schema。
+（刷新页面 / 重新打开设置面板后）也看到同一份。设置按 key/value 存储。
 
 为什么要有上限：长边 ≤ 上限的预览按该档位的真实采样交付；超过它浏览器画布
 （16384² 面积）与渲染内存必然截断。上限放在服务端，前端解码、服务端生成和
@@ -20,6 +19,14 @@ import time
 from backend.services.store import Store, default_store
 
 PREVIEW_MAX_EDGE_KEY = "preview_max_edge"
+REPAIR_BRIGHTNESS_DN_KEY = "repair_brightness_dn"
+REPAIR_SHARPNESS_PCT_KEY = "repair_sharpness_pct"
+REPAIR_CONTRAST_PCT_KEY = "repair_contrast_pct"
+REPAIR_COMPENSATION = {
+    REPAIR_BRIGHTNESS_DN_KEY: ("亮度", -65535, 65535, 25),
+    REPAIR_SHARPNESS_PCT_KEY: ("锐化", 0, 100, 0),
+    REPAIR_CONTRAST_PCT_KEY: ("对比度", -100, 100, 0),
+}
 
 #: 四档都以 2 的幂增长。16384 = 4096×4，正好是 Chromium 画布 16384² 的面积上限；
 #: 默认取 32768，让**长边超过 16384、但整幅面积仍不超过 16384²** 的窄长图（例如
@@ -30,7 +37,8 @@ PREVIEW_MAX_EDGE_KEY = "preview_max_edge"
 PREVIEW_MAX_EDGE_OPTIONS = (4096, 8192, 16384, 32768)
 DEFAULT_PREVIEW_MAX_EDGE = 32768
 
-DEFAULTS = {PREVIEW_MAX_EDGE_KEY: DEFAULT_PREVIEW_MAX_EDGE}
+DEFAULTS = {PREVIEW_MAX_EDGE_KEY: DEFAULT_PREVIEW_MAX_EDGE,
+            **{key: spec[3] for key, spec in REPAIR_COMPENSATION.items()}}
 
 # 缓存 2 秒：一次场景列表会逐行走 cache_meta，不能每行开一次 SQLite 查询；
 # 但改设置后要在下一拍生效，所以 TTL 不能太长。API 保存时会主动失效。
@@ -41,6 +49,11 @@ _cache_lock = threading.Lock()
 
 class SettingsError(ValueError):
     """非法设置值（HTTP 层转 400）。"""
+
+
+def _valid_compensation(key, value) -> bool:
+    _, minimum, maximum, _ = REPAIR_COMPENSATION[key]
+    return type(value) is int and minimum <= value <= maximum
 
 
 def _cache_key(store: Store) -> Optional[str]:
@@ -60,6 +73,8 @@ def _normalize(values: dict) -> dict:
                     or value not in PREVIEW_MAX_EDGE_OPTIONS:
                 # 坏值（手工改库、旧客户端）一律回落默认，不把预览打成 500。
                 continue
+        if key in REPAIR_COMPENSATION and not _valid_compensation(key, value):
+            continue
         out[key] = value
     return out
 
@@ -102,6 +117,9 @@ def save_settings(patch: dict, store: Optional[Store] = None) -> dict:
             raise SettingsError(
                 "真分辨率长边上限只支持 "
                 + " / ".join(map(str, PREVIEW_MAX_EDGE_OPTIONS)))
+    for key, (label, minimum, maximum, _) in REPAIR_COMPENSATION.items():
+        if key in patch and not _valid_compensation(key, patch[key]):
+            raise SettingsError(f"局部 SR {label}补偿必须为 {minimum} 至 {maximum} 的整数")
     store = store or default_store()
     saved = store.save_platform_settings(patch)
     merged = _normalize(saved)

@@ -49,6 +49,34 @@ it('native picker assets support cache-based tier changes without a scene identi
   expect(uploadPreviewFile).not.toHaveBeenCalled();expect(decodeLocalFile).not.toHaveBeenCalled();
 });
 
+it('shows a ready SR product in click comparison before reloading its selected preview tier on revisit', async () => {
+  const store = useViewerStore();
+  store.setCanvasAttached(true);
+  store.setPreviewDiv(4);
+  const product = { ...asset(), name: 'PAN_sr.tif', uploaded: false, serverPath: '/scene/PAN_sr.tif' };
+  const meta = { name: product.name, W: product.W, H: product.H, sceneId: 'sr', lqPath: null,
+    sceneDir: '/scene', stageKind: 'product' as const, srcRev: product.sourceRev };
+  const row = { id: meta.sceneId, name: meta.name, W: meta.W, H: meta.H, srcRev: meta.srcRev, previewDiv: 2 } as import('../../lib/scene').SceneRow;
+  vi.mocked(createPreviewAsset).mockResolvedValue(product);
+  const id = store.insertSceneCard(meta, row);
+  await store.activate(id);
+  expect(store.activeRec?.previewAsset?.id).toBe(product.id);
+  const input = { ...meta, name: 'PAN', sceneId: 'pan', stageKind: 'input' as const, lqPath: '/scene' };
+  await store.openSceneJpg(input, new Blob(['pan jpg']));
+  const inputId = store.activeId!;
+  store.setCompareMode('click');
+  vi.mocked(fetchPreviewAsset).mockClear();
+
+  expect(await store.displayImageRefresh(id, meta, row, new Blob(['ready jpg']), () => true)).toBe(true);
+  expect(store.activeRec?.detailDiv).toBe(2);
+  expect(fetchPreviewAsset).not.toHaveBeenCalled();
+
+  await store.activate(inputId);
+  await store.activate(id);
+  expect(store.activeRec?.detailDiv).toBe(4);
+  expect(fetchPreviewAsset).toHaveBeenCalledWith(product, 4, expect.any(AbortSignal));
+});
+
 it('imports a mask without NOSR and opens it with the fixed binary tile profile', async () => {
   const source = { ...asset(), name: 'PAN_mask.tif', W: 4, H: 2 };
   const name = 'JXGF07D03_PMS_20260622052600_200516571_101_0020_001_L1';

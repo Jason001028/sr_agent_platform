@@ -1711,7 +1711,9 @@ def create_app() -> FastAPI:
         kind, suffix = "input", ""
         if inp is not None and not _same_file(inp, src):
             gf07_stage = scene_search.gf07_tiff_stage(parent, src, inp)
-            if gf07_stage:
+            if scene_search.is_scene_mask_tiff(parent, src):
+                kind = "mask"
+            elif gf07_stage:
                 kind, suffix = gf07_stage
             else:
                 stage = scene_search.stage_of_jpg(parent, inp, src.stem)
@@ -1922,7 +1924,7 @@ def create_app() -> FastAPI:
                         sr_capable=can_submit, scene_dir=d,
                         in_array=in_array, preview_only=preview_only),
                     # 这一次拖进来的影像是场景里的哪个环节（2026-09-21 起中间产物也能
-                    # 关联）。三种取值，只有 `input` 是可修复对象 —— 掩码与 SR 都建在
+                    # 关联）。只有 `input` 是可修复对象 —— 掩码与 SR 都建在
                     # 本体影像的网格上，产物的尺寸是它的倍数（见 lib/stage.ts）。
                     "kind": kind,
                     # 中间产物的 suffix：从**文件名本身**切出来的那一段（不查任务库也
@@ -2108,7 +2110,15 @@ def create_app() -> FastAPI:
             ext = Path(name).suffix.lower()
             if ext in (".tif", ".tiff"):
                 kf_stage_parents = scene_search.kf_tiff_parent_stems(name)
-                bases = kf_stage_parents or ([Path(name).stem[:-4]] if Path(name).stem.lower().endswith("_old") else [])
+                stem = Path(name).stem
+                bases = kf_stage_parents
+                if stem.lower().endswith("_mask"):
+                    base = stem[:-5]
+                    bases = [base]
+                    if base.lower().endswith("_pan"):
+                        bases.append(base[:-4])
+                elif not bases and stem.lower().endswith("_old"):
+                    bases = [stem[:-4]]
                 for base in bases:
                     late.extend((cand, name) for cand in infer_scene_paths(base + ext, date))
             if Path(name).suffix.lower() in (".jpg", ".jpeg"):
@@ -2161,7 +2171,14 @@ def create_app() -> FastAPI:
                         reasons.append(f"{d}：目录里没有输入影像（找过 {names}）")
                     continue
                 kind, suffix, raster = "input", "", inp
-                if (fp_name and Path(fp_name).suffix.lower() in (".tif", ".tiff")
+                if fp_name and scene_search.is_scene_mask_tiff(d, Path(fp_name)):
+                    try:
+                        raster = scene_resolve.direct_tiff(d.resolve(strict=True), Path(fp_name).name)
+                    except (PathDeniedError, OSError, RuntimeError):
+                        reasons.append(f"{d}：掩码 {Path(fp_name).name} 不可访问")
+                        continue
+                    kind = "mask"
+                elif (fp_name and Path(fp_name).suffix.lower() in (".tif", ".tiff")
                         and Path(fp_name).stem.lower() == d.name.lower() + "_old"):
                     old_raster = d / Path(fp_name).name
                     if not old_raster.is_file():
@@ -2662,8 +2679,12 @@ def create_app() -> FastAPI:
     # ---- 平台级设置（服务端持久化，所有客户端机器共用） ----
     def _settings_view(values: dict) -> dict:
         return {"settings": values,
-                "options": {platform_settings.PREVIEW_MAX_EDGE_KEY:
-                            list(platform_settings.PREVIEW_MAX_EDGE_OPTIONS)}}
+                "options": {
+                    platform_settings.PREVIEW_MAX_EDGE_KEY:
+                        list(platform_settings.PREVIEW_MAX_EDGE_OPTIONS),
+                    **{key: {"min": minimum, "max": maximum}
+                       for key, (_, minimum, maximum, _) in platform_settings.REPAIR_COMPENSATION.items()},
+                }}
 
     @app.get("/api/settings")
     def get_platform_settings():
@@ -2677,7 +2698,7 @@ def create_app() -> FastAPI:
 
     @app.put("/api/settings")
     async def put_platform_settings(request: Request):
-        """改平台设置（目前只有真分辨率长边上限）。改动立即对后续预览生效。"""
+        """写入平台设置，供后续预览及作业提交读取。"""
         body = await _json_body(request)
         try:
             values = await run_in_threadpool(

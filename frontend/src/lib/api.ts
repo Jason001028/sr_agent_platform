@@ -621,9 +621,9 @@ export interface SceneResolveResult {
     viewer_role?: SceneTiffFile['viewerRole'];
     /** 拖进来的这份影像属于场景里的哪个环节（2026-09-21 起中间产物也能关联）。
      *  `'input'` = 本体（显示件 / 输入影像，可修复可提交）；`'product'` = 本次
-     *  SR 产物；`'nosr'` = 上一次的产物。**只有 kind='input' 才是可修复对象** ——
+     *  SR 产物；`'nosr'` = 上一次的产物；`'mask'` = 掩码。**只有 kind='input' 才是可修复对象** ——
      *  掩码与 SR 建在本体影像的网格上，产物的尺寸是它的倍数。 */
-    kind: 'input' | 'product' | 'nosr';
+    kind: import('./stage').StageKind;
     /** 本轮超分产物的 suffix（从**文件名本身**切出来的那一段，不是查任务库来的）。
      *  kind='input' 时是空串。标签与提示用。 */
     suffix: string;
@@ -1020,6 +1020,11 @@ export async function apiListQueue(cfg: SrConfig): Promise<QueueTask[]> {
   return ((await r.json()) as { tasks: QueueTask[] }).tasks;
 }
 
+export async function apiQueueTimingReport(cfg: SrConfig, taskId: number, jobId: number): Promise<Blob> {
+  const r = await http(apiUrl(cfg, `/api/queue/${taskId}/timing-report?job_id=${jobId}`));
+  return r.blob();
+}
+
 export async function apiSubmitQueue(
   cfg: SrConfig, body: QueueSubmitBody,
 ): Promise<QueueSubmitResult> {
@@ -1154,10 +1159,17 @@ export async function apiClearScenePreviews(
 }
 
 /** 平台级设置：服务端持久化，所有客户端机器共用一份（不是 localStorage 本机偏好）。 */
-export interface PlatformSettings { preview_max_edge: number }
+export interface RepairCompensationSettings {
+  repair_brightness_dn: number;
+  repair_sharpness_pct: number;
+  repair_contrast_pct: number;
+}
+export type RepairCompensationKey = keyof RepairCompensationSettings;
+export type RepairCompensationBounds = Partial<Record<RepairCompensationKey, { min: number; max: number }>>;
+export interface PlatformSettings extends RepairCompensationSettings { preview_max_edge: number }
 export interface PlatformSettingsResponse {
   settings: PlatformSettings;
-  options: { preview_max_edge: number[] };
+  options: { preview_max_edge: number[] } & RepairCompensationBounds;
 }
 
 export async function apiGetSettings(cfg: SrConfig): Promise<PlatformSettingsResponse> {

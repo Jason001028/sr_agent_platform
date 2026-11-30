@@ -121,6 +121,9 @@ class TestPanRepair(unittest.TestCase):
         self.assertEqual(mapped.shape, (4, 4))
         self.assertEqual(mapped[1, 1], 255)  # A single PAN pixel survives reduction.
         self.assertIsNone(config.find('RepairMode'))
+        self.assertIsNone(config.find('RepairBrightnessDN'))
+        self.assertIsNone(config.find('RepairSharpnessPct'))
+        self.assertIsNone(config.find('RepairContrastPct'))
         tifffile.imwrite(private / 'PAN_260318.tif', np.full(size, 99, dtype=np.uint16))
         debug = private / 'Debug'
         debug.mkdir()
@@ -128,6 +131,32 @@ class TestPanRepair(unittest.TestCase):
 
     def run_repair(self, execute=None):
         return repair.run(self.config, 'unused-inference.py', gdal=self.gdal, execute=execute or self.inference)
+
+    def test_compensation_config_affects_only_publication_and_is_recorded(self):
+        self.config.write_text(build_config_xml({**self.params, 'repair_brightness_dn': 29,
+                                                'repair_sharpness_pct': 40, 'repair_contrast_pct': -50}),
+                               encoding='utf-8')
+        receipt = self.run_repair()
+        expected = np.full((8, 8), 77, dtype=np.uint16)
+        expected[3, 3] = 128
+        np.testing.assert_array_equal(tifffile.imread(self.pan), expected)
+        intermediate, = self.scene.glob('Debug/.repair-*/*/PAN_260318.tif')
+        np.testing.assert_array_equal(tifffile.imread(intermediate), np.full((8, 8), 99, dtype=np.uint16))
+        self.assertEqual(receipt['repair_brightness_dn'], 29)
+        self.assertEqual(receipt['repair_sharpness_pct'], 40)
+        self.assertEqual(receipt['repair_contrast_pct'], -50)
+        self.assertEqual(json.loads(repair.receipt_path(self.config).read_text()), receipt)
+        log = self.scene / 'Debug/PAN_SRLOG.txt'
+        self.assertIn('RepairBrightnessDN=29 clipped_low=0 clipped_high=0', log.read_text())
+
+    def test_legacy_config_without_brightness_has_zero_effect(self):
+        tree = ET.parse(self.config)
+        tree.getroot().remove(tree.getroot().find('RepairBrightnessDN'))
+        tree.write(self.config)
+        self.assertEqual(self.run_repair()['repair_brightness_dn'], 0)
+        expected = np.full((8, 8), 77, dtype=np.uint16)
+        expected[3, 3] = 99
+        np.testing.assert_array_equal(tifffile.imread(self.pan), expected)
 
     def test_mask_only_model_background_unchanged_and_exact_file_size(self):
         old = self.pan.read_bytes()
@@ -440,6 +469,58 @@ class TestPanRepair(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'off the body grid'):
             repair.compose(self.gdal, pan, nosr, mask, model,
                            work / 'dest.tif', work)
+
+    def test_brightness_clips_both_ends_and_preserves_excluded_pixels(self):
+        model, dest = (self.scene / name for name in ('model.tif', 'candidate.tif'))
+        before = np.full((8, 8), 300, dtype=np.uint16)
+        before[3, 3] = 500
+        tifffile.imwrite(self.pan, before, extratags=[(42113, 's', 0, '500', False)])
+        selected = np.zeros(before.shape, dtype=np.uint8)
+        selected[3, :4] = 255
+        tifffile.imwrite(self.mask, selected)
+        generated = np.full(before.shape, 100, dtype=np.uint16)
+        generated[3, :3] = (5, 100, 65531)
+        tifffile.imwrite(model, generated)
+        for offset, row, low, high in ((29, (34, 129, 65535), 0, 1),
+                                       (-29, (0, 71, 65502), 1, 0)):
+            with self.subTest(offset=offset):
+                stats = repair.compose(self.gdal, self.pan, self.nosr, self.mask, model,
+                                       dest, self.scene, brightness_dn=offset)
+                expected = before.copy()
+                expected[3, :3] = row
+                np.testing.assert_array_equal(tifffile.imread(dest), expected)
+                self.assertEqual((stats['brightness_clipped_low'], stats['brightness_clipped_high']),
+                                 (low, high))
+        np.testing.assert_array_equal(tifffile.imread(model), generated)
+
+    def test_brightness_nodata_conflict_rejects_publication(self):
+        before = np.full((8, 8), 77, dtype=np.uint16)
+        tifffile.imwrite(self.pan, before, extratags=[(42113, 's', 0, '128', False)])
+        self.config.write_text(build_config_xml({**self.params, 'repair_brightness_dn': 29}), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'compensation produced NoData'):
+            self.run_repair()
+        np.testing.assert_array_equal(tifffile.imread(self.pan), before)
+        self.assertFalse((self.scene / 'PAN_old_latest.tif').exists())
+
+    def test_compensation_uses_the_same_pivot_and_sharpening_across_blocks(self):
+        model, dest = (self.scene / name for name in ('model.tif', 'candidate.tif'))
+        before = np.full((8, 8), 300, dtype=np.uint16)
+        selected = np.zeros(before.shape, dtype=np.uint8)
+        selected[3, 1:4] = 255
+        generated = np.full(before.shape, 700, dtype=np.uint16)
+        generated[3, 1:4] = (20, 40, 80)
+        tifffile.imwrite(self.pan, before)
+        tifffile.imwrite(self.mask, selected)
+        tifffile.imwrite(model, generated)
+        expected = before.copy()
+        expected[3, 1:4] = (17, 54, 152)
+        for block_width in (2, 8):
+            with self.subTest(block_width=block_width), patch.object(repair, 'COMPOSE_WIDTH', block_width):
+                stats = repair.compose(self.gdal, self.pan, self.nosr, self.mask, model, dest, self.scene,
+                                       brightness_dn=25, sharpness_pct=50, contrast_pct=50)
+                np.testing.assert_array_equal(tifffile.imread(dest), expected)
+                self.assertEqual(stats['repair_sharpness_pct'], 50)
+                self.assertEqual(stats['repair_contrast_pct'], 50)
 
     def test_skipped_inference_is_not_a_successful_pan_repair(self):
         old = self.pan.read_bytes()

@@ -140,6 +140,8 @@ def discover_tiffs(directory: Path, source_ref: Callable[[Path], str]) -> list[d
             kind, suffix = None, ""
             if candidate == source:
                 kind = "input"
+            elif scene_search.is_scene_mask_tiff(directory, candidate):
+                kind = "mask"
             elif source is not None:
                 gf07_stage = scene_search.gf07_tiff_stage(directory, candidate, source)
                 if gf07_stage:

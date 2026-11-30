@@ -2004,6 +2004,32 @@ class TestSceneTiffDiscovery(ResolveBase):
             "anchor": [directory.as_posix()] if directory else [],
         })
 
+    def test_discover_and_resolve_short_and_serial_masks_as_read_only(self):
+        name = 'JL1KF02B03_PMS09_20260902120156_200535158_102_0025_001_L1_PAN'
+        os.environ['SR_SCENE_PATH_TEMPLATE'] = self.root.as_posix() + '/{name}'
+        directory = self._pan_scene(name, 100)
+        short_mask = directory / 'PAN_mask.tif'
+        serial_mask = directory / (name + '_mask.tif')
+        for mask in (short_mask, serial_mask):
+            tifffile.imwrite(mask, np.ones((8, 12), dtype=np.uint8))
+
+        client = self.client()
+        for mask, anchor in ((short_mask, directory), (serial_mask, None)):
+            with self.subTest(mask=mask.name):
+                response = self._drop(client, mask, anchor)
+                self.assertEqual(response.status_code, 200, response.text)
+                result = response.json()
+                self.assertEqual(result['resolved']['kind'], 'mask')
+                self.assertFalse(result['resolved']['sr_capable'])
+                self.assertIsNone(result['row']['lq_path'])
+                asset = client.post('/api/image-open/assets', json={'sceneId': result['row']['id']})
+                self.assertEqual(asset.status_code, 200, asset.text)
+                self.assertEqual(asset.json()['name'], mask.name)
+                entries = client.get('/api/scenes/' + result['row']['id'] + '/tiff-files',
+                                     params={'grant': result['discovery']}).json()['files']
+                masks = {entry['name'] for entry in entries if entry['kind'] == 'mask' and entry['readOnly']}
+                self.assertEqual(masks, {short_mask.name, serial_mask.name})
+
     def test_gf07_drop_matches_sc_tiff_without_granting_pan_repair_authority(self):
         name = 'JXGF07B04_PMS_20261120110901_200554604_102_0039_001_L1_PAN'
         os.environ['SR_SCENE_PATH_TEMPLATE'] = self.root.as_posix() + '/{name}'

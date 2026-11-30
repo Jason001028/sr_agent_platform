@@ -47,7 +47,7 @@ const previousUnread = new Map<number, boolean>();
 const timers = new Set<ReturnType<typeof setTimeout>>();
 let visibleObserver: IntersectionObserver | undefined, nearObserver: IntersectionObserver | undefined;
 const nearCards = new Set<number>();
-const sweepId = computed(() => pageVisible.value && !reduced.value && !store.sidebarCollapsed
+const sweepId = computed(() => pageVisible.value && !reduced.value && !store.sidebarCollapsed && refresh.opening === null
   ? store.recsOrdered.find(r => visibleCards.value.includes(r.id) && refresh.entries[r.id]?.unread)?.id ?? null : null);
 function later(fn: () => void, ms: number) { const timer = setTimeout(() => { timers.delete(timer); fn(); }, ms); timers.add(timer); }
 function updateRefreshVisibility() {

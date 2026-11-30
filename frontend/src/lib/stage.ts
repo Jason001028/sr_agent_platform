@@ -62,6 +62,7 @@ export function sceneImageLabel(kind: StageKind | undefined | null, suffix: stri
                                 fileName: string, sceneDir: string | undefined | null,
                                 role?: 'stage' | 'reference' | 'other'): string {
   if (kind === 'mask') return stageLabel(kind, suffix, fileName);
+  if (suffix === 'ori' || suffix === 'cloud') return suffix;
   const productionLabel = gfProductionImageLabel(fileName, sceneDir);
   if (productionLabel) return productionLabel;
   if (role === 'reference' && kind !== 'nosr') return '参考影像';

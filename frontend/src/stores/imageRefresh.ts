@@ -112,11 +112,11 @@ export const useImageRefreshStore = defineStore('imageRefresh', () => {
     void warm();
   }
   async function warm() {
-    if (warming || !active || document.hidden) return;
+    if (warming || !active || document.hidden || opening.value !== null) return;
     warming = true;
     try {
       // Re-evaluate after each request: scrolling must not warm an obsolete viewport.
-      while (active && !document.hidden) {
+      while (active && !document.hidden && opening.value === null) {
         const id = nearIds.value.find(id => {
           const e = entries.value[id], version = e && resultVersion(e.result);
           return e?.unread && !!version && !warmDone.has(version);
@@ -142,9 +142,11 @@ export const useImageRefreshStore = defineStore('imageRefresh', () => {
     const intent = viewer.userIntentSeq;
     const wanted = () => viewer.userIntentSeq === intent && !viewer.drawMode && entries.value[id]?.result.version === version;
     opening.value = id; delete errors.value[id];
+    warmController?.abort();
     try {
       // Reconfirm the actual source revision; no stale badge can open an overwritten file.
       const fresh = await apiImageRefresh(entry.result.task_id);
+      if (!wanted()) return false;
       if (resultVersion(fresh) !== version) { if (fresh.state === 'ready') accept(fresh); throw new Error('成果版本已更新，请核对新版本后再打开'); }
       const blob = await fetchImageRefreshPreview(fresh);
       if (!wanted()) return false;
@@ -155,7 +157,7 @@ export const useImageRefreshStore = defineStore('imageRefresh', () => {
       try { localStorage.setItem(READ_KEY, JSON.stringify(read)); } catch { /* session read state still works */ }
       return true;
     } catch (e) { errors.value[id] = e instanceof Error ? e.message : String(e); return false; }
-    finally { opening.value = null; }
+    finally { opening.value = null; void warm(); }
   }
   function groupCount(group: string) { return Object.values(entries.value).filter(e => e.unread && normDir(e.result.group || '') === normDir(group)).length; }
   function onVisibility() { if (document.hidden) warmController?.abort(); else { void scan(true); void warm(); } }

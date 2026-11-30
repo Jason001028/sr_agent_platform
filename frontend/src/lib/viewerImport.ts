@@ -1,8 +1,8 @@
 import { apiResolveScene, apiSceneSiblings, apiSceneTiffFiles, siblingRow } from './api';
 import type { SceneResolveResult, SceneSibling, SceneSiblings } from './api';
 import type { PreviewAsset } from './imageOpen';
-import { importFamily, importType, SHORT_IMPORT_TIFF } from './importTypes';
-import type { ImportFamily, ImportType } from './importTypes';
+import { importFamily, importSerial, importType, SHORT_IMPORT_TIFF } from './importTypes';
+import type { ImportFamily, ImportSerial, ImportType } from './importTypes';
 import { sourceFingerprint } from './local_preview';
 import { loadSrConfig, sceneAnchors } from './scene';
 import type { SceneOpenMeta, SceneRow } from './scene';
@@ -10,10 +10,12 @@ import type { SceneOpenMeta, SceneRow } from './scene';
 export type ImportSource = File | PreviewAsset;
 export interface ImportCard {
   type: ImportType;
+  serial: ImportSerial;
   family: ImportFamily;
   row: SceneRow;
   meta: SceneOpenMeta;
   discovered?: boolean;
+  requested?: boolean;
 }
 
 export function familyOfDirectory(path?: string | null) {
@@ -42,15 +44,23 @@ function siblingExists(item: SceneSibling) {
   return item.exists && !!item.id && !!item.name && !!item.srcRev && !!item.W && !!item.H;
 }
 
-function cardFor(row: SceneRow, family: ImportFamily, dir: string, kind: SceneOpenMeta['stageKind'],
+function cardFor(row: SceneRow, family: ImportFamily, dir: string, kind: SceneOpenMeta['stageKind'] | null,
   suffix?: string | null, resolved?: SceneResolveResult['resolved'], discovered = false): ImportCard | null {
-  if (!kind) return null;
-  const type = importType(kind, suffix);
+  const type = importType(row.name, dir, kind, suffix);
   if (!type) return null;
+  if (type === 'mask') kind = 'mask';
+  if (type === 'nosr' && kind !== 'nosr') {
+    kind = 'nosr';
+    suffix = undefined;
+  }
+  if (type === 'ori' || type === 'cloud') {
+    kind ??= 'product';
+    suffix = type;
+  }
   const lqPath = kind === 'input' && resolved?.sr_capable ? dir : null;
-  return { type, family, discovered, row: { ...row, lq_path: lqPath }, meta: {
+  return { type, serial: importSerial(row.name), family, discovered, row: { ...row, lq_path: lqPath }, meta: {
     name: row.name, sceneId: row.id, W: row.W ?? 0, H: row.H ?? 0, sceneDir: dir, lqPath,
-    stageKind: kind, stageSuffix: suffix, srcRev: row.srcRev,
+    stageKind: kind ?? undefined, stageSuffix: suffix, srcRev: row.srcRev,
     previewOnly: !lqPath, serverMaskPath: lqPath ? resolved?.mask_path : null,
   } };
 }
@@ -104,7 +114,7 @@ export async function prepareImportBatch(sources: readonly ImportSource[], ancho
       } catch { return null; }
     }
     const [current, old, discovered] = await Promise.all([
-      siblings(), siblings('old'), seed.discovery && family === 'GF'
+      siblings(), siblings('old'), seed.discovery
         ? apiSceneTiffFiles(cfg, seed.row.id, seed.discovery, requestSignal).catch(() => []) : [],
     ]);
     const cards: ImportCard[] = [];
@@ -128,10 +138,10 @@ export async function prepareImportBatch(sources: readonly ImportSource[], ancho
       if (item.kind === 'product' && siblingExists(item)) add(cardFor(siblingRow(old, item), family, dir, 'product', 'old'));
     }
     for (const { row, resolved } of seeds) {
-      if (resolved.viewer_role !== 'other') add(cardFor(row, family, dir, resolved.kind, resolved.suffix, resolved));
+      add(cardFor(row, family, dir, resolved.viewer_role === 'other' ? null : resolved.kind, resolved.suffix, resolved));
     }
     for (const file of discovered ?? []) {
-      if (!file.kind || file.kind === 'input') continue;
+      if (file.kind === 'input') continue;
       add(cardFor({ ...file, satellite: null, sensor: null, date: null, fake: false,
         W: null, H: null, rel: null, jpgUrl: null, hasPreview: false, lq_path: null,
       }, family, dir, file.kind, file.suffix, undefined, true));
@@ -140,15 +150,34 @@ export async function prepareImportBatch(sources: readonly ImportSource[], ancho
     return { dir, cards };
   });
 
-  const acceptedDirs = new Set(all.filter(group => group.cards.length).map(group => group.dir));
-  const ordinary = sources.filter(source => !acceptedDirs.has(verified.get(source)?.resolved.dir ?? ''));
+  const requestedIds = new Set<string>(), requestedRevisions = new Set<string>();
+  for (const { row, resolved } of verified.values()) {
+    requestedIds.add(row.id);
+    const revision = importRevisionKey(resolved.dir, row.srcRev);
+    if (revision) requestedRevisions.add(revision);
+  }
   const ids = new Set<string>(), revisions = new Set<string>();
-  const cards = all.flatMap(group => group.cards).filter(({ row, meta }) => {
+  const cards = all.flatMap(group => group.cards).filter(card => {
+    const { row, meta } = card;
     const revision = importRevisionKey(meta.sceneDir, row.srcRev);
     if (ids.has(row.id) || (revision && revisions.has(revision))) return false;
     ids.add(row.id);
     if (revision) revisions.add(revision);
+    card.requested = requestedIds.has(row.id) || requestedRevisions.has(revision);
     return true;
   });
-  return { cards, ordinary };
+  // A scene can contain both its production input and a separate PAN.tif.
+  // Keep an explicitly selected preview-only PAN even when it has no import category.
+  const directPan = new Map<string, SceneResolveResult>();
+  for (const [source, res] of verified) {
+    const revision = importRevisionKey(res.resolved.dir, res.row.srcRev);
+    if (/^PAN\.tiff?$/i.test(source.name) && res.resolved.viewer_role === 'other'
+        && !ids.has(res.row.id) && !revisions.has(revision)) directPan.set(res.row.id, res);
+  }
+  const acceptedDirs = new Set(all.filter(group => group.cards.length).map(group => group.dir));
+  const ordinary = sources.filter(source => {
+    const match = verified.get(source);
+    return !match || (!directPan.has(match.row.id) && !acceptedDirs.has(match.resolved.dir));
+  });
+  return { cards, ordinary, directPan: [...directPan.values()] };
 }

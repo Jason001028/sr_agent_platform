@@ -24,6 +24,7 @@ import { SPOTLIGHT_MODE_OPTIONS } from '../lib/spotlight.js';
 import { VIEWER_BACKGROUNDS } from '../lib/viewerBackground';
 import { heatPalette } from '../lib/heatPalette';
 import { PREVIEW_TRUE_MAX_EDGE } from '../lib/previewLevel';
+import type { RepairCompensationKey } from '../lib/api';
 import ImagePickerDialog from './ImagePickerDialog.vue';
 
 const store = useViewerStore();
@@ -80,6 +81,19 @@ async function changePreviewMaxEdge(event: Event) {
   const select = event.target as HTMLSelectElement;
   await store.setPreviewMaxEdge(Number(select.value));
   select.value = String(store.previewMaxEdge);
+}
+
+const repairCompensationFields = [
+  { key: 'repair_brightness_dn', id: 'repair-brightness-dn', label: '亮度（DN）' },
+  { key: 'repair_sharpness_pct', id: 'repair-sharpness-pct', label: '锐化（%）' },
+  { key: 'repair_contrast_pct', id: 'repair-contrast-pct', label: '对比度（%）' },
+] as const;
+
+async function changeRepairCompensation(key: RepairCompensationKey, event: Event) {
+  const input = event.target as HTMLInputElement;
+  if (!input.checkValidity()) input.reportValidity();
+  else await store.setRepairCompensation(key, input.valueAsNumber);
+  input.value = String(store.repairCompensation[key]);
 }
 
 function clearCache() {
@@ -145,6 +159,21 @@ onUnmounted(() => window.removeEventListener('keydown', onKey));
           MSS 可信陆地校验 · {{ agentRepairSettings.require_mss_land ? '开' : '关' }}
         </button>
         <div class="set-note">关闭时，新建自动修复计划使用差异掩码，水面也可能纳入修复。开启时仅修复通过 MSS 校验的可信陆地。</div>
+      </div>
+      <div class="set-row" role="group" aria-labelledby="repair-compensation-label">
+        <span id="repair-compensation-label" class="set-line">局部 SR 补偿</span>
+        <div class="repair-compensation-fields">
+          <label v-for="field in repairCompensationFields" :key="field.key" :for="field.id">
+            {{ field.label }}
+            <input :id="field.id" class="set-sw" type="number" step="1" required
+              :min="store.repairCompensationBounds[field.key]?.min" :max="store.repairCompensationBounds[field.key]?.max"
+              :value="store.repairCompensation[field.key]"
+              :disabled="!store.repairCompensationBounds[field.key] || store.repairCompensationSaving"
+              aria-describedby="repair-compensation-note" @change="changeRepairCompensation(field.key, $event)"
+              @keydown.enter.prevent="($event.target as HTMLInputElement).blur()">
+          </label>
+        </div>
+        <div id="repair-compensation-note" class="set-note">仅作用于新提交作业的修复区域。0 表示关闭对应补偿。亮度和对比度可调高或调低。</div>
       </div>
       <div class="set-row">
         <button type="button" class="set-sw" :class="{ on: qc.includeOld }"
@@ -371,6 +400,9 @@ onUnmounted(() => window.removeEventListener('keydown', onKey));
 .swatch-studio{background:radial-gradient(ellipse,#eff0f0,#dce0e0)}.swatch-graphite{background:#303738}
 
 .set-row { display: flex; flex-direction: column; gap: 6px; }
+.repair-compensation-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.repair-compensation-fields label { display: grid; gap: 4px; color: var(--tb-muted); }
+.repair-compensation-fields input { width: 100%; min-width: 0; box-sizing: border-box; }
 .set-row-cache {
   flex-direction: row;
   align-items: center;

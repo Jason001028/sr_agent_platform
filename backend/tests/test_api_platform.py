@@ -637,6 +637,57 @@ class TestQueue(PlatformBase):
         c = self.client()
         self.assertEqual(c.get("/api/queue").json()["tasks"], [])
 
+    def test_timing_report_download_keeps_legacy_and_new_audit_sections(self):
+        app, c = self.app_client()
+        work = Path(self._tmp.name)
+        batch = work / 'run_sr.sh'
+        app.state.store.put_sr_task('timed', {}, status='submitted', job_id=42,
+                                    batch_script=str(batch), log_dir=str(work))
+        task_id = app.state.store.get_sr_task('timed')['task_id']
+        url = f'/api/queue/{task_id}/timing-report'
+        self.assertEqual(c.get(url, params={'job_id': 41}).status_code, 409)
+        self.assertEqual(c.get(url, params={'job_id': 42}).status_code, 404)
+        log = work / 'run_sr.42.out'
+        log.write_text('SR_EXECUTOR=local\nPipeline Timing Summary  (tile=500  workers=1)\n'
+                       '  model load   1.0s  (50.0%)\n  total   2.0s\n', encoding='utf-8')
+        legacy = c.get(url, params={'job_id': 42}).json()
+        self.assertEqual(legacy['duration_seconds']['native_pipeline_wall'], 2.0)
+        log.write_text('SR_EXECUTOR=local\n[REPAIR TIMING] compose_read_model: 0.250s\n'
+                       'Pipeline Timing Summary  (tile=500  workers=1)\n'
+                       '  model load   1.000s\n  Tile work totals (worker elapsed sums; may overlap wall time)\n'
+                       '  existing CUDA stream wait  0.400s\n  total (pipeline wall)   2.340s\n'
+                       '[SR WALL] contract_verifier: 0.301s\n', encoding='utf-8')
+        response = c.get(url, params={'job_id': 42})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers['content-type'], 'text/plain; charset=utf-8')
+        self.assertIn(f'sr-timing-{task_id}-42.txt', response.headers['content-disposition'])
+        report = response.json()
+        self.assertEqual(report['duration_seconds']['native_pipeline_wall'], 2.34)
+        self.assertEqual(report['native']['summary']['worker_seconds']['existing CUDA stream wait'], .4)
+        self.assertEqual(report['native']['launcher_seconds']['contract_verifier'], .301)
+        self.assertEqual(report['repair_timing']['compose_read_model']['wall_seconds'], .25)
+
+    def test_queue_uses_frozen_compensation_to_find_submitted_task(self):
+        app, c = self.app_client()
+        first = None
+        for brightness in (29, -12):
+            settings = c.put("/api/settings", json={"repair_brightness_dn": brightness,
+                             "repair_sharpness_pct": 20, "repair_contrast_pct": -15})
+            self.assertEqual(settings.status_code, 200, settings.text)
+            response = self._submit(c, repair_brightness_dn=999, repair_sharpness_pct=999, repair_contrast_pct=999)
+            self.assertEqual(response.status_code, 201, response.text)
+            job = response.json()
+            xml = Path(job["config_xml"]).read_text(encoding="utf-8")
+            self.assertIn(f"<RepairBrightnessDN>{brightness}</RepairBrightnessDN>", xml)
+            self.assertIn("<RepairSharpnessPct>20</RepairSharpnessPct>", xml)
+            self.assertIn("<RepairContrastPct>-15</RepairContrastPct>", xml)
+            if first is None:
+                first = job
+            else:
+                self.assertNotEqual(job["task_id"], first["task_id"])
+                self.assertIn("<RepairBrightnessDN>29</RepairBrightnessDN>",
+                              Path(first["config_xml"]).read_text(encoding="utf-8"))
+
     def test_submit_progresses_to_completed(self):
         app, c = self.app_client()
         r = self._submit(c)

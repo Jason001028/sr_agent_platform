@@ -6,7 +6,7 @@
 #
 # Generator : SR_code/tools/gen_slurm_variant.py v1.1.0
 # Source    : SR_code/code_0817_prod.py
-# Source sha256 (CRLF->LF normalised) : 03c9b4fc3f64cfd5e3b331128be5a09477d5ebe0362b0e9e4927fcdd356d40af
+# Source sha256 (CRLF->LF normalised) : 863e5751e859ebe221967189be1c679928b07e0d3a1aa2596fb49e6d39eab1ab
 # Regenerate: python SR_code/tools/gen_slurm_variant.py
 # Verify    : python SR_code/tools/gen_slurm_variant.py --check
 # ===========================================================================
@@ -118,9 +118,15 @@ def _log(msg, opt, newline=True):
 
 
 def main():
-    t_wall_start = time.time()
+    t_wall_start = time.perf_counter()
     _t0 = t_wall_start      # rolling checkpoint
     tm = {}                 # per-stage timing (seconds)
+
+    def checkpoint(stage):
+        nonlocal _t0
+        now = time.perf_counter()
+        tm[stage] = now - _t0
+        _t0 = now
 
     # ---- config ----
     parser = argparse.ArgumentParser()
@@ -155,7 +161,7 @@ def main():
     opt = option.parse(ymlpath, is_train=False)
     opt = option.dict_to_nonedict(opt)
     scl, t_ht, t_wd, pad, tiftype = opt["scale"], opt["t_ht"], opt["t_wd"], opt["pad"], opt["tif_type"]
-    tm['config'] = time.time() - _t0; _t0 = time.time()
+    tm['config'] = time.perf_counter() - _t0; _t0 = time.perf_counter()
 
     # ---- env / GPU ----
     # CUDA_VISIBLE_DEVICES is injected by Slurm (--gres=gpu:1). Never overwrite it.
@@ -211,15 +217,18 @@ def main():
     util.write_print_gpu_mem_info(int(gpuid), opt['log_abs_path'])
     util.write_print_cpu_mem_info(opt['log_abs_path'])
     util.write_print_nvsmi(gpuid, opt['log_abs_path'])
+    checkpoint('input_setup')
 
     # ---- image + mask ----
     ori_img = util.read_img(img_abs_path)
+    checkpoint('read_nosr')
     ori_min, ori_max, ori_mean, ori_shp = ori_img.min(), ori_img.max(), ori_img.mean(), ori_img.shape
     msg = "Input ori img min {:.1f}, max {:.1f}, mean {:.1f}, {:s}, {:s}".format(
         ori_min, ori_max, ori_mean, str(ori_img.dtype), str(ori_shp))
     _log(msg, opt)
 
     # mask optional: local SR only on ROI
+    checkpoint('input_stats')
     mask_binary = None
     do_local_sr = (mask_path is not None and mask_path.strip() != "")
     if do_local_sr:
@@ -237,7 +246,7 @@ def main():
                                 100.0 * mask_binary.sum() / mask_binary.size))
             del mask_raw
 
-    tm['io'] = time.time() - _t0; _t0 = time.time()
+    checkpoint('read_mask')
 
     # ---- grid / wrap / MTA-Grid ----
     tile_grid_dict, tl_info = util.dvd_2_grid([img_abs_path], pad, t_ht, t_wd, tiftype, ori_shp)
@@ -262,7 +271,9 @@ def main():
                     grid_stats["before_halo"], grid_stats["after_halo"],
                     _mt_ms))
 
+    checkpoint('grid')
     img_ori_wrap = util.pad_reflect(ori_img, tl_obj["wrap_top"], tl_obj["wrap_btm"], tl_obj["wrap_lt"], tl_obj["wrap_rt"])
+    checkpoint('pad_nosr')
 
     # restormer: gamma-corrected input
     gamma = 1.45 if ymlpath.find("restormer", 0, len(ymlpath)) > -1 else 1.0
@@ -280,6 +291,7 @@ def main():
             del ori_img
 
     # mask zero-pad to wrap coords (no dilation; tile reflect-padding handles boundaries)
+    checkpoint('gamma_input')
     mask_wrapped = None
     if do_local_sr:
         mask_wrapped = np.pad(mask_binary,
@@ -288,7 +300,7 @@ def main():
                               mode='constant', constant_values=0)
         logger.info("Local SR mask wrapped (no dilation), shape: {:s}".format(str(mask_wrapped.shape)))
 
-    tm['prep'] = time.time() - _t0; _t0 = time.time()
+    checkpoint('pad_mask')
 
     opt = option.dict_to_nonedict(opt)
 
@@ -319,7 +331,7 @@ def main():
         else:
             models.append(create_model(opt))
         streams.append(torch.cuda.Stream())
-    tm['model'] = time.time() - _t0; _t0 = time.time()
+    tm['model'] = time.perf_counter() - _t0; _t0 = time.perf_counter()
 
     # warmup: pre-allocate CUDA memory, avoid lazy alloc cross-stream sync
     dummy = torch.zeros(1, 1, t_ht + 2 * pad, t_wd + 2 * pad).cuda()
@@ -329,6 +341,7 @@ def main():
     torch.cuda.synchronize()
     del dummy
     logger.info("Multi-context warmup done, {} replica(s) ready".format(NUM_CTX))
+    checkpoint('warmup')
 
     # ---- mini-batch parallel worker ----
     def _run_sr_parallel(tiles, row_step):
@@ -384,34 +397,45 @@ def main():
                                 srlog.writelines("\n {:s}_...row sr start".format(key))
 
                 grids = [tile_grid_dict[key] for _, _, key in items]
-                t0 = time.time()
+                t0 = time.perf_counter()
 
+                t_input = t_submitted = t_forward = t0
+                histogram = 0.0
+                used_model = True
                 if ymlpath.find("restormer", 0, len(ymlpath)) > -1:
                     tiles_g = [img_gamma_wrap[g[0]:g[1], g[2]:g[3]] for g in grids]
                     tiles_o = [img_ori_wrap[g[0]:g[1], g[2]:g[3]] for g in grids]
                     with lock_m:
                         with torch.cuda.stream(stream):
                             t_in = torch.cat([util.get_LQ_tile(t, max_DN) for t in tiles_g], dim=0)
+                            t_input = time.perf_counter()
                             m.feed_data_grid(t_in, need_GT=False)
                             m.test()
+                    t_submitted = time.perf_counter()
                     stream.synchronize()
+                    t_forward = time.perf_counter()
                     vis = m.get_current_visuals(need_GT=False)
                     srs = []
                     for i, t_o in enumerate(tiles_o):
                         sr = util.tensor2img_fast(vis['rlt'][i:i + 1], gamma,
                                                   gamma_min, gamma_max, max_DN)
+                        t_hist = time.perf_counter()
                         sr_flat = sr.flatten()
                         lib.ImgHistMatch(t_o.flatten(), sr_flat,
                                          t_o.shape[0], t_o.shape[1],
                                          sr.shape[0], sr.shape[1], max_DN + 1)
                         srs.append(np.reshape(sr_flat, (sr.shape[0], sr.shape[1])))
+                        histogram += time.perf_counter() - t_hist
                 elif ymlpath.find("realesrgan_trt", 0, len(ymlpath)) > -1:
                     grid = grids[0]
                     tile = img_ori_wrap[grid[0]:grid[1], grid[2]:grid[3]]
                     with torch.cuda.stream(stream):
                         t_in = util.get_LQ_tile(tile, max_DN).cuda().half().unsqueeze(0)
+                        t_input = time.perf_counter()
                         visuals = util.trt_test(t_in, m)
+                    t_submitted = time.perf_counter()
                     stream.synchronize()
+                    t_forward = time.perf_counter()
                     srs = [util.tensor2img_fast_trt(visuals, out_type=np.uint16,
                                                     min_dn=ori_min, max_dn=ori_max,
                                                     max_DN=max_DN)]  # config to uint16
@@ -421,9 +445,12 @@ def main():
                     with lock_m:
                         with torch.cuda.stream(stream):
                             t_in = torch.cat([util.get_LQ_tile(t, max_DN) for t in tiles], dim=0)
+                            t_input = time.perf_counter()
                             m.feed_data_grid(t_in, need_GT=False)
                             m.test()
+                    t_submitted = time.perf_counter()
                     stream.synchronize()
+                    t_forward = time.perf_counter()
                     vis = m.get_current_visuals(need_GT=False)
                     srs = [util.tensor2img_fast_trt(vis['rlt'][i:i + 1],
                                                     out_type=np.uint16,
@@ -431,26 +458,36 @@ def main():
                                                     max_DN=max_DN)
                            for i in range(len(items))]
                 else:  # non-model fallback (CPU bicubic)
+                    used_model = False
                     srs = []
                     for g in grids:
                         tile = img_ori_wrap[g[0]:g[1], g[2]:g[3]]
                         h, w = tile.shape[:2]
                         srs.append(cv2.resize(tile, (w * scl, h * scl),
                                               interpolation=cv2.INTER_CUBIC))
+                    t_submitted = t_forward = time.perf_counter()
 
+                t_done = time.perf_counter()
                 with lock_t:
-                    acc['sr'] += time.time() - t0
+                    acc['sr'] += t_done - t0
+                    worker_times = (('tile_input', t_input - t0),
+                                    ('tile_forward' if used_model else 'tile_cpu_fallback', t_submitted - t_input),
+                                    ('tile_cuda_wait', t_forward - t_submitted),
+                                    ('tile_output', t_done - t_forward - histogram),
+                                    ('tile_histogram', histogram))
+                    for stage, elapsed in worker_times:
+                        tm[stage] = tm.get(stage, 0.0) + elapsed
 
                 for (row, col, key), sr in zip(items, srs):
-                    t_f0 = time.time()
+                    t_f0 = time.perf_counter()
                     with lock_w:
                         util.fill_sr_grid(key, sr, result_sr_wrap, tile_rows,
                                           tile_cols, tl_info, img_name, pad, scl,
                                           t_ht, t_wd)
                     with lock_t:
-                        acc['fill'] += time.time() - t_f0
+                        acc['fill'] += time.perf_counter() - t_f0
 
-                    t_p0 = time.time()
+                    t_p0 = time.perf_counter()
                     if col == 0:
                         with lock_p:
                             if row not in rows_seen:
@@ -459,7 +496,7 @@ def main():
                                                 row_step=row_step)
                                 rows_seen.add(row)
                     with lock_t:
-                        acc['pt'] += time.time() - t_p0
+                        acc['pt'] += time.perf_counter() - t_p0
 
         n = min(NUM_CTX, len(tiles))
         threads = [threading.Thread(target=_worker, args=(i,)) for i in range(n)]
@@ -476,8 +513,9 @@ def main():
 
     torch.cuda.empty_cache()
     print("torch.cuda.EMPTY_CACHE()")
+    checkpoint('loop_setup')
 
-    t_loop_start = time.time()
+    t_loop_start = time.perf_counter()
     t_sr_total = 0.0
     t_bicubic_total = 0.0
     t_fill = 0.0
@@ -485,7 +523,7 @@ def main():
 
     if do_local_sr and mask_wrapped is not None:
         # Phase A: vectorized mask pre-scan
-        t_pre = time.time()
+        t_pre = time.perf_counter()
         mask_h = tile_rows * t_ht
         mask_w = tile_cols * t_wd
         assert mask_wrapped.shape[0] >= mask_h and mask_wrapped.shape[1] >= mask_w, \
@@ -504,7 +542,7 @@ def main():
         sr_tiles.sort(key=lambda x: (x[0], x[1]))  # row-major
         tiles_sr_count = len(sr_tiles)
         tiles_skip_count = len(bicubic_tiles)
-        t_precomp = time.time() - t_pre
+        t_precomp = time.perf_counter() - t_pre
 
         # Same-grid repair can deliver cropped SR windows to the adapter.
         window_factory = globals().get('repair_window_output')
@@ -521,7 +559,7 @@ def main():
             tiles_skip_count = 0
 
         # Phase B: parallel bicubic (CPU) for dense output
-        t_bic = time.time()
+        t_bic = time.perf_counter()
         if bicubic_tiles and window_output is None:
 
             def _bicubic_worker(key, grid):
@@ -538,14 +576,14 @@ def main():
                            for _, _, key in bicubic_tiles]
                 for f in futures:
                     bicubic_results.append(f.result())
-            t_bicubic_total = time.time() - t_bic
+            t_bicubic_total = time.perf_counter() - t_bic
 
             # serial fill to avoid race on result_sr_wrap
-            t_fill_start = time.time()
+            t_fill_start = time.perf_counter()
             for key, sr_tile_pad in bicubic_results:
                 util.fill_sr_grid(key, sr_tile_pad, result_sr_wrap, tile_rows,
                                   tile_cols, tl_info, img_name, pad, scl, t_ht, t_wd)
-            t_fill += time.time() - t_fill_start
+            t_fill += time.perf_counter() - t_fill_start
         else:
             t_bicubic_total = 0.0
 
@@ -555,7 +593,7 @@ def main():
         t_fill     += t_fill_local
         t_pt       += t_pt_local
 
-        t_loop_total = time.time() - t_loop_start
+        t_loop_total = time.perf_counter() - t_loop_start
         t_bookkeeping = t_loop_total - t_sr_total - t_bicubic_total
         print("[TIMING] tile loop total: {:.1f}s | precomp: {:.2f}s | "
               "SR: {:d} tiles {:.1f}s | bicubic: {:d} tiles {:.2f}s | "
@@ -582,7 +620,7 @@ def main():
         t_fill     += t_fill_local
         t_pt       += t_pt_local
 
-        t_loop_total = time.time() - t_loop_start
+        t_loop_total = time.perf_counter() - t_loop_start
         print("[TIMING] tile loop total: {:.1f}s | SR: {:d} tiles {:.1f}s (avg {:.1f}s) | "
               "bicubic: {:d} tiles {:.2f}s | fill_sr_grid: {:.1f}s | pt_process: {:.2f}s | workers: {:d}".format(
               t_loop_total, tiles_sr_count, t_sr_total,
@@ -597,37 +635,43 @@ def main():
     tm['pt']     = t_pt
     if do_local_sr and mask_wrapped is not None:
         tm['scan'] = t_precomp
-    _t0 = time.time()
+    _t0 = time.perf_counter()
 
     # ---- post-processing: cut padding / resize / clip / write ----
     if ymlpath.find("restormer", 0, len(ymlpath)) > -1:
         del img_gamma_wrap, img_ori_wrap, models
     else:
         del img_ori_wrap, models
+    checkpoint('release_inference')
 
     if window_output is not None:
         window_output.finish(tiles_sr_count)
+        checkpoint('window_finish')
     else:
         img_no_wrap = util.cut_down_wrap(result_sr_wrap, tl_obj["ori_ht"], tl_obj["ori_wd"], tl_obj["wrap_top"], tl_obj["wrap_lt"], scl)
         del result_sr_wrap
 
         torch.cuda.empty_cache()
         print("torch.cuda.EMPTY_CACHE()")
+        checkpoint('crop_and_cache')
 
         if resize_scale == 2:
             result_sr = img_no_wrap
         else:
             result_sr = util.resize_by_sat_rcsc_2(img_no_wrap, img_name, resize_scale, sr_previous_step)
+        checkpoint('resize')
 
         # clip value range; redundant for scale=2 (tiles already clipped in tensor2img)
         if resize_scale != 2:
             np.clip(result_sr, ori_min, ori_max, out=result_sr)
 
         del img_no_wrap
+        checkpoint('clip')
 
         msg = "Output min {:.1f}, max {:.1f}, mean {:.1f}, dtype {:s}, shape {:s}".format(
             result_sr.min(), result_sr.max(), result_sr.mean(), str(result_sr.dtype), str(result_sr.shape))
         _log(msg, opt)
+        checkpoint('output_stats')
 
         if suffix is not None:
             util.writeTiff(result_sr, lq_path + "/" + img_name[0:-4] + "_" + suffix, tiftype=tiftype,
@@ -637,12 +681,13 @@ def main():
                            del_ori_tif=del_ori_tif)
 
         del result_sr
+        checkpoint('write_tiff')
 
     util.update_meta_gsd(osp.join(lq_path, osp.basename(lq_path) + "_meta.xml"))
     util.update_meta_integrationtime(osp.join(lq_path, osp.basename(lq_path) + "_meta.xml"))
 
-    tm['post'] = time.time() - _t0
-    t_total = time.time() - t_wall_start
+    checkpoint('update_metadata')
+    t_total = time.perf_counter() - t_wall_start
 
     # ---- pipeline timing summary (terminal + SRLOG) ----
     lines = []
@@ -650,22 +695,33 @@ def main():
     lines.append("=" * bar_w)
     lines.append("  Pipeline Timing Summary  (tile={:d}  workers={:d})".format(t_ht, NUM_CTX))
     lines.append("-" * bar_w)
-    _add = lambda name, key: lines.append(
-        "  {:<24s} {:>6.1f}s  ({:>5.1f}%)".format(
-            name, tm.get(key, 0), tm.get(key, 0) / t_total * 100))
-    _add("config",              'config')
-    _add("image io",            'io')
-    _add("prep (grid+wrap+mask)", 'prep')
-    _add("model load",          'model')
-    if 'scan' in tm:
-        _add("  Phase A: pre-scan", 'scan')
-    _add("SR infer (GPU)",      'sr')
-    _add("bicubic (CPU)",       'bicubic')
-    _add("tile fill",           'fill')
-    _add("pt log",              'pt')
-    _add("post (write)",        'post')
+    for label, key in (
+        ('config', 'config'), ('metadata and diagnostics', 'input_setup'),
+        ('read NOSR', 'read_nosr'), ('input DN statistics', 'input_stats'),
+        ('read and binarize mask', 'read_mask'), ('grid and MTA planning', 'grid'),
+        ('pad NOSR', 'pad_nosr'), ('input gamma', 'gamma_input'), ('pad mask', 'pad_mask'),
+        ('model load', 'model'), ('warmup', 'warmup'), ('tile loop setup', 'loop_setup'),
+        ('tile loop wall', 'loop'), ('  mask pre-scan', 'scan'),
+        ('  background bicubic wall', 'bicubic'), ('release inference', 'release_inference'),
+        ('crop and CUDA cache', 'crop_and_cache'), ('resize', 'resize'), ('clip', 'clip'),
+        ('output DN statistics', 'output_stats'), ('write intermediate TIFF', 'write_tiff'),
+        ('flush window TIFF and manifest', 'window_finish'), ('update metadata', 'update_metadata'),
+    ):
+        if key in tm:
+            lines.append("  {:<33s} {:>9.3f}s".format(label, tm[key]))
+    lines.append('  Tile work totals (worker elapsed sums; may overlap wall time)')
+    for label, key in (
+        ('tile extraction and tensor prep', 'tile_input'),
+        ('feed and forward call (host elapsed)', 'tile_forward'),
+        ('existing CUDA stream wait', 'tile_cuda_wait'),
+        ('model fallback bicubic', 'tile_cpu_fallback'),
+        ('output transfer and DN conversion', 'tile_output'), ('histogram matching', 'tile_histogram'),
+        ('tile fill and window writes', 'fill'), ('row progress logging', 'pt'),
+    ):
+        if key in tm:
+            lines.append("  {:<38s} {:>9.3f}s".format(label, tm[key]))
     lines.append("-" * bar_w)
-    lines.append("  {:<24s} {:>6.1f}s".format("total", t_total))
+    lines.append("  {:<33s} {:>9.3f}s".format("total (pipeline wall)", t_total))
     lines.append("=" * bar_w)
     for line in lines:
         print(line)

@@ -5,7 +5,10 @@ import type { DecodedTile, TileSource } from './tileSource';
 import { ImageOpenError } from './imageOpen';
 
 const WARM_IDLE_MS = 150;
+const L0_LEADING_DEPTH = 6;
+const L0_RENDER_AHEAD_DEPTH = 3;
 const VISIBLE = 1;
+const IDLE_PREFETCH = 2;
 
 export interface TilePane {
   source: TileSource;
@@ -59,20 +62,34 @@ export function tileRequests(pane: TilePane, dpr: number, previous?: number, dir
   const cy = (Math.max(top, 0) + Math.min(bottom, height)) / (2 * span);
   const requests: TileRequest[] = [];
   const fade = previous !== undefined && previous !== level ? 200 : direction.x || direction.y ? 120 : 160;
-  for (let y = Math.max(0, y0 - 1); y <= Math.min(Math.ceil(height / span) - 1, y1 + 1); y++) {
-    for (let x = Math.max(0, x0 - 1); x <= Math.min(Math.ceil(width / span) - 1, x1 + 1); x++) {
+  const ring = level === 0 ? 1 : 0;
+  const extraDepth = ring ? L0_LEADING_DEPTH - ring : 0;
+  const horizontal = Math.abs(direction.x) >= Math.abs(direction.y);
+  const leadX = horizontal ? Math.sign(direction.x) * extraDepth : 0;
+  const leadY = horizontal ? 0 : Math.sign(direction.y) * extraDepth;
+  const warmLeft = Math.max(0, x0 - ring + Math.min(0, leadX));
+  const warmTop = Math.max(0, y0 - ring + Math.min(0, leadY));
+  const warmRight = Math.min(Math.ceil(width / span) - 1, x1 + ring + Math.max(0, leadX));
+  const warmBottom = Math.min(Math.ceil(height / span) - 1, y1 + ring + Math.max(0, leadY));
+  for (let y = warmTop; y <= warmBottom; y++) {
+    for (let x = warmLeft; x <= warmRight; x++) {
       const sideX = x < x0 ? -1 : Number(x > x1);
       const sideY = y < y0 ? -1 : Number(y > y1);
       const visible = !sideX && !sideY;
-      if (!visible && level !== 0) continue;
+      const outer = x < x0 - ring || x > x1 + ring || y < y0 - ring || y > y1 + ring;
+      if (outer && sideX && sideY) continue;
+      const leadingDepth = !sideY && sideX * leadX > 0 ? Math.max(x0 - x, x - x1)
+        : !sideX && sideY * leadY > 0 ? Math.max(y0 - y, y - y1) : 0;
+      const renderAhead = leadingDepth > 0 && leadingDepth <= L0_RENDER_AHEAD_DEPTH;
       const ahead = sideX * direction.x > 0 || sideY * direction.y > 0;
       const distance = visible ? Math.hypot(x + .5 - cx, y + .5 - cy) : Math.hypot(
         Math.max(0, left / span - x - .5, x + .5 - right / span),
         Math.max(0, top / span - y - .5, y + .5 - bottom / span),
       );
-      const tier = visible ? 0 : sideX && sideY ? (ahead ? 5 : 6) : ahead ? 2 : sideX ? 3 : 4;
+      const tier = visible ? 0 : renderAhead ? VISIBLE : outer ? 7 : sideX && sideY ? (ahead ? 5 : 6)
+        : ahead ? IDLE_PREFETCH : sideX ? 3 : 4;
       const proximity = distance / (1 + distance);
-      const priority = tier + (tier === 2
+      const priority = tier + (tier === IDLE_PREFETCH
         ? .65 * (1 - Math.abs(sideX * direction.x + sideY * direction.y) / (Math.abs(direction.x) + Math.abs(direction.y)))
           + .35 * proximity
         : proximity);
@@ -209,6 +226,12 @@ export class TileScheduler {
       return this.warmRoom(request, w * h * 4);
     });
     if (!next) return;
+    // Decode the leading strip as soon as the visible layer is ready. Its
+    // bitmaps are drawn when they enter the viewport, using the same cache.
+    if (next.priority < IDLE_PREFETCH) {
+      this.start(next, true);
+      return;
+    }
     const now = performance.now();
     this.warmAt ||= now + WARM_IDLE_MS;
     if (now < this.warmAt) {

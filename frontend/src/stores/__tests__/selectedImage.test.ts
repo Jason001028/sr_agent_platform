@@ -209,6 +209,10 @@ it.each([
         size_bytes: 3, srcRev: 'cloud', mtime_ms: 1, readOnly: true },
       { id: 'serial-ori', name: serial + '_ori.tif', kind: 'product', suffix: 'ori', viewerRole: 'stage',
         size_bytes: 3, srcRev: 'serial-ori', mtime_ms: 1, readOnly: true },
+      { id: 'short-mask', name: 'PAN_mask.tif', kind: null, suffix: '', viewerRole: 'other',
+        size_bytes: 3, srcRev: 'short-mask', mtime_ms: 1, readOnly: true },
+      { id: 'serial-mask', name: serial + '_mask.tif', kind: 'mask', suffix: '', viewerRole: 'stage',
+        size_bytes: 3, srcRev: 'serial-mask', mtime_ms: 1, readOnly: true },
     ]);
   }
   vi.mocked(sourceFingerprint).mockImplementation(async file => ({ name: file.name, size: file.size, samples: ['a','b','c'] }));
@@ -252,29 +256,68 @@ it.each([
     store.addFiles(files, 'A');
   }
   await vi.waitFor(() => expect(root.querySelector('[data-e2e=import-type-panel]')?.textContent)
-    .toContain(isGf07 ? '4 张 · 3 类' : '3 张 · 3 类'));
+    .toContain(isGf07 ? '7 张 · 6 类' : '3 张 · 3 类'));
   expect(store.recs).toHaveLength(0);
   expect(vi.mocked(apiResolveScene).mock.calls.map(([, query]) => 'name' in query ? query.name : query.path))
     .toEqual([names[2], names[0], names[1]]);
   const panel = root.querySelector('[data-e2e=import-type-panel]')!;
   if (isGf07) {
-    // Discovery still contributes an extra product card to the type chooser.
-    const product = panel.querySelector<HTMLInputElement>('input[value=product]')!.closest('label')!;
-    expect(product.textContent).toContain('· 2');
+    expect(panel.querySelector('label:has(input[value=production])')?.textContent).toContain('· 4');
+    expect(panel.querySelector('label:has(input[value=nonProduction])')?.textContent).toContain('· 3');
+    expect(panel.querySelector('label:has(input[value=mask])')?.textContent).toContain('· 2');
+    expect(panel.querySelector('label:has(input[value=ori])')?.textContent).toContain('· 1');
+    expect(panel.querySelector('label:has(input[value=nosr])')?.textContent).toContain('· 1');
+    expect(panel.querySelector('label:has(input[value=cloud])')?.textContent).toContain('· 1');
+    panel.querySelector<HTMLInputElement>('input[value=production]')!.click();
+    await vi.waitFor(() => {
+      expect(panel.querySelector('label:has(input[value=cloud])')?.textContent).toContain('· 0');
+      expect(panel.querySelector('label:has(input[value=ori])')?.textContent).toContain('· 0');
+      expect(panel.querySelector('label:has(input[value=nosr])')?.textContent).toContain('· 1');
+      expect(panel.querySelector('label:has(input[value=mask])')?.textContent).toContain('· 1');
+    });
+    panel.querySelector<HTMLInputElement>('input[value=mask]')!.click();
+  } else {
+    panel.querySelector<HTMLInputElement>('input[value=product]')!.click();
   }
-  panel.querySelector<HTMLInputElement>('input[value=product]')!.click();
   await vi.waitFor(() => expect(panel.querySelector('button[type=submit]')?.textContent).toContain('导入 2 张'));
   panel.querySelector<HTMLButtonElement>('button[type=submit]')!.click();
-  await vi.waitFor(() => expect(store.recs).toHaveLength(2));
+  await vi.waitFor(() => expect(store.recs).toHaveLength(!isGf07 && product === 'PAN' ? 3 : 2));
   expect(store.recs.find(rec => rec.sceneId === ids[bodyIndex])).toMatchObject({ lqPath: scene, stageKind: 'input' });
-  expect(store.recs.find(rec => rec.sceneId === 'nosr')).toMatchObject({ lqPath: null, stageLabel: 'NOSR' });
+  expect(store.recs.find(rec => rec.sceneId === 'nosr')).toMatchObject({ lqPath: null, stageKind: 'nosr', stageLabel: 'NOSR' });
   expect(store.recs.every(rec => !!rec.card && !rec.thumb)).toBe(true);
   expect(store.activeRec).toBeNull();
-  expect(JSON.parse(localStorage.getItem(IMPORT_TYPES_KEY)!)).toEqual(['input', 'nosr']);
+  expect(JSON.parse(localStorage.getItem(IMPORT_TYPES_KEY)!)).toEqual(isGf07
+    ? { types: ['input', 'product', 'nosr', 'ori', 'cloud'], serials: ['nonProduction'] }
+    : { types: ['input', 'nosr'], serials: ['production', 'nonProduction'] });
+  if (isGf07) {
+    store.openImportPreferences();
+    await store.confirmImportPanel(['cloud', 'mask'], true, ['production']);
+    const input = root.querySelector<HTMLInputElement>('input[type=file]')!;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(() => expect(store.importPanel?.preferenceMismatch).toBe(true));
+    expect(store.importPanel?.selection.types).toEqual(['product', 'cloud', 'mask']);
+    expect(root.textContent).toContain('右上角「设置 → 导入偏好」');
+    await store.confirmImportPanel(['cloud', 'mask'], false, ['production']);
+    await vi.waitFor(() => expect(store.recs.find(rec => rec.sceneId === 'cloud')).toMatchObject({
+      lqPath: null, stageKind: 'product', stageLabel: 'cloud', discoveredTiff: true, previewOnly: true,
+    }));
+    await store.activate(store.recs.find(rec => rec.sceneId === 'cloud')!.id);
+    expect(store.activeRec).toMatchObject({ sceneId: 'cloud', stageLabel: 'cloud', lqPath: null });
+    expect(store.recs.find(rec => rec.sceneId === 'serial-mask')).toMatchObject({
+      lqPath: null, stageKind: 'mask', stageLabel: '掩码', tileDisplay: 'binary', previewOnly: true,
+    });
+    expect(store.recs.some(rec => rec.sceneId === 'short-mask')).toBe(false);
+  } else if (product === 'PAN') {
+    const pan = store.recs.find(rec => rec.sceneId === 'pan')!;
+    expect(pan).toMatchObject({ name: 'PAN.tif', viewerRole: 'other', previewOnly: true, lqPath: null });
+    await store.activate(pan.id);
+    expect(store.activeRec).toMatchObject({ sceneId: 'pan', route: 'jpg', previewOnly: true, lqPath: null });
+    expect(decodeLocalFile).not.toHaveBeenCalled();
+  }
   expect(vi.mocked(fetchSceneJpg)).not.toHaveBeenCalled();
 });
 
-it('serializes batches, skips a missing remembered type, and edits preferences through Settings', async () => {
+it('reopens a queued drop for an explicitly selected type outside the preferences', async () => {
   const store = useViewerStore();
   const first = 'GF07A03_A_L1_PAN', second = 'KF02B04_B_L1_PAN', third = 'GF07A03_C_L1_PAN';
   vi.mocked(apiResolveScene).mockImplementation(async (_cfg, query) => {
@@ -299,17 +342,21 @@ it('serializes batches, skips a missing remembered type, and edits preferences t
   await vi.waitFor(() => expect(store.recs.map(rec => rec.sceneId)).toEqual([first, first + '_old', second]));
   expect(store.importPanel).toBeNull();
   expect(store.toast).toBe('已导入 1 张');
-  expect(JSON.parse(localStorage.getItem(IMPORT_TYPES_KEY)!)).toEqual(['input', 'old']);
+  expect(JSON.parse(localStorage.getItem(IMPORT_TYPES_KEY)!)).toEqual({ types: ['input', 'old'], serials: ['production', 'nonProduction'] });
   store.setSettingsOpen(true);
   await vi.waitFor(() => expect(root.textContent).toContain('导入偏好'));
   [...root.querySelectorAll('button')].find(button => button.textContent?.trim() === '导入偏好')!.click();
   await vi.waitFor(() => expect(store.importPanel?.mode).toBe('settings'));
-  expect(store.importPanel?.selected).toEqual(['input', 'old']);
-  store.confirmImportPanel(['product'], true);
+  expect(store.importPanel?.selection.types).toEqual(['input', 'old']);
+  store.confirmImportPanel(['product', 'cloud'], true);
   expect(store.recs).toHaveLength(3);
   store.addFiles([new File(['raw'], third + '.tif'), new File(['raw'], third + '.tif')]);
+  await vi.waitFor(() => expect(store.importPanel?.preferenceMismatch).toBe(true));
+  expect(store.importPanel?.selection.types).toEqual(['input', 'product']);
+  expect(store.recs).toHaveLength(3);
+  await store.confirmImportPanel(['product'], true);
   await vi.waitFor(() => expect(store.recs.map(rec => rec.sceneId)).toEqual([first, first + '_old', second, third + '_sr']));
-  expect(store.recs.at(-1)?.enterDelay).toBeUndefined();
+  expect(JSON.parse(localStorage.getItem(IMPORT_TYPES_KEY)!)).toEqual({ types: ['product', 'cloud'], serials: ['production', 'nonProduction'] });
   expect(store.activeRec).toBeNull();
 });
 

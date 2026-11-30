@@ -71,7 +71,7 @@ import {
   siblingRow, nosrItemOf, previewCacheStats, clearPreviewCache, watchPreviewCache,
   apiGetSettings, apiSaveSettings,
 } from '../lib/api.js';
-import type { SceneResolveResult, SceneSibling, SceneSiblings } from '../lib/api.js';
+import type { RepairCompensationBounds, RepairCompensationKey, RepairCompensationSettings, SceneResolveResult, SceneSibling, SceneSiblings } from '../lib/api.js';
 import { classifyImages, imageKindOf, isZeroLengthImageFile,
   zeroLengthImageMessage } from '../lib/imageFiles.js';
 import type { SceneOpenMeta, SceneRow } from '../lib/scene.js';
@@ -82,8 +82,8 @@ import { createPreviewAsset, uploadPreviewFile, fetchAssetTile, fetchAssetTileSt
 import { bootstrapTileLevel, openTileSource, overviewDiv, tileDisplayKey, TILE_OVERVIEW_EDGE, withTileDisplay } from '../lib/tileSource';
 import type { TileSource } from '../lib/tileSource';
 import type { PreviewAsset } from '../lib/imageOpen';
-import { IMPORT_TYPES, importFamily, readImportTypes, saveImportTypes, SHORT_IMPORT_TIFF } from '../lib/importTypes';
-import type { ImportType } from '../lib/importTypes';
+import { IMPORT_SERIALS, IMPORT_TYPES, importFamily, readImportTypes, saveImportTypes, SHORT_IMPORT_TIFF } from '../lib/importTypes';
+import type { ImportSelection, ImportSerial, ImportType } from '../lib/importTypes';
 import { importRevisionKey, isImportCandidate, prepareImportBatch } from '../lib/viewerImport';
 import type { ImportCard, ImportSource } from '../lib/viewerImport';
 import type { LocalPixels, LocalSourceInfo } from '../lib/localDecodeWorker';
@@ -919,6 +919,12 @@ export const useViewerStore = defineStore('viewer', () => {
      让服务端生成与缓存判据一起换口径，必须等服务端确认后再改本地。 */
   const previewMaxEdgeOptions = PREVIEW_TRUE_MAX_EDGE_OPTIONS;
   const previewMaxEdge = ref(getPreviewTrueMaxEdge());
+  const repairCompensation = ref<RepairCompensationSettings>({
+    repair_brightness_dn: 25, repair_sharpness_pct: 0, repair_contrast_pct: 0,
+  });
+  const repairCompensationBounds = ref<RepairCompensationBounds>({});
+  const repairCompensationSaving = ref(false);
+  let repairCompensationRevision = 0;
   let platformSettingsLoaded = false;
 
   /** 上限变了以后重载当前可见影像：旧尺寸不能继续占着内存、显示层也不能继续
@@ -948,8 +954,16 @@ export const useViewerStore = defineStore('viewer', () => {
    *  刚改的值。远端改过也走同一条重载路径，保持「所有机器同一口径」。 */
   async function loadPlatformSettings(force = false) {
     if (platformSettingsLoaded && !force) return;
+    const compensationRevision = repairCompensationRevision;
     try {
       const body = await apiGetSettings(loadSrConfig());
+      if (!repairCompensationSaving.value && compensationRevision === repairCompensationRevision) {
+        for (const key of Object.keys(repairCompensation.value) as RepairCompensationKey[]) {
+          repairCompensationBounds.value[key] = body.options?.[key];
+          const value = body.settings?.[key];
+          if (value !== undefined) repairCompensation.value[key] = value;
+        }
+      }
       const edge = Number(body?.settings?.preview_max_edge);
       const changed = Number.isFinite(edge) && edge !== previewMaxEdge.value;
       if (applyPreviewTrueMaxEdge(edge)) {
@@ -958,6 +972,22 @@ export const useViewerStore = defineStore('viewer', () => {
       }
       platformSettingsLoaded = true;
     } catch { /* 读不到就用默认 32768，不阻塞查看 */ }
+  }
+
+  async function setRepairCompensation(key: RepairCompensationKey, value: number) {
+    const range = repairCompensationBounds.value[key];
+    if (!range || !Number.isInteger(value) || value < range.min || value > range.max
+        || repairCompensationSaving.value || value === repairCompensation.value[key]) return;
+    repairCompensationSaving.value = true;
+    try {
+      const body = await apiSaveSettings(loadSrConfig(), { [key]: value });
+      repairCompensation.value[key] = body.settings[key];
+      repairCompensationRevision++;
+    } catch (e) {
+      showErr('保存局部 SR 补偿失败。' + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      repairCompensationSaving.value = false;
+    }
   }
 
   /** 改全局上限；成功后立刻重载当前可见影像，旧尺寸不会继续占着内存。 */
@@ -2314,19 +2344,20 @@ export const useViewerStore = defineStore('viewer', () => {
    *  `side` 只在分屏下由拖放位置给出（落在左半是 'A'、右半是 'B'）；选文件对话框、
    *  场景快捷入口、以及任何别的调用都不给 → 落活动侧。 */
   const importPanel = shallowRef<{
-    mode: 'batch' | 'settings'; subtitle: string; selected: ImportType[];
-    options: { key: ImportType; label: string; count: number | null }[];
+    mode: 'batch' | 'settings'; subtitle: string; selection: ImportSelection;
+    options: { key: ImportType; label: string; counts?: Record<ImportSerial, number> }[];
+    preferenceMismatch?: boolean;
   } | null>(null);
   const importSubmitting = ref(false);
   const importError = ref('');
   let reviewImport: {
     promise: Promise<boolean>; finish: (confirmed: boolean) => void;
-    commit?: (types: ImportType[]) => number;
+    commit?: (selection: ImportSelection) => number;
   } | null = null;
   let importQueue = Promise.resolve();
   let importRequest: AbortController | null = null;
 
-  function showImportPanel(panel: NonNullable<typeof importPanel.value>, commit?: (types: ImportType[]) => number) {
+  function showImportPanel(panel: NonNullable<typeof importPanel.value>, commit?: (selection: ImportSelection) => number) {
     sidebarCollapsed.value = false;
     let finish!: (confirmed: boolean) => void;
     const promise = new Promise<boolean>(resolve => { finish = resolve; });
@@ -2343,21 +2374,29 @@ export const useViewerStore = defineStore('viewer', () => {
     importError.value = '';
   }
 
-  async function confirmImportPanel(types: ImportType[], remember: boolean) {
+  async function confirmImportPanel(types: ImportType[], remember: boolean, serials?: ImportSerial[]) {
     const panel = importPanel.value;
     const review = reviewImport;
     if (!panel || !review || importSubmitting.value) return;
-    const selected = panel.options.map(option => option.key).filter(key => types.includes(key));
-    if (!selected.length) return;
+    const selection = {
+      types: panel.options.map(option => option.key).filter(key => types.includes(key)),
+      serials: IMPORT_SERIALS.map(option => option.key).filter(key => (serials ?? panel.selection.serials).includes(key)),
+    };
+    if (!selection.types.length || !selection.serials.length || (panel.mode === 'batch' && !panel.options.some(option =>
+      selection.types.includes(option.key) && selection.serials.some(serial => option.counts?.[serial])))) return;
     importError.value = '';
     importSubmitting.value = true;
-    if ((panel.mode === 'settings' || remember) && !saveImportTypes(selected)) {
+    const previous = panel.preferenceMismatch && remember ? readImportTypes() : null;
+    const preference = previous ? { ...selection, types: IMPORT_TYPES.map(option => option.key).filter(key =>
+      selection.types.includes(key) || (previous.types.includes(key) && !panel.options.some(option => option.key === key))),
+    } : selection;
+    if ((panel.mode === 'settings' || remember) && !saveImportTypes(preference)) {
       importError.value = panel.mode === 'settings' ? '未能保存本机导入偏好，请重试' : '未能保存本机偏好，可取消记住后重试';
       importSubmitting.value = false;
       return;
     }
     try {
-      const count = await review.commit?.(selected);
+      const count = await review.commit?.(selection);
       if (reviewImport !== review) return;
       if (count !== undefined) showToast('已导入 ' + count + ' 张');
       finishImportPanel(true);
@@ -2377,8 +2416,8 @@ export const useViewerStore = defineStore('viewer', () => {
     sidebarCollapsed.value = false;
     if (importPanel.value) return;
     void showImportPanel({ mode: 'settings', subtitle: '',
-      selected: readImportTypes() ?? IMPORT_TYPES.map(option => option.key),
-      options: IMPORT_TYPES.map(option => ({ ...option, count: null })),
+      selection: readImportTypes() ?? { types: IMPORT_TYPES.map(option => option.key), serials: IMPORT_SERIALS.map(option => option.key) },
+      options: [...IMPORT_TYPES],
     });
   }
 
@@ -2389,8 +2428,12 @@ export const useViewerStore = defineStore('viewer', () => {
       && !revisions.has(importRevisionKey(meta.sceneDir, row.srcRev)));
   }
 
-  function commitImportBatch(cards: readonly ImportCard[], types: readonly ImportType[], animate: boolean) {
-    const selected = newImportCards(cards).filter(card => types.includes(card.type));
+  function matchesImportSelection(card: ImportCard, selection: ImportSelection) {
+    return selection.types.includes(card.type) && selection.serials.includes(card.serial);
+  }
+
+  function commitImportBatch(cards: readonly ImportCard[], selection: ImportSelection, animate: boolean) {
+    const selected = newImportCards(cards).filter(card => matchesImportSelection(card, selection));
     selected.forEach(({ row, meta, discovered }, index) => {
       const id = insertSceneCard(meta, row, undefined, true, animate ? cascadeDelay(index, selected.length) : undefined);
       const rec = recs.value.find(item => item.id === id)!;
@@ -2415,22 +2458,45 @@ export const useViewerStore = defineStore('viewer', () => {
         const batch = await prepareImportBatch(unique, anchor, request.signal);
         if (request.signal.aborted) return;
         const smart = batch.cards.length > 0;
-        const cards = newImportCards(batch.cards);
-        if (cards.length && reviewImport) await reviewImport.promise;
+        if (reviewImport && newImportCards(batch.cards).length) await reviewImport.promise;
         if (request.signal.aborted) return;
+        const cards = newImportCards(batch.cards);
         const saved = readImportTypes();
-        if (cards.length && !saved) {
-          const options = IMPORT_TYPES.map(option => ({
-            ...option, count: cards.filter(card => card.type === option.key).length,
-          })).filter(option => option.count > 0);
+        const outsidePreference = saved ? cards.filter(card => card.requested && !matchesImportSelection(card, saved)) : [];
+        if (cards.length && (!saved || outsidePreference.length)) {
+          const options = IMPORT_TYPES.flatMap(option => {
+            const matching = cards.filter(card => card.type === option.key);
+            const production = matching.filter(card => card.serial === 'production').length;
+            return matching.length ? [{ ...option, counts: { production, nonProduction: matching.length - production } }] : [];
+          });
           const families = [...new Set(cards.map(card => card.family))].sort().join(' / ');
           const confirmed = await showImportPanel({ mode: 'batch',
             subtitle: `${families} 系列 · ${cards.length} 张 · ${options.length} 类`,
-            options, selected: options.map(option => option.key),
-          }, types => commitImportBatch(cards, types, true));
+            preferenceMismatch: outsidePreference.length > 0,
+            options, selection: {
+              types: options.map(option => option.key).filter(key => !saved || saved.types.includes(key)
+                || outsidePreference.some(card => card.type === key)),
+              serials: IMPORT_SERIALS.map(option => option.key).filter(key => !saved || saved.serials.includes(key)
+                || outsidePreference.some(card => card.serial === key)),
+            },
+          }, selection => commitImportBatch(cards, selection, true));
           if (!confirmed || request.signal.aborted) return;
         } else if (smart) {
-          showToast('已导入 ' + commitImportBatch(cards, saved ?? [], false) + ' 张');
+          showToast('已导入 ' + (saved ? commitImportBatch(cards, saved, false) : 0) + ' 张');
+        }
+        for (const { row, resolved } of batch.directPan) {
+          if (request.signal.aborted) return;
+          const id = insertSceneCard({ name: row.name, W: row.W!, H: row.H!, sceneId: row.id,
+            sceneDir: resolved.dir, lqPath: null, srcRev: row.srcRev, previewOnly: true,
+          }, { ...row, lq_path: null }, undefined, true);
+          const rec = recs.value.find(item => item.id === id);
+          if (rec && !rec.thumb) {
+            rec.srcRev = row.srcRev;
+            rec.viewerRole = 'other';
+            rec.stageKind = undefined;
+            rec.stageLabel = sceneImageLabel(undefined, undefined, rec.name, rec.sceneDir, 'other');
+          }
+          if (!smart && !listOnly) await activate(id, side);
         }
         const files = batch.ordinary.filter((source): source is File => source instanceof File);
         if (files.length) addOrdinaryFiles(files, side, listOnly || smart, anchor);
@@ -2529,6 +2595,11 @@ export const useViewerStore = defineStore('viewer', () => {
   }
 
   /* ---------------- 激活 / 解码（HTML activate + decodeGeoTiff/decodeUtif） ---------------- */
+  function isPreviewTierReady(rec: ViewerRec, readyDiv?: number): boolean {
+    return rec.detailDiv !== undefined
+      && (rec.detailDiv === effectivePreviewDiv(rec) || rec.detailDiv === readyDiv);
+  }
+
   /** 激活一条 rec。`side` 只在分屏下有意义（拖放位置算出来的那一半）；不给就是
       「落活动侧」（文件列表点击 / 盘阵栏 / 待修复清单「打开」都不给）。 */
   async function activate(id: number, side?: 'A' | 'B',
@@ -2538,7 +2609,9 @@ export const useViewerStore = defineStore('viewer', () => {
     const running = loadControlFor(rec);
     if (rec.discoveredTiff && running && !running.signal.aborted) return;
     if (imageLoadOwner && imageLoadOwner.rec !== rec) imageLoadOwner.control.stop();
-    if (!rec.thumb || ((rec.previewAsset || (rec.route==='jpg'&&rec.sceneId&&rec.detailDiv!==undefined) || ['sparse', 'chunked', 'utif'].includes(rec.route ?? '')) && rec.detailDiv !== effectivePreviewDiv(rec) && rec.detailDiv!==readyDiv)) {
+    if (!rec.thumb || (!isPreviewTierReady(rec, readyDiv)
+      && (rec.previewAsset || (rec.route === 'jpg' && rec.sceneId && rec.detailDiv !== undefined)
+        || ['sparse', 'chunked', 'utif'].includes(rec.route ?? '')))) {
       return withImageLoad(rec, () => activateCore(id, side, origin, readyDiv), undefined);
     }
     return activateCore(id, side, origin, readyDiv);
@@ -2552,17 +2625,18 @@ export const useViewerStore = defineStore('viewer', () => {
     const already = activeId.value === id;
     const moved = placeRec(id, side);
     noteCompareEntry(id);                // 对比模式下露面的这张要进点选清单（幂等）
-    if(rec.previewAsset && (!rec.thumb || rec.detailDiv!==effectivePreviewDiv(rec))) {
+    const previewReady = isPreviewTierReady(rec, readyDiv);
+    if (rec.previewAsset && (!rec.thumb || !previewReady)) {
       await loadPreviewAsset(rec,rec.previewAsset,loadControlFor(rec)!);return;
     }
-    if(rec.thumb&&rec.route==='jpg'&&rec.sceneId&&rec.detailDiv!==undefined&&rec.detailDiv!==effectivePreviewDiv(rec)&&rec.detailDiv!==readyDiv) {
+    if (rec.thumb && rec.route === 'jpg' && rec.sceneId && rec.detailDiv !== undefined && !previewReady) {
       await reloadPreviewLevel(rec,previewDiv.value);return;
     }
-    if (rec.thumb && ['sparse', 'chunked', 'utif'].includes(rec.route ?? '') && rec.detailDiv !== effectivePreviewDiv(rec)) {
+    if (rec.thumb && ['sparse', 'chunked', 'utif'].includes(rec.route ?? '') && !previewReady) {
       await decodeRec(rec, true);
       return;
     }
-    if (already && rec.thumb && (!rec.card || (rec.detailDiv === effectivePreviewDiv(rec) || rec.detailDiv === readyDiv))) {
+    if (already && rec.thumb && (!rec.card || previewReady)) {
       // 已经是活动侧这张：只重画。**只有它真的换了格子才重新适配** ——
       // 同一张图留在原格时若也 fit，一次多余的点选就把用户的缩放抹了。
       // 换了格子（两格互换）也走 `fitAfterImageChange`：新格子的视口与图都换了，
@@ -2579,7 +2653,7 @@ export const useViewerStore = defineStore('viewer', () => {
     if (drawMode.value) {
       pendingPts.value = null; pendingRect.value = null; hoverPt.value = null;
     }
-    if (rec.thumb && (!rec.card || (rec.detailDiv === effectivePreviewDiv(rec) || rec.detailDiv === readyDiv))) {
+    if (rec.thumb && (!rec.card || previewReady)) {
       repaintOnActivate(rec);
       // 分屏（对比）下换图保住用户的缩放与位置，其余情况看全幅；见 fitAfterImageChange。
       fitAfterImageChange(activeSide.value, rec);
@@ -5679,6 +5753,7 @@ export const useViewerStore = defineStore('viewer', () => {
     previewMemoryMB, previewMemoryOptions, setPreviewMemoryMB,
     mssWaterEntryEnabled, setMssWaterEntryEnabled,
     previewMaxEdge, previewMaxEdgeOptions, loadPlatformSettings, setPreviewMaxEdge,
+    repairCompensation, repairCompensationBounds, repairCompensationSaving, setRepairCompensation,
     // 状态
     recs, workspaceVersion, activeId, activeRec, view, canvasSize, renderTick, marker,
     userIntentSeq, noteUserIntent, batchOverlayTarget, batchOverlayOff, repairLandTarget,

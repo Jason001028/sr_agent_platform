@@ -134,3 +134,11 @@ The user clarified that slow second-image loading occurs in Diff Locate analysis
 ## 2026-11-26 correction: locate the source of SR grayscale bias before discussing compensation
 
 When a visible grayscale edge tracks the publication mask, that establishes where the apparent discontinuity is exposed. It does not isolate the cause of the incoming DN bias. For a diagnosis-only request, compare the same raw ROI in the previous PAN, a non-model NOSR 2x control, the pre-publication inference TIFF, and the published PAN. Preserve native DN and compare inside and outside the actual mask before discussing compensation.
+
+## 2026-11-30 correction: classify PAN_ori.tif as NOSR in Smart Import
+
+The exact short filename `PAN_ori.tif` belongs to NOSR under non-production filenames. Apply this rule before the generic `ori` suffix rule. A filename formed from the production serial followed by `_ori` belongs to `ori`.
+
+## 2026-11-30: share preview readiness between activation and cached JPG loading
+
+An SR result refresh can supply ready pixels at a different tier while retaining its cached preview asset. Activation and the reload branch must honor the same ready-tier override, since activation skips creating a load controller for ready pixels. Treat a missing tier as unknown and verify that a later manual selection still reloads the chosen tier.

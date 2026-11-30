@@ -1294,6 +1294,9 @@ def _submit_ready(state, goal, item, lease, cfg, prepared):
     if mode == "demo" and sr_runtime().executor == "local":
         from backend.services import demo_exec
         params = {**params, demo_exec.MARKER: 1}
+    else:
+        # The reservation, its reconciliation key and the XML must share one snapshot.
+        params = sr_service.freeze_repair_compensation(params, store)
     fingerprint = sr_service.task_fingerprint(params)
     attempt = _item_attempt(item) + 1
     intent_key = f"batch:{gid}:{item['item_id']}:a{attempt}:{fingerprint}"

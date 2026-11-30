@@ -233,6 +233,8 @@ class LocalChainTests(unittest.TestCase):
         self.assertIn("SR_SCRIPT=%s" % STUB_NAME, log)
         self.assertIn("SR_EXECUTOR=local", log)
         self.assertIn("stub SR wrote SCENE_L1_PAN_sr.tif", log)
+        self.assertIn("[SR WALL] sr_process:", log)
+        self.assertIn("[SR WALL] contract_verifier:", log)
 
     def test_exit_0_without_artefacts_is_failed_not_completed(self):
         """The silent-failure case (plan §6.4): exit 0, nothing produced."""

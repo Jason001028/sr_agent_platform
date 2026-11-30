@@ -175,7 +175,7 @@ async function main() {
         const opacity = getComputedStyle(label.querySelector('.import-check'), '::after').opacity;
         return opacity === (label.querySelector('input').checked ? '1' : '0');
       });
-      return states.length === 4 && states.every(Boolean);
+      return states.length === 6 && states.every(Boolean);
     }, {}, panel);
     await screenshot('');
 
@@ -224,7 +224,8 @@ async function main() {
     await screenshot('done');
     await add(['KF02B04_missing_L1_PAN'], true);
     await count(5);
-    assert.deepEqual(await page.evaluate(key => JSON.parse(localStorage.getItem(key)), key), ['input', 'nosr']);
+    assert.deepEqual(await page.evaluate(key => JSON.parse(localStorage.getItem(key)), key),
+      { types: ['input', 'nosr'], serials: ['production', 'nonProduction'] });
     assert.match(await page.$eval('.toast', el => el.innerText), /已导入 1 张/);
     assert.equal(await page.$(panel), null);
     await page.evaluate(() => window.imageOpenTest.store.setSettingsOpen(true));
@@ -237,6 +238,11 @@ async function main() {
     await count(5);
     const names = Array.from({ length: 40 }, (_, i) => `GF07A03_bulk${i}_L1_PAN`);
     await add([...names, names[0]], true);
+    await stablePanel();
+    assert.match(await page.$eval(panel, el => el.innerText), /本次选入的影像超出上次偏好/);
+    assert.match(await page.$eval(panel, el => el.innerText), /设置 → 导入偏好/);
+    await toggle('input', false);
+    await page.click(submit);
     await count(45);
     const result = await page.evaluate(() => ({ ...window.importCalls,
       active: window.imageOpenTest.store.activeId,

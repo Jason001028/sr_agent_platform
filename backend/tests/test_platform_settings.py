@@ -29,8 +29,13 @@ class PlatformSettingsTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.old_db = os.environ.get("SR_AGENT_DB")
         os.environ["SR_AGENT_DB"] = str(Path(self.tmp.name) / "db.sqlite")
+        self.store = Store()
+        self.default_store_patch = mock.patch.object(platform_settings, "default_store", return_value=self.store)
+        self.default_store_patch.start()
 
     def tearDown(self):
+        self.default_store_patch.stop()
+        self.store.close()
         if self.old_db is None:
             os.environ.pop("SR_AGENT_DB", None)
         else:
@@ -39,13 +44,16 @@ class PlatformSettingsTest(unittest.TestCase):
 
     def test_defaults_and_round_trip_across_store_instances(self):
         self.assertEqual(platform_settings.load_settings(refresh=True),
-                         {"preview_max_edge": 32768})
+                         {"preview_max_edge": 32768, "repair_brightness_dn": 25, "repair_sharpness_pct": 0, "repair_contrast_pct": 0})
         platform_settings.save_settings({"preview_max_edge": 8192})
         path = os.environ["SR_AGENT_DB"]
-        self.assertEqual(Store(path).list_platform_settings(),
-                         {"preview_max_edge": 8192})
+        other = Store(path)
+        try:
+            self.assertEqual(other.list_platform_settings(), {"preview_max_edge": 8192})
+        finally:
+            other.close()
         self.assertEqual(platform_settings.load_settings(refresh=True),
-                         {"preview_max_edge": 8192})
+                         {"preview_max_edge": 8192, "repair_brightness_dn": 25, "repair_sharpness_pct": 0, "repair_contrast_pct": 0})
 
     def test_rejects_values_outside_the_options(self):
         for bad in (5000, 16383, 65536, 0, -4096, "8192", True, None):
@@ -55,7 +63,7 @@ class PlatformSettingsTest(unittest.TestCase):
         with self.assertRaises(platform_settings.SettingsError):
             platform_settings.save_settings({"unknown": 1})
         self.assertEqual(platform_settings.load_settings(refresh=True),
-                         {"preview_max_edge": 32768})
+                         {"preview_max_edge": 32768, "repair_brightness_dn": 25, "repair_sharpness_pct": 0, "repair_contrast_pct": 0})
 
     def test_corrupt_or_unknown_saved_value_falls_back_to_default(self):
         store = Store(os.environ["SR_AGENT_DB"])
@@ -65,7 +73,7 @@ class PlatformSettingsTest(unittest.TestCase):
         db.commit()
         store.close()
         self.assertEqual(platform_settings.load_settings(refresh=True),
-                         {"preview_max_edge": 32768})
+                         {"preview_max_edge": 32768, "repair_brightness_dn": 25, "repair_sharpness_pct": 0, "repair_contrast_pct": 0})
 
     def test_preview_generation_uses_the_configured_cap(self):
         source = make_tif(self.tmp.name, "wide.tif", 40000, 1)
@@ -149,7 +157,7 @@ class PlatformSettingsApiTest(unittest.TestCase):
     def test_get_put_and_validation(self):
         c = self.base.client()
         body = c.get("/api/settings").json()
-        self.assertEqual(body["settings"], {"preview_max_edge": 32768})
+        self.assertEqual(body["settings"], {"preview_max_edge": 32768, "repair_brightness_dn": 25, "repair_sharpness_pct": 0, "repair_contrast_pct": 0})
         self.assertEqual(body["options"]["preview_max_edge"],
                          [4096, 8192, 16384, 32768])
 
@@ -167,6 +175,27 @@ class PlatformSettingsApiTest(unittest.TestCase):
                     c.put("/api/settings", json=bad).status_code, 400)
         self.assertEqual(
             c.get("/api/settings").json()["settings"]["preview_max_edge"], 8192)
+
+    def test_repair_brightness_persists_and_uses_integer_bounds(self):
+        c = self.base.client()
+        bounds = c.get("/api/settings").json()["options"]["repair_brightness_dn"]
+        self.assertEqual(bounds, {"min": -65535, "max": 65535})
+        for value in (29, -29, bounds["min"], bounds["max"], 0):
+            self.assertEqual(c.put("/api/settings", json={"repair_brightness_dn": value}).status_code, 200)
+            self.assertEqual(c.get("/api/settings").json()["settings"]["repair_brightness_dn"], value)
+        for bad in (65536, -65536, 1.5, "29", True, None):
+            self.assertEqual(c.put("/api/settings", json={"repair_brightness_dn": bad}).status_code, 400)
+
+        options = c.get("/api/settings").json()["options"]
+        for key, minimum in (("repair_sharpness_pct", 0), ("repair_contrast_pct", -100)):
+            self.assertEqual(options[key], {"min": minimum, "max": 100})
+            for good in (minimum, 100):
+                self.assertEqual(c.put("/api/settings", json={key: good}).status_code, 200)
+                saved = c.get("/api/settings").json()["settings"]
+                self.assertEqual(saved[key], good)
+                self.assertEqual(saved["repair_brightness_dn"], 0)
+            for bad in (minimum - 1, 101, 3.5, True):
+                self.assertEqual(c.put("/api/settings", json={key: bad}).status_code, 400)
 
 
 if __name__ == "__main__":

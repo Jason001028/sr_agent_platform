@@ -262,10 +262,11 @@ class TestBuildBatchScript(unittest.TestCase):
     def test_verifier_runs_after_python_and_passes_its_exit_code_through(self):
         script = svc.build_batch_script("/w/c.xml", "/w")
         lines = script.splitlines()
-        run_i = lines.index("python code_0817_prod.py -f /w/c.xml")
+        run_i = lines.index("sr_wall sr_process python code_0817_prod.py -f /w/c.xml")
         self.assertEqual(lines[run_i + 1], "_sr_rc=$?")
         self.assertIn("verify_sr_run.py --config /w/c.xml --sr-exit-code \"$_sr_rc\"",
                       lines[run_i + 3])
+        self.assertTrue(lines[run_i + 3].startswith("sr_wall contract_verifier "))
         self.assertEqual(lines[-1], "exit $?")
 
     def test_verify_script_can_be_overridden(self):
@@ -549,6 +550,35 @@ class TestRunSrIdempotency(unittest.TestCase):
         self.assertIsNotNone(task)
         self.assertEqual(task["job_id"], 42)
         self.assertEqual(task["status"], "submitted")
+
+    def test_repair_compensation_is_frozen_before_fingerprinting_and_submission(self):
+        params = {**PARAMS, "repair": True}
+        key = "repair_brightness_dn"
+        sharpness, contrast = "repair_sharpness_pct", "repair_contrast_pct"
+        self.assertEqual(svc.task_fingerprint({**params, key: 0, sharpness: 0, contrast: 0}), svc.task_fingerprint(params))
+        self.assertEqual(svc.freeze_repair_compensation(params, self.store)[key], 25)
+        svc.platform_settings.save_settings({key: 29, sharpness: 20, contrast: -15}, self.store)
+        # Batch reserves against this snapshot before invoking the shared submitter.
+        reserved = svc.freeze_repair_compensation(params, self.store)
+        svc.platform_settings.save_settings({key: -13, sharpness: 0, contrast: 10}, self.store)
+        old = {**params, key: 0}
+        self.assertEqual(svc.freeze_repair_compensation(old, self.store), old)
+        first = svc.submit_run_sr(reserved, run_cmd=dispatch_runner(), store=self.store)
+        second = svc.submit_run_sr(params, run_cmd=dispatch_runner(
+            sbatch_outputs=("Submitted batch job 43\n",)), store=self.store)
+        self.assertEqual(first["fingerprint"], svc.task_fingerprint(reserved))
+        self.assertNotEqual(first["fingerprint"], second["fingerprint"])
+        self.assertNotEqual(first["config_xml"], second["config_xml"])
+        for job, values in ((first, (29, 20, -15)), (second, (-13, 0, 10))):
+            xml = ET.parse(job["config_xml"])
+            saved = self.store.get_sr_task(job["fingerprint"])["params"]
+            for field, tag, value in zip((key, sharpness, contrast),
+                                         ("RepairBrightnessDN", "RepairSharpnessPct", "RepairContrastPct"), values):
+                self.assertEqual(xml.findtext(tag), str(value))
+                self.assertEqual(saved[field], value)
+        replay = svc.submit_run_sr(params, run_cmd=dispatch_runner(squeue_out="RUNNING\n"), store=self.store)
+        self.assertEqual(replay["status"], "RESUMED_ACTIVE")
+        self.assertEqual(replay["fingerprint"], second["fingerprint"])
 
     def test_replay_active_reuses_no_resubmit(self):
         # first submit lands job 42; a replay finds it RUNNING → reuse.

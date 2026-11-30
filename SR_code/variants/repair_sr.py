@@ -21,6 +21,7 @@ import time
 import xml.etree.ElementTree as ET
 
 MODE = 'pan-nosr-v1'
+REPAIR_BRIGHTNESS_DN_LIMIT = 65535
 _GF07_SCENE_RE = re.compile(r'(?:JX)?GF07[A-Z0-9]*_', re.IGNORECASE)
 
 #: Inference card, fixed. Slurm injects an integer CUDA_VISIBLE_DEVICES without
@@ -210,7 +211,10 @@ def copy_candidate(source, destination):
 
 
 def repair_timing(stage, started, detail=''):
-    elapsed = time.monotonic() - started
+    repair_elapsed(stage, time.monotonic() - started, detail)
+
+
+def repair_elapsed(stage, elapsed, detail=''):
     print('[REPAIR TIMING] {}: {:.3f}s{}'.format(stage, elapsed, detail), flush=True)
 
 
@@ -272,7 +276,8 @@ def model_window_index(model):
     return index
 
 
-def compose(gdal, pan, nosr, mask, model, destination, work, *, constrained=False):
+def compose(gdal, pan, nosr, mask, model, destination, work, *, constrained=False,
+            brightness_dn=0, sharpness_pct=0, contrast_pct=0):
     """Keep PAN's TIFF layout and byte size, replace pixels in bounded blocks."""
     import numpy as np
     current = _open(gdal, pan)
@@ -319,6 +324,9 @@ def compose(gdal, pan, nosr, mask, model, destination, work, *, constrained=Fals
     current_band = current.GetRasterBand(1)
     model_band = inferred.GetRasterBand(1)
     current_nodata = current_band.GetNoDataValue()
+    nodata_values = tuple(value for value in (current_nodata, model_nodata) if value is not None)
+    compensate = brightness_dn or sharpness_pct or contrast_pct
+    packed_bits = (current_band.GetMetadata('IMAGE_STRUCTURE') or {}).get('NBITS') if compensate else None
     target = _open(gdal, destination, update=True)
     target_band = target.GetRasterBand(1)
     selection_band = selection.GetRasterBand(1)
@@ -339,19 +347,79 @@ def compose(gdal, pan, nosr, mask, model, destination, work, *, constrained=Fals
             allowed &= validity_band.ReadAsArray(x, y, w, h) != 0
         return allowed
 
+    def windows():
+        for y in range(0, height, COMPOSE_HEIGHT):
+            for x in range(0, width, COMPOSE_WIDTH):
+                yield x, y, min(COMPOSE_WIDTH, width - x), min(COMPOSE_HEIGHT, height - y)
+
+    def valid_model(values):
+        valid = np.isfinite(values)
+        for value in nodata_values:
+            valid &= values != value
+        return valid
+
+    # Use one pivot for the whole repair so changing the TIFF block size cannot
+    # change regional tone. The extra bounded pass is only needed for contrast.
+    pivot = 0.0
+    if contrast_pct:
+        started = time.monotonic()
+        total = count = 0
+        for x, y, w, h in windows():
+            selected = selected_pixels(x, y, w, h)
+            if not selected.any():
+                continue
+            before = current_band.ReadAsArray(x, y, w, h)
+            roi = allowed_pixels(selected, before, x, y, w, h)
+            if roi.any():
+                values = model_band.ReadAsArray(x, y, w, h)[roi]
+                if not valid_model(values).all():
+                    raise ValueError('Model returned invalid samples inside the publication mask')
+                total += values.sum(dtype=np.float64)
+                count += values.size
+        if count:
+            pivot = total / count
+        repair_timing('compensation_contrast_pivot', started)
+
+    def sharpen(values, roi, x, y, w, h):
+        # Read a one-pixel halo across compose blocks. Only valid pixels inside
+        # the publication mask contribute, including for sparse model output.
+        left, top = max(0, x - 1), max(0, y - 1)
+        right, bottom = min(width, x + w + 1), min(height, y + h + 1)
+        bw, bh = right - left, bottom - top
+        model_data = model_band.ReadAsArray(left, top, bw, bh)
+        selected = selected_pixels(left, top, bw, bh)
+        before = current_band.ReadAsArray(left, top, bw, bh)
+        valid = allowed_pixels(selected, before, left, top, bw, bh) & valid_model(model_data)
+        padding = ((int(y == 0), int(y + h == height)), (int(x == 0), int(x + w == width)))
+        model_data = np.pad(model_data, padding)
+        valid = np.pad(valid, padding)
+        difference = np.zeros(values.shape, dtype=np.float64)
+        neighbors = np.zeros(values.shape, dtype=np.uint8)
+        for dx, dy in ((0, 1), (2, 1), (1, 0), (1, 2)):
+            use = valid[dy:dy+h, dx:dx+w][roi]
+            samples = model_data[dy:dy+h, dx:dx+w][roi]
+            difference[use] += values[use] - samples[use]
+            neighbors += use
+        return difference / np.maximum(neighbors, 1)
+
     started = time.monotonic()
     empty_windows = written_windows = 0
+    clipped_low = clipped_high = 0
+    selection_time = model_read_time = replacement_time = write_time = 0.0
     for y in range(0, height, COMPOSE_HEIGHT):
         h = min(COMPOSE_HEIGHT, height - y)
         for x in range(0, width, COMPOSE_WIDTH):
             w = min(COMPOSE_WIDTH, width - x)
+            block_start = time.monotonic()
             selected = selected_pixels(x, y, w, h)
             if not selected.any():
                 empty_windows += 1
+                selection_time += time.monotonic() - block_start
                 continue
             baseline = current_band.ReadAsArray(x, y, w, h)
             roi = allowed_pixels(selected, baseline, x, y, w, h)
             if not roi.any():
+                selection_time += time.monotonic() - block_start
                 continue
             if window_index is not None:
                 uncovered = roi.copy()
@@ -360,20 +428,61 @@ def compose(gdal, pan, nosr, mask, model, destination, work, *, constrained=Fals
                     uncovered[max(0, top - y):bottom - y, max(0, left - x):right - x] = False
                 if uncovered.any():
                     raise ValueError('SR output windows do not cover the publication mask')
+            read_start = time.monotonic()
+            selection_time += read_start - block_start
             generated = model_band.ReadAsArray(x, y, w, h)
+            replacement_start = time.monotonic()
+            model_read_time += replacement_start - read_start
             replacement = generated[roi]
-            if not np.isfinite(replacement).all() or any(
-                    value is not None and np.any(replacement == value)
-                    for value in (current_nodata, model_nodata)):
+            if not valid_model(replacement).all():
                 raise ValueError('Model returned invalid samples inside the publication mask')
+            if compensate:
+                sample_type = baseline.dtype
+                if sample_type.kind not in ('u', 'i') or sample_type.itemsize > 4:
+                    raise ValueError('Repair compensation requires integer PAN samples up to 32 bits')
+                limits = np.iinfo(sample_type)
+                lower, upper = limits.min, limits.max
+                if packed_bits is not None:
+                    bits = int(packed_bits)
+                    if not 1 <= bits <= limits.bits:
+                        raise ValueError('Invalid PAN NBITS for repair compensation')
+                    upper = (1 << (bits - (sample_type.kind == 'i'))) - 1
+                    lower = -upper - 1 if sample_type.kind == 'i' else 0
+                if sharpness_pct or contrast_pct:
+                    shifted = replacement.astype(np.float64)
+                    if sharpness_pct:
+                        shifted += sharpen(shifted, roi, x, y, w, h) * (sharpness_pct / 100)
+                    if contrast_pct:
+                        shifted = pivot + (shifted - pivot) * (1 + contrast_pct / 100)
+                    shifted += brightness_dn
+                    np.rint(shifted, out=shifted)
+                else:
+                    shifted = replacement.astype(np.int64) + brightness_dn
+                clipped_low += int(np.count_nonzero(shifted < lower))
+                clipped_high += int(np.count_nonzero(shifted > upper))
+                np.clip(shifted, lower, upper, out=shifted)
+                replacement = shifted.astype(sample_type)
+                if any(np.any(replacement == value) for value in nodata_values):
+                    raise ValueError('Repair compensation produced NoData inside the publication mask')
             baseline[roi] = replacement
+            write_start = time.monotonic()
+            replacement_time += write_start - replacement_start
             if target_band.WriteArray(baseline, x, y) not in (None, 0):
                 raise ValueError('Failed to write candidate PAN block')
+            write_time += time.monotonic() - write_start
             written_windows += 1
+    flush_start = time.monotonic()
     target.FlushCache()
     target_band = target = None
+    flushed = time.monotonic()
     repair_timing('compose', started, ' empty_windows={} written_windows={}'.format(
         empty_windows, written_windows))
+    for stage, elapsed in (('compose_select_and_read_pan', selection_time),
+                           ('compose_read_model', model_read_time),
+                           ('compose_validate_and_replace', replacement_time),
+                           ('compose_write_blocks', write_time),
+                           ('compose_flush', flushed - flush_start)):
+        repair_elapsed(stage, elapsed)
 
     started = time.monotonic()
     staged = _open(gdal, destination)
@@ -383,12 +492,16 @@ def compose(gdal, pan, nosr, mask, model, destination, work, *, constrained=Fals
     # per window while keeping complete native blocks together.
     read_width = min(width, block_width * max(1, 4096 // block_width))
     read_height = block_height * max(1, (1024 * 1024) // (read_width * block_height))
+    verification_read_time = verification_compare_time = 0.0
     for y in range(0, height, read_height):
         h = min(read_height, height - y)
         for x in range(0, width, read_width):
             w = min(read_width, width - x)
+            read_start = time.monotonic()
             before = current_band.ReadAsArray(x, y, w, h)
             after = staged_band.ReadAsArray(x, y, w, h)
+            compare_start = time.monotonic()
+            verification_read_time += compare_start - read_start
             selected = selected_pixels(x, y, w, h)
             if selected.any():
                 allowed = allowed_pixels(selected, before, x, y, w, h)
@@ -396,11 +509,17 @@ def compose(gdal, pan, nosr, mask, model, destination, work, *, constrained=Fals
                 after[allowed] = before[allowed]
             if not np.array_equal(before.view(np.uint8), after.view(np.uint8)):
                 raise ValueError('Candidate PAN changed pixels outside the publication mask')
+            verification_compare_time += time.monotonic() - compare_start
     staged_band = staged = validity_band = selection_band = current_band = model_band = None
     selection = inferred = original = current = None
     if os.path.getsize(str(destination)) != os.path.getsize(str(pan)):
         raise ValueError('Candidate byte size differs from current PAN; nothing published')
     repair_timing('verify_candidate', started)
+    repair_elapsed('verify_read_pan_and_candidate', verification_read_time)
+    repair_elapsed('verify_mask_and_compare', verification_compare_time)
+    return {'repair_brightness_dn': brightness_dn,
+            'repair_sharpness_pct': sharpness_pct, 'repair_contrast_pct': contrast_pct,
+            'brightness_clipped_low': clipped_low, 'brightness_clipped_high': clipped_high}
 
 
 def inference_errors(private):
@@ -426,6 +545,19 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None):
     root = tree.getroot()
     if root.findtext('RepairMode') != MODE:
         raise ValueError('Missing supported RepairMode')
+    def compensation_value(tag, minimum, maximum):
+        text = root.findtext(tag, '0').strip()
+        if not re.fullmatch(r'[+-]?[0-9]+', text):
+            raise ValueError(tag + ' must be an integer')
+        value = int(text)
+        if not minimum <= value <= maximum:
+            raise ValueError(tag + ' is outside the supported range')
+        return value
+
+    limit = REPAIR_BRIGHTNESS_DN_LIMIT
+    brightness_dn = compensation_value('RepairBrightnessDN', -limit, limit)
+    sharpness_pct = compensation_value('RepairSharpnessPct', 0, 100)
+    contrast_pct = compensation_value('RepairContrastPct', -100, 100)
     scene = Path(root.findtext('DatarootLQ')).resolve()
     _, body = repair_body(scene, root.findtext('RepairBody'))
     body_stem = body.stem
@@ -559,15 +691,21 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None):
                 node = ET.SubElement(root, tag)
             node.text = text
         # Repair tags belong to the adapter, not the legacy inference program.
-        for tag in ('RepairMode', 'RepairBody', 'RepairNOSR', 'RepairRevision', 'RepairNOSRStage', 'LandConstraint'):
+        for tag in ('RepairMode', 'RepairBody', 'RepairNOSR', 'RepairRevision', 'RepairNOSRStage',
+                    'RepairBrightnessDN', 'RepairSharpnessPct', 'RepairContrastPct', 'LandConstraint'):
             node = root.find(tag)
             if node is not None:
                 root.remove(node)
         stage_config = work / 'inference.xml'
         tree.write(str(stage_config), encoding='utf-8', xml_declaration=True)
-        execute([sys.executable, str(Path(__file__).resolve()), '--infer',
-                 '--sr-script', str(Path(sr_script).resolve()), '--pan-size', str(pw), str(ph),
-                 '-f', str(stage_config)])
+        started = time.monotonic()
+        try:
+            execute([sys.executable, str(Path(__file__).resolve()), '--infer',
+                     '--sr-script', str(Path(sr_script).resolve()), '--pan-size', str(pw), str(ph),
+                     '-f', str(stage_config)])
+        finally:
+            repair_timing('inference_subprocess', started)
+        started = time.monotonic()
         # The model wrapper swallows per-tile RuntimeError and keeps the previous
         # tile's result, so an out-of-memory run still exits 0 with a full output.
         # Refuse it here: a stale block must never be published as a repair.
@@ -579,11 +717,15 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None):
         verdict = check_contract(str(stage_config), 0)
         if not verdict.ok or verdict.skip:
             raise ValueError('Inference produced no verified repair: ' + verdict.reason_text)
+        repair_timing('verify_intermediate', started)
         candidate = work / (body_stem + '_repaired.tif')
         if signature(source_copy) != copy_sig or source_copy.stat().st_ctime_ns != copy_ctime:
             raise ValueError('Staged NOSR changed during inference')
         # Read the original in the compositor so GDAL sees its existing sidecars.
-        compose(gdal, body, nosr, full_mask, verdict.output, candidate, work, constrained=proof is not None)
+        compensation = compose(gdal, body, nosr, full_mask, verdict.output, candidate, work,
+                               constrained=proof is not None, brightness_dn=brightness_dn,
+                               sharpness_pct=sharpness_pct, contrast_pct=contrast_pct)
+        started = time.monotonic()
         if ([signature(body), signature(nosr), signature(mask)] != [body_sig, nosr_sig, mask_sig]
                 or nosr.stat().st_ctime_ns != nosr_ctime or signature(source_copy) != copy_sig):
             raise ValueError('Repair input changed during inference; nothing published')
@@ -597,17 +739,22 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None):
         if existing_backup is not None:
             raise ValueError('Backup appeared during inference; nothing published: '
                              + str(existing_backup))
+        repair_timing('verify_publish_inputs', started)
         # Reserve backup without overwriting, then atomically replace the body.
+        started = time.monotonic()
         os.link(str(body), str(backup))
         try:
             os.replace(str(candidate), str(body))
         except BaseException:
             backup.unlink()
             raise
+        repair_timing('publish_pan', started)
+        started = time.monotonic()
         receipt = {'mode': MODE, 'output': str(body), 'backup': str(backup), 'nosr': str(nosr),
                    'output_signature': signature(body), 'backup_signature': body_sig,
                    'nosr_signature': nosr_sig, 'width': pw, 'height': ph,
                    'size_bytes': body_sig[0]}
+        receipt.update(compensation)
         if proof is not None:
             receipt['land_constraint'] = proof
         target = receipt_path(config)
@@ -618,7 +765,13 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None):
         log = debug / (body_stem + '_SRLOG.txt')
         note = ('Repair GPU: ' + gpu_note + '\n') if gpu_note else ''
         log.write_text('Repair from NOSR; mask SR, outside mask unchanged.\n' + note
+                       + 'RepairBrightnessDN={repair_brightness_dn} '
+                         'clipped_low={brightness_clipped_low} clipped_high={brightness_clipped_high}\n'.format(
+                             **compensation)
+                       + 'RepairSharpnessPct={repair_sharpness_pct} RepairContrastPct={repair_contrast_pct}\n'.format(
+                             **compensation)
                        + 'Run finished.\n', encoding='utf-8')
+        repair_timing('write_receipt_and_log', started)
         return receipt
     finally:
         # Retain diagnostics and results while releasing private input aliases.
@@ -631,6 +784,7 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None):
 
 
 def main():
+    started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('-f', '--config', required=True)
     parser.add_argument('--sr-script', required=True)
@@ -681,6 +835,9 @@ def main():
     except Exception as exc:
         print('PAN repair failed: ' + str(exc), file=sys.stderr)
         return 1
+    finally:
+        if not args.infer:
+            repair_timing('adapter_wall', started)
 
 
 if __name__ == '__main__':

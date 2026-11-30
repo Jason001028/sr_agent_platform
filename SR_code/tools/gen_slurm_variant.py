@@ -55,21 +55,25 @@ DENSE_POST = """    img_no_wrap = util.cut_down_wrap(result_sr_wrap, tl_obj["ori
 
     torch.cuda.empty_cache()
     print("torch.cuda.EMPTY_CACHE()")
+    checkpoint('crop_and_cache')
 
     if resize_scale == 2:
         result_sr = img_no_wrap
     else:
         result_sr = util.resize_by_sat_rcsc_2(img_no_wrap, img_name, resize_scale, sr_previous_step)
+    checkpoint('resize')
 
     # clip value range; redundant for scale=2 (tiles already clipped in tensor2img)
     if resize_scale != 2:
         np.clip(result_sr, ori_min, ori_max, out=result_sr)
 
     del img_no_wrap
+    checkpoint('clip')
 
     msg = "Output min {:.1f}, max {:.1f}, mean {:.1f}, dtype {:s}, shape {:s}".format(
         result_sr.min(), result_sr.max(), result_sr.mean(), str(result_sr.dtype), str(result_sr.shape))
     _log(msg, opt)
+    checkpoint('output_stats')
 
     if suffix is not None:
         util.writeTiff(result_sr, lq_path + "/" + img_name[0:-4] + "_" + suffix, tiftype=tiftype,
@@ -79,6 +83,7 @@ DENSE_POST = """    img_no_wrap = util.cut_down_wrap(result_sr_wrap, tl_obj["ori
                        del_ori_tif=del_ori_tif)
 
     del result_sr
+    checkpoint('write_tiff')
 """
 
 EDITS = [
@@ -201,7 +206,7 @@ EDITS = [
     (
         "E11",
         "        # Phase B: parallel bicubic (CPU)\n"
-        "        t_bic = time.time()\n"
+        "        t_bic = time.perf_counter()\n"
         "        if bicubic_tiles:\n",
         "        # Same-grid repair can deliver cropped SR windows to the adapter.\n"
         "        window_factory = globals().get('repair_window_output')\n"
@@ -218,7 +223,7 @@ EDITS = [
         "            tiles_skip_count = 0\n"
         "\n"
         "        # Phase B: parallel bicubic (CPU) for dense output\n"
-        "        t_bic = time.time()\n"
+        "        t_bic = time.perf_counter()\n"
         "        if bicubic_tiles and window_output is None:\n",
         1,
     ),
@@ -234,6 +239,7 @@ EDITS = [
         DENSE_POST,
         "    if window_output is not None:\n"
         "        window_output.finish(tiles_sr_count)\n"
+        "        checkpoint('window_finish')\n"
         "    else:\n"
         + "".join("    " + line if line.strip() else line for line in DENSE_POST.splitlines(True)),
         1,

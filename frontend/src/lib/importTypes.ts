@@ -1,13 +1,22 @@
 import type { StageKind } from './stage';
 
 export const IMPORT_TYPES = [
-  { key: 'input', label: 'PAN 本体' },
+  { key: 'input', label: '原图（本体）' },
   { key: 'product', label: 'SR 产物' },
   { key: 'nosr', label: 'NOSR' },
+  { key: 'ori', label: 'ori' },
+  { key: 'cloud', label: 'cloud' },
+  { key: 'mask', label: '掩码' },
   { key: 'old', label: 'old 旧版' },
 ] as const;
 export type ImportType = (typeof IMPORT_TYPES)[number]['key'];
 export type ImportFamily = 'GF' | 'KF';
+export const IMPORT_SERIALS = [
+  { key: 'production', label: '生产序列号' },
+  { key: 'nonProduction', label: '非生产序列号' },
+] as const;
+export type ImportSerial = (typeof IMPORT_SERIALS)[number]['key'];
+export interface ImportSelection { types: ImportType[]; serials: ImportSerial[] }
 export const IMPORT_TYPES_KEY = 'sr.viewer.importTypes.v1';
 
 export function importFamily(name: string): ImportFamily | null {
@@ -17,26 +26,51 @@ export function importFamily(name: string): ImportFamily | null {
 }
 
 // An entry point hint only. The resolver verifies the source before siblings are requested.
-export const SHORT_IMPORT_TIFF = /^(?:PAN|MSS)(?:_[a-z0-9]+)*\.tiff?$/i;
+export const SHORT_IMPORT_TIFF = /^(?:(?:PAN|MSS)(?:_[a-z0-9]+)*|ori|cloud)\.tiff?$/i;
 
-export function importType(kind: StageKind, suffix?: string | null): ImportType | null {
-  if (kind === 'mask') return null;
-  if (kind === 'product' && /^old(?:_latest|_2)?$/i.test(suffix ?? '')) return 'old';
-  return kind;
+export function importSerial(name: string): ImportSerial {
+  const fields = name.replace(/\.tiff?$/i, '').split(/[_\s]+/);
+  const [, sensor, time, task, segment, scene, run, level, product] = fields;
+  return importFamily(fields[0]) && /^[a-z][a-z0-9]*$/i.test(sensor ?? '')
+    && /^\d{14}$/.test(time ?? '') && /^\d{9}$/.test(task ?? '')
+    && /^\d{3}$/.test(segment ?? '') && /^\d{4}$/.test(scene ?? '')
+    && /^\d{3}$/.test(run ?? '') && /^L\d+$/i.test(level ?? '') && /^(PAN|MSS)$/i.test(product ?? '')
+    ? 'production' : 'nonProduction';
 }
 
-export function readImportTypes(): ImportType[] | null {
+export function importType(name: string, directory: string, kind?: StageKind | null, suffix?: string | null): ImportType | null {
+  const stem = name.replace(/\.tiff?$/i, '').toLowerCase();
+  const scene = directory.split(/[\\/]/).filter(Boolean).at(-1)?.toLowerCase();
+  if (kind === 'mask' || stem === 'pan_mask' || (scene && [scene + '_mask', scene + '_pan_mask'].includes(stem))) {
+    return 'mask';
+  }
+  if (stem === 'pan_ori') return 'nosr';
+  if (kind === 'input') return 'input';
+  const aux = /^(?:(.+)[_-])?(ori|cloud)$/.exec(stem);
+  if (aux && (!aux[1] || aux[1] === scene || aux[1] === `${scene}_pan` || /^(pan|mss)$/.test(aux[1]))) {
+    return aux[2] === 'ori' ? 'ori' : 'cloud';
+  }
+  if (kind === 'product' && /^old(?:_latest|_2)?$/i.test(suffix ?? '')) return 'old';
+  return kind ?? null;
+}
+
+export function readImportTypes(): ImportSelection | null {
   try {
-    const stored: unknown = JSON.parse(localStorage.getItem(IMPORT_TYPES_KEY) ?? 'null');
-    if (!Array.isArray(stored)) return null;
-    const types = IMPORT_TYPES.filter(({ key }) => stored.includes(key)).map(({ key }) => key);
-    return types.length === stored.length && types.length ? types : null;
+    const stored = JSON.parse(localStorage.getItem(IMPORT_TYPES_KEY) ?? 'null');
+    const allSerials = IMPORT_SERIALS.map(({ key }) => key);
+    const rawTypes: unknown = Array.isArray(stored) ? stored : stored?.types;
+    const rawSerials: unknown = Array.isArray(stored) ? allSerials : stored?.serials;
+    if (!Array.isArray(rawTypes) || !Array.isArray(rawSerials)) return null;
+    const types = IMPORT_TYPES.map(({ key }) => key).filter(key => rawTypes.includes(key));
+    const serials = allSerials.filter(key => rawSerials.includes(key));
+    return types.length && types.length === rawTypes.length && serials.length && serials.length === rawSerials.length
+      ? { types, serials } : null;
   } catch { return null; }
 }
 
-export function saveImportTypes(types: readonly ImportType[]) {
+export function saveImportTypes(selection: ImportSelection) {
   try {
-    localStorage.setItem(IMPORT_TYPES_KEY, JSON.stringify(types));
+    localStorage.setItem(IMPORT_TYPES_KEY, JSON.stringify(selection));
     return true;
   } catch { return false; }
 }

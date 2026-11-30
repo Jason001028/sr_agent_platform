@@ -64,6 +64,7 @@ from backend.services import scene_search
 from backend.services.skills import load_catalog
 from backend.services.tool_results import REPAIR_HISTORY_TOOLS
 from backend.services import slurm
+from backend.services import sr_timing
 #: 掩码命名的唯一实现搬到了 services（REST 与 agent 工具两个入口都要用同一份
 #: 推导，见 scene_search.derived_mask_path）；这里转出给既有调用方
 #: （本模块 bake_mask / _norm_sr_params、api/app.py::resolve）。
@@ -1211,6 +1212,23 @@ def image_refresh(task_id: int, request: Request):
         return {"task_id": task_id, "state": "unavailable", "note": str(exc)}
 
 
+@router.get("/api/queue/{task_id}/timing-report")
+def download_timing_report(task_id: int, job_id: int, request: Request):
+    task = request.app.state.store.get_sr_task_by_id(task_id)
+    if not task:
+        raise HTTPException(404, "任务不存在")
+    if str(task.get("job_id")) != str(job_id):
+        raise HTTPException(409, "作业已更新，请刷新任务后再下载")
+    logs = sr_timing.job_logs(task)
+    if not logs:
+        raise HTTPException(404, "此作业暂无可下载的耗时报告")
+    report = sr_timing.audit(task, logs)
+    return Response(json.dumps(report, ensure_ascii=False, indent=2) + "\n", media_type="text/plain", headers={
+        "Content-Disposition": f'attachment; filename="sr-timing-{task_id}-{job_id}.txt"',
+        "Cache-Control": "no-store",
+    })
+
+
 @router.get("/api/queue/{task_id}/image-refresh/preview")
 def image_refresh_preview(task_id: int, version: str, request: Request):
     from backend.services.image_refresh import preview_bytes
@@ -1245,7 +1263,8 @@ def _submit_queue_sync(request: Request, body: dict):
         raise HTTPException(status_code=422,
                             detail=f"{type(e).__name__}: {e}") from e
 
-    task = state.store.get_sr_task(run_sr_svc.task_fingerprint(params))
+    fingerprint = data["fingerprint"]
+    task = state.store.get_sr_task(fingerprint)
     if data.get("status") == "SUBMITTED":
         state_name = "SUBMITTING"              # 刚提交，等校准器/GET 推进
         state.store.set_sr_task_state(task["task_id"], "SUBMITTING")
@@ -1263,8 +1282,7 @@ def _submit_queue_sync(request: Request, body: dict):
     # 只有该目录里已存在同名输出时，SR 才把旧输出改名为 <输出名>_NOSR.tif 再覆盖
     # （util.writeTiff 的改名对象是输出路径上的同名文件，不是输入）。同一句话也写进
     # 作业日志（run_sr.build_batch_script 的 audit 段），两处都不能省。
-    if run_sr_svc.sandbox_scene_paths(params["lq_path"],
-                                      run_sr_svc.task_fingerprint(params)) is None:
+    if run_sr_svc.sandbox_scene_paths(params["lq_path"], fingerprint) is None:
         out["in_place"] = True
         out["notice"] = (
             f"输出目录 = 输入目录（{params['lq_path']}）：SR 就地把结果写成 "

@@ -19,6 +19,8 @@ import type { QueueDraft, QueueForm } from '../stores/queue.js';
 import SRSubmitFeedback from '../components/SRSubmitFeedback.vue';
 import type { QueueSubmitResult } from '../lib/api.js';
 import type { QueueTask } from '../lib/api.js';
+import { apiQueueTimingReport, loadSrConfig } from '../lib/api.js';
+import { downloadBlob } from '../lib/saver.js';
 
 const queue = useQueueStore();
 const route = useRoute();
@@ -34,6 +36,29 @@ watch([() => route.hash, () => queue.tasks], async () => {
 const highlighted = ref<number | null>(null);
 const expandedFailure = ref<string | null>(null);
 const attemptKey = (task: QueueTask) => `${task.task_id}:${task.job_id}`;
+const timingDownloads = reactive(new Set<string>());
+const timingError = ref('');
+async function onDownload(t: QueueTask) {
+  const { task_id: taskId, job_id: jobId } = t;
+  if (jobId == null) return;
+  const key = attemptKey(t);
+  timingDownloads.add(key);
+  timingError.value = '';
+  try {
+    const blob = await apiQueueTimingReport(loadSrConfig(), taskId, jobId);
+    downloadBlob(blob, `sr-timing-${taskId}-${jobId}.txt`);
+  } catch (error) {
+    timingError.value = `作业 ${jobId} · ${error instanceof Error ? error.message : String(error)}`;
+  } finally {
+    timingDownloads.delete(key);
+  }
+}
+
+function parameterTitle(t: QueueTask): string {
+  const { lq_path, mask_path, sr_scale, suffix } = t.params;
+  return [lq_path, mask_path && `掩码 ${mask_path}`, `倍率 ×${sr_scale} · ${suffix || '无后缀'}`]
+    .filter(Boolean).join('\n');
+}
 function toggleFailure(task: QueueTask) {
   const key = attemptKey(task);
   expandedFailure.value = expandedFailure.value === key ? null : key;
@@ -271,6 +296,7 @@ onUnmounted(() => {
     </section>
 
     <!-- 任务表 -->
+    <p v-if="timingError" class="qp-err" role="alert">{{ timingError }}</p>
     <div class="qp-tbl-wrap">
       <table class="qp-tbl">
         <thead>
@@ -293,12 +319,12 @@ onUnmounted(() => {
             <td>{{ t.task_id }}</td>
             <td>{{ t.job_id ?? '—' }}</td>
             <td class="left mono" :title="t.fingerprint">{{ shortFp(t.fingerprint) }}</td>
-            <td class="left params" :title="t.params.lq_path">
-              {{ pathLeaf(t.params.lq_path) }}
-              <span v-if="t.params.mask_path" class="qp-mask" :title="t.params.mask_path">
-                掩码 {{ pathLeaf(t.params.mask_path) }}
-              </span>
-              <span class="qp-sub2">×{{ t.params.sr_scale }} · {{ t.params.suffix || '无后缀' }}</span>
+            <td class="left params" :title="parameterTitle(t)">
+              <div class="qp-param-text">
+                {{ pathLeaf(t.params.lq_path) }}
+                <span v-if="t.params.mask_path" class="qp-mask">掩码 {{ pathLeaf(t.params.mask_path) }}</span>
+                <span class="qp-sub2">×{{ t.params.sr_scale }} · {{ t.params.suffix || '无后缀' }}</span>
+              </div>
             </td>
             <td class="created">{{ fmtTime(t.created_at) }}</td>
             <td class="elapsed" :title="ELAPSED_TITLE">{{ elapsedText(t) }}</td>
@@ -309,6 +335,9 @@ onUnmounted(() => {
               </button>
               <button type="button" class="btn mini ghost" @click="onRerun(t)"
                       title="把这行的参数填回上方表单（只填，不自动提交）">再提交</button>
+              <button v-if="t.job_id != null" type="button" class="btn mini ghost"
+                      :disabled="timingDownloads.has(attemptKey(t))"
+                      title="下载 SR 耗时报告（TXT）" @click="onDownload(t)">下载</button>
             </td>
           </tr>
           <tr v-if="t.state === 'FAILED' && expandedFailure === attemptKey(t)" class="failure-row">
@@ -399,7 +428,7 @@ onUnmounted(() => {
   border: 1px solid var(--line);
   border-radius: var(--r-panel);
   box-shadow: var(--shadow-card);
-  overflow: hidden;
+  overflow-x: auto;
 }
 .qp-tbl {
   width: 100%;
@@ -423,9 +452,8 @@ onUnmounted(() => {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
-/* 参数列吸收宽度：lq_path 的叶子名是无空格长串，按字符断行，否则上面两列的
-   nowrap 会把整表撑出容器 —— .qp-tbl-wrap 是 overflow: hidden，撑出去直接看不见。 */
-.qp-tbl td.params { overflow-wrap: anywhere; }
+.qp-tbl td.params { width: 30%; max-width: 0; }
+.qp-param-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .qp-tbl td.empty { color: var(--ink-sub); padding: 22px; text-align: center; }
 .qp-tbl tbody tr:hover td { background: #fafcfa; }
 /* 新插入的行淡入；移除立即生效（不改行的生命周期，按行读取的回归不会被残行干扰）。 */
@@ -454,9 +482,11 @@ onUnmounted(() => {
 .st-muted { background: var(--surface-2); color: var(--ink-sub); border-color: var(--line); }
 .qp-mask { color: var(--accent-deep); background: var(--accent-soft); padding: 0 6px; border-radius: 6px; margin-left: 6px; }
 .qp-sub2 { color: var(--ink-sub); margin-left: 8px; font-size: 12px; }
-.qp-ops { white-space: nowrap; }
-.qp-ops .btn + .btn { margin-left: 6px; }
+.qp-ops .btn { margin: 2px 3px; white-space: nowrap; }
 .qp-loading { color: var(--ink-sub); font-size: 12px; }
+@media (max-width: 820px) {
+  .qp-tbl th, .qp-tbl td { padding-left: 7px; padding-right: 7px; }
+}
 </style>
 
 <style scoped>

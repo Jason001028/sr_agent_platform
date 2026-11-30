@@ -57,6 +57,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from backend.config import SR_DEFAULT_BUNDLE_DIR, SR_DEFAULT_OPTIONS_YML
+from backend.services import platform_settings, sr_timing
 from backend.config import SR_DEFAULT_SUFFIX, SR_DEFAULT_WORK_DIR, sr_runtime
 
 from . import local_exec
@@ -271,6 +272,9 @@ def build_config_xml(params: dict, dataroot=None) -> str:
     if params.get("repair"):
         scene = Path(dataroot or params["lq_path"])
         add("RepairMode", "pan-nosr-v1")
+        add("RepairBrightnessDN", params.get(platform_settings.REPAIR_BRIGHTNESS_DN_KEY, 0))
+        add("RepairSharpnessPct", params.get(platform_settings.REPAIR_SHARPNESS_PCT_KEY, 0))
+        add("RepairContrastPct", params.get(platform_settings.REPAIR_CONTRAST_PCT_KEY, 0))
         add("RepairBody", params.get("repair_body_name"))
         nosr_name = params.get('repair_nosr_name') or (scene.name + '_NOSR.tif')
         add("RepairNOSR", (scene / nosr_name).as_posix())
@@ -415,6 +419,11 @@ def build_batch_script(config_xml_path, out_dir, python=None, bundle_dir=None,
         "# assigns CUDA_VISIBLE_DEVICES, it only reports what Slurm injected.",
         "# Contract verifier exit codes: 0 = satisfied, 90 = not satisfied.",
         "export PYTHONUNBUFFERED=1",
+        'sr_wall() {',
+        '    local label=$1; shift',
+        '    local TIMEFORMAT="[SR WALL] ${label}: %3Rs"',
+        '    { time "$@" 2>&3; } 3>&2 2>&1',
+        '}',
         "",
         "# ---- audit preamble: what did Slurm actually give this job? ----",
         'echo "=== sr job audit ==="',
@@ -474,7 +483,7 @@ def build_batch_script(config_xml_path, out_dir, python=None, bundle_dir=None,
             'rm -rf "$SBX_PARENT"',
             'mkdir -p "$SBX_PARENT"'
             ' || { echo "sandbox mkdir $SBX_PARENT failed" >&2; exit 1; }',
-            'cp -a "$SBX_SRC" "$SBX_PARENT/"'
+            'sr_wall sandbox_copy cp -a "$SBX_SRC" "$SBX_PARENT/"'
             ' || { echo "sandbox copy failed: $SBX_SRC" >&2; exit 1; }',
             '# DatarootLQ in the config is SBX_SCENE — refuse to run against a',
             '# half-copied tree, which would look like a scene that SR cannot read.',
@@ -492,11 +501,11 @@ def build_batch_script(config_xml_path, out_dir, python=None, bundle_dir=None,
         "",
         f"cd {bundle_dir} || {{ echo \"cd {bundle_dir} failed\" >&2; exit 1; }}",
         "",
-        (f"{shlex.quote(str(python))} {shlex.quote(str(repair_script))} -f {shlex.quote(str(config_xml_path))} --sr-script {shlex.quote(str(sr_script))}" if repair
+        "sr_wall sr_process " + (f"{shlex.quote(str(python))} {shlex.quote(str(repair_script))} -f {shlex.quote(str(config_xml_path))} --sr-script {shlex.quote(str(sr_script))}" if repair
          else f"{python} {sr_script} -f {config_xml_path}"),
         "_sr_rc=$?",
         "",
-        verify_line,
+        "sr_wall contract_verifier " + verify_line,
         "exit $?",
     ]
     return "\n".join(lines) + "\n"
@@ -618,12 +627,25 @@ def exit_code_file_for(config_xml_path, job_id) -> Optional[str]:
     return str(Path(lq_path) / "Debug" / EXIT_FILE_FMT.format(job_id=job_id))
 
 
+def freeze_repair_compensation(params: dict, store) -> dict:
+    """Snapshot settings before the first durable submission record."""
+    # Brightness is present on both legacy and current snapshots. Missing new
+    # fields on a legacy snapshot keep the neutral XML defaults.
+    if not params.get("repair") or platform_settings.REPAIR_BRIGHTNESS_DN_KEY in params:
+        return params
+    settings = platform_settings.load_settings(store, refresh=True)
+    return {**params, **{key: settings[key] for key in platform_settings.REPAIR_COMPENSATION}}
+
+
 def task_fingerprint(params: dict) -> str:
     """Stable hash of the submit params; identical params collide, which is
     exactly what the idempotency layer keys on."""
     # Rebuilding a byte-identical staging copy must not change Job identity.
-    canonical = json.dumps({k: v for k, v in params.items() if k != "nosr_stage"},
-                           sort_keys=True, ensure_ascii=False)
+    identity = {k: v for k, v in params.items() if k != "nosr_stage"}
+    for key in platform_settings.REPAIR_COMPENSATION:
+        if identity.get(key) == 0:
+            identity.pop(key)  # Old jobs without the field have the same effective value.
+    canonical = json.dumps(identity, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -656,37 +678,31 @@ def query_job_status(job_id, task: Optional[dict] = None, run_cmd=None) -> dict:
 
 def task_failure_reason(task: dict, status: dict) -> Optional[str]:
     """Prefer the execution exception from this attempt's bounded log tail."""
-    job = str(task.get("job_id"))
-    directory, batch = task.get("log_dir"), task.get("batch_script")
-    if job.isdecimal() and directory:
-        root = Path(directory)
-        local = root / f"{Path(batch).stem}.{job}.out" if batch else None
-        logs = (local,) if local and local.is_file() else (root / f"{job}.err", root / f"{job}.out")
-        for path in logs:
-            if not path.is_file():
-                continue
-            try:
-                with path.open("rb") as stream:
-                    size = stream.seek(0, os.SEEK_END)
-                    stream.seek(max(0, size - 16384))
-                    lines = stream.read(16384).decode("utf-8", errors="replace").splitlines()
-                if size > 16384:
-                    lines = lines[1:]
-            except OSError:
-                continue
-            wrapper_error = None
-            for line in reversed(lines):
-                line = line.strip()
-                if line.startswith("PAN repair failed: "):
-                    reason = line[len("PAN repair failed: "):]
-                    if reason.startswith("Command ") and "returned non-zero exit status" in reason:
-                        wrapper_error = reason
-                        continue  # An inference child may have logged the actual error first.
-                    return reason[:2048]
-                if re.match(r"^[\w.]+(?:Error|Exception):\s", line) or ("can't open file" in line and "[Errno " in line):
-                    return line[:2048]
-            if wrapper_error:
-                return wrapper_error[:2048]
+    for path in reversed(sr_timing.job_logs(task)):
+        if not path.is_file():
+            continue
+        try:
+            with path.open("rb") as stream:
+                size = stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, size - 16384))
+                lines = stream.read(16384).decode("utf-8", errors="replace").splitlines()
+            if size > 16384:
+                lines = lines[1:]
+        except OSError:
+            continue
+        wrapper_error = None
+        for line in reversed(lines):
+            line = line.strip()
+            if line.startswith("PAN repair failed: "):
+                reason = line[len("PAN repair failed: "):]
+                if reason.startswith("Command ") and "returned non-zero exit status" in reason:
+                    wrapper_error = reason
+                    continue  # An inference child may have logged the actual error first.
+                return reason[:2048]
+            if re.match(r"^[\w.]+(?:Error|Exception):\s", line) or ("can't open file" in line and "[Errno " in line):
+                return line[:2048]
+        if wrapper_error:
+            return wrapper_error[:2048]
     return (status.get("reason") or "")[:2048] or None
 
 
@@ -749,7 +765,7 @@ def submit_run_sr(params: dict, run_cmd=None, store=None) -> dict:
     crashed-loop replay cannot double-submit the same Slurm job.
 
     Raises RuntimeError (incl. "slurm not available") on any failure. Returns
-    {"job_id", "status", "config_xml", "batch_script", "log_dir"}, where status
+    {"job_id", "status", "fingerprint", "config_xml", "batch_script", "log_dir"}, where status
     is SUBMITTED for a fresh submission (possibly with `previous_state` when
     it re-submitted after a failed job) or a RESUMED_* reuse marker.
     """
@@ -775,6 +791,7 @@ def submit_run_sr(params: dict, run_cmd=None, store=None) -> dict:
             "targets the CentOS7 array server; set SR_BUNDLE_DIR/SR_PYTHON there")
 
     store = store or store_mod.default_store()
+    params = freeze_repair_compensation(params, store)
     fp = task_fingerprint(params)
 
     # --- idempotency check BEFORE any side effect -------------------------
@@ -783,7 +800,7 @@ def submit_run_sr(params: dict, run_cmd=None, store=None) -> dict:
     if task is not None:
         resolved = _resolve_existing(task, run_cmd=run_cmd)
         if resolved.get("reuse"):
-            return resolved
+            return {**resolved, "fingerprint": fp}
         previous = resolved  # rerun: carry the prior failure info
 
     local = sr_runtime().executor == "local"
@@ -855,7 +872,7 @@ def submit_run_sr(params: dict, run_cmd=None, store=None) -> dict:
         store.update_tool_intent(intent["intent_id"], status="SUBMITTED",
                                 external_job_id=int(job_id), result={"job_id": int(job_id)})
 
-    out = {"job_id": job_id, "status": "SUBMITTED",
+    out = {"job_id": job_id, "status": "SUBMITTED", "fingerprint": fp,
            "config_xml": str(cfg_path), "batch_script": str(script_path),
            "log_dir": str(work), "idempotent": False}
     if previous:

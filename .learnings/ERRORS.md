@@ -1,5 +1,9 @@
 # Errors
 
+## 2026-11-30 — Platform settings tests on Windows
+
+SQLite handles left open by temporary `Store` instances can fail fixture directory cleanup with WinError 32. Give the settings fixture a reusable store and explicitly close it and any secondary handles before removing the test directory.
+
 ## 2026-11-13 — Review-fix verification setup
 
 The new component fixture initially omitted its API audit array; complete the
@@ -147,3 +151,7 @@ A full temporary worktree exceeded Windows checkout limits on nested evidence ar
 ## 2026-11-25 PowerShell file search
 
 Bash brace expansion in a file argument is parsed as invalid syntax by PowerShell. Pass explicit paths to rg or use a quoted -g glob; a parser failure prevents earlier statements on the same invocation from running.
+
+## 2026-11-30 Vitest targeted runs
+
+Vitest 3 interprets a test path immediately after `--silent` as the option value. Place file filters before `--silent` or pass `--silent=true` explicitly.
