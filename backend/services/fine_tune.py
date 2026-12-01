@@ -1,0 +1,522 @@
+"""Bounded native-DN preview and transactional publication of PAN fine-tunes."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import time
+import uuid
+import xml.etree.ElementTree as ET
+
+import numpy as np
+
+from SR_code.variants import repair_sr
+from backend.pathguard import ensure_allowed
+from backend.services.mask import rasterize_polygons
+from backend.services.preview_jpg import source_revision
+from backend.services.raster_window import _gdal, _raster_io
+
+MAX_REGION_EDGE = 1280
+CONTEXT = 96
+BLOCK = 1024
+VALID, MASK, SELECTED = 1, 2, 4
+
+
+class FineTuneConflict(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Binding:
+    body: Path
+    mask: Path
+    identity: list
+    mask_identity: list
+    receipt: Path
+    receipt_identity: list
+    task_id: int
+
+
+def repository(body):
+    folder = body.parent / 'Debug' / '.sr-fine-tune'
+    if folder.is_symlink():
+        raise FineTuneConflict('微调版本目录不能指向其他位置')
+    return folder
+
+
+def read_state(body):
+    path = repository(body) / 'versions.json'
+    try:
+        state = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {'active': None, 'current': None, 'events': [], 'pending': None}
+    if state.get('schema') != 1:
+        raise FineTuneConflict('微调版本记录无法识别')
+    return state
+
+
+def bind(store, body, state):
+    identity = repair_sr.pan_identity(body)
+    saved = state['current']
+    if saved and identity != saved['identity']:
+        saved = None
+    rows = [store.get_sr_task_by_id(saved['task_id'])] if saved else store.list_sr_tasks(limit=1000)
+    for task in rows:
+        if not task or task['status'] != 'COMPLETED' or not task['config_xml']:
+            continue
+        params = task.get('params') or {}
+        if not params.get('lq_path') or Path(params['lq_path']).resolve() != body.parent:
+            continue
+        config = Path(task['config_xml'])
+        try:
+            content = config.read_bytes()
+            root = ET.fromstring(content)
+            if root.findtext('RepairMode') != repair_sr.MODE:
+                continue
+            if Path(root.findtext('DatarootLQ')).resolve() != body.parent:
+                continue
+            receipt = body.parent / 'Debug' / ('_SRREPAIR_' + hashlib.sha256(content).hexdigest() + '.json')
+            receipt_identity = repair_sr.pan_identity(receipt)
+            result = json.loads(receipt.read_text(encoding='utf-8'))
+            if result['mode'] != repair_sr.MODE or Path(result['output']).resolve() != body:
+                continue
+            if saved:
+                if receipt_identity != saved['receipt_identity']:
+                    raise FineTuneConflict('原 SR 回执已变化')
+            elif result['output_signature'] != repair_sr.signature(body):
+                continue
+            mask = ensure_allowed(Path(root.findtext('MaskPath')), kind='file')
+            if mask == body:
+                continue
+            mask_identity = repair_sr.pan_identity(mask)
+            proof = result.get('publication_mask')
+            if proof:
+                verified = Path(proof['path']).resolve() == mask and proof['identity'] == mask_identity
+            else:
+                # Legacy queued configs pinned size, mtime and inode. Some
+                # older configurations have no proof and must be rebound.
+                revision = json.loads(root.findtext('RepairRevision') or '{}')
+                verified = revision.get('mask') == repair_sr.signature(mask)
+                land = result.get('land_constraint')
+                if land:
+                    repair_sr.verify_land_mask(land, mask)
+                    verified = True
+            if verified and (not saved or mask_identity == saved.get('mask_identity')):
+                return Binding(body, mask, identity, mask_identity, receipt, receipt_identity, task['task_id'])
+        except FineTuneConflict:
+            raise
+        except (OSError, ValueError, TypeError, KeyError, ET.ParseError):
+            continue
+    raise FineTuneConflict('找不到与正式 PAN 版本匹配的已完成局部 SR 和有效掩码，请重新绑定有效修复掩码')
+
+
+def assert_binding(binding):
+    changes = ((binding.body, binding.identity), (binding.mask, binding.mask_identity),
+               (binding.receipt, binding.receipt_identity))
+    if any(repair_sr.pan_identity(path) != identity for path, identity in changes):
+        raise FineTuneConflict('PAN、掩码或 SR 回执已变化，请重新打开微调')
+
+
+@contextmanager
+def raster(path, update=False):
+    gdal = _gdal()
+    with _raster_io(gdal, {}):
+        ds = repair_sr._open(gdal, path, update)
+        try:
+            # A single atomic rename can publish a self-contained TIFF.
+            if ds.GetDriver().ShortName != 'GTiff' or any(
+                Path(file).resolve() != path.resolve() for file in ds.GetFileList()
+            ):
+                raise FineTuneConflict('当前 TIFF 依赖外部辅助文件，无法安全原子发布')
+            yield ds
+        finally:
+            if hasattr(ds, 'Close'):
+                ds.Close()
+            else:
+                ds.FlushCache()
+
+
+def properties(ds):
+    gdal = _gdal()
+    band = ds.GetRasterBand(1)
+    if ds.RasterCount != 1 or band.DataType != gdal.GDT_UInt16:
+        raise FineTuneConflict('微调支持单波段 UInt16 PAN')
+    fields = {key: value for key, value in band.GetMetadata().items()
+              if not key.startswith('STATISTICS_')}
+    bits = int(band.GetMetadataItem('NBITS', 'IMAGE_STRUCTURE') or 16)
+    if not 1 <= bits <= 16:
+        raise FineTuneConflict('当前 TIFF 位深无效')
+    levels = [(band.GetOverview(i).XSize, band.GetOverview(i).YSize)
+              for i in range(band.GetOverviewCount())]
+    return {
+        'size': (ds.RasterXSize, ds.RasterYSize), 'type': band.DataType, 'bits': bits,
+        'geo': ds.GetGeoTransform(), 'projection': ds.GetProjection(),
+        'gcps': (ds.GetGCPProjection(), [(p.GCPPixel, p.GCPLine, p.GCPX, p.GCPY, p.GCPZ)
+                                        for p in (ds.GetGCPs() or ())]),
+        'rpc': ds.GetMetadata('RPC'), 'geolocation': ds.GetMetadata('GEOLOCATION'),
+        'nodata': band.GetNoDataValue(), 'mask_flags': band.GetMaskFlags(),
+        'scale': band.GetScale(), 'offset': band.GetOffset(), 'unit': band.GetUnitType(),
+        'color': band.GetColorInterpretation(), 'band': fields, 'dataset': ds.GetMetadata(),
+        'overviews': levels,
+    }
+
+
+def array(band, box):
+    x, y, w, h = box
+    values = band.ReadAsArray(x, y, w, h)
+    if values is None or values.shape != (h, w):
+        raise ValueError('无法完整读取原生 TIFF 窗口')
+    return values
+
+
+def native_mask(mask, box, size):
+    x, y, w, h = box
+    if mask.RasterCount != 1:
+        raise FineTuneConflict('原修复掩码不是单波段')
+    mw, mh = mask.RasterXSize, mask.RasterYSize
+    if (mw, mh) == size:
+        return array(mask.GetRasterBand(1), box) != 0
+    if mw > size[0] or mh > size[1]:
+        raise FineTuneConflict('原修复掩码与 PAN 网格不匹配')
+    # Inverse pixel-center mapping from the adapter's nearest GDAL expansion.
+    cols = ((2 * np.arange(x, x + w) + 1) * mw) // (2 * size[0])
+    rows = ((2 * np.arange(y, y + h) + 1) * mh) // (2 * size[1])
+    left, top = int(cols[0]), int(rows[0])
+    data = array(mask.GetRasterBand(1), (left, top, int(cols[-1]) - left + 1,
+                                        int(rows[-1]) - top + 1))
+    return data[np.ix_(rows - top, cols - left)] != 0
+
+
+def crop_box(size, region, padding=0):
+    x, y, w, h = region
+    left, top = max(0, x - padding), max(0, y - padding)
+    right, bottom = min(size[0], x + w + padding), min(size[1], y + h + padding)
+    return left, top, right - left, bottom - top
+
+
+def selection(size, center, polygon):
+    if polygon:
+        if len(polygon) < 3 or len(polygon) > 512 or any(
+                len(point) != 2 or any(type(v) is not int for v in point)
+                or not (0 <= point[0] < size[0] and 0 <= point[1] < size[1]) for point in polygon):
+            raise ValueError('ROI 顶点超出 PAN 范围')
+        xs, ys = zip(*polygon)
+        x, y = min(xs), min(ys)
+        w, h = max(xs) - x + 1, max(ys) - y + 1
+    else:
+        x, y = center
+        if not (0 <= x < size[0] and 0 <= y < size[1]):
+            raise ValueError('视野中心超出 PAN 范围')
+        w, h = min(1024, size[0]), min(768, size[1])
+        x, y = min(max(0, x - w // 2), size[0] - w), min(max(0, y - h // 2), size[1] - h)
+    if not 1 <= w <= MAX_REGION_EDGE or not 1 <= h <= MAX_REGION_EDGE:
+        raise ValueError(f'请选择边长不超过 {MAX_REGION_EDGE} 像素的局部 ROI')
+    return x, y, w, h
+
+
+def frozen_window(binding, center, polygon):
+    assert_binding(binding)
+    with raster(binding.body) as pan, raster(binding.mask) as mask:
+        spec = properties(pan)
+        size = spec['size']
+        region = selection(size, center, polygon)
+        box = crop_box(size, region, CONTEXT)
+        x, y, w, h = box
+        rx, ry, rw, rh = region
+        band = pan.GetRasterBand(1)
+        pixels = array(band, box)
+        valid = np.ones_like(pixels, dtype=bool)
+        if spec['nodata'] is not None:
+            valid &= pixels != spec['nodata']
+        if not band.GetMaskFlags() & _gdal().GMF_ALL_VALID:
+            valid &= array(band.GetMaskBand(), box) != 0
+        native = native_mask(mask, box, size)
+        flags = valid.astype(np.uint8) * VALID | native.astype(np.uint8) * MASK
+        core = np.s_[ry - y:ry - y + rh, rx - x:rx - x + rw]
+        included = valid[core] & native[core]
+        if polygon:
+            included &= rasterize_polygons(rw, rh, [[(px - rx, py - ry) for px, py in polygon]]) != 0
+        flags[core] |= included.astype(np.uint8) * SELECTED
+        if not included.any():
+            raise FineTuneConflict('所选范围没有有效修复像元，请在 Viewer 选中原修复区域附近的 ROI')
+        pivot = float(pixels[core][included].mean(dtype=np.float64))
+        black, white = np.percentile(pixels[valid], [2, 98])
+        white = max(black + 1, white)
+    assert_binding(binding)
+    upper = (1 << spec['bits']) - 1
+    return pixels, flags, {
+        'box': box, 'region': region, 'pivot': pivot, 'black': float(black), 'white': float(white),
+        'nodata': spec['nodata'], 'upper': upper, 'count': int(included.sum()),
+        'brightness_step': max(16, min(512, int((white - black) * .18))),
+    }
+
+
+def adjust(pixels, flags, meta, params):
+    target = (flags & SELECTED) != 0
+    original = pixels[target]
+    detail = None
+    if params['sharpness']:
+        h, w = pixels.shape
+        data = np.pad(pixels, 1)
+        available = np.pad((flags & (MASK | VALID)) == (MASK | VALID), 1)
+        detail = np.zeros(original.shape, dtype=np.float64)
+        neighbors = np.zeros(original.shape, dtype=np.uint8)
+        for dx, dy in ((0, 1), (2, 1), (1, 0), (1, 2)):
+            use = available[dy:dy + h, dx:dx + w][target]
+            other = data[dy:dy + h, dx:dx + w][target]
+            detail[use] += original[use].astype(np.int32) - other[use]
+            neighbors += use
+        detail /= np.maximum(neighbors, 1)
+    result, _, _ = repair_sr.compensate_dn(original, detail, meta['pivot'], params['brightness'],
+                                           params['sharpness'], params['contrast'], 0, meta['upper'])
+    if meta['nodata'] is not None and np.any(result == meta['nodata']):
+        raise ValueError('当前参数会把有效像元变为 NoData，请调整参数')
+    output = pixels.copy()
+    output[target] = result
+    return output
+
+
+def sync_directory(path):
+    if os.name != 'nt':
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def sync_file(path):
+    with path.open('rb+') as stream:
+        os.fsync(stream.fileno())
+
+
+def save(body, state):
+    folder = repository(body)
+    temp = folder / 'versions.tmp'
+    with temp.open('w', encoding='utf-8') as stream:
+        json.dump({**state, 'schema': 1}, stream, ensure_ascii=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temp, folder / 'versions.json')
+    sync_directory(folder)
+
+
+def same_bytes(src, dst):
+    with src.open('rb') as original, dst.open('rb') as copy:
+        while True:
+            before = original.read(8 * 1024 ** 2)
+            if before != copy.read(8 * 1024 ** 2):
+                return False
+            if not before:
+                return True
+
+
+def copy_full(src, dst):
+    shutil.copyfile(src, dst)
+    shutil.copymode(src, dst)
+    sync_file(dst)
+
+
+def write_crop(candidate, box, data):
+    with raster(candidate, update=True) as dst:
+        band = dst.GetRasterBand(1)
+        if band.WriteArray(data, box[0], box[1]) not in (None, 0):
+            raise ValueError('微调候选写入失败')
+        for key in tuple(band.GetMetadata()):
+            if key.startswith('STATISTICS_'):
+                band.SetMetadataItem(key, None)
+        if band.GetOverviewCount():
+            levels = [round(dst.RasterXSize / band.GetOverview(i).XSize)
+                      for i in range(band.GetOverviewCount())]
+            if dst.BuildOverviews('NEAREST', levels) not in (None, 0):
+                raise ValueError('无法更新 TIFF 内部金字塔')
+    sync_file(candidate)
+
+
+def verify_tiff(before, candidate, box, expected):
+    with raster(before) as src, raster(candidate) as dst:
+        if properties(src) != properties(dst):
+            raise ValueError('候选 TIFF 的尺寸、位深、地理参考或元数据发生变化')
+        width, height = src.RasterXSize, src.RasterYSize
+        first, second = src.GetRasterBand(1), dst.GetRasterBand(1)
+        bx, by, bw, bh = box
+        for y in range(0, height, 256):
+            for x in range(0, width, BLOCK):
+                w, h = min(BLOCK, width - x), min(256, height - y)
+                want = array(first, (x, y, w, h))
+                left, top, right, bottom = max(x, bx), max(y, by), min(x + w, bx + bw), min(y + h, by + bh)
+                if left < right and top < bottom:
+                    want[top-y:bottom-y, left-x:right-x] = expected[top-by:bottom-by, left-bx:right-bx]
+                if not np.array_equal(want, array(second, (x, y, w, h))):
+                    raise ValueError('候选 TIFF 包含计划外的 DN 变化')
+                if not first.GetMaskFlags() & _gdal().GMF_ALL_VALID:
+                    window = x, y, w, h
+                    if not np.array_equal(array(first.GetMaskBand(), window), array(second.GetMaskBand(), window)):
+                        raise ValueError('候选 TIFF 的有效像元掩码发生变化')
+
+
+def digest(data):
+    return hashlib.sha256(np.asarray(data, dtype='<u2').tobytes()).hexdigest()
+
+
+def finish(body, state, action):
+    pending = state['pending']
+    record = dict(pending)
+    record['action'] = action
+    record['finished_at'] = time.time()
+    record['result_identity'] = repair_sr.pan_identity(body)
+    current = {key: record[key] for key in ('task_id', 'receipt_identity', 'mask_identity')}
+    current['identity'] = record['result_identity']
+    committed = {**state, 'current': current, 'pending': None,
+                 'active': record['next_active'] if action in ('apply', 'undo') else state['active'],
+                 'events': [*state['events'], record]}
+    save(body, committed)
+    state.update(committed)
+
+
+def recover(body, state):
+    pending = state['pending']
+    if not pending:
+        return
+    version = pending['id']
+    if (not re.fullmatch(r'[a-f0-9]{32}', version)
+            or pending['candidate'] != version + '.candidate.tif'
+            or pending['backup'] != version + '.before.tif'):
+        raise FineTuneConflict('未完成发布的版本路径无法验证')
+    folder = repository(body)
+    candidate = folder / pending['candidate']
+    backup = folder / pending['backup']
+    current = repair_sr.signature(body)
+    if current == pending['old_signature']:
+        candidate.unlink(missing_ok=True)
+        backup.unlink(missing_ok=True)
+        state['pending'] = None
+        save(body, state)
+        return
+    if current == pending['backup_signature']:
+        finish(body, state, 'restore')
+        return
+    if current != pending['candidate_signature']:
+        raise FineTuneConflict('检测到未完成发布和外部 PAN 变化，请核对版本记录')
+    if backup.is_symlink() or repair_sr.pan_identity(backup) != pending['backup_identity']:
+        raise FineTuneConflict('正式路径已切换，独立备份版本无法核验')
+    try:
+        with raster(body) as published, raster(backup) as previous:
+            if properties(published) != properties(previous) or digest(
+                array(published.GetRasterBand(1), pending['box'])
+            ) != pending['digest']:
+                raise ValueError('正式 TIFF 发布后未通过校验')
+    except (OSError, RuntimeError, ValueError):
+        if repair_sr.pan_identity(backup) != pending['backup_identity']:
+            raise FineTuneConflict('正式 TIFF 校验失败，备份身份无法验证')
+        with raster(backup) as previous:
+            properties(previous)
+        os.replace(backup, body)
+        sync_directory(body.parent)
+        sync_directory(folder)
+        finish(body, state, 'restore')
+        raise FineTuneConflict('正式 TIFF 发布后未通过校验，已从独立备份恢复')
+    sync_directory(body.parent)
+    sync_directory(folder)
+    finish(body, state, pending['action'])
+
+
+def describe(body, state):
+    saved = state['current']
+    active = state['active'] if saved and saved['identity'] == repair_sr.pan_identity(body) else None
+    return {'revision': source_revision(body), 'undo_available': active is not None, 'version': active}
+
+
+def transact(binding, center, polygon, params, *, undo=False):
+    body = binding.body
+    with repair_sr.repair_run_directory(body.parent / 'Debug', body):
+        folder = repository(body)
+        folder.mkdir(exist_ok=True)
+        if folder.stat().st_dev != body.stat().st_dev:
+            raise FineTuneConflict('PAN 与微调版本目录不在同一文件系统')
+        sync_directory(folder.parent)
+        state = read_state(body)
+        recover(body, state)
+        assert_binding(binding)
+        if state['current'] and state['current']['identity'] != binding.identity:
+            state['active'] = None
+        if undo:
+            previous = next((event for event in reversed(state['events'])
+                             if event['action'] == 'apply' and event['id'] == state['active']), None)
+            if previous is None:
+                raise FineTuneConflict('没有可撤销的微调版本')
+            restore = folder / previous['backup']
+            if (not re.fullmatch(r'[a-f0-9]{32}\.before\.tif', previous['backup'])
+                    or restore.is_symlink() or repair_sr.pan_identity(restore) != previous['backup_identity']):
+                raise FineTuneConflict('备份文件版本已变化，无法撤销')
+            box = previous['box']
+        else:
+            pixels, flags, meta = frozen_window(binding, center, polygon)
+            box = meta['box']
+            adjusted = adjust(pixels, flags, meta, params)
+            changed = int(np.count_nonzero(adjusted != pixels))
+            if not changed:
+                return {**describe(body, state), 'changed': 0}
+        if shutil.disk_usage(folder).free < binding.identity[2] * 2:
+            raise ValueError('盘阵空间不足，无法同时保留完整候选和独立备份')
+        version = uuid.uuid4().hex
+        candidate = folder / (version + '.candidate.tif')
+        backup = folder / (version + '.before.tif')
+        pending = {
+            'id': version, 'action': 'undo' if undo else 'apply', 'recorded_at': time.time(),
+            'parent': state['active'], 'next_active': previous['parent'] if undo else version,
+            'task_id': binding.task_id, 'receipt_identity': binding.receipt_identity,
+            'receipt_path': str(binding.receipt), 'source_path': str(body),
+            'mask_identity': binding.mask_identity, 'mask_path': str(binding.mask),
+            'old_signature': repair_sr.signature(body), 'candidate_signature': None, 'backup_signature': None,
+            'candidate': candidate.name, 'backup': backup.name, 'box': box,
+            'parameters': params, 'region': None if undo else meta['region'], 'polygon': polygon,
+            'changed': None if undo else changed,
+        }
+        state['pending'] = pending
+        save(body, state)
+        try:
+            copy_full(body, backup)
+            if not same_bytes(body, backup):
+                raise ValueError('独立备份校验失败')
+            copy_full(restore if undo else body, candidate)
+            if undo:
+                with raster(candidate) as dst, raster(backup) as src:
+                    if properties(dst) != properties(src) or not same_bytes(restore, candidate):
+                        raise ValueError('撤销候选校验失败')
+                    adjusted = array(dst.GetRasterBand(1), box)
+            else:
+                write_crop(candidate, box, adjusted)
+                verify_tiff(backup, candidate, box, adjusted)
+            prior_stamp = body.stat().st_mtime_ns
+            stamp = max(time.time_ns(), prior_stamp + 1)
+            os.utime(candidate, ns=(stamp, stamp))
+            if candidate.stat().st_mtime_ns == prior_stamp:
+                stamp = prior_stamp + 1_000_000_000
+                os.utime(candidate, ns=(stamp, stamp))
+            if candidate.stat().st_mtime_ns == prior_stamp:
+                raise ValueError('文件系统未能生成独立 PAN 版本时间戳')
+            sync_file(candidate)
+            pending.update(candidate_signature=repair_sr.signature(candidate),
+                           backup_signature=repair_sr.signature(backup),
+                           backup_identity=repair_sr.pan_identity(backup), digest=digest(adjusted))
+            save(body, state)
+            assert_binding(binding)
+            if (repair_sr.signature(candidate) != pending['candidate_signature']
+                    or repair_sr.pan_identity(backup) != pending['backup_identity']):
+                raise FineTuneConflict('候选或备份已发生变化')
+            os.replace(candidate, body)
+            recover(body, state)
+        except BaseException as exc:
+            if state['pending']:
+                if repair_sr.signature(body) == pending['old_signature']:
+                    recover(body, state)
+                elif isinstance(exc, OSError):
+                    raise FineTuneConflict('正式路径已切换，提交记录待核对。请重新打开微调以恢复事务状态') from exc
+            raise
+        return {**describe(body, state), 'changed': pending['changed']}

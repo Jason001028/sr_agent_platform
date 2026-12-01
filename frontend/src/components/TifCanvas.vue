@@ -19,7 +19,7 @@ const tour=useAutoTourStore();
 import AgentAnnotationOverlay from './AgentAnnotationOverlay.vue';
 import DiffOverlay from './DiffOverlay.vue';
 import AutoMaskOverlay from './AutoMaskOverlay.vue';
-import { computed, ref, onMounted, onBeforeUnmount, watch } from 'vue';
+import { computed, nextTick, ref, onMounted, onBeforeUnmount, watch } from 'vue';
 import { useViewerStore } from '../stores/viewer';
 import { drawDiffSource } from '../lib/diffRender';
 import { useDiffStore } from '../stores/diff';
@@ -38,6 +38,8 @@ const qc = useQcListStore();
 const stageRef = ref<HTMLDivElement | null>(null);
 const viewCanvasRef = ref<HTMLCanvasElement | null>(null);
 const drawCanvasRef = ref<HTMLCanvasElement | null>(null);
+const copyCoordinateMenu = ref<{ point: Pt; left: number; top: number } | null>(null);
+const copyCoordinateButton = ref<HTMLButtonElement | null>(null);
 const dragging = ref(false);
 const spaceHeld = ref(false);
 const polygonCompleted = ref(false);
@@ -65,6 +67,11 @@ const closeHint = computed(() => {
   return { left: (p[0] + pane.x + 13) + 'px', top: (p[1] + pane.y - 26) + 'px' };
 });
 function onKeyDown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && copyCoordinateMenu.value) {
+    copyCoordinateMenu.value = null;
+    e.preventDefault();
+    return;
+  }
   if (e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
   if (e.code === 'Space' && store.drawMode) { e.preventDefault(); spaceHeld.value = true; return; }
   if (!dragging.value) store.onKeyDown(e);
@@ -74,6 +81,10 @@ function onKeyUp(e: KeyboardEvent) {
 }
 function resetGesture() {
   spaceHeld.value = false; dragging.value = false; panButton = null;
+}
+function onWindowBlur() {
+  resetGesture();
+  copyCoordinateMenu.value = null;
 }
 function pointerInActivePane(e: MouseEvent) {
   const r = viewCanvasRef.value!.getBoundingClientRect(), p = store.activePaneRect();
@@ -511,15 +522,19 @@ function cursorAt(e: MouseEvent): Pt | null {
   // 交替对比翻到另一张时，状态栏的像素坐标必须报**画面上那张**的坐标；
   // 单屏/分屏下 displayRec 就是 activeRec，与改前一致。
   const rec = store.displayRec;
+  return rec?.thumb ? pixelAt(e, rec, store.view, store.activePaneRect()) : null;
+}
+
+function pixelAt(e: MouseEvent, rec: Pane['rec'], view: Pane['view'], pane: Pane['rect']): Pt | null {
   const vc = viewCanvasRef.value;
-  if (!rec || !rec.thumb || !rec.W || !vc) return null;
+  const image = rec?.thumb ?? rec?.progressivePreview;
+  if (!rec?.W || !rec.H || !image?.width || !image.height || !vc) return null;
   const r = vc.getBoundingClientRect();
-  const pane = store.activePaneRect();
   const x = e.clientX - r.left, y = e.clientY - r.top;
   if (x < pane.x || x >= pane.x + pane.w || y < pane.y || y >= pane.y + pane.h) return null;
-  const t = mouseToThumb(store.view, e.clientX - pane.x, e.clientY - pane.y,
+  const t = mouseToThumb(view, e.clientX - pane.x, e.clientY - pane.y,
     { left: r.left, top: r.top });
-  const tw = rec.thumb.width, th = rec.thumb.height;
+  const tw = image.width, th = image.height;
   if (t[0] < 0 || t[1] < 0 || t[0] >= tw || t[1] >= th) return null;
   return clampSourcePixel(thumbToDisplaySource(t[0], t[1], tw, th, rec.W, rec.H), rec.W, rec.H);
 }
@@ -530,6 +545,7 @@ function askSelected(){
  store.bindQuestionRegion([Math.max(0,Math.min(...xs)),Math.max(0,Math.min(...ys)),Math.min(r.W,Math.max(...xs)),Math.min(r.H,Math.max(...ys))]);
 }
 function onWheel(e: WheelEvent) {
+  copyCoordinateMenu.value = null;
   const vc = viewCanvasRef.value;
   // 分屏下只要**任一侧**有图就该响应：活动侧恰好空着时也还能缩放另一侧。
   if (!vc || !store.panes.some((p) => p.rec?.thumb || p.rec?.progressivePreview)) return;
@@ -621,9 +637,54 @@ function onContextMenu(e: MouseEvent) {
     if (!dragging.value && !spaceHeld.value && pointerInActivePane(e)) {
       store.closePolygon(e.button === 2 ? mousePos(e) : undefined);
     }
+    return;
   }
+  const canvas = viewCanvasRef.value;
+  if (!canvas || e.target !== canvas || dragging.value) return;
+  copyCoordinateMenu.value = null;
+  const point = store.panes.map(pane => pixelAt(e, pane.rec, pane.view, pane.rect)).find(p => p !== null);
+  if (!point) return;
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  copyCoordinateMenu.value = {
+    point,
+    left: Math.max(0, Math.min(e.clientX - rect.left, rect.width - 116)),
+    top: Math.max(0, Math.min(e.clientY - rect.top, rect.height - 38)),
+  };
+  void nextTick(() => copyCoordinateButton.value?.focus({ preventScroll: true }));
 }
 
+function dismissCopyMenu(e: PointerEvent) {
+  if (e.target !== copyCoordinateButton.value) copyCoordinateMenu.value = null;
+}
+
+async function copyCoordinate() {
+  const menu = copyCoordinateMenu.value;
+  if (!menu) return;
+  const text = menu.point.join(',');
+  copyCoordinateMenu.value = null;
+  let copied = false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch { /* Try synchronous clipboard support when permissions deny the API. */ }
+  }
+  if (!copied) {
+    const input = document.createElement('textarea');
+    input.value = text;
+    input.readOnly = true;
+    input.style.cssText = 'position:fixed;left:-9999px;top:0';
+    document.body.append(input);
+    try {
+      input.focus({ preventScroll: true });
+      input.select();
+      copied = document.execCommand?.('copy') ?? false;
+    } catch { /* The browser may disable both clipboard APIs. */ }
+    finally { input.remove(); }
+  }
+  store.showToast(copied ? `已复制坐标 ${text}` : `复制失败，坐标为 ${text}`);
+}
 
 /** 拖放位置归哪一格。compare 关闭 → null（全窗口都是拖放目标，位置不参与决策）。 */
 function dropSide(e: DragEvent): 'A' | 'B' | null {
@@ -726,6 +787,8 @@ watch(() => store.recs.map(rec => rec.tileSource?.key ?? '').join('\n'), () => s
 // 交替对比翻面同理：上一帧的像素坐标指的不是现在这张图。
 watch(() => [store.activeId, store.activeSide, store.split, store.flickerIndex],
   () => { resetGesture(); store.setCursor(null); }, {flush:'sync'});
+watch(() => [store.activeId, store.activeSide, store.compareMode, store.drawMode],
+  () => { copyCoordinateMenu.value = null; }, { flush: 'sync' });
 watch(() => [store.overlayMasterVisible, store.roiOverlaySelected], renderDraw);
 watch(() => [store.view.ox, store.view.oy, store.view.scale], () => {
   if (pointerEvent) updatePrediction(pointerEvent);
@@ -753,13 +816,14 @@ onMounted(() => {
   window.addEventListener('transitionend', onLayoutTransitionEnd, true);
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('keyup', onKeyUp);
-  window.addEventListener('blur', resetGesture);
+  window.addEventListener('blur', onWindowBlur);
   window.addEventListener('dragover', onDragOver);
   window.addEventListener('drop', onDrop);
   window.addEventListener('dragend', clearDragHint);
   window.addEventListener('blur', clearDragHint);
   window.addEventListener('mousemove', onWindowMouseMove);
   window.addEventListener('mouseup', onWindowMouseUp);
+  window.addEventListener('pointerdown', dismissCopyMenu, true);
 });
 
 onBeforeUnmount(() => {
@@ -777,13 +841,14 @@ onBeforeUnmount(() => {
   window.removeEventListener('transitionend', onLayoutTransitionEnd, true);
   window.removeEventListener('keydown', onKeyDown);
   window.removeEventListener('keyup', onKeyUp);
-  window.removeEventListener('blur', resetGesture);
+  window.removeEventListener('blur', onWindowBlur);
   window.removeEventListener('dragover', onDragOver);
   window.removeEventListener('drop', onDrop);
   window.removeEventListener('dragend', clearDragHint);
   window.removeEventListener('blur', clearDragHint);
   window.removeEventListener('mousemove', onWindowMouseMove);
   window.removeEventListener('mouseup', onWindowMouseUp);
+  window.removeEventListener('pointerdown', dismissCopyMenu, true);
 });
 
 function onMotionChange() { scheduleRender(); }
@@ -806,6 +871,9 @@ function onMotionChange() { scheduleRender(); }
       @mousedown="onMouseDown"
     ></canvas>
     <canvas ref="drawCanvasRef" class="draw-canvas"></canvas>
+    <button v-if="copyCoordinateMenu" ref="copyCoordinateButton" class="copy-coordinate-menu"
+      type="button" :style="{ left: copyCoordinateMenu.left + 'px', top: copyCoordinateMenu.top + 'px' }"
+      @click="copyCoordinate" @dblclick.stop @contextmenu.stop.prevent>复制坐标</button>
     <Transition name="polygon-hint">
       <span v-if="closeHint" class="polygon-close-hint" :style="closeHint">点击闭合</span>
     </Transition>
@@ -830,6 +898,13 @@ function onMotionChange() { scheduleRender(); }
 .polygon-completed { position:absolute; top:58px; z-index:7; pointer-events:none; color:#D94752; background:rgba(255,255,255,.94); padding:4px 7px; border-radius:5px; font-size:12px; animation:polygon-complete var(--motion-hover) var(--ease-standard); }
 @keyframes polygon-complete { from { opacity:.4; } to { opacity:1; } }
 .view-canvas.grabbing { cursor:grab; }
+.copy-coordinate-menu {
+  position:absolute; z-index:12; width:116px; height:38px; padding:0 12px;
+  border:1px solid var(--line); border-radius:8px; background:var(--surface);
+  color:var(--ink); font:inherit; font-size:13px; text-align:left; cursor:pointer;
+  box-shadow:0 4px 12px rgba(24,63,57,.14);
+}
+.copy-coordinate-menu:hover,.copy-coordinate-menu:focus-visible { background:var(--accent-soft); color:var(--accent-deep); }
 
 .question-tools{position:absolute;top:12px;left:12px;z-index:4}.question-tools button{background:#f5f8f6;color:#244c3b;border:1px solid #b8ccc3;border-radius:8px;padding:7px 12px;cursor:pointer}
 

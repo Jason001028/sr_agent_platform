@@ -1454,6 +1454,13 @@ class Store:
             (limit,)).fetchall()
         return [self._sr_task_row(r) for r in rows]
 
+    def active_sr_job_ids(self) -> frozenset[int]:
+        rows = self._db().execute(
+            "SELECT DISTINCT job_id FROM sr_tasks WHERE job_id IS NOT NULL "
+            "AND UPPER(COALESCE(status, '')) NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')"
+        )
+        return frozenset(row[0] for row in rows)
+
     def set_sr_task_state(self, task_id: int, state: str, *,
                           mark_started: bool = False,
                           mark_finished: bool = False) -> dict:

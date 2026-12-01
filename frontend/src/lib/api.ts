@@ -1015,9 +1015,9 @@ export async function apiChatSend(
   if (!terminal) throw new Error('聊天连接在回合结束前关闭');
 }
 
-export async function apiListQueue(cfg: SrConfig): Promise<QueueTask[]> {
-  const r = await http(queueUrl(cfg));
-  return ((await r.json()) as { tasks: QueueTask[] }).tasks;
+export async function apiListQueue(cfg: SrConfig): Promise<{ tasks: QueueTask[]; server_now?: number }> {
+  const r = await http(queueUrl(cfg), { cache: 'no-store' });
+  return r.json();
 }
 
 export async function apiQueueTimingReport(cfg: SrConfig, taskId: number, jobId: number): Promise<Blob> {
@@ -1725,6 +1725,12 @@ export function nosrItemOf(res: SceneSiblings): SceneSibling | null {
  *
  * `polygons` 是**全分辨率**坐标（缩略图坐标先经 thumbPolysToOrig 换算）。
  * W/H 必须是源影像的真实尺寸 —— 栅格化按它建画布。 */
+export async function apiPreparePan(cfg: SrConfig, sceneId: string, revision: string): Promise<'ready' | 'busy' | 'unavailable'> {
+  const query = new URLSearchParams({ revision });
+  const response = await http(apiUrl(cfg, `/api/scenes/${encodeURIComponent(sceneId)}/prepare-pan?${query}`), { method: 'POST' });
+  return ((await response.json()) as { status: 'ready' | 'busy' | 'unavailable' }).status;
+}
+
 export async function apiBakeMask(
   cfg: SrConfig,
   body: { lq_path: string; scene_id?: string; W: number; H: number; polygons: unknown },

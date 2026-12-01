@@ -1093,6 +1093,11 @@ class TestQueue(PlatformBase):
                         "耗时量的是这一次跑的时长")
         self.assertIsNotNone(row["started_at"], "本次运行的起点在 RUNNING 那一步钉下了")
 
+    def test_queue_clock_uses_same_epoch_as_task_timestamps(self):
+        _, c = self.app_client()
+        with mock.patch("backend.api.platform.time.time", return_value=1234.5):
+            self.assertEqual(c.get("/api/queue").json()["server_now"], 1234.5)
+
     def test_elapsed_absent_when_the_run_was_never_observed(self):
         """没观测到「开始跑」就不编一个耗时：两列都是 NULL，界面显示「—」。
 

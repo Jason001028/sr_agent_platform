@@ -67,10 +67,12 @@ import {
   PREVIEW_TRUE_MAX_EDGE_OPTIONS, previewResolutionNote,
 } from '../lib/previewLevel.js';
 import {
-  apiResolveScene, apiSceneTiffFiles, HttpError, apiBakeMask, apiSceneSiblings, fetchSceneJpg, fetchDropSceneJpg,
+  apiResolveScene, apiSceneTiffFiles, HttpError, apiBakeMask, apiPreparePan, apiSceneSiblings, fetchSceneJpg, fetchDropSceneJpg,
   siblingRow, nosrItemOf, previewCacheStats, clearPreviewCache, watchPreviewCache,
   apiGetSettings, apiSaveSettings,
+  forgetScenePreviewBlobs,
 } from '../lib/api.js';
+import type { FineTuneRevision, FineTuneTarget } from '../lib/fineTune';
 import type { RepairCompensationBounds, RepairCompensationKey, RepairCompensationSettings, SceneResolveResult, SceneSibling, SceneSiblings } from '../lib/api.js';
 import { classifyImages, imageKindOf, isZeroLengthImageFile,
   zeroLengthImageMessage } from '../lib/imageFiles.js';
@@ -3607,6 +3609,46 @@ export const useViewerStore = defineStore('viewer', () => {
       && panes.value.some(p => p.rec?.id === id);
   }
 
+  function fineTuneTarget(): FineTuneTarget | null {
+    const rec = activeRec.value;
+    if (!rec?.thumb || !rec.sceneId || !rec.lqPath || rec.previewOnly || isIntermediateStage(rec.stageKind)) return null;
+    const area = currentViewRect();
+    const middle: Pt = area ? [(area.x0 + area.x1) / 2, (area.y0 + area.y1) / 2]
+      : [rec.thumb.width / 2, rec.thumb.height / 2];
+    const center = clampSourcePixel(thumbToDisplaySource(...middle, rec.thumb.width, rec.thumb.height, rec.W, rec.H), rec.W, rec.H);
+    const selected = rec.maskRois?.[roiSelIndex()];
+    return { id: rec.id, scene_id: rec.sceneId, revision: rec.srcRev, center,
+      polygon: selected ? maskExportPoints(rec, selected) : undefined };
+  }
+
+  async function refreshFineTunedPan(id: number, result: FineTuneRevision): Promise<boolean> {
+    const rec = recs.value.find(row => row.id === id);
+    if (!rec?.sceneId || !rec.lqPath) return false;
+    const revisionBefore = rec.srcRev;
+    const wanted = () => recs.value.includes(rec) && rec.srcRev === revisionBefore;
+    const tilePreferred = !!rec.tileSource;
+    forgetScenePreviewBlobs([rec.sceneId, result.scene_id]);
+    const row: SceneRow = {
+      satellite: null, sensor: null, date: null, size_bytes: rec.size, fake: false,
+      rel: null, lq_path: rec.lqPath, ...rec.card?.row, id: rec.sceneId, name: rec.name, W: rec.W, H: rec.H,
+      srcRev: result.revision, jpgUrl: null, hasPreview: false, thumbnail_url: null,
+    };
+    const div = effectivePreviewDiv(rec);
+    const tiles = tilePreferred
+      ? await fetchTiledSceneOverview({ ...row, id: result.scene_id }, div, undefined, wanted)
+      : null;
+    const blob = tiles?.blob ?? await fetchDropSceneJpg(loadSrConfig(), result.scene_id, div);
+    const plan = jpegPlans.get(blob);
+    const fetchedRevision = tiles?.source.asset.sourceRev ?? plan?.source.version;
+    if (!wanted() || fetchedRevision !== result.revision) return false;
+    const meta: SceneOpenMeta = { ...rec.card?.meta, sceneId: rec.sceneId, srcRev: result.revision,
+      name: rec.name, W: rec.W, H: rec.H, lqPath: rec.lqPath, sceneDir: rec.sceneDir,
+      serverMaskPath: rec.serverMaskPath, stageKind: rec.stageKind, stageSuffix: rec.resolvedSuffix };
+    if (!await applySceneJpgToRec(rec, meta, blob, undefined, true, wanted, undefined, tiles?.source ?? null)) return false;
+    rec.card = markRaw({ row, meta });
+    return rec.srcRev === result.revision;
+  }
+
   /* ---------------- 左侧列表：收藏 / 多选 / 批量清理 / 撤回 ---------------- */
 
   function snapshot(label: string): ListSnapshot {
@@ -4651,6 +4693,37 @@ export const useViewerStore = defineStore('viewer', () => {
     return maskInSource(rec, poly).map(point => clampSourcePixel(point, rec.W, rec.H));
   }
 
+  const preparingPan = new WeakMap<ViewerRec, { revision: string; retry: number }>();
+  const panRetryDelays = [2000, 5000, 9000, 15000];
+
+  async function preparePan(rec: ViewerRec, sceneId: string, revision: string,
+                            attempt: { revision: string; retry: number }) {
+    const key = toRaw(rec);
+    const current = () => preparingPan.get(key) === attempt;
+    const wanted = () => current() && recs.value.includes(rec)
+      && rec.sceneId === sceneId && rec.srcRev === revision && !!rec.maskRois?.length;
+    if (!wanted()) {
+      if (current()) preparingPan.delete(key);
+      return;
+    }
+    const status = await apiPreparePan(loadSrConfig(), sceneId, revision).catch(() => 'busy');
+    if (!current() || status === 'ready' || status === 'unavailable') return;
+    const delay = panRetryDelays[attempt.retry++];
+    if (delay !== undefined && wanted()) {
+      setTimeout(() => { void preparePan(rec, sceneId, revision, attempt); }, delay);
+    } else {
+      preparingPan.delete(key);
+    }
+  }
+
+  function hasMaskArea(poly: Poly): boolean {
+    const origin = poly[0];
+    const edge = origin && poly.find(([x, y]) => x !== origin[0] || y !== origin[1]);
+    if (!edge) return false;
+    const dx = edge[0] - origin[0], dy = edge[1] - origin[1];
+    return poly.some(([x, y]) => dx * (y - origin[1]) !== dy * (x - origin[0]));
+  }
+
   function changeMasks(rec: ViewerRec, polys: Poly[]) {
     maskHistoryFor(rec).record((rec.maskRois ?? []).map(poly => maskInSource(rec, poly)),
       polys.map(poly => maskInSource(rec, poly)));
@@ -4658,6 +4731,13 @@ export const useViewerStore = defineStore('viewer', () => {
     maskHistoryTick.value++;
     refreshRoiStats();
     renderTick.value++;
+    if (rec.sceneId && rec.srcRev && rec.lqPath && !rec.previewOnly && canDrawOn(rec)
+        && preparingPan.get(toRaw(rec))?.revision !== rec.srcRev
+        && polys.some(poly => hasMaskArea(poly) && hasMaskArea(maskExportPoints(rec, poly)))) {
+      const attempt = { revision: rec.srcRev, retry: 0 };
+      preparingPan.set(toRaw(rec), attempt);
+      void preparePan(rec, rec.sceneId, rec.srcRev, attempt);
+    }
   }
   function addMaskPolygonBatch(recId: number, polys: OwnedPoly[], analysisId: string): boolean {
     const rec = recs.value.find(r => r.id === recId);
@@ -5771,6 +5851,7 @@ export const useViewerStore = defineStore('viewer', () => {
     addFiles, importPickerAssets, importPanel, importSubmitting, importError,
     openImportPreferences, confirmImportPanel, cancelImportPanel,
     removeRec, activate, openSceneJpg, fetchTiledSceneOverview, openLocalImage, openPreviewAsset, displayImageRefresh,
+    fineTuneTarget, refreshFineTunedPan,
     // 左侧列表工具条：收藏（置顶）/ 多选 / 批量清理 / 撤回
     recsOrdered, favCount, selectMode, selectedIds, isSelected,
     toggleSelectMode, toggleSelected, clearSelection,

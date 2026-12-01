@@ -139,6 +139,47 @@ class ResolveBase(unittest.TestCase):
 
 
 class TestResolveOk(ResolveBase):
+    def test_pan_prebuild_reports_busy_and_shares_an_inflight_revision(self):
+        from backend.api import app as app_module
+
+        d = make_scene(self.root / "repair-scene", "repair-scene", w=8, h=8)
+        (d / f"{d.name}_NOSR.tif").touch()
+        body = d / f"{d.name}.tif"
+        app = create_app()
+        self._apps.append(app)
+        started, release = threading.Event(), threading.Event()
+
+        def stalled_copy(source, identity):
+            started.set()
+            if not release.wait(5):
+                raise RuntimeError("Copy was not released")
+            return "ready"
+
+        async def exercise():
+            endpoint = f"/api/scenes/{scene_id_abs(body)}/prepare-pan"
+            revision = app_module.source_revision(body)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                first = asyncio.create_task(client.post(endpoint, params={"revision": revision}))
+                shared = None
+                try:
+                    self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                    busy = await client.post(endpoint, params={"revision": "another-revision"})
+                    self.assertEqual(busy.json(), {"status": "busy"})
+                    shared = asyncio.create_task(client.post(endpoint, params={"revision": revision}))
+                    await asyncio.sleep(0)
+                    self.assertFalse(shared.done())
+                finally:
+                    release.set()
+                self.assertEqual((await first).json(), {"status": "ready"})
+                self.assertEqual((await shared).json(), {"status": "ready"})
+                stale = await client.post(endpoint, params={"revision": "another-revision"})
+                self.assertEqual(stale.json(), {"status": "unavailable"})
+
+        with mock.patch.object(app_module.pan_repair, "pan_cache", return_value=self.root / "cache"), \
+             mock.patch.object(app_module.pan_repair, "prepare_pan_candidate", side_effect=stalled_copy) as copier:
+            asyncio.run(exercise())
+        copier.assert_called_once()
+
     def test_slow_scene_resolve_does_not_block_other_users(self):
         from backend.api import app as app_module
         d = self.make_scene()

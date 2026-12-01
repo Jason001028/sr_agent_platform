@@ -62,7 +62,8 @@ from backend.api.paths import PathDeniedError
 from backend.api.platform import (
     _broadcast, _json_body, _run_dataroot, _task_state, derived_mask_path,
     router as platform_router)
-from backend.config import load_config
+from backend.config import load_config, sr_runtime
+from SR_code.variants import repair_sr as pan_repair
 from backend.pathguard import (
     ensure_allowed, ensure_preview_allowed, flat_scene_layout, infer_scene_paths,
     is_allowed, is_preview_only, is_within, looks_like_scene_name,
@@ -83,6 +84,8 @@ from backend.services import plugins as plugin_svc
 from backend.services import run_sr as run_sr_svc
 from backend.services import goal_runtime, goal_worker, batch_worker, evidence_worker, repair_agent
 from backend.api import repair as repair_api
+from backend.api.fine_tune import fine_tune_router
+from backend.api.gpu_telemetry import TelemetryCache, router as gpu_telemetry_router
 from backend.services import scene_search, store as store_mod
 from backend.services.preview_jpg import (PREVIEW_DIVISORS, PREVIEW_JPG_QUALITY,
                                           PreviewError, build_preview_pixels,
@@ -1402,10 +1405,19 @@ def _why_not_scene_dir(d: Path) -> str:
 
 def create_app() -> FastAPI:
     root = paths.scenes_root()
+    pan_prepare = None
+    pan_prepare_key = None
+
+    async def maintain_pan_cache():
+        while True:
+            try:
+                await asyncio.to_thread(pan_repair.purge_pan_cache)
+            except OSError:
+                logging.getLogger(__name__).exception("PAN cache cleanup failed")
+            await asyncio.sleep(30)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        from backend.config import sr_runtime
         from backend.services import local_exec
         from backend.services.session_titles import title_loop
         # Local jobs outlive the API process: reload the durable queue before
@@ -1432,6 +1444,8 @@ def create_app() -> FastAPI:
             asyncio.create_task(image_open_purge_loop(app.state.image_open)),
             asyncio.create_task(_eager_preview_loop(app.state)),
         ]
+        if pan_repair.pan_cache() is not None:
+            app.state.tasks.append(asyncio.create_task(maintain_pan_cache()))
         if os.environ.get("SR_GOAL_WORKER_ENABLED", "1") != "0":
             app.state.tasks.append(asyncio.create_task(goal_worker.goal_loop(app.state)))
         if os.environ.get("SR_BATCH_WORKER_ENABLED", "1") != "0":
@@ -1456,6 +1470,8 @@ def create_app() -> FastAPI:
         # Runs finish persistence before closing their Store. No SSE owns them.
         if app.state.chat_workers:
             await asyncio.gather(*(asyncio.shield(w) for w in tuple(app.state.chat_workers)))
+        if pan_prepare is not None:
+            await pan_prepare
         await app.state.image_open.tiles.close()
         await app.state.heavy_work.close()
         app.state.store.close()
@@ -1505,6 +1521,9 @@ def create_app() -> FastAPI:
     app.include_router(evidence_router)
     # Unified repair entry shared by the tool panel and the Agent tools.
     app.include_router(repair_api.router)
+    app.include_router(fine_tune_router(lambda scene_id: _diff_source_path(scene_id, root)))
+    app.state.gpu_telemetry = TelemetryCache()
+    app.include_router(gpu_telemetry_router)
 
     @app.get("/api/health")
     def health():
@@ -2724,6 +2743,45 @@ def create_app() -> FastAPI:
         restored = app.state.store.restore_hidden_scenes(wanted)
         return {"restored": restored,
                 "hidden_total": len(_hidden_dirs(app.state.store))}
+
+    def prepare_scene_pan(scene_id, revision):
+        try:
+            source = ensure_allowed(_diff_source_path(scene_id, root), kind="file")
+            scene = source.parent
+            if is_preview_only(source) or source.suffix.lower() not in (".tif", ".tiff"):
+                return "unavailable"
+            pinned = "PAN.tif" if scene_search.gf07_pan_body(scene) else None
+            _, body = pan_repair.repair_body(scene, pinned)
+            if (source != body or not scene_search.repair_nosr_path(scene).is_file()
+                    or (scene / "Debug" / "_SRREPAIR.lock").exists()
+                    or any((scene / (body.stem + suffix)).exists()
+                           for suffix in ("_old_latest.tif", "_old_2.tif"))):
+                return "unavailable"
+            identity = pan_repair.pan_identity(body)
+            if source_revision(body) == revision:
+                return pan_repair.prepare_pan_candidate(body, identity)
+        except (PathDeniedError, ValueError):
+            logging.getLogger(__name__).debug("PAN precopy unavailable", exc_info=True)
+        except OSError:
+            logging.getLogger(__name__).debug("PAN precopy failed", exc_info=True)
+            return "busy"
+        return "unavailable"
+
+    @app.post("/api/scenes/{scene_id}/prepare-pan")
+    async def prepare_pan(scene_id: str, revision: str = Query(max_length=128)):
+        nonlocal pan_prepare, pan_prepare_key
+        runtime = sr_runtime()
+        if (pan_repair.pan_cache() is None
+                or (runtime.executor != "local" and runtime.sandbox_root)):
+            return {"status": "unavailable"}
+        key = (scene_id, revision)
+        if pan_prepare is not None and not pan_prepare.done():
+            if pan_prepare_key != key:
+                return {"status": "busy"}
+        else:
+            pan_prepare_key = key
+            pan_prepare = asyncio.create_task(asyncio.to_thread(prepare_scene_pan, scene_id, revision))
+        return {"status": await asyncio.shield(pan_prepare)}
 
     @app.get("/api/scenes/{scene_id}/siblings")
     def scene_siblings(scene_id: str, request: Request,

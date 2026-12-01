@@ -323,24 +323,39 @@ def main():
     # TRT engine is fixed-input -> forced batch=1.
     BATCH = 1
 
-    models, streams = [], []
-    for _ in range(NUM_CTX):
-        if is_trt:
-            import torch_tensorrt  # must be imported here
-            models.append(torch.jit.load('/DiskArray/ProductionSchedule/exe_CentOS7/SR_bundle/mmsr_bundle/codes/tools/trt/t2trt_fp16_realESRGAN_1640.trt'))
-        else:
-            models.append(create_model(opt))
-        streams.append(torch.cuda.Stream())
+    cache = globals().get('repair_model_cache')
+    key_for = globals().get('repair_model_key')
+    key = key_for(ymlpath, opt) if cache is not None and not is_trt else None
+    reused = key is not None and key == cache.get('key')
+    if reused:
+        models, streams, model_opt = cache['loaded']
+        model_opt['log_abs_path'] = opt['log_abs_path']
+        print('[REPAIR MODEL CACHE] hit', flush=True)
+    else:
+        if cache is not None:
+            cache.clear()
+            torch.cuda.empty_cache()
+        models, streams = [], []
+        for _ in range(NUM_CTX):
+            if is_trt:
+                import torch_tensorrt  # must be imported here
+                models.append(torch.jit.load('/DiskArray/ProductionSchedule/exe_CentOS7/SR_bundle/mmsr_bundle/codes/tools/trt/t2trt_fp16_realESRGAN_1640.trt'))
+            else:
+                models.append(create_model(opt))
+            streams.append(torch.cuda.Stream())
     tm['model'] = time.perf_counter() - _t0; _t0 = time.perf_counter()
 
     # warmup: pre-allocate CUDA memory, avoid lazy alloc cross-stream sync
-    dummy = torch.zeros(1, 1, t_ht + 2 * pad, t_wd + 2 * pad).cuda()
-    for m in models:
-        m.feed_data_grid(dummy, need_GT=False)
-        m.test()
-    torch.cuda.synchronize()
-    del dummy
-    logger.info("Multi-context warmup done, {} replica(s) ready".format(NUM_CTX))
+    if not reused:
+        dummy = torch.zeros(1, 1, t_ht + 2 * pad, t_wd + 2 * pad).cuda()
+        for m in models:
+            m.feed_data_grid(dummy, need_GT=False)
+            m.test()
+        torch.cuda.synchronize()
+        del dummy
+        logger.info("Multi-context warmup done, {} replica(s) ready".format(NUM_CTX))
+        if key is not None:
+            cache.update(key=key, loaded=(models, streams, opt))
     checkpoint('warmup')
 
     # ---- mini-batch parallel worker ----
@@ -746,7 +761,8 @@ if __name__ == "__main__":
 
     tl_info = {}
 
-    util.setup_logger('gpu', level=logging.INFO, screen=True)
+    if globals().get('repair_model_cache') is None or not logging.getLogger('gpu').handlers:
+        util.setup_logger('gpu', level=logging.INFO, screen=True)
     logger = logging.getLogger('gpu')
     # CUDA_VISIBLE_DEVICES is injected by Slurm (--gres=gpu:1). Never overwrite it.
 

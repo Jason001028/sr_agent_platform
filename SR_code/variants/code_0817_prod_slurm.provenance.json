@@ -8,11 +8,11 @@
   },
   "variant": {
     "path": "SR_code/variants/code_0817_prod_slurm.py",
-    "sha256": "fc994eaa1cb7daa83b5541b923e6a86b77b9abe13006caafc243390b614410f9"
+    "sha256": "92536f06cd2483678525af168fde305181edb769292ab9cfb2780ca84d2d0a1d"
   },
   "diff": {
     "path": "SR_code/variants/code_0817_prod_slurm.diff",
-    "sha256": "226661296c724ed43a10011f4d9c880c4dae72a8af2a1933c9c8f0c3dd727351"
+    "sha256": "30d5bfa38745dcae9c746f31cb4c54c68738f199d114a5fdc733680d15ec26cf"
   },
   "edits": [
     {
@@ -91,6 +91,24 @@
       "id": "E13",
       "note": "close window output or run the original dense post-processing",
       "anchor_sha256": "741bff75c2adce18048ea89059c411ea523741a49ea52948775d56cbf11ea80c",
+      "occurrences": 1
+    },
+    {
+      "id": "E14",
+      "note": "reuse the single CUDA model and stream with a matching repair model key",
+      "anchor_sha256": "682cd55fb2f94369b48e5d33b8a491b58bc7c2022902ccc51a1207925babed52",
+      "occurrences": 1
+    },
+    {
+      "id": "E15",
+      "note": "warm up and retain newly loaded models only after successful warmup",
+      "anchor_sha256": "80067f3fd415e1a2430f4f1197ebcf247228c2f84b4b10992713ca202dac58a5",
+      "occurrences": 1
+    },
+    {
+      "id": "E16",
+      "note": "reuse the worker GPU logger without adding duplicate handlers",
+      "anchor_sha256": "f12022a4d8a883cbc4eaa70494998e9eb11424684707af65373219566990e487",
       "occurrences": 1
     }
   ]

@@ -91,7 +91,8 @@ const formErr = ref('');
 const formNote = ref('');
 let lastSyncDraft: QueueDraft | null = null;
 /** 运行中任务的耗时每秒现算；只有存在未终结任务时才推进（见 onMounted）。 */
-const nowSec = ref(Math.floor(Date.now() / 1000));
+const clockTick = ref(performance.now());
+const nowSec = computed(() => queue.serverNowSeconds(clockTick.value));
 let ticker: number | undefined;
 
 const f = reactive<QueueForm>(defaultForm());
@@ -208,7 +209,7 @@ onMounted(() => {
   queue.connect();
   // 只在有未终结任务时推进「已运行」计时，空闲时不做无谓的每秒重渲染
   ticker = window.setInterval(() => {
-    if (queue.tasks.some(isActive)) nowSec.value = Math.floor(Date.now() / 1000);
+    if (queue.tasks.some(isActive)) clockTick.value = performance.now();
   }, 1000);
 });
 onUnmounted(() => {

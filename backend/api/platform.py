@@ -39,6 +39,7 @@ import re
 import os
 import stat
 import tempfile
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -1197,7 +1198,7 @@ async def _json_body(request: Request) -> dict:
 def list_queue(request: Request):
     state = request.app.state
     tasks = [_task_view(state, t) for t in state.store.list_sr_tasks()]
-    return {"tasks": tasks}
+    return {"tasks": tasks, "server_now": time.time()}
 
 
 @router.get("/api/queue/{task_id}/image-refresh")

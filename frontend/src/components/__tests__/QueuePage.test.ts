@@ -20,7 +20,7 @@ it('toggles the failure details below the status without showing details from a 
   const reason = 'Mask dimensions match neither body nor NOSR';
   const task = { task_id: 1, job_id: 42, state: 'FAILED', fingerprint: 'fp', failure_reason: reason,
     params: { lq_path: '/DiskArray/scene', sr_scale: 2 }, created_at: 0 } as QueueTask;
-  const queue = reactive({ tasks: [task], list: vi.fn(), connect: vi.fn(), disconnect: vi.fn() });
+  const queue = reactive({ tasks: [task], list: vi.fn(), connect: vi.fn(), disconnect: vi.fn(), serverNowSeconds: () => 0 });
   state.queue = queue;
   const root = document.createElement('div');
   const app = createApp(QueuePage);
@@ -46,7 +46,7 @@ it('downloads this job attempt from the actions cell and exposes the full parame
   const maskPath = `${lqPath}/publication_mask.tif`;
   const task = { task_id: 5, job_id: 42, state: 'COMPLETED', fingerprint: 'fp',
     params: { lq_path: lqPath, mask_path: maskPath, sr_scale: 2, suffix: 'test' }, created_at: 0 } as QueueTask;
-  state.queue = reactive({ tasks: [task], list: vi.fn(), connect: vi.fn(), disconnect: vi.fn() });
+  state.queue = reactive({ tasks: [task], list: vi.fn(), connect: vi.fn(), disconnect: vi.fn(), serverNowSeconds: () => 0 });
   const report = new Blob(['timing report'], { type: 'text/plain' });
   state.timing.mockResolvedValueOnce(report);
   const root = document.createElement('div');

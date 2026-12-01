@@ -18,12 +18,20 @@ REPAIR_TIMING = re.compile(r'^\[REPAIR TIMING\] (\w+): (\d+\.\d+)s(?: (.*))?$')
 SR_WALL = re.compile(r'^\[SR WALL\] (\w+): (\d+\.\d+)s$')
 REPAIR_WINDOWS = re.compile(r'^\[REPAIR WINDOW OUTPUT\] (\d+) windows written$')
 INFER_START = re.compile(r'^\[REPAIR INFER START\] (\d+\.\d+)$')
+GPU_MEMORY = re.compile(r'^\[REPAIR GPU MEMORY\] allocated=(\d+) reserved=(\d+)$')
 
 
 def read_log(path):
     result, pending = {}, None
     with path.open(encoding='utf-8', errors='replace') as stream:
         for line in stream:
+            if line.strip() == '[REPAIR MODEL CACHE] hit':
+                result['repair_model_cache_hit'] = True
+                continue
+            memory = GPU_MEMORY.match(line)
+            if memory:
+                result['repair_gpu_memory_bytes'] = {'allocated': int(memory[1]), 'reserved': int(memory[2])}
+                continue
             wall = SR_WALL.match(line)
             if wall:
                 result.setdefault('launcher_seconds', {})[wall[1]] = float(wall[2])

@@ -1,0 +1,184 @@
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import threading
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+from SR_code.variants import repair_sr
+from backend.services import fine_tune as tune
+from backend.tests import allowed_roots_env
+
+
+@pytest.fixture
+def pan_scene(tmp_path, monkeypatch):
+    gdal = pytest.importorskip('osgeo.gdal')
+    osr = pytest.importorskip('osgeo.osr')
+    for name, value in allowed_roots_env(tmp_path).items():
+        monkeypatch.setenv(name, value)
+    scene = tmp_path / 'scene'
+    debug = scene / 'Debug'
+    debug.mkdir(parents=True)
+    (scene / 'scene_meta.xml').write_text('<SolarAzimuth/>', encoding='utf-8')
+    pan, mask, cfg = scene / 'PAN.tif', scene / 'mask.tif', tmp_path / 'sr.xml'
+    yy, xx = np.indices((1400, 2376))
+    before = (500 + (xx * 3 + yy * 5) % 60000).astype(np.uint16)
+    before[610, 610] = 0
+    selected = np.zeros(before.shape, dtype=np.uint8)
+    selected[420:940, 460:1120] = 255
+    driver = gdal.GetDriverByName('GTiff')
+    ds = driver.Create(str(pan), before.shape[1], before.shape[0], 1, gdal.GDT_UInt16,
+                       options=['BIGTIFF=YES', 'TILED=YES'])
+    ds.SetGeoTransform((240000, .5, 0, 3940000, 0, -.5))
+    crs = osr.SpatialReference()
+    proj_paths = osr.GetPROJSearchPaths()
+    if crs.ImportFromEPSG(32650):
+        bundled = Path(gdal.__file__).parent / 'data' / 'proj' / 'proj.db'
+        if not bundled.is_file():
+            pytest.skip('no PROJ database available')
+        shutil.copyfile(bundled, tmp_path / 'proj.db')
+        osr.SetPROJSearchPaths([str(tmp_path)])
+    assert crs.ImportFromEPSG(32650) == 0
+    ds.SetProjection(crs.ExportToWkt())
+    ds.SetMetadataItem('PRODUCT', 'PAN')
+    ds.GetRasterBand(1).SetNoDataValue(0)
+    ds.GetRasterBand(1).WriteArray(before)
+    ds = None
+    ds = driver.Create(str(mask), before.shape[1], before.shape[0], 1, gdal.GDT_Byte)
+    ds.GetRasterBand(1).WriteArray(selected)
+    ds = None
+    cfg.write_text(f'<x><DatarootLQ>{scene}</DatarootLQ><RepairMode>{repair_sr.MODE}</RepairMode>'
+                   f'<MaskPath>{mask}</MaskPath></x>', encoding='utf-8')
+    receipt = repair_sr.receipt_path(cfg)
+    receipt.write_text(json.dumps({'mode': repair_sr.MODE, 'output': str(pan),
+                                  'output_signature': repair_sr.signature(pan),
+                                  'publication_mask': {'path': str(mask), 'identity': repair_sr.pan_identity(mask)}}),
+                       encoding='utf-8')
+    row = {'task_id': 5, 'status': 'COMPLETED', 'config_xml': str(cfg), 'params': {'lq_path': str(scene)}}
+    store = SimpleNamespace(list_sr_tasks=lambda **_: [row], get_sr_task_by_id=lambda _: row)
+    try:
+        yield pan, mask, before, selected, receipt, store
+    finally:
+        osr.SetPROJSearchPaths(proj_paths)
+
+
+def test_native_bigtiff_apply_and_undo(pan_scene):
+    pan, _, before, selected, receipt, store = pan_scene
+    originals = receipt.read_bytes()
+    polygon = [(580, 540), (880, 595), (780, 820), (565, 780)]
+    binding = tune.bind(store, pan, tune.read_state(pan))
+    pixels, flags, meta = tune.frozen_window(binding, (650, 650), polygon)
+    assert np.array_equal(tune.adjust(pixels, flags, meta, dict(brightness=0, sharpness=0, contrast=0)), pixels)
+    params = dict(brightness=28, sharpness=15, contrast=8)
+    expected = tune.adjust(pixels, flags, meta, params)
+    with tune.raster(pan) as ds:
+        definition = tune.properties(ds)
+        assert 'UTM zone 50N' in definition['projection']
+    result = tune.transact(binding, (650, 650), polygon, params)
+    assert result['changed'] > 0 and result['undo_available']
+    with tune.raster(pan) as ds:
+        published = ds.ReadAsArray()
+        assert tune.properties(ds) == definition
+    x, y, w, h = meta['box']
+    assert np.array_equal(published[y:y+h, x:x+w], expected)
+    assert np.array_equal(published[selected == 0], before[selected == 0])
+    assert published[610, 610] == 0
+    assert receipt.read_bytes() == originals
+    assert repair_sr.signature(pan) != json.loads(originals)['output_signature']
+    state = tune.read_state(pan)
+    previous = tune.repository(pan) / state['events'][-1]['backup']
+    assert not previous.samefile(pan)
+    with tune.raster(previous) as ds:
+        assert np.array_equal(ds.ReadAsArray(), before)
+    undone = tune.transact(tune.bind(store, pan, state), (650, 650), polygon, None, undo=True)
+    assert not undone['undo_available']
+    assert result['revision'] != undone['revision']
+    with tune.raster(pan) as ds:
+        assert np.array_equal(ds.ReadAsArray(), before)
+    assert receipt.read_bytes() == originals
+
+
+def test_candidate_failure_and_concurrent_write_keep_original(pan_scene):
+    pan, _, before, _, _, store = pan_scene
+    binding = tune.bind(store, pan, tune.read_state(pan))
+    params = dict(brightness=8, sharpness=0, contrast=0)
+    entered, released = threading.Event(), threading.Event()
+
+    def fail_candidate(*_):
+        entered.set()
+        assert released.wait(10)
+        raise ValueError('injected candidate verification failure')
+
+    with patch.object(tune, 'verify_tiff', side_effect=fail_candidate), ThreadPoolExecutor() as pool:
+        first = pool.submit(tune.transact, binding, (800, 680), None, params)
+        try:
+            assert entered.wait(10)
+            with pytest.raises((BlockingIOError, FileExistsError)):
+                tune.transact(binding, (800, 680), None, params)
+        finally:
+            released.set()
+        with pytest.raises(ValueError, match='injected'):
+            first.result()
+    with tune.raster(pan) as ds:
+        assert np.array_equal(ds.ReadAsArray(), before)
+    assert tune.read_state(pan)['pending'] is None
+    assert repair_sr.pan_identity(pan) == binding.identity
+
+
+def test_post_replace_verification_failure_restores_independent_backup(pan_scene):
+    pan, _, before, _, _, store = pan_scene
+    binding = tune.bind(store, pan, tune.read_state(pan))
+    with patch.object(tune, 'digest', return_value=hashlib.sha256(b'expected different pixels').hexdigest()) as mock_digest:
+        mock_digest.side_effect = [mock_digest.return_value, 'failed']
+        with pytest.raises(tune.FineTuneConflict, match='已从独立备份恢复'):
+            tune.transact(binding, (800, 680), None, dict(brightness=10, sharpness=0, contrast=0))
+    with tune.raster(pan) as ds:
+        assert np.array_equal(ds.ReadAsArray(), before)
+    state = tune.read_state(pan)
+    assert state['events'][-1]['action'] == 'restore' and state['active'] is None
+    assert state['pending'] is None
+
+
+def test_interrupted_publish_recovers_ledger_without_reapplying(pan_scene):
+    pan, _, _, _, _, store = pan_scene
+    binding = tune.bind(store, pan, tune.read_state(pan))
+    sync = tune.sync_directory
+
+    def intermittent_sync(directory):
+        if directory == pan.parent:
+            raise OSError('injected interruption after replace')
+        return sync(directory)
+
+    with patch.object(tune, 'sync_directory', side_effect=intermittent_sync):
+        with pytest.raises(tune.FineTuneConflict, match='正式路径已切换'):
+            tune.transact(binding, (800, 680), None, dict(brightness=8, sharpness=0, contrast=0))
+    state = tune.read_state(pan)
+    current = repair_sr.signature(pan)
+    assert current == state['pending']['candidate_signature']
+    with repair_sr.repair_run_directory(pan.parent / 'Debug', pan):
+        tune.recover(pan, state)
+    assert state['pending'] is None
+    assert state['events'][-1]['action'] == 'apply'
+    assert repair_sr.signature(pan) == current
+
+
+def test_rejects_changed_publication_mask(pan_scene):
+    pan, mask, _, _, _, store = pan_scene
+    with mask.open('ab') as stream:
+        stream.write(b'changed')
+    with pytest.raises(tune.FineTuneConflict, match='有效修复掩码'):
+        tune.bind(store, pan, tune.read_state(pan))
+
+
+def test_worker_compensation_golden_vector():
+    pixels = np.array([[10, 20, 30, 40], [50, 30, 65, 80], [90, 100, 110, 120]], dtype=np.uint16)
+    flags = np.array([[1, 3, 1, 1], [3, 7, 7, 3], [1, 1, 1, 1]], dtype=np.uint8)
+    meta = {'pivot': 47.5, 'nodata': 0, 'upper': 255}
+    np.testing.assert_array_equal(tune.adjust(pixels, flags, meta,
+                                               dict(brightness=7, sharpness=50, contrast=10)),
+                                  [[10, 20, 30, 40], [50, 27, 79, 80], [90, 100, 110, 120]])

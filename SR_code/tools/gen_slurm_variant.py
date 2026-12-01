@@ -86,6 +86,29 @@ DENSE_POST = """    img_no_wrap = util.cut_down_wrap(result_sr_wrap, tl_obj["ori
     checkpoint('write_tiff')
 """
 
+MODEL_LOOP = """    models, streams = [], []
+    for _ in range(NUM_CTX):
+        if is_trt:
+            import torch_tensorrt  # must be imported here
+            models.append(torch.jit.load('/DiskArray/ProductionSchedule/exe_CentOS7/SR_bundle/mmsr_bundle/codes/tools/trt/t2trt_fp16_realESRGAN_1640.trt'))
+        else:
+            models.append(create_model(opt))
+        streams.append(torch.cuda.Stream())
+"""
+WARMUP = """    dummy = torch.zeros(1, 1, t_ht + 2 * pad, t_wd + 2 * pad).cuda()
+    for m in models:
+        m.feed_data_grid(dummy, need_GT=False)
+        m.test()
+    torch.cuda.synchronize()
+    del dummy
+    logger.info("Multi-context warmup done, {} replica(s) ready".format(NUM_CTX))
+"""
+
+
+def _indent(source):
+    return "".join("    " + line for line in source.splitlines(True))
+
+
 EDITS = [
     # E1 -- module-level load_library() with no guard: a missing .so kills the
     # process during import, before any log file exists.  Mirror the precedent
@@ -244,6 +267,38 @@ EDITS = [
         + "".join("    " + line if line.strip() else line for line in DENSE_POST.splitlines(True)),
         1,
     ),
+    (
+        "E14", MODEL_LOOP,
+        "    cache = globals().get('repair_model_cache')\n"
+        "    key_for = globals().get('repair_model_key')\n"
+        "    key = key_for(ymlpath, opt) if cache is not None and not is_trt else None\n"
+        "    reused = key is not None and key == cache.get('key')\n"
+        "    if reused:\n"
+        "        models, streams, model_opt = cache['loaded']\n"
+        "        model_opt['log_abs_path'] = opt['log_abs_path']\n"
+        "        print('[REPAIR MODEL CACHE] hit', flush=True)\n"
+        "    else:\n"
+        "        if cache is not None:\n"
+        "            cache.clear()\n"
+        "            torch.cuda.empty_cache()\n"
+        + _indent(MODEL_LOOP),
+        1,
+    ),
+    (
+        "E15", WARMUP,
+        "    if not reused:\n"
+        + _indent(WARMUP)
+        + "        if key is not None:\n"
+        "            cache.update(key=key, loaded=(models, streams, opt))\n",
+        1,
+    ),
+    (
+        "E16",
+        "    util.setup_logger('gpu', level=logging.INFO, screen=True)",
+        "    if globals().get('repair_model_cache') is None or not logging.getLogger('gpu').handlers:\n"
+        "        util.setup_logger('gpu', level=logging.INFO, screen=True)",
+        1,
+    ),
 ]
 
 # One-line rationale per edit id, copied into provenance.json for review.
@@ -261,6 +316,9 @@ EDIT_NOTES = {
     "E11": "use the repair window writer for same-grid SR and skip background bicubic",
     "E12": "allocate the dense output in the full-image SR branch",
     "E13": "close window output or run the original dense post-processing",
+    "E14": "reuse the single CUDA model and stream with a matching repair model key",
+    "E15": "warm up and retain newly loaded models only after successful warmup",
+    "E16": "reuse the worker GPU logger without adding duplicate handlers",
 }
 
 

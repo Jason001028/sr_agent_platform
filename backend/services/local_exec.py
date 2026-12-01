@@ -64,6 +64,7 @@ import threading
 import time
 from pathlib import Path
 
+from SR_code.variants.repair_sr import repair_gpu_index
 from backend.config import SR_DEFAULT_OPTIONS_YML, sr_runtime
 
 from . import slurm
@@ -884,6 +885,15 @@ def resolve_quarantine(job_id: Optional[int] = None) -> int:
     return released
 
 
+def telemetry_job_roots(job_ids) -> dict:
+    """Read verified live roots without querying or updating job status."""
+    _ensure_loaded()
+    with _LOCK:
+        rows = [dict(_JOBS[job_id]) for job_id in job_ids
+                if job_id in _JOBS and _JOBS[job_id].get("state") == "running"]
+    return {row["pid"]: row["job_id"] for row in rows if _identity_matches(row)}
+
+
 def status(job_id, exit_code_file=None) -> dict:
     """{"job_id", "active", "state", "exit_code"} — same shape as slurm's.
 
@@ -1007,10 +1017,15 @@ def _find_key(data, key):
 
 
 def _preflight_key(runtime) -> tuple:
+    try:
+        repair_gpu = repair_gpu_index(executor="local")
+    except ValueError:
+        repair_gpu = os.environ.get("SR_REPAIR_GPU")
     return (
         runtime.work_dir, runtime.python, runtime.bundle_dir,
         os.environ.get("SR_SR_SCRIPT") or "",
         runtime.local_gpu,
+        repair_gpu,
         SR_DEFAULT_OPTIONS_YML,
         os.environ.get("SR_NVIDIA_SMI") or "",
         os.environ.get("SR_PREFLIGHT_IMPORTS") or PREFLIGHT_IMPORTS_DEFAULT,
@@ -1138,7 +1153,14 @@ def _run_preflight(runtime) -> dict:
             checks, "gpu",
             f"SR_LOCAL_GPU={runtime.local_gpu!r} 中的 {missing} 不在可用 GPU "
             f"{sorted(available)} 中")
-    checks["gpu"] = {"ok": True, "detail": runtime.local_gpu}
+    try:
+        repair_gpu = repair_gpu_index(executor="local")
+    except ValueError as exc:
+        return _fail_preflight(checks, "gpu", str(exc))
+    if str(repair_gpu) not in available:
+        return _fail_preflight(checks, "gpu",
+                               f"SR_REPAIR_GPU 实际用卡 {repair_gpu} 不在可用 GPU {sorted(available)} 中")
+    checks["gpu"] = {"ok": True, "detail": runtime.local_gpu, "repair_gpu": repair_gpu}
 
     return {"ok": True, "reason": None, "checks": checks,
             "checked_at": time.time()}

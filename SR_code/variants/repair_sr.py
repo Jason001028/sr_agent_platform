@@ -5,6 +5,8 @@ Inference runs in a private scene with an independent NOSR copy. Original PAN,
 NOSR and metadata are untouched until a validated candidate is published.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import math
@@ -13,11 +15,16 @@ import errno
 from pathlib import Path
 import re
 import runpy
+import select
 import shutil
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import traceback
 import xml.etree.ElementTree as ET
 
 MODE = 'pan-nosr-v1'
@@ -29,6 +36,21 @@ _GF07_SCENE_RE = re.compile(r'(?:JX)?GF07[A-Z0-9]*_', re.IGNORECASE)
 #: lives; the SR model then gets the leftovers and a tile's forward OOMs.
 #: Card 1 is kept free of the LLM service.
 INFERENCE_GPU = 1
+
+
+def repair_gpu_index(environ=None, platform=None, executor=None):
+    environ = os.environ if environ is None else environ
+    platform = sys.platform if platform is None else platform
+    executor = executor or environ.get('SR_EXECUTOR')
+    if not (platform.startswith('linux') and executor == 'local'):
+        return INFERENCE_GPU
+    try:
+        gpu = int(environ.get('SR_REPAIR_GPU', str(INFERENCE_GPU)))
+    except ValueError:
+        gpu = -1
+    if gpu < 0:
+        raise ValueError('SR_REPAIR_GPU must be a nonnegative GPU index')
+    return gpu
 
 #: Model-side markers for a swallowed per-tile failure. The bundle's
 #: `test()` catches RuntimeError, leaves `fake_H` from the previous tile and
@@ -210,6 +232,147 @@ def copy_candidate(source, destination):
     return 'copy'
 
 
+def pan_identity(path):
+    st = path.stat()
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def pan_cache():
+    configured = os.environ.get('SR_PAN_CACHE_DIR')
+    if configured and sys.platform.startswith('linux'):
+        return Path(configured).resolve()
+
+
+@contextmanager
+def pan_cache_lock(cache, wait=False, name='.lock'):
+    import fcntl
+
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (cache / name).open('ab') as fd:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
+def pan_cache_slot(cache, source, identity):
+    key = hashlib.sha256(json.dumps([str(source), identity]).encode('utf-8')).hexdigest()
+    return cache / key
+
+
+def discard_pan_slot(slot):
+    for name in ('source.json', 'pan.tif'):
+        try:
+            (slot / name).unlink()
+        except FileNotFoundError:
+            pass
+    slot.rmdir()
+
+
+def ready_pan_slot(slot):
+    if slot.is_symlink() or (slot / 'pan.tif').is_symlink() or (slot / 'source.json').is_symlink():
+        return None
+    try:
+        state = json.loads((slot / 'source.json').read_text(encoding='utf-8'))
+        if (time.time() - state['ready_at'] < 180
+                and pan_identity(Path(state['source'])) == state['identity']
+                and pan_identity(slot / 'pan.tif') == state['copy']):
+            return state
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def _purge_pan_slots(cache):
+    for slot in cache.iterdir():
+        if not re.fullmatch('[a-f0-9]{64}', slot.name) or slot.is_symlink() or not slot.is_dir():
+            continue
+        with pan_cache_lock(cache / '.slots', name=slot.name) as acquired:
+            if acquired and slot.is_dir() and ready_pan_slot(slot) is None:
+                discard_pan_slot(slot)
+
+
+def purge_pan_cache():
+    cache = pan_cache()
+    if cache is not None and cache.is_dir():
+        with pan_cache_lock(cache) as acquired:
+            if acquired:
+                _purge_pan_slots(cache)
+
+
+def prepare_pan_candidate(source, identity):
+    cache = pan_cache()
+    if cache is None:
+        return 'unavailable'
+    requested_at = time.time()
+    with pan_cache_lock(cache) as acquired:
+        if not acquired:
+            return 'busy'
+        _purge_pan_slots(cache)
+        slot = pan_cache_slot(cache, source, identity)
+        with pan_cache_lock(cache / '.slots', name=slot.name) as admitted:
+            if not admitted:
+                return 'busy'
+            if (cache.stat().st_dev != identity[0] or pan_identity(source) != identity
+                    or slot.is_symlink() or (source.parent / 'Debug' / '_SRREPAIR.lock').exists()):
+                return 'unavailable'
+            if slot.is_dir():
+                if ready_pan_slot(slot) is not None:
+                    return 'ready'
+                discard_pan_slot(slot)
+            if shutil.disk_usage(str(cache)).free < identity[2] or sum(
+                    bool(re.fullmatch('[a-f0-9]{64}', p.name)) for p in cache.iterdir()) >= 4:
+                return 'busy'
+            slot.mkdir(mode=0o700)
+            target = slot / 'pan.tif'
+            try:
+                started = time.monotonic()
+                method = copy_candidate(source, target)
+                copied = pan_identity(target)
+                if (copied[2] != identity[2] or copied[:2] == identity[:2]
+                        or pan_identity(source) != identity):
+                    raise ValueError('PAN changed during speculative copy')
+                (slot / 'source.json').write_text(json.dumps({
+                    'source': str(source), 'identity': identity, 'copy': copied,
+                    'requested_at': requested_at, 'ready_at': time.time(),
+                }), encoding='utf-8')
+                repair_timing('precopy_candidate', started, ' method=' + method)
+                return 'ready'
+            except BaseException:
+                discard_pan_slot(slot)
+                raise
+
+
+def build_pan_candidate(source, identity, target):
+    started = time.monotonic()
+    cache = pan_cache()
+    if cache is not None:
+        slot = pan_cache_slot(cache, source, identity)
+        locks = cache / '.slots'
+        try:
+            if cache.stat().st_dev == identity[0] and ((locks / slot.name).is_file() or slot.is_dir()):
+                # A submitted job waits only for a copy of its own revision.
+                with pan_cache_lock(locks, wait=True, name=slot.name):
+                    state = ready_pan_slot(slot)
+                    if state is not None and state['identity'] == identity and state['source'] == str(source):
+                        os.replace(str(slot / 'pan.tif'), str(target))
+                        try:
+                            discard_pan_slot(slot)
+                        except OSError as exc:
+                            print('Cannot discard PAN cache slot: ' + str(exc), file=sys.stderr)
+                        repair_timing('copy_candidate', started, ' method=prebuilt')
+                        return state.get('requested_at')
+        except OSError:
+            if target.is_file():
+                raise
+    method = copy_candidate(source, target)
+    if (pan_identity(source) != identity or target.stat().st_size != identity[2]):
+        raise ValueError('PAN changed while preparing the candidate')
+    repair_timing('copy_candidate', started, ' method=' + method)
+
+
 def repair_timing(stage, started, detail=''):
     repair_elapsed(stage, time.monotonic() - started, detail)
 
@@ -276,8 +439,25 @@ def model_window_index(model):
     return index
 
 
+def compensate_dn(values, detail, pivot, brightness, sharpness, contrast, lower, upper):
+    """Sharpen, contrast about a fixed pivot, brighten, ties-to-even, clip."""
+    import numpy as np
+
+    shifted = values.astype(np.float64)
+    if sharpness:
+        shifted += detail * (sharpness / 100)
+    if contrast:
+        shifted = pivot + (shifted - pivot) * (1 + contrast / 100)
+    shifted += brightness
+    np.rint(shifted, out=shifted)
+    low = int(np.count_nonzero(shifted < lower))
+    high = int(np.count_nonzero(shifted > upper))
+    np.clip(shifted, lower, upper, out=shifted)
+    return shifted.astype(values.dtype), low, high
+
+
 def compose(gdal, pan, nosr, mask, model, destination, work, *, constrained=False,
-            brightness_dn=0, sharpness_pct=0, contrast_pct=0):
+            brightness_dn=0, sharpness_pct=0, contrast_pct=0, candidate_ready=False):
     """Keep PAN's TIFF layout and byte size, replace pixels in bounded blocks."""
     import numpy as np
     current = _open(gdal, pan)
@@ -318,9 +498,10 @@ def compose(gdal, pan, nosr, mask, model, destination, work, *, constrained=Fals
     selection = _open(gdal, mask)
     if _size(selection) != (width, height):
         raise ValueError('Publication mask must match current PAN dimensions')
-    started = time.monotonic()
-    copy_method = copy_candidate(Path(pan), Path(destination))
-    repair_timing('copy_candidate', started, ' method=' + copy_method)
+    if not candidate_ready:
+        started = time.monotonic()
+        copy_method = copy_candidate(Path(pan), Path(destination))
+        repair_timing('copy_candidate', started, ' method=' + copy_method)
     current_band = current.GetRasterBand(1)
     model_band = inferred.GetRasterBand(1)
     current_nodata = current_band.GetNoDataValue()
@@ -448,20 +629,11 @@ def compose(gdal, pan, nosr, mask, model, destination, work, *, constrained=Fals
                         raise ValueError('Invalid PAN NBITS for repair compensation')
                     upper = (1 << (bits - (sample_type.kind == 'i'))) - 1
                     lower = -upper - 1 if sample_type.kind == 'i' else 0
-                if sharpness_pct or contrast_pct:
-                    shifted = replacement.astype(np.float64)
-                    if sharpness_pct:
-                        shifted += sharpen(shifted, roi, x, y, w, h) * (sharpness_pct / 100)
-                    if contrast_pct:
-                        shifted = pivot + (shifted - pivot) * (1 + contrast_pct / 100)
-                    shifted += brightness_dn
-                    np.rint(shifted, out=shifted)
-                else:
-                    shifted = replacement.astype(np.int64) + brightness_dn
-                clipped_low += int(np.count_nonzero(shifted < lower))
-                clipped_high += int(np.count_nonzero(shifted > upper))
-                np.clip(shifted, lower, upper, out=shifted)
-                replacement = shifted.astype(sample_type)
+                detail = sharpen(replacement.astype(np.float64), roi, x, y, w, h) if sharpness_pct else None
+                replacement, low, high = compensate_dn(replacement, detail, pivot, brightness_dn,
+                                                      sharpness_pct, contrast_pct, lower, upper)
+                clipped_low += low
+                clipped_high += high
                 if any(np.any(replacement == value) for value in nodata_values):
                     raise ValueError('Repair compensation produced NoData inside the publication mask')
             baseline[roi] = replacement
@@ -534,10 +706,78 @@ def inference_errors(private):
     return found
 
 
-def run(config, sr_script, gdal=None, execute=None, gpu_note=None):
+def cleanup_render_inputs(debug, work_name=None):
+    """Reclaim only files named by an owned run while its scene guard is held."""
+    marker = debug / '_SRREPAIR.lock'
+    if not marker.exists():
+        return
+    try:
+        data = json.loads(marker.read_text(encoding='utf-8'))
+        name, body = data['work'], data['body']
+        if (not re.fullmatch(r'\.repair-[a-z0-9_]+', name)
+                or body not in ('PAN.tif', debug.parent.name + '.tif')):
+            raise ValueError('invalid repair owner')
+    except (ValueError, TypeError, KeyError):
+        raise ValueError('Scene has a legacy or unrecognized repair lock: ' + str(marker))
+    if work_name is not None and name != work_name:
+        return
+    work = debug / name
+    private = work / debug.parent.name
+    if work.is_symlink() or private.is_symlink():
+        raise ValueError('Unsafe repair work directory: ' + str(work))
+    for path in (work / (Path(body).stem + '_repaired.tif'), work / 'nosr-input.tif',
+                 private / 'PAN.tif', private / (debug.parent.name + '.tif')):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+    marker.unlink()
+
+
+@contextmanager
+def repair_run_directory(debug, body):
+    marker = debug / '_SRREPAIR.lock'
+    if not sys.platform.startswith('linux'):
+        fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+        try:
+            yield Path(tempfile.mkdtemp(prefix='.repair-', dir=str(debug)))
+        finally:
+            marker.unlink()
+        return
+
+    # The child inherits the same open flock. The pipe closes when the
+    # adapter dies, even for SIGKILL. If a scheduler kills both, the next
+    # owner can reclaim the journal after taking the released flock.
+    import fcntl
+
+    with (debug / '.sr-repair-guard').open('ab') as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        cleanup_render_inputs(debug)
+        work = Path(tempfile.mkdtemp(prefix='.repair-', dir=str(debug)))
+        owner = work / 'owner.json'
+        owner.write_text(json.dumps({'work': work.name, 'body': body.name}), encoding='utf-8')
+        os.link(str(owner), str(marker))
+        watcher = None
+        try:
+            watcher = subprocess.Popen([
+                sys.executable, str(Path(__file__).resolve()), '--cleanup-run',
+                str(debug), work.name,
+            ], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                pass_fds=(guard.fileno(),), start_new_session=True)
+            yield work
+        finally:
+            try:
+                cleanup_render_inputs(debug, work.name)
+            finally:
+                if watcher is not None:
+                    watcher.stdin.close()
+                    watcher.wait()
+
+
+def run(config, sr_script, gdal=None, execute=None, gpu_note=None, warm_idle=0):
     if gdal is None:
         from osgeo import gdal
-    execute = execute or subprocess.check_call
     if hasattr(gdal, 'UseExceptions'):
         gdal.UseExceptions()
     config = Path(config).resolve()
@@ -601,14 +841,16 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None):
             raise ValueError('Queued repair input changed: ' + str(path))
     debug = scene / 'Debug'
     debug.mkdir(exist_ok=True)
-    lock = debug / '_SRREPAIR.lock'
-    fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    os.close(fd)
-    work = Path(tempfile.mkdtemp(prefix='.repair-', dir=str(debug)))
+    lifetime = ExitStack()
     aliases = []
     local_copy = None
+    copy_pool = None
     try:
+        work = lifetime.enter_context(repair_run_directory(debug, body))
+        candidate = work / (body_stem + '_repaired.tif')
+        body_identity = pan_identity(body)
         body_sig, nosr_sig, mask_sig = signature(body), signature(nosr), signature(mask)
+        mask_identity = pan_identity(mask)
         nosr_ctime = nosr.stat().st_ctime_ns
         p, n, m = _open(gdal, body), _open(gdal, nosr), _open(gdal, mask)
         pw, ph = _size(p)
@@ -698,11 +940,20 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None):
                 root.remove(node)
         stage_config = work / 'inference.xml'
         tree.write(str(stage_config), encoding='utf-8', xml_declaration=True)
+        copy_pool = ThreadPoolExecutor(max_workers=1)
+        pending_candidate = copy_pool.submit(build_pan_candidate, body, body_identity, candidate)
         started = time.monotonic()
         try:
-            execute([sys.executable, str(Path(__file__).resolve()), '--infer',
-                     '--sr-script', str(Path(sr_script).resolve()), '--pan-size', str(pw), str(ph),
-                     '-f', str(stage_config)])
+            script = Path(sr_script).resolve()
+            if not (warm_idle and execute is None
+                    and warm_inference(script, stage_config, [pw, ph], warm_idle)):
+                with ExitStack() as inference:
+                    if warm_idle and execute is None:
+                        inference.enter_context(gpu_execution_lease())
+                    (execute or subprocess.check_call)([
+                        sys.executable, str(Path(__file__).resolve()), '--infer',
+                        '--sr-script', str(script), '--pan-size', str(pw), str(ph),
+                        '-f', str(stage_config)])
         finally:
             repair_timing('inference_subprocess', started)
         started = time.monotonic()
@@ -718,15 +969,21 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None):
         if not verdict.ok or verdict.skip:
             raise ValueError('Inference produced no verified repair: ' + verdict.reason_text)
         repair_timing('verify_intermediate', started)
-        candidate = work / (body_stem + '_repaired.tif')
         if signature(source_copy) != copy_sig or source_copy.stat().st_ctime_ns != copy_ctime:
             raise ValueError('Staged NOSR changed during inference')
+        started = time.monotonic()
+        first_mask_at = pending_candidate.result()
+        repair_timing('wait_candidate', started)
+        if pan_identity(body) != body_identity:
+            raise ValueError('PAN changed before composition; nothing published')
         # Read the original in the compositor so GDAL sees its existing sidecars.
         compensation = compose(gdal, body, nosr, full_mask, verdict.output, candidate, work,
                                constrained=proof is not None, brightness_dn=brightness_dn,
-                               sharpness_pct=sharpness_pct, contrast_pct=contrast_pct)
+                               sharpness_pct=sharpness_pct, contrast_pct=contrast_pct,
+                               candidate_ready=True)
         started = time.monotonic()
-        if ([signature(body), signature(nosr), signature(mask)] != [body_sig, nosr_sig, mask_sig]
+        if (pan_identity(body) != body_identity or pan_identity(mask) != mask_identity
+                or [signature(body), signature(nosr), signature(mask)] != [body_sig, nosr_sig, mask_sig]
                 or nosr.stat().st_ctime_ns != nosr_ctime or signature(source_copy) != copy_sig):
             raise ValueError('Repair input changed during inference; nothing published')
         if stage and (signature(frozen_source) != stage['source_signature']
@@ -749,11 +1006,14 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None):
             backup.unlink()
             raise
         repair_timing('publish_pan', started)
+        if first_mask_at is not None:
+            repair_elapsed('first_mask_to_publish', max(0, time.time() - first_mask_at))
         started = time.monotonic()
         receipt = {'mode': MODE, 'output': str(body), 'backup': str(backup), 'nosr': str(nosr),
                    'output_signature': signature(body), 'backup_signature': body_sig,
                    'nosr_signature': nosr_sig, 'width': pw, 'height': ph,
                    'size_bytes': body_sig[0]}
+        receipt['publication_mask'] = {'path': str(mask), 'identity': mask_identity}
         receipt.update(compensation)
         if proof is not None:
             receipt['land_constraint'] = proof
@@ -776,11 +1036,253 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None):
     finally:
         # Retain diagnostics and results while releasing private input aliases.
         try:
+            if copy_pool is not None:
+                copy_pool.shutdown(wait=True)
+                if candidate.exists():
+                    try:
+                        candidate.unlink()
+                    except OSError as exc:
+                        print('Cannot remove unused PAN candidate: ' + str(exc), file=sys.stderr)
             for path in aliases + ([local_copy] if local_copy else []):
                 if path.exists() or path.is_symlink():
                     path.unlink()
         finally:
-            lock.unlink()
+            lifetime.close()
+
+
+def repair_model_key(yaml_path, options):
+    try:
+        weights = options['path']['pretrain_model_G']
+        if not weights:
+            return None
+        yaml_path, weights = Path(yaml_path).resolve(), Path(weights).resolve()
+        return (hashlib.sha256(yaml_path.read_bytes()).digest(), str(weights), pan_identity(weights))
+    except (KeyError, OSError, TypeError):
+        return None
+
+
+def run_inference(script, config, pan_size, cache=None):
+    print('[REPAIR INFER START] {:.6f}'.format(time.time()), flush=True)
+    # The production file-size heuristic classifies some valid NOSR
+    # inputs as already SRed. Selection is explicit inside this private
+    # scene, so bypass that heuristic without editing production util.
+    if str(script.parent) not in sys.path:
+        sys.path.insert(0, str(script.parent))
+    import utils.util as util
+    def select_input(directory, file_type, previous_step):
+        name = 'PAN.tif' if previous_step == 'RC' else Path(directory).name + file_type
+        path = Path(directory) / name
+        if not path.is_file():
+            raise ValueError('Missing staged NOSR input: ' + str(path))
+        return str(path)
+    util.get_l1_pan_tif_rcsc = select_input
+
+    def repair_window_output(path, tl_obj, scale, clip_bounds):
+        width = tl_obj['ori_wd'] * scale
+        height = tl_obj['ori_ht'] * scale
+        if pan_size != [width, height]:
+            return None
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        return WindowOutput(gdal, path, width, height,
+                            tl_obj['wrap_lt'] * scale, tl_obj['wrap_top'] * scale,
+                            clip_bounds)
+
+    sys.argv = [str(script), '-f', str(config)]
+    runpy.run_path(str(script), run_name='__main__',
+                   init_globals={'repair_window_output': repair_window_output,
+                               'repair_model_cache': cache, 'repair_model_key': repair_model_key})
+
+
+def warm_socket_path():
+    # A short, private local path avoids Unix socket length limits and keeps
+    # the worker scoped to the service account and the selected physical GPU.
+    directory = Path('/tmp') / ('sr-warm-%d' % os.getuid())
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError('Unsafe SR warm socket directory')
+    return directory / ('gpu-%d.sock' % int(os.environ['CUDA_VISIBLE_DEVICES']))
+
+
+@contextmanager
+def gpu_execution_lease(endpoint=None):
+    cold_fallback = endpoint is None
+    with ExitStack() as guard:
+        try:
+            endpoint = endpoint or warm_socket_path()
+            guard.enter_context(pan_cache_lock(endpoint.parent, wait=True,
+                                              name=endpoint.with_suffix('.execution').name))
+        except (OSError, ValueError):
+            if not cold_fallback:
+                raise
+            # An unusable warm directory does not disable the local executor.
+        yield
+
+
+def warm_inference(script, config, size, idle):
+    if b"globals().get('repair_model_cache')" not in script.read_bytes():
+        return False
+    try:
+        endpoint = warm_socket_path()
+    except (OSError, ValueError) as exc:
+        print('GPU warm startup unavailable; using cold inference: ' + str(exc), flush=True)
+        return False
+    adapter = Path(__file__).resolve()
+    revision = [sys.executable, str(adapter), pan_identity(adapter), str(script), pan_identity(script)]
+    request = {'revision': revision, 'config': str(config), 'size': size, 'idle': idle}
+    daemon_command = [sys.executable, str(adapter), '--warm-worker', str(idle)]
+    deadline = time.monotonic() + 10
+    launch = None
+    while time.monotonic() < deadline:
+        dispatched = False
+        try:
+            with socket.socket(socket.AF_UNIX) as connection:
+                connection.settimeout(max(0.01, deadline - time.monotonic()))
+                try:
+                    connection.connect(str(endpoint))
+                except (FileNotFoundError, ConnectionRefusedError):
+                    if launch is None:
+                        launch = subprocess.Popen(daemon_command, stdin=subprocess.DEVNULL,
+                                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                                  start_new_session=True)
+                        threading.Thread(target=launch.wait, daemon=True).start()
+                    time.sleep(0.05)
+                    continue
+                with connection.makefile('rb') as reply:
+                    if reply.readline() != b'ready\n':
+                        time.sleep(0.05)
+                        continue
+                    connection.settimeout(None)
+                    # A failed send can still have delivered some or all of
+                    # the request. Past this point only an explicit rejection
+                    # can authorize another attempt.
+                    dispatched = True
+                    connection.sendall(json.dumps(request).encode('utf-8') + b'\n')
+                    status = reply.readline().strip()
+        except OSError as exc:
+            if dispatched:
+                raise RuntimeError('GPU warm inference outcome is unknown') from exc
+            print('GPU warm startup unavailable; using cold inference: ' + str(exc), flush=True)
+            return False
+        if status == b'restart':
+            # The worker has explicitly declined the request before inference.
+            launch = None
+            time.sleep(0.05)
+            continue
+        trace = config.with_name('inference-worker.log')
+        if trace.is_file():
+            with trace.open(encoding='utf-8', errors='replace') as log:
+                shutil.copyfileobj(log, sys.stdout)
+        if status != b'ok':
+            raise RuntimeError('GPU warm inference did not complete successfully')
+        return True
+    print('GPU warm startup timed out; using cold inference', flush=True)
+    return False
+
+
+def watch_warm_client(connection, done):
+    while not done.is_set():
+        if select.select([connection], [], [], 0.2)[0]:
+            if not done.is_set():
+                # The adapter was cancelled or killed. Tear down the CUDA
+                # context so the next adapter can start with clean state.
+                os._exit(1)
+            return
+
+
+def warm_job(connection, request, cache):
+    config = Path(request['config'])
+    script = Path(request['revision'][3])
+    done = threading.Event()
+    watcher = threading.Thread(target=watch_warm_client, args=(connection, done), daemon=True)
+    watcher.start()
+    outputs = [os.dup(fd) for fd in (1, 2)]
+    try:
+        with config.with_name('inference-worker.log').open('wb') as log:
+            for fd in (1, 2):
+                os.dup2(log.fileno(), fd)
+            try:
+                try:
+                    run_inference(script, config, request['size'], cache)
+                except SystemExit as exc:
+                    if exc.code not in (None, 0):
+                        raise
+                import torch
+
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                print('[REPAIR GPU MEMORY] allocated={} reserved={}'.format(
+                    torch.cuda.memory_allocated(), torch.cuda.memory_reserved()), flush=True)
+                private = Path(ET.parse(str(config)).getroot().findtext('DatarootLQ'))
+                errors = inference_errors(private)
+                if errors:
+                    print('Inference reported errors: ' + '; '.join(errors), file=sys.stderr)
+                return not errors
+            except BaseException:
+                traceback.print_exc()
+                return False
+            finally:
+                sys.stdout.flush()
+                sys.stderr.flush()
+    finally:
+        for fd, saved in enumerate(outputs, 1):
+            os.dup2(saved, fd)
+            os.close(saved)
+        done.set()
+        watcher.join()
+
+
+def serve_warm_gpu(idle):
+    import fcntl
+
+    endpoint = warm_socket_path()
+    with endpoint.with_suffix('.lock').open('ab') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if endpoint.exists():
+            endpoint.unlink()
+        revision = None
+        cache = {}
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(endpoint))
+            listener.listen()
+            try:
+                while True:
+                    listener.settimeout(idle)
+                    try:
+                        connection, _ = listener.accept()
+                    except socket.timeout:
+                        return
+                    with connection:
+                        try:
+                            connection.settimeout(5)
+                            connection.sendall(b'ready\n')
+                            with connection.makefile('rb') as incoming:
+                                line = incoming.readline(8192)
+                            request = json.loads(line.decode('utf-8'))
+                            if revision is not None and request['revision'] != revision:
+                                connection.sendall(b'restart\n')
+                                return
+                            revision = request['revision']
+                            idle = request['idle']
+                            connection.settimeout(None)
+                            with gpu_execution_lease(endpoint):
+                                ok = warm_job(connection, request, cache)
+                            if not ok:
+                                try:
+                                    connection.sendall(b'failed\n')
+                                except OSError:
+                                    pass
+                                return
+                            connection.sendall(b'ok\n')
+                        except (OSError, ValueError):
+                            continue
+            finally:
+                endpoint.unlink()
 
 
 def main():
@@ -793,44 +1295,20 @@ def main():
     args = parser.parse_args()
     try:
         if args.infer:
-            print('[REPAIR INFER START] {:.6f}'.format(time.time()), flush=True)
-            # The production file-size heuristic classifies some valid NOSR
-            # inputs as already SRed. Selection is explicit inside this private
-            # scene, so bypass that heuristic without editing production util.
-            script = Path(args.sr_script).resolve()
-            sys.path.insert(0, str(script.parent))
-            import utils.util as util
-            def select_input(directory, file_type, previous_step):
-                name = 'PAN.tif' if previous_step == 'RC' else Path(directory).name + file_type
-                path = Path(directory) / name
-                if not path.is_file():
-                    raise ValueError('Missing staged NOSR input: ' + str(path))
-                return str(path)
-            util.get_l1_pan_tif_rcsc = select_input
-
-            def repair_window_output(path, tl_obj, scale, clip_bounds):
-                width = tl_obj['ori_wd'] * scale
-                height = tl_obj['ori_ht'] * scale
-                if args.pan_size != [width, height]:
-                    return None
-                from osgeo import gdal
-
-                gdal.UseExceptions()
-                return WindowOutput(gdal, path, width, height,
-                                    tl_obj['wrap_lt'] * scale, tl_obj['wrap_top'] * scale,
-                                    clip_bounds)
-
-            sys.argv = [str(script), '-f', args.config]
-            runpy.run_path(str(script), run_name='__main__',
-                           init_globals={'repair_window_output': repair_window_output})
+            run_inference(Path(args.sr_script).resolve(), args.config, args.pan_size)
             return 0
         # Pin the card in the parent, before any CUDA import; the --infer child
         # inherits CUDA_VISIBLE_DEVICES. This deliberately overrides the integer
         # Slurm injects, which points every job at the LLM service's card.
-        os.environ['CUDA_VISIBLE_DEVICES'] = str(INFERENCE_GPU)
-        gpu_note = 'card %d (fixed)' % INFERENCE_GPU
+        local_linux = sys.platform.startswith('linux') and os.environ.get('SR_EXECUTOR') == 'local'
+        gpu = repair_gpu_index()
+        os.environ['CUDA_VISIBLE_DEVICES'] = str(gpu)
+        gpu_note = 'card %d (fixed)' % gpu
         print('Repair inference GPU: ' + gpu_note, flush=True)
-        run(args.config, args.sr_script, gpu_note=gpu_note)
+        warm_idle = 0
+        if local_linux:
+            warm_idle = int(os.environ.get('SR_GPU_WARM_IDLE_SEC', '0'))
+        run(args.config, args.sr_script, gpu_note=gpu_note, warm_idle=max(0, warm_idle))
         return 0
     except Exception as exc:
         print('PAN repair failed: ' + str(exc), file=sys.stderr)
@@ -841,4 +1319,10 @@ def main():
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    if len(sys.argv) == 3 and sys.argv[1] == '--warm-worker':
+        serve_warm_gpu(int(sys.argv[2]))
+    elif len(sys.argv) == 4 and sys.argv[1] == '--cleanup-run':
+        sys.stdin.buffer.read()
+        cleanup_render_inputs(Path(sys.argv[2]), sys.argv[3])
+    else:
+        sys.exit(main())

@@ -24,6 +24,7 @@ import { roiOrigGeom, STAT_HI, STAT_CLIP } from '../lib/roiStats.js';
 import QcListPanel from './QcListPanel.vue';
 import CompareListPanel from './CompareListPanel.vue';
 import DiffCandidatesPanel from './DiffCandidatesPanel.vue';
+import FineTuneTool from './FineTuneTool.vue';
 
 const viewer = useViewerStore();
 const diff = useDiffStore();
@@ -157,6 +158,7 @@ function fmtTime(ts: number): string {
 
 <template>
   <div class="rt">
+    <FineTuneTool />
     <!-- 置顶、不折叠：质检 TXT 是这块标签页的主入口，每次都要看，折起来只会多一次点击。
          「自动修复」开关也在这一块里（见 QcListPanel 的 .qc-go-row）。 -->
     <QcListPanel />

@@ -238,7 +238,7 @@ submit_run_sr 返回 → 队列状态：
 > 调度器存量分支（`SR_EXECUTOR=slurm`）落 `slurm.job_status`：squeue 给 PENDING/RUNNING，
 > 终态同样读判定文件，`sacct` 不用。当前部署一律 `local`。
 
-- `GET /api/queue` → `200 {"tasks":[{task_id, fingerprint, session_id, job_id, state, params:{lq_path,mask_path,sr_scale,suffix,gpu,cloud_limit,delete_ori,grid_align}, config_xml, batch_script, log_dir, created_at, updated_at, started_at, finished_at, preview_state, preview_note}, …]}`，按 created_at 倒序。`state` 取内存最近校准结果（缓存），无缓存则当场校准一次（`run_sr.query_job_status`，按执行器分派）。
+- `GET /api/queue` → `200 {"tasks":[{task_id, fingerprint, session_id, job_id, state, params:{lq_path,mask_path,sr_scale,suffix,gpu,cloud_limit,delete_ori,grid_align}, config_xml, batch_script, log_dir, created_at, updated_at, started_at, finished_at, preview_state, preview_note}, …], "server_now": <Unix 秒>}`，按 created_at 倒序。`state` 取内存最近校准结果（缓存），无缓存则当场校准一次（`run_sr.query_job_status`，按执行器分派）。运行中耗时以 `server_now` 为基准，用浏览器单调时钟推进。
   **`preview_state` / `preview_note`（2026-09-20 增）**：产物预览急生成的结局，见 §4.5。
   `preview_state ∈ {null, "running", "done", "skipped", "failed", "cleared"}`（null = 从没生成过；
   `cleared`（2026-09-22 增）= 场景库「清除缓存」把它人工清了，**只由那条端点写**，见 §3.9），

@@ -64,7 +64,62 @@
          exit(0)
  
      # ---- logger ----
-@@ -474,7 +507,7 @@
+@@ -290,24 +323,39 @@
+     # TRT engine is fixed-input -> forced batch=1.
+     BATCH = 1
+ 
+-    models, streams = [], []
+-    for _ in range(NUM_CTX):
+-        if is_trt:
+-            import torch_tensorrt  # must be imported here
+-            models.append(torch.jit.load('/DiskArray/ProductionSchedule/exe_CentOS7/SR_bundle/mmsr_bundle/codes/tools/trt/t2trt_fp16_realESRGAN_1640.trt'))
+-        else:
+-            models.append(create_model(opt))
+-        streams.append(torch.cuda.Stream())
++    cache = globals().get('repair_model_cache')
++    key_for = globals().get('repair_model_key')
++    key = key_for(ymlpath, opt) if cache is not None and not is_trt else None
++    reused = key is not None and key == cache.get('key')
++    if reused:
++        models, streams, model_opt = cache['loaded']
++        model_opt['log_abs_path'] = opt['log_abs_path']
++        print('[REPAIR MODEL CACHE] hit', flush=True)
++    else:
++        if cache is not None:
++            cache.clear()
++            torch.cuda.empty_cache()
++        models, streams = [], []
++        for _ in range(NUM_CTX):
++            if is_trt:
++                import torch_tensorrt  # must be imported here
++                models.append(torch.jit.load('/DiskArray/ProductionSchedule/exe_CentOS7/SR_bundle/mmsr_bundle/codes/tools/trt/t2trt_fp16_realESRGAN_1640.trt'))
++            else:
++                models.append(create_model(opt))
++            streams.append(torch.cuda.Stream())
+     tm['model'] = time.perf_counter() - _t0; _t0 = time.perf_counter()
+ 
+     # warmup: pre-allocate CUDA memory, avoid lazy alloc cross-stream sync
+-    dummy = torch.zeros(1, 1, t_ht + 2 * pad, t_wd + 2 * pad).cuda()
+-    for m in models:
+-        m.feed_data_grid(dummy, need_GT=False)
+-        m.test()
+-    torch.cuda.synchronize()
+-    del dummy
+-    logger.info("Multi-context warmup done, {} replica(s) ready".format(NUM_CTX))
++    if not reused:
++        dummy = torch.zeros(1, 1, t_ht + 2 * pad, t_wd + 2 * pad).cuda()
++        for m in models:
++            m.feed_data_grid(dummy, need_GT=False)
++            m.test()
++        torch.cuda.synchronize()
++        del dummy
++        logger.info("Multi-context warmup done, {} replica(s) ready".format(NUM_CTX))
++        if key is not None:
++            cache.update(key=key, loaded=(models, streams, opt))
+     checkpoint('warmup')
+ 
+     # ---- mini-batch parallel worker ----
+@@ -474,7 +522,7 @@
          return acc['sr'], acc['fill'], acc['pt']
  
      # ---- tile loop ----
@@ -73,7 +128,7 @@
      tile_rows = ((tl_obj["ori_ht"] + tl_obj["wrap_top"] + tl_obj["wrap_btm"]) // t_ht)
      tile_cols = ((tl_obj["ori_wd"] + tl_obj["wrap_lt"] + tl_obj["wrap_rt"]) // t_wd)
  
-@@ -511,9 +544,23 @@
+@@ -511,9 +559,23 @@
          tiles_skip_count = len(bicubic_tiles)
          t_precomp = time.perf_counter() - t_pre
  
@@ -99,7 +154,7 @@
  
              def _bicubic_worker(key, grid):
                  lq_tile = img_ori_wrap[grid[0]:grid[1], grid[2]:grid[3]]
-@@ -560,6 +607,7 @@
+@@ -560,6 +622,7 @@
  
      else:
          # full-image SR: all tiles through GPU worker
@@ -107,7 +162,7 @@
          all_tiles = []
          for key in tile_grid_dict.keys():
              row, col = map(int, key.split("_"))
-@@ -596,40 +644,44 @@
+@@ -596,40 +659,44 @@
          del img_ori_wrap, models
      checkpoint('release_inference')
  
@@ -185,9 +240,13 @@
  
      util.update_meta_gsd(osp.join(lq_path, osp.basename(lq_path) + "_meta.xml"))
      util.update_meta_integrationtime(osp.join(lq_path, osp.basename(lq_path) + "_meta.xml"))
-@@ -696,23 +748,23 @@
+@@ -694,25 +761,26 @@
  
-     util.setup_logger('gpu', level=logging.INFO, screen=True)
+     tl_info = {}
+ 
+-    util.setup_logger('gpu', level=logging.INFO, screen=True)
++    if globals().get('repair_model_cache') is None or not logging.getLogger('gpu').handlers:
++        util.setup_logger('gpu', level=logging.INFO, screen=True)
      logger = logging.getLogger('gpu')
 -    os.environ['CUDA_VISIBLE_DEVICES'] = "1"
 -

@@ -256,6 +256,14 @@ export function tasksForScene(tasks: QueueTask[], ref: SceneTaskRef): QueueTask[
 /* ================= store ================= */
 
 export const useQueueStore = defineStore('queue', () => {
+  const serverClock = ref<{ seconds: number; receivedMs: number } | null>(null);
+
+  function serverNowSeconds(monotonicMs: number): number {
+    const sample = serverClock.value;
+    return sample
+      ? sample.seconds + Math.max(0, monotonicMs - sample.receivedMs) / 1000
+      : Date.now() / 1000;
+  }
   const tasks = ref<QueueTask[]>([]);
   const connected = ref(false);
   const loading = ref(false);
@@ -395,9 +403,14 @@ export const useQueueStore = defineStore('queue', () => {
       try {
         do {
           listAgain = false;
-          const rows = await apiListQueue(loadSrConfig());
+          const { tasks: rows, server_now: seconds } = await apiListQueue(loadSrConfig());
           // A newer refresh was requested during IO: skip this obsolete projection.
-          if (!listAgain) tasks.value = rows;
+          if (!listAgain) {
+            if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0) {
+              serverClock.value = { seconds, receivedMs: performance.now() };
+            }
+            tasks.value = rows;
+          }
         } while (listAgain);
       } catch (e) {
         error.value = '队列加载失败：' + (e instanceof Error ? e.message : String(e));
@@ -459,7 +472,7 @@ export const useQueueStore = defineStore('queue', () => {
 
   return {
     tasks, connected, reconnecting, loading, error, draft,
-    list, submit, cancel, connect, disconnect,
+    list, submit, cancel, connect, disconnect, serverNowSeconds,
     /** 查看器「提交 SR」带过来的目录（不自动提交）。
         maskPath 传后端给的权威值（resolve 响应或写掩码响应里的；拿不到传 null
         让表单退回本地镜像推导）。 */

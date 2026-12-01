@@ -16,6 +16,7 @@ import { useViewerStore } from '../stores/viewer';
 import AgentChatTab from './AgentChatTab.vue';
 import AgentBotIcon from './AgentBotIcon.vue';
 import BatchTaskDock from './BatchTaskDock.vue';
+import ComputePulse from './ComputePulse.vue';
 import { useChatStore } from '../stores/chat.js';
 import { useBatchGoalStore } from '../stores/batchGoal.js';
 
@@ -76,6 +77,7 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
         @click="tab = 'agent'"
         ><AgentBotIcon :status="chat.agentStatus" :size="16" />Agent</button>
     </div>
+    <ComputePulse :visible="!collapsed" />
     <div class="ctx-body">
       <!-- 各块都常驻（v-show），切换不打断队列 SSE / Agent 会话 / 批次事件流；淡入只做
            新进来那块，旧的立即让位。pane 绝对定位叠在同一块区域 —— 否则 v-show 离场

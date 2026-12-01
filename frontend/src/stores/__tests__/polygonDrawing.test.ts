@@ -41,6 +41,59 @@ beforeEach(async () => {
   canvas=root.querySelector('.view-canvas')!; fills.length=0; lines.length=0;
 });
 afterEach(() => { app.unmount(); root.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+it('copies original pixel coordinates from the right-click position', async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  store.exitDraw();
+  mouse('contextmenu', 60, 30, 2);
+  await nextTick();
+  const item = root.querySelector<HTMLButtonElement>('.copy-coordinate-menu');
+  expect(item?.textContent).toBe('复制坐标');
+  item?.click();
+  await nextTick();
+  expect(writeText).toHaveBeenCalledExactlyOnceWith('200,200');
+  expect(root.querySelector('.copy-coordinate-menu')).toBeNull();
+  mouse('contextmenu', 350, 250, 2);
+  await nextTick();
+  expect(root.querySelector('.copy-coordinate-menu')).toBeNull();
+});
+
+it('copies coordinates for the clicked split pane without switching the active side', async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  store.exitDraw();
+  store.recs.push({ ...store.recs[0], id: 2, W: 3000, H: 1500 });
+  store.compareMode = 'split';
+  store.paneA = 1;
+  store.paneB = 2;
+  store.activeSide = 'A';
+  await nextTick();
+  store.setPaneView('B', { scale: 2, ox: 10, oy: 20 });
+  mouse('contextmenu', store.panes[1].rect.x + 50, 60, 2);
+  await nextTick();
+  root.querySelector<HTMLButtonElement>('.copy-coordinate-menu')?.click();
+  expect(writeText).toHaveBeenCalledExactlyOnceWith('200,200');
+  expect(store.activeSide).toBe('A');
+});
+
+it('copies coordinates on HTTP when the modern clipboard API is unavailable', async () => {
+  vi.stubGlobal('navigator', {});
+  const copy = vi.fn(() => (document.activeElement as HTMLTextAreaElement).value === '200,200');
+  const original = Object.getOwnPropertyDescriptor(document, 'execCommand');
+  Object.defineProperty(document, 'execCommand', { configurable: true, value: copy });
+  try {
+    store.exitDraw();
+    mouse('contextmenu', 60, 30, 2);
+    await nextTick();
+    root.querySelector<HTMLButtonElement>('.copy-coordinate-menu')?.click();
+    expect(copy).toHaveBeenCalledExactlyOnceWith('copy');
+    expect(document.querySelector('textarea')).toBeNull();
+  } finally {
+    if (original) Object.defineProperty(document, 'execCommand', original);
+    else Reflect.deleteProperty(document, 'execCommand');
+  }
+});
+
 it('defaults to polygon; fills only dynamic closed predictions after two anchors without committing', async () => {
   click(100,100); mouse('mousemove',200,200); await nextTick();
   expect(fills).not.toContain('rgba(217,71,82,0.14)');
@@ -48,6 +101,45 @@ it('defaults to polygon; fills only dynamic closed predictions after two anchors
   expect(fills).toContain('rgba(217,71,82,0.14)');
   expect(lines).toContainEqual([100,100]);
   expect(store.getRois()).toHaveLength(0); expect(store.drawTool).toBe('polygon');
+});
+
+it('prepares the PAN after the first valid committed polygon and reuses that revision', () => {
+  const request = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ status: 'ready' }) });
+  vi.stubGlobal('fetch', request);
+  Object.assign(store.recs[0], { sceneId: 'scene', srcRev: 'v1', lqPath: '/array/scene' });
+  store.addMaskPolygon(1, [[10, 10], [20, 20], [30, 30]]);
+  triangle();
+  expect(request).not.toHaveBeenCalled();
+  store.closePolygon();
+  expect(request).toHaveBeenCalledExactlyOnceWith('/api/scenes/scene/prepare-pan?revision=v1', { method: 'POST' });
+  store.clearRois();
+  triangle();
+  store.closePolygon();
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
+it('retries busy and failed PAN prebuilds without repeating a ready revision', async () => {
+  vi.useFakeTimers();
+  try {
+    const request = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ status: 'busy' }) })
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ status: 'ready' }) });
+    vi.stubGlobal('fetch', request);
+    Object.assign(store.recs[0], { sceneId: 'scene', srcRev: 'v1', lqPath: '/array/scene' });
+    triangle();
+    store.closePolygon();
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(request).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(request).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(request).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(request).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it('commits sixteen automatic polygons as one history step, retaining manual ROIs and redo', () => {

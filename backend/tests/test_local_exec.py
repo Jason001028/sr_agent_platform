@@ -29,7 +29,7 @@ from backend.services import local_exec
 #: Windows) — so "no bash here" skips instead of failing every case.
 BASH = local_exec._bash_path()
 
-_ENVS = ("SR_WORK_DIR", "SR_SLURM_WORK_DIR", "SR_PYTHON", "SR_LOCAL_GPU",
+_ENVS = ("SR_WORK_DIR", "SR_SLURM_WORK_DIR", "SR_PYTHON", "SR_LOCAL_GPU", "SR_REPAIR_GPU",
          "SR_BUNDLE_DIR", "SR_LOCAL_JOB_TIMEOUT_SEC", "SR_SR_SCRIPT",
          "SR_PREFLIGHT_IMPORTS", "SR_NVIDIA_SMI",
          "SR_PREFLIGHT_PYTHON_TIMEOUT_SEC", "SR_PREFLIGHT_GPU_TIMEOUT_SEC")
@@ -93,6 +93,7 @@ class LocalExecBase(unittest.TestCase):
         os.environ["SR_SLURM_WORK_DIR"] = str(self.work)
         os.environ.pop("SR_WORK_DIR", None)
         os.environ.pop("SR_LOCAL_GPU", None)
+        os.environ.pop("SR_REPAIR_GPU", None)
         os.environ.pop("SR_BUNDLE_DIR", None)
         os.environ.pop("SR_PYTHON", None)
         os.environ.pop("SR_LOCAL_JOB_TIMEOUT_SEC", None)
@@ -585,7 +586,7 @@ class TestPreflight(LocalExecBase):
         os.environ["SR_NVIDIA_SMI"] = "fake-nvidia-smi"
         local_exec.reset_preflight()
 
-    def _run(self, *, gpu_stdout="0, GPU-abc\n", gpu_timeout=False):
+    def _run(self, *, gpu_stdout="0, GPU-abc\n1, GPU-def\n", gpu_timeout=False):
         real_run = subprocess.run
 
         def fake_run(cmd, **kwargs):
@@ -627,6 +628,18 @@ class TestPreflight(LocalExecBase):
         result = self._run(gpu_timeout=True)
         self.assertFalse(result["ok"])
         self.assertIn("GPU 检查超时", result["reason"])
+
+    def test_repair_gpu_selection_is_validated_and_part_of_cache_key(self):
+        select = local_exec.repair_gpu_index
+        with mock.patch.object(local_exec, "repair_gpu_index",
+                               side_effect=lambda **kw: select(platform="linux", **kw)):
+            self.assertTrue(self._run()["ok"])
+            initial = local_exec._preflight_key(sr_runtime())
+            os.environ["SR_REPAIR_GPU"] = "9"
+            self.assertNotEqual(initial, local_exec._preflight_key(sr_runtime()))
+            result = self._run()
+            self.assertFalse(result["ok"])
+            self.assertIn("实际用卡 9", result["reason"])
 
     def test_missing_work_dir_is_reported(self):
         os.environ["SR_WORK_DIR"] = str(self.root / "missing")

@@ -561,7 +561,7 @@ curl -s -o /dev/null -w '健康=%{http_code}\n' http://127.0.0.1:8000/api/health
 
 | 部件 | 位置 | 作用 |
 | --- | --- | --- |
-| 部署变体 | `SR_code/variants/code_0817_prod_slurm.py` | 与生产脚本**并置**在 `$SR_BUNDLE_DIR` 下，由 `SR_SR_SCRIPT` 指定作业跑它（不必改名顶替，生产原文件保持字节不动）。文件名是历史批次留下的，变体本身与执行器无关。重新生成：`python SR_code/tools/gen_slurm_variant.py`（`--check` 验新鲜度）；逐条差异见 `docs/sr_code/sr-platform-variant.md` 的 E1–E9 |
+| 部署变体 | `SR_code/variants/code_0817_prod_slurm.py` | 与生产脚本并置在 `$SR_BUNDLE_DIR` 下，由 `SR_SR_SCRIPT` 指定。文件名沿用历史命名。运行 `python SR_code/tools/gen_slurm_variant.py --check` 可验证产物与生成器一致。 |
 | 契约校验器 | `SR_code/variants/verify_sr_run.py` | 作业内第二个进程：判「退出码 0 + SRLOG 末行 `Run finished.` + 输出 tif」三条件，写判定文件，**契约不满足时以退出码 90 结束**（纯标准库、py3.6 兼容） |
 | 平台侧代码 | `backend/services/run_sr.py`（生成运行脚本 / 幂等指纹 / 判定文件路径）+ `backend/services/local_exec.py`（单槽串行、起子进程、读判定文件定终态） | 随 `backend/` 一起升（§5.2） |
 | 只读探针（存量） | `deploy/slurm/probe_slurm.sh` | 调度器路线的上机探针，当前部署**不需要**跑。`--deep` 会真提交一个 2 分钟作业，**默认不开** |
@@ -589,6 +589,35 @@ ls -l code_0817_prod.py                                          # ✓= 生产�
 > 决定的（`run_sr.py`），后端在生成脚本时把名字写进文本。所以变体只要跟原脚本放在同一目录、
 > 名字与 `SR_SR_SCRIPT` 对上就会被执行。好处是生成器的对照物（生产原文件）始终字节不变，
 > 回滚只是把 `SR_SR_SCRIPT` 改回 `code_0817_prod.py` + restart。
+
+#### 服务器算力面板
+
+平台 API 通过 `nvidia-ml-py` 直接读取本机 NVIDIA 驱动的 NVML 数据。更新 API 后按本目录的依赖清单安装新增依赖。使用实际 Slurm 节点名配置 `SR_GPU_NODE_NAME`，尤其是操作系统主机名与 Slurm 节点名不一致时。无 NVIDIA 驱动或设备的节点会返回不可用状态。
+
+- **远端采样**。在每台 SR 计算节点或 Agent 模型节点启动只读采样服务。单行启动命令为 `python -m uvicorn backend.api.gpu_telemetry:create_node_app --factory --host 0.0.0.0 --port 8792`。通过服务环境设置该节点的 `SR_GPU_NODE_NAME` 和与平台 API 一致的 `SR_GPU_NODE_TOKEN`。端口应仅在管理网络对平台 API 开放，跨不可信网络使用 HTTPS。
+- **平台汇总**。在 API 服务配置 `SR_GPU_REMOTE_NODES`，值为节点名到采样端点的 JSON，例如 `{"gpu02":"http://gpu02:8792/api/telemetry/node"}`。节点名字必须匹配返回的采样身份。集群时钟需要同步，超过 12 秒的快照显示为不可用。
+- **模型归属**。在实际运行模型的 Linux 节点，将 `SR_GPU_AGENT_CGROUPS` 配成模型进程所属的精确 cgroup 路径，多个路径用逗号分隔。例如独立 systemd 服务的 `/system.slice/vllm.service`。平台按 `SR_LLM_BASE_URL` 的主机匹配已配置节点。代理、容器别名或独立服务节点通过 API 端的 `SR_GPU_AGENT_NODE` 显式指定实际运行模型的节点。面板统计该模型服务的进程显存，包含常驻权重。
+- **SR 归属**。Local 依照本机执行器验证过的作业进程树。Slurm 依照平台作业 ID、调度器分配节点和该节点上进程的 Slurm Job cgroup。采样进程部署在宿主机可读的 PID / cgroup 命名空间。缺少设备进程字节数或归属证据时，已用显存仍由设备 NVML 读数计入，剩余部分进入「其他」。
+
+内部接口 `GET /api/telemetry/gpus` 只返回节点、设备和显存分类数据。浏览器展开时每 2 秒刷新，收起时每 12 秒刷新，隐藏时暂停。节点失联会保留节点名和状态，汇总只计算成功采到的设备。
+
+#### PAN 修复加速
+
+随同发布前端和后端修复适配器。作业会在推理期间准备 PAN 候选，直到回填时才等待剩余复制。首笔预制和 GPU 保温可分别启用。
+
+- **首笔预制**。设置 `SR_PAN_CACHE_DIR` 为与 PAN 同一文件系统上的专用目录，由 API 和作业账号共同访问。每个缓存目录同一时间预制一景，最多存四份完成的候选。接管只等待当前 PAN 版本的复制。接口返回 `ready`、`busy` 或 `unavailable`，Viewer 对忙碌和网络失败做有限重试。待用副本在 180 秒后过期，每 30 秒清理一次。启用 Slurm 场景沙箱时使用作业内复制。
+- **作业回收**。Linux 使用场景锁和作业所有权记录。适配器退出后，独立清理进程回收未发布候选及私有输入。如果调度器结束整个作业控制组，下次获取场景锁时会回收可识别的遗留工件。缺少所有权记录的旧版场景锁仍需人工核实。
+- **GPU 保温**。在 Linux 本机执行器上部署最新的 `code_0817_prod_slurm.py` 到 `SR_BUNDLE_DIR` 并设置 `SR_SR_SCRIPT=code_0817_prod_slurm.py`。设置 `SR_GPU_WARM_IDLE_SEC=120` 开启，设为 `0` 关闭。每个服务账号在每张选定 GPU 上最多一个工作进程，推理串行。保温启动失败时可在派发前回退到冷启动。物理卡默认 1 号，可通过 `SR_REPAIR_GPU` 指定。生产预检同时校验执行器配置和实际修复用卡。
+- **验收**。分别跑冷启动、连续两单、空闲超时后三组，查作业计时报告里的 `copy_candidate` 来源、`wait_candidate`、`first_mask_to_publish`、模型加载、缓存命中和显存字节数。比较作业提交到发布的时间，并在首笔预制期间观察 Viewer L0 响应。使用合成场景验证通过后，真实盘阵和 GPU 数据需在部署环境采集。
+
+#### 超分局部微调
+
+在 Viewer 的工具栏中打开已完成局部 SR 的正式 PAN，选中已有 ROI 或把调整区域移到视野中央。默认从视野中心取 1024×768 像素，选区边长上限 1280 像素，四周保留最多 96 像素上下文。支持带原生地理参考的自包含单波段 UInt16 TIFF。预览与应用都要求服务端 GDAL 和匹配的 NumPy 绑定可用。
+
+- 版本绑定使用已完成作业的配置、发布回执及掩码身份。新版回执包含发布掩码身份，旧回执仅在提交配置有可验证的掩码版本时可用。
+- 预览和发布都以当前成品为基准。先对同一原修复掩码内的有效四邻域计算锐化残差，再围绕所选调整区域的固定 DN 均值应用对比度和亮度，最后按最近偶数取整并裁剪到实际位深。产生 NoData 的参数组合会被拦截。边界 DN 差取调整范围内与原掩码外相邻的有效像元差值均值。
+- 「应用本次微调」在场景锁内创建完整候选和独立备份，逐块校验候选后原子替换正式 PAN。日志和备份保存在场景的 `Debug/.sr-fine-tune/`，预留两份完整 TIFF 的工作空间。旧 SR 回执保留作历史依据。撤销也通过候选校验和原子替换完成。
+- 若进程在发布中断，下次打开同景时根据持久事务记录核验正式路径并收尾。遇到无法匹配的外部版本时，接口会要求核对记录。Viewer 在应用或撤销后按新源版本刷新概览及瓦片。
 > 生成器文件名 `gen_slurm_variant.py` 是历史遗留，生成的是与执行器无关的平台变体。
 >
 > ⚠️ **没配 `SR_SR_SCRIPT` 就等于跑原脚本**，而原脚本有三处会咬人：`gpu_count != 4` 守卫在
