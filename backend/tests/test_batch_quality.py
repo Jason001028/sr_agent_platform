@@ -64,6 +64,30 @@ def decision(q,action='region',value='approved',**kwargs):
         'action':action,'decision':value,'region_id':'r1','reviewer':'测试审核人','reason':'人工检查',**kwargs})
 
 
+def test_quality_file_validation_leaves_database_writable(quality, monkeypatch):
+    store = quality.store
+    peer = Store(store.path)
+    peer._db().execute("PRAGMA busy_timeout=50")
+    calls = []
+    original = batch_mask._sha256
+
+    def hash_while_writable(path):
+        calls.append(peer.create_session())
+        return original(path)
+
+    try:
+        r = review(quality)
+        monkeypatch.setattr(batch_mask, "_sha256", hash_while_writable)
+        result = batch_quality.decide(store, quality.goal["goal_id"], "item", {
+            "review_id": r["review_id"], "expected_version": r["version"], "request_key": "probe",
+            "action": "region", "decision": "approved", "region_id": "r1", "reviewer": "reviewer",
+        })
+        assert result["version"] == r["version"] + 1
+        assert calls
+    finally:
+        peer.close()
+
+
 @pytest.fixture
 def clean_review(tmp_path,monkeypatch):
     import numpy as np

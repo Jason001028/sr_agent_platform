@@ -50,9 +50,11 @@ from typing import Optional
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
+import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -813,52 +815,63 @@ def submit_run_sr(params: dict, run_cmd=None, store=None) -> dict:
     # None under the local executor — the product must land next to the input
     # (see sandbox_scene_paths).
     sandbox = sandbox_scene_paths(lq_path, fp)
-    work_dir = sr_runtime().slurm_work_dir
-    work = Path(work_dir)
-    work.mkdir(parents=True, exist_ok=True)
-
-    # The fingerprint in the file names, not just the suffix: two tasks that
-    # share a suffix but differ in lq_path would otherwise overwrite each
-    # other's config, and `exit_code_file_for` reads DatarootLQ back out of that
-    # file to find each job's verdict — the second submit would silently point
-    # the first task's polling at the wrong scene.
-    stem = f"run_sr_{params.get('suffix') or DEFAULT_SUFFIX}_{fp[:SANDBOX_KEY_LEN]}"
-    cfg_path = work / f"{stem}.xml"
-    cfg_path.write_text(build_config_xml(params, dataroot=(sandbox or {}).get("scene")),
-                        encoding="utf-8")
-
-    # The local executor's id must exist before the script text is written: the
-    # verifier is told `--job-id <id>` so it names its verdict file after this
-    # job, and exit_code_file_for() re-derives the same name from the same id.
-    # (No side effect yet — reserving only bumps the counter on disk.)
-    job_id = local_exec.reserve_job_id() if local else None
-
-    script_path = work / f"{stem}.sh"
-    script_path.write_text(
-        build_batch_script(cfg_path, work,
-                           sandbox_src=(lq_path if sandbox else None),
-                           sandbox_parent=(sandbox or {}).get("parent"),
-                           job_id=job_id, repair=bool(params.get("repair"))),
-        encoding="utf-8")
-
-    # checkpoint the intent BEFORE the external side effect: a crash between
-    # here and recording job_id leaves a job_id-less task row, and replay
-    # answers "outcome unknown" instead of re-submitting (no duplicate).
+    work = Path(sr_runtime().slurm_work_dir)
+    attempt = uuid.uuid4().hex
+    stem = f"run_sr_{params.get('suffix') or DEFAULT_SUFFIX}_{fp[:SANDBOX_KEY_LEN]}_{attempt}"
+    cfg_path, script_path = work / f"{stem}.xml", work / f"{stem}.sh"
     from backend.services.goal_lease import current_tool, current_lease
     execution = current_tool.get()
-    with store.worker_transaction():
+
+    def check_current():
         existing = store.get_sr_task(fp)
-        if existing and (previous is None or existing["job_id"] != previous["previous_job_id"]):
+        if ((previous is None and existing is not None)
+                or (previous is not None and (existing is None or existing["job_id"] != previous["previous_job_id"]))):
             raise SubmissionUnknown("run_sr: concurrent or uncertain submission; reconcile before retry")
-        store.put_sr_task(fp, params, status="new", job_id=None,
-                          config_xml=str(cfg_path), batch_script=str(script_path),
-                          log_dir=str(work))
-        intent_goal = current_lease.get().goal_id if current_lease.get() else ("sr:" + fp)
-        intent = execution["intent"] if execution else store.create_tool_intent(
-            goal_id=intent_goal, tool_name="run_sr", args=params,
-            idempotency_key=fp, side_effect_class="RECONCILE_REQUIRED",
-            replay_policy="RECONCILE_BEFORE_REPLAY")
-        store.update_tool_intent(intent["intent_id"], status="EXECUTING", result={"fingerprint":fp}, attempts_inc=not bool(execution))
+
+    with store.worker_transaction():
+        check_current()
+        if not store.claim_sr_preparation(fp, attempt):
+            raise SubmissionUnknown("run_sr: concurrent submission is preparing its files")
+
+    created = []
+    try:
+        work.mkdir(parents=True, exist_ok=True)
+        job_id = local_exec.reserve_job_id() if local else None
+        config = build_config_xml(params, dataroot=(sandbox or {}).get("scene"))
+        script = build_batch_script(cfg_path, work, sandbox_src=lq_path if sandbox else None,
+                                   sandbox_parent=(sandbox or {}).get("parent"),
+                                   job_id=job_id, repair=bool(params.get("repair")))
+        for path, content in ((cfg_path, config), (script_path, script)):
+            with path.open("x", encoding="utf-8") as file:
+                created.append(path)
+                file.write(content)
+
+        # Atomically turn the recoverable preparation into an external intent.
+        with store.worker_transaction():
+            check_current()
+            if not store.release_sr_preparation(fp, attempt):
+                raise SubmissionUnknown("run_sr: submission preparation was replaced")
+            store.put_sr_task(fp, params, status="new", job_id=None,
+                              config_xml=str(cfg_path), batch_script=str(script_path),
+                              log_dir=str(work))
+            intent_goal = current_lease.get().goal_id if current_lease.get() else ("sr:" + fp)
+            intent = execution["intent"] if execution else store.create_tool_intent(
+                goal_id=intent_goal, tool_name="run_sr", args=params,
+                idempotency_key=fp, side_effect_class="RECONCILE_REQUIRED",
+                replay_policy="RECONCILE_BEFORE_REPLAY")
+            store.update_tool_intent(intent["intent_id"], status="EXECUTING",
+                                     result={"fingerprint": fp}, attempts_inc=not bool(execution))
+    except BaseException:
+        try:
+            store.release_sr_preparation(fp, attempt)
+        except Exception:
+            logging.getLogger(__name__).exception("SR preparation claim cleanup failed")
+        for path in created:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logging.getLogger(__name__).exception("SR preparation file cleanup failed for %s", path)
+        raise
 
     if current_lease.get():
         current_lease.get().check(store)

@@ -737,8 +737,13 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
         registry, system_prompt, prompt = prepare_agent(
             skill_catalog, registry or default_registry(), system_prompt, prompt)
 
-    if store is not None and session_id is None:
-        session_id = store.create_session()
+    if store is not None:
+        if session_id is None:
+            session_id = store.create_session()
+        elif run_id is None and not durable and store.get_session(session_id) is None:
+            # Standalone callers can resume a caller-chosen ID. HTTP owns a
+            # run ID and must never recreate a session deleted by a peer.
+            store.ensure_session(session_id)
 
     if store is not None and session_id is not None and resume:
         persisted = store.get_messages(session_id)

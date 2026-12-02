@@ -1168,7 +1168,7 @@ def write_preview_jpg(jpg_path, pixels, *,
                       quality: int = PREVIEW_JPG_QUALITY,
                       div: int = LEGACY_PREVIEW_DIV,
                       source=None, source_rev: Optional[str] = None,
-                      max_edge: Optional[int] = None) -> dict:
+                      max_edge: Optional[int] = None, before_publish=None) -> dict:
     """把灰度像素落成预览 JPEG（先写临时文件再 `os.replace`，原子替换）。
 
     从 `ensure_preview_jpg` 里抽出来，是为了让**产物急生成**能在「像素已读出」与
@@ -1190,6 +1190,8 @@ def write_preview_jpg(jpg_path, pixels, *,
                 f, format="JPEG", quality=quality,
                 comment=rule_stamp(quality, div, source=source,
                                    source_rev=source_rev, max_edge=max_edge))
+        if before_publish is not None:
+            before_publish()
         os.replace(tmp, dst)
     finally:
         if os.path.exists(tmp):

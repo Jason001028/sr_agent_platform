@@ -13,7 +13,9 @@ import subprocess
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from unittest import mock
 
 from backend.services import run_sr as svc
@@ -551,6 +553,50 @@ class TestRunSrIdempotency(unittest.TestCase):
         self.assertEqual(task["job_id"], 42)
         self.assertEqual(task["status"], "submitted")
 
+    def test_local_concurrent_submit_cannot_prepare_a_second_script(self):
+        ready, proceed = Event(), Event()
+        config = svc.build_config_xml
+        root = Path(self._tmp.name)
+        params = {**PARAMS, "lq_path": str(root)}
+        second_store = store_mod.Store(self.store.path)
+        self.addCleanup(second_store.close)
+
+        def build(*args, **kwargs):
+            ready.set()
+            self.assertTrue(proceed.wait(5))
+            return config(*args, **kwargs)
+
+        def submit(path, *, job_id):
+            self.assertIn(f"--job-id {job_id}", path.read_text(encoding="utf-8"))
+            return job_id
+
+        with (mock.patch.dict(os.environ, SR_EXECUTOR="local", SR_WORK_DIR=str(root)),
+              mock.patch.object(svc.local_exec, "available", return_value=True),
+              mock.patch.object(svc.local_exec, "reserve_job_id", side_effect=[41, 42]) as reserve,
+              mock.patch.object(svc.local_exec, "submit", side_effect=submit),
+              mock.patch.object(svc, "build_config_xml", side_effect=build),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            future = pool.submit(svc.submit_run_sr, params, store=self.store)
+            try:
+                self.assertTrue(ready.wait(3))
+                with self.assertRaisesRegex(svc.SubmissionUnknown, "preparing"):
+                    svc.submit_run_sr(params, store=second_store)
+                self.assertEqual(reserve.call_count, 1)
+                self.assertEqual(list(root.glob("run_sr_*")), [])
+            finally:
+                proceed.set()
+            self.assertEqual(future.result(timeout=5)["job_id"], 41)
+            self.assertEqual(len(list(root.glob("run_sr_*"))), 2)
+
+    def test_preparation_failure_allows_retry_before_scheduler_submission(self):
+        runner = dispatch_runner()
+        with mock.patch.object(svc, "build_batch_script", side_effect=OSError("prepare failed")):
+            with self.assertRaisesRegex(OSError, "prepare failed"):
+                svc.submit_run_sr(PARAMS, run_cmd=runner, store=self.store)
+        self.assertEqual(runner.calls, [])
+        self.assertIsNone(self.store.get_sr_task(svc.task_fingerprint(PARAMS)))
+        self.assertEqual(svc.submit_run_sr(PARAMS, run_cmd=runner, store=self.store)["job_id"], 42)
+
     def test_repair_compensation_is_frozen_before_fingerprinting_and_submission(self):
         params = {**PARAMS, "repair": True}
         key = "repair_brightness_dn"
@@ -632,7 +678,8 @@ class TestRunSrIdempotency(unittest.TestCase):
     def test_replay_failed_reruns_with_new_job(self):
         params = {**PARAMS, "lq_path": self._tmp.name}
         first = dispatch_runner()
-        svc.submit_run_sr(params, run_cmd=first, store=self.store)
+        old = svc.submit_run_sr(params, run_cmd=first, store=self.store)
+        old_script = Path(old["batch_script"]).read_bytes()
         self.write_verdict(self._tmp.name, 42, verdict=90, sr_exit_code=1)
 
         runner = dispatch_runner(sbatch_outputs=("Submitted batch job 43\n",))
@@ -643,6 +690,9 @@ class TestRunSrIdempotency(unittest.TestCase):
         self.assertEqual(data["previous_exit_code"], "1:0")
         self.assertEqual(data["previous_job_id"], 42)
         self.assertEqual(runner.calls, ["squeue", "sbatch"])
+        self.assertNotEqual(data["config_xml"], old["config_xml"])
+        self.assertNotEqual(data["batch_script"], old["batch_script"])
+        self.assertEqual(Path(old["batch_script"]).read_bytes(), old_script)
 
     def test_replay_unknown_blocks(self):
         # No verdict file and nothing in squeue: accounting is disabled, so

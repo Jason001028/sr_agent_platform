@@ -87,6 +87,8 @@ def _fenced_write(method):
     return write
 
 DEFAULT_DB = "sr_agent.db"
+_SESSION_DATA_TABLES = ("messages", "llm_usage", "agent_runs", "trajectory_events",
+                        "trajectory_feedback", "tool_result_refs")
 
 #: Distinguishes "leave the column alone" from an explicit NULL/False.
 _UNSET = object()
@@ -221,6 +223,11 @@ CREATE TABLE IF NOT EXISTS sr_tasks (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sr_tasks_fingerprint
     ON sr_tasks(fingerprint);
+CREATE TABLE IF NOT EXISTS sr_preparation_claims (
+    fingerprint TEXT PRIMARY KEY,
+    token TEXT NOT NULL,
+    expires_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS machines (
     id         TEXT PRIMARY KEY,
     name       TEXT NOT NULL,
@@ -492,7 +499,8 @@ CREATE TABLE IF NOT EXISTS batch_resource_locks (
 #: —— NULL 的含义是「没生成过」，急生成循环只认这个值，所以升级当天的历史 COMPLETED
 #: 行会被认领；挡它的是**年龄窗口**（`finished_at` 超出窗口就不生成），不是回填。
 _SR_TASK_ADDED_COLUMNS = (("started_at", "REAL"), ("finished_at", "REAL"), ("failure_reason", "TEXT"),
-                          ("preview_state", "TEXT"), ("preview_note", "TEXT"))
+                          ("preview_state", "TEXT"), ("preview_note", "TEXT"),
+                          ("preview_lease_token", "TEXT"), ("preview_lease_until", "REAL"))
 
 #: sessions 里发布后新增的列。pinned（2026-10-19）：会话侧栏置顶。
 #: 老行补出来是 0（未置顶），列表顺序与升级前一致。
@@ -588,6 +596,12 @@ def _ensure_columns(db: sqlite3.Connection) -> None:
         # the index before _ensure_columns() had added item_id.
         db.execute("CREATE INDEX IF NOT EXISTS idx_agent_goal_steps_item "
                    "ON agent_goal_steps(goal_id, item_id)")
+        # Apply the parent check to existing databases without rebuilding their tables.
+        for table in _SESSION_DATA_TABLES:
+            db.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_requires_session "
+                       f"BEFORE INSERT ON {table} FOR EACH ROW "
+                       "WHEN NOT EXISTS (SELECT 1 FROM sessions WHERE id=NEW.session_id) "
+                       "BEGIN SELECT RAISE(ABORT, 'Session does not exist'); END")
         db.commit()
     except Exception:
         db.rollback()
@@ -609,6 +623,8 @@ def default_store() -> "Store":
 class Store:
     """SQLite session / message / task store (lazy connection)."""
 
+    SQLITE_BUSY_TIMEOUT_SEC = 10
+
     def __init__(self, path=None):
         self.path = str(path or default_db_path())
         self._local = threading.local()
@@ -625,7 +641,7 @@ class Store:
         handle = getattr(self._local, "handle", None)
         return handle.connection if handle else None
 
-    def _db(self) -> sqlite3.Connection:
+    def _db(self, *, opening_timeout=None) -> sqlite3.Connection:
         if getattr(self._local, "transaction", None) is not None:
             return self._local.transaction
         if self._conn is None:
@@ -635,7 +651,8 @@ class Store:
                 # Keep transactions thread-local. Schema setup belongs to the
                 # Store, not to each reader's first request. An in-memory DB
                 # still needs its own schema for each independent connection.
-                connection = sqlite3.connect(self.path, timeout=10,
+                timeout = self.SQLITE_BUSY_TIMEOUT_SEC if opening_timeout is None else opening_timeout
+                connection = sqlite3.connect(self.path, timeout=timeout,
                                              check_same_thread=False)
                 try:
                     if not self._schema_ready or self.path == ":memory:":
@@ -648,6 +665,8 @@ class Store:
                         connection.executescript(evidence_schema)
                         migrate_evidence(connection)
                         self._schema_ready = True
+                    if opening_timeout is not None:
+                        connection.execute(f"PRAGMA busy_timeout={self.SQLITE_BUSY_TIMEOUT_SEC * 1000}")
                 except BaseException:
                     connection.close()
                     raise
@@ -656,6 +675,16 @@ class Store:
                 self._local.generation = self._generation
                 self._connections.add(handle)
         return self._conn
+
+    @contextmanager
+    def read_snapshot(self):
+        db = self._db()
+        if db.in_transaction:
+            yield db
+            return
+        db.execute("BEGIN")
+        with db:
+            yield db
 
     @contextmanager
     def worker_transaction(self):
@@ -856,6 +885,14 @@ class Store:
         db.commit()
         return sid
 
+    def ensure_session(self, session_id: str) -> None:
+        """Create a caller-owned session ID for standalone Agent runs."""
+        now = time.time()
+        with self.worker_transaction() as db:
+            db.execute("INSERT INTO sessions(id,created_at,updated_at,status,metadata) "
+                       "VALUES (?,?,?,'active','{}') ON CONFLICT(id) DO NOTHING",
+                       (session_id, now, now))
+
     def get_session(self, session_id: str) -> Optional[dict]:
         row = self._db().execute(
             "SELECT id, created_at, updated_at, status, metadata, pinned "
@@ -897,15 +934,12 @@ class Store:
         队列任务（sr_tasks）是外部副作用的操作记录，不随会话删除；它们的
         session_id 只作溯源线索，指向已删会话时保持原值。
         """
-        db = self._db()
-        cur = db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
-        if cur.rowcount == 0:
-            db.commit()
-            return False
-        for table in ("messages", "llm_usage", "agent_runs",
-                      "trajectory_events", "trajectory_feedback", "tool_result_refs"):
-            db.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
-        db.commit()
+        with self.worker_transaction() as db:
+            cur = db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            if cur.rowcount == 0:
+                return False
+            for table in _SESSION_DATA_TABLES:
+                db.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
         return True
 
     def rename_session(self, sid, title):
@@ -959,25 +993,23 @@ class Store:
 
     def append_message(self, session_id: str, message: dict) -> int:
         """Persist one wire-format message; durable on return."""
-        db = self._db()
         now = time.time()
-        cur = db.execute(
-            "INSERT INTO messages (session_id, role, payload, created_at) "
-            "VALUES (?, ?, ?, ?)",
-            (session_id, message.get("role", ""),
-             json.dumps(message, ensure_ascii=False), now))
-        db.execute("UPDATE sessions SET updated_at = ? WHERE id = ?",
-                   (now, session_id))
-        if message.get("role") == "user":
+        role = message.get("role", "")
+        payload = json.dumps(message, ensure_ascii=False)
+        if role == "user":
             from backend.services.session_titles import fallback_title
-            # The INSERT already owns SQLite's write lock. Initialize exactly
-            # once, in the same transaction as the first durable user message.
-            db.execute("""UPDATE sessions SET metadata=json_set(metadata,
-                '$.title', ?, '$.title_source', 'fallback', '$.title_status', 'pending')
-                WHERE id=? AND json_extract(metadata,'$.title') IS NULL
-                AND (SELECT count(*) FROM messages WHERE session_id=? AND role='user')=1""",
-                (fallback_title(message.get("content")), session_id, session_id))
-        db.commit()
+            title = fallback_title(message.get("content"))
+        with self.worker_transaction() as db:
+            cur = db.execute(
+                "INSERT INTO messages (session_id, role, payload, created_at) "
+                "VALUES (?, ?, ?, ?)", (session_id, role, payload, now))
+            db.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (now, session_id))
+            if role == "user":
+                db.execute("""UPDATE sessions SET metadata=json_set(metadata,
+                    '$.title', ?, '$.title_source', 'fallback', '$.title_status', 'pending')
+                    WHERE id=? AND json_extract(metadata,'$.title') IS NULL
+                    AND (SELECT count(*) FROM messages WHERE session_id=? AND role='user')=1""",
+                    (title, session_id, session_id))
         return cur.lastrowid
 
     def get_messages(self, session_id: str) -> list[dict]:
@@ -994,14 +1026,14 @@ class Store:
                          completion_tokens: int, total_tokens: int,
                          source: str = "provider") -> dict:
         now = time.time()
-        cur = self._db().execute(
-            "INSERT INTO llm_usage (session_id, turn, call_index, prompt_tokens, "
-            "completion_tokens, total_tokens, source, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (session_id, int(turn), int(call_index), int(prompt_tokens),
-             int(completion_tokens), int(total_tokens), str(source), now),
-        )
-        self._db().commit()
+        with self.worker_transaction() as db:
+            cur = db.execute(
+                "INSERT INTO llm_usage (session_id, turn, call_index, prompt_tokens, "
+                "completion_tokens, total_tokens, source, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (session_id, int(turn), int(call_index), int(prompt_tokens),
+                 int(completion_tokens), int(total_tokens), str(source), now),
+            )
         return {"usage_id": int(cur.lastrowid), "session_id": session_id,
                 "turn": int(turn), "call_index": int(call_index),
                 "prompt_tokens": int(prompt_tokens),
@@ -1050,15 +1082,15 @@ class Store:
                          metadata: Optional[dict] = None, run_id: Optional[str] = None) -> str:
         run_id = run_id or uuid.uuid4().hex
         now = time.time()
-        self._db().execute(
-            "INSERT INTO agent_runs (run_id, session_id, machine_id, status, model, "
-            "prompt, system_prompt_hash, tool_manifest_hash, started_at, metadata) "
-            "VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)",
-            (run_id, session_id, machine_id, model, prompt,
-             system_prompt_hash, tool_manifest_hash, now,
-             json.dumps(metadata or {}, ensure_ascii=False)),
-        )
-        self._db().commit()
+        with self.worker_transaction() as db:
+            db.execute(
+                "INSERT INTO agent_runs (run_id, session_id, machine_id, status, model, "
+                "prompt, system_prompt_hash, tool_manifest_hash, started_at, metadata) "
+                "VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)",
+                (run_id, session_id, machine_id, model, prompt,
+                 system_prompt_hash, tool_manifest_hash, now,
+                 json.dumps(metadata or {}, ensure_ascii=False)),
+            )
         return run_id
 
     def interrupt_open_agent_runs(self, session_id: str) -> list[str]:
@@ -1136,18 +1168,16 @@ class Store:
                                 finished_at: Optional[float] = None,
                                 duration_ms: Optional[int] = None) -> dict:
         now = time.time()
-        cur = self._db().execute(
-            "INSERT INTO trajectory_events (event_id, run_id, session_id, turn, "
-            "event_type, parent_event_id, tool_call_id, tool_name, status, "
-            "started_at, finished_at, duration_ms, payload, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (event_id, run_id, session_id, turn, event_type, parent_event_id,
-             tool_call_id, tool_name, status,
-             started_at, finished_at, duration_ms,
-             json.dumps(payload, ensure_ascii=False) if payload is not None else None,
-             now),
-        )
-        self._db().commit()
+        payload_json = json.dumps(payload, ensure_ascii=False) if payload is not None else None
+        with self.worker_transaction() as db:
+            cur = db.execute(
+                "INSERT INTO trajectory_events (event_id, run_id, session_id, turn, "
+                "event_type, parent_event_id, tool_call_id, tool_name, status, "
+                "started_at, finished_at, duration_ms, payload, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (event_id, run_id, session_id, turn, event_type, parent_event_id,
+                 tool_call_id, tool_name, status, started_at, finished_at, duration_ms, payload_json, now),
+            )
         return {"seq": int(cur.lastrowid), "event_id": event_id, "run_id": run_id,
                 "session_id": session_id, "turn": turn, "event_type": event_type,
                 "parent_event_id": parent_event_id, "tool_call_id": tool_call_id,
@@ -1186,19 +1216,19 @@ class Store:
                                 rating: str, reason: Optional[str] = None) -> dict:
         if rating not in {"positive", "negative"}:
             raise ValueError("rating must be positive or negative")
-        run = self.get_agent_run(run_id)
-        if run is None:
-            raise ValueError("run not found")
-        if run["session_id"] != session_id:
-            raise ValueError("run does not belong to session")
         now = time.time()
         try:
-            cur = self._db().execute(
-                "INSERT INTO trajectory_feedback "
-                "(session_id, run_id, rating, reason, created_at) VALUES (?, ?, ?, ?, ?)",
-                (session_id, run_id, rating, reason, now),
-            )
-            self._db().commit()
+            with self.worker_transaction() as db:
+                run = self.get_agent_run(run_id)
+                if run is None:
+                    raise ValueError("run not found")
+                if run["session_id"] != session_id:
+                    raise ValueError("run does not belong to session")
+                cur = db.execute(
+                    "INSERT INTO trajectory_feedback "
+                    "(session_id, run_id, rating, reason, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (session_id, run_id, rating, reason, now),
+                )
         except sqlite3.IntegrityError as exc:
             raise ValueError("feedback already submitted for this run") from exc
         return {"feedback_id": int(cur.lastrowid), "session_id": session_id,
@@ -1419,25 +1449,26 @@ class Store:
                                 error: Optional[str] = None) -> Optional[dict]:
         if status not in {"COMPLETED", "FAILED"}:
             raise ValueError("invalid plugin operation status")
-        op = self.get_plugin_operation(operation_id)
-        if op is None:
-            return None
+        result_json = json.dumps(result or {}, ensure_ascii=False)
         now = time.time()
-        db = self._db()
-        db.execute(
-            "UPDATE plugin_operations SET status=?, result=?, error=?, updated_at=?, finished_at=? WHERE id=?",
-            (status, json.dumps(result or {}, ensure_ascii=False), error, now, now, operation_id))
-        db.execute(
-            "UPDATE machine_plugins SET actual_state=?, last_error=?, updated_at=? WHERE machine_id=? AND plugin_id=?",
-            (actual_state, error, now, op["machine_id"], op["plugin_id"]))
-        db.commit()
-        return self.get_plugin_operation(operation_id)
+        with self.worker_transaction() as db:
+            op = self.get_plugin_operation(operation_id)
+            if op is None:
+                return None
+            db.execute(
+                "UPDATE plugin_operations SET status=?, result=?, error=?, updated_at=?, finished_at=? WHERE id=?",
+                (status, result_json, error, now, now, operation_id))
+            db.execute(
+                "UPDATE machine_plugins SET actual_state=?, last_error=?, updated_at=? WHERE machine_id=? AND plugin_id=?",
+                (actual_state, error, now, op["machine_id"], op["plugin_id"]))
+            return self.get_plugin_operation(operation_id)
 
     # ---- sr_tasks (idempotency for external Slurm jobs) ------------------
 
     _SR_TASK_COLS = ("id, fingerprint, session_id, job_id, status, params, "
                      "config_xml, batch_script, log_dir, created_at, updated_at, "
-                     "started_at, finished_at, preview_state, preview_note, failure_reason")
+                     "started_at, finished_at, preview_state, preview_note, failure_reason, "
+                     "preview_lease_token, preview_lease_until")
 
     @staticmethod
     def _sr_task_row(row) -> dict:
@@ -1446,7 +1477,21 @@ class Store:
                 "config_xml": row[6], "batch_script": row[7], "log_dir": row[8],
                 "created_at": row[9], "updated_at": row[10],
                 "started_at": row[11], "finished_at": row[12],
-                "preview_state": row[13], "preview_note": row[14], "failure_reason": row[15]}
+                "preview_state": row[13], "preview_note": row[14], "failure_reason": row[15],
+                "preview_lease_token": row[16], "preview_lease_until": row[17]}
+
+    def claim_sr_preparation(self, fingerprint, token):
+        with self.worker_transaction() as db:
+            now = time.time()
+            return bool(db.execute(
+                "INSERT INTO sr_preparation_claims VALUES (?,?,?) "
+                "ON CONFLICT(fingerprint) DO UPDATE SET token=excluded.token,expires_at=excluded.expires_at "
+                "WHERE expires_at<=?", (fingerprint, token, now + 300, now)).rowcount)
+
+    def release_sr_preparation(self, fingerprint, token):
+        with self.worker_transaction() as db:
+            return bool(db.execute("DELETE FROM sr_preparation_claims WHERE fingerprint=? AND token=?",
+                                   (fingerprint, token)).rowcount)
 
     def get_sr_task(self, fingerprint: str) -> Optional[dict]:
         row = self._db().execute(
@@ -1562,6 +1607,11 @@ class Store:
 
     #: 每轮最多看一眼多少行 COMPLETED 候选（不是每轮生成多少 —— 那恒为 1）。
     _PREVIEW_SCAN_LIMIT = 20
+    PREVIEW_BAKE_LEASE_SEC = 600
+    _PREVIEW_AVAILABLE = ("(preview_state IS NULL OR "
+                          "(preview_state='running' AND COALESCE(preview_lease_until, 0)<=?))")
+    _PREVIEW_OWNER = ("id=? AND job_id IS ? AND status='COMPLETED' AND preview_state='running' "
+                      "AND preview_lease_token=? AND preview_lease_until>?")
 
     def list_preview_candidates(self, *, max_age_sec: float,
                                 limit: Optional[int] = None) -> list[dict]:
@@ -1570,22 +1620,23 @@ class Store:
         三条判据都是必须的：
           * `status='COMPLETED'` —— **FAILED 绝不生成**。`writeTiff` 先 rename 再写，
             失败的运行会在产物路径上留下半截文件，生成出来是坏图。
-          * `preview_state IS NULL` —— 还没被认领过（认领即写 'running'）。
+          * 还未认领，或上一次认领已过期。
           * `finished_at >= ?` —— 年龄窗口。`finished_at IS NULL` 的行（加这两列之前
             建的、或整段运行期间 sr-api 不在场没观测到开始的）**一律排除**：那个值是
             NOT NULL 比较，NULL 天然不在窗口内，所以不用额外写条件，但这条判据是
             升级当天不把历史 COMPLETED 行全生成一遍的**唯一**屏障。
         """
-        cutoff = time.time() - float(max_age_sec)
+        now = time.time()
+        cutoff = now - float(max_age_sec)
         rows = self._db().execute(
             f"SELECT {self._SR_TASK_COLS} FROM sr_tasks "
-            "WHERE status = 'COMPLETED' AND preview_state IS NULL "
+            f"WHERE status = 'COMPLETED' AND {self._PREVIEW_AVAILABLE} "
             "AND finished_at IS NOT NULL AND finished_at >= ? "
             "ORDER BY finished_at DESC LIMIT ?",
-            (cutoff, int(limit or self._PREVIEW_SCAN_LIMIT))).fetchall()
+            (now, cutoff, int(limit or self._PREVIEW_SCAN_LIMIT))).fetchall()
         return [self._sr_task_row(r) for r in rows]
 
-    def claim_preview_bake(self, task_id: int) -> Optional[dict]:
+    def claim_preview_bake(self, task_id: int, *, expected_job_id=_UNSET) -> Optional[dict]:
         """认领一行的产物预览预览生成。抢到返回该行，被人抢在前面则 None。
 
         这是并发与重复认领的**唯一裁决点**：CAS 写 `preview_state='running'`，
@@ -1594,15 +1645,30 @@ class Store:
         suffix，`put_sr_task` 会把 status 打回 submitted 并清 preview_state，
         此时这份认领必须失效（否则会去生成一个正在被重写的产物）。
         """
-        db = self._db()
-        cur = db.execute(
-            "UPDATE sr_tasks SET preview_state = 'running', preview_note = NULL "
-            "WHERE id = ? AND preview_state IS NULL AND status = 'COMPLETED'",
-            (task_id,))
-        db.commit()
-        if cur.rowcount != 1:
-            return None
-        return self.get_sr_task_by_id(task_id)
+        with self.worker_transaction() as db:
+            now = time.time()
+            predicate = f"id=? AND status='COMPLETED' AND {self._PREVIEW_AVAILABLE}"
+            args = (uuid.uuid4().hex, now + self.PREVIEW_BAKE_LEASE_SEC, task_id, now)
+            if expected_job_id is not _UNSET:
+                predicate += " AND job_id IS ?"
+                args += (expected_job_id,)
+            cur = db.execute(
+                "UPDATE sr_tasks SET preview_state='running',preview_note=NULL,"
+                "preview_lease_token=?,preview_lease_until=? WHERE " + predicate, args)
+            return self.get_sr_task_by_id(task_id) if cur.rowcount else None
+
+    def owns_preview_bake(self, task):
+        return bool(self._db().execute("SELECT 1 FROM sr_tasks WHERE " + self._PREVIEW_OWNER,
+                                      (task["task_id"], task["job_id"], task["preview_lease_token"],
+                                       time.time())).fetchone())
+
+    def finish_preview_bake(self, task, state, note):
+        with self.worker_transaction() as db:
+            cur = db.execute(
+                "UPDATE sr_tasks SET preview_state=?,preview_note=?,preview_lease_token=NULL,"
+                "preview_lease_until=NULL WHERE " + self._PREVIEW_OWNER,
+                (state, note, task["task_id"], task["job_id"], task["preview_lease_token"], time.time()))
+            return self.get_sr_task_by_id(task["task_id"]) if cur.rowcount else None
 
     def set_preview_state(self, task_id: int, state: str,
                           note: Optional[str] = None) -> Optional[dict]:
@@ -1611,41 +1677,20 @@ class Store:
         **不碰 updated_at**：那个列是「这行最近一次写回」的时刻，队列按它排序、
         界面上也有对应读数。预览生成没生成成与作业本身无关，抬它会让人以为作业动了。
         """
-        db = self._db()
-        db.execute("UPDATE sr_tasks SET preview_state = ?, preview_note = ? "
-                   "WHERE id = ?", (state, note, task_id))
-        db.commit()
-        return self.get_sr_task_by_id(task_id)
+        with self.worker_transaction() as db:
+            db.execute("UPDATE sr_tasks SET preview_state=?,preview_note=?,preview_lease_token=NULL,"
+                       "preview_lease_until=NULL WHERE id=?", (state, note, task_id))
+            return self.get_sr_task_by_id(task_id)
 
     def mark_preview_cleared(self, task_id: int, note: Optional[str] = None) -> bool:
-        """把一行的预览状态标成 `cleared`（人工清了缓存），挡掉后续急生成认领。
-
-        **这是 CAS，不能用 `set_preview_state` 顶替。** 后者是无条件 UPDATE，会把
-        别人写下的 `'running'` 一起盖掉 —— 那个 running 属于一个**正在跑**的
-        `_bake_product_preview`，它跑完还会调 `set_preview_state(..., 'done')` 把值
-        写回来。于是库里说 done、盘上文件已被我们删掉，两边都以为自己是对的。
-        抢不到就返回 False，由调用方如实报成「后台正在预览生成这一景」。
-
-        WHERE 里的 `preview_state IS NULL OR preview_state != 'running'`：
-        SQL 中 `NULL != 'running'` 求值为 NULL 而非 TRUE，只写后半句会把「从没生成过」
-        的行整个漏掉 —— 而它们恰恰最需要被挡住（急生成下一轮就会认领，几秒后文件
-        复活，用户以为清除没生效）。
-
-        `status = 'COMPLETED'` 也是判据：正在排队/运行的同一 fingerprint 不该被标，
-        否则那次运行跑完后不会再有自动预览（该行 preview_state 已被我们钉成非
-        NULL）。用户清的是**旧缓存**，新的一次运行理应照常生成 —— 而重新提交会经
-        `put_sr_task` 把 preview_state 归 NULL 重新武装，这条不冲突。
-
-        不碰 updated_at，理由同 `set_preview_state`。
-        """
-        db = self._db()
-        cur = db.execute(
-            "UPDATE sr_tasks SET preview_state = 'cleared', preview_note = ? "
-            "WHERE id = ? AND status = 'COMPLETED' "
-            "AND (preview_state IS NULL OR preview_state != 'running')",
-            (note, task_id))
-        db.commit()
-        return cur.rowcount == 1
+        """Stop automatic previews for a completed job with no live bake lease."""
+        with self.worker_transaction() as db:
+            cur = db.execute(
+                "UPDATE sr_tasks SET preview_state='cleared',preview_note=?,preview_lease_token=NULL,"
+                "preview_lease_until=NULL WHERE id=? AND status='COMPLETED' "
+                "AND NOT (COALESCE(preview_state,'')='running' AND COALESCE(preview_lease_until,0)>?)",
+                (note, task_id, time.time()))
+            return bool(cur.rowcount)
 
     def put_sr_task(self, fingerprint: str, params: dict, *,
                     session_id: Optional[str] = None, status: str = "submitted",
@@ -1688,7 +1733,7 @@ class Store:
                 "UPDATE sr_tasks SET session_id = ?, job_id = ?, status = ?, "
                 "params = ?, config_xml = ?, batch_script = ?, log_dir = ?, "
                 "updated_at = ?, started_at = NULL, finished_at = NULL, "
-                "preview_state = NULL, preview_note = NULL "
+                "preview_state=NULL,preview_note=NULL,preview_lease_token=NULL,preview_lease_until=NULL "
                 "WHERE id = ?",
                 (session_id, job_id, status,
                  json.dumps(params, ensure_ascii=False), config_xml,
@@ -1764,7 +1809,7 @@ class Store:
         return self.get_goal(gid)
 
     def list_goals(self, *, limit: int = 100, statuses=None, session_id=None,
-                   kinds=None, exclude_kinds=None, execution_owner=None):
+                   kinds=None, exclude_kinds=None, execution_owner=None, runnable_at=None):
         """List Goals, filtering by kind *before* LIMIT.
 
         The worker excludes Batch Goals here rather than skipping them in
@@ -1789,9 +1834,15 @@ class Store:
             vals=list(exclude_kinds)
             where.append("kind NOT IN (" + ",".join("?" for _ in vals) + ")")
             args.extend(vals)
+        if runnable_at is not None:
+            where.extend(("(next_wake_at IS NULL OR next_wake_at<=?)",
+                          "(lease_until IS NULL OR lease_until<=?)"))
+            args.extend((runnable_at, runnable_at))
         if where:
             q += " WHERE " + " AND ".join(where)
-        q += " ORDER BY updated_at DESC LIMIT ?"; args.append(int(limit))
+        q += (" ORDER BY COALESCE(next_wake_at, updated_at), updated_at, goal_id"
+              if runnable_at is not None else " ORDER BY updated_at DESC")
+        q += " LIMIT ?"; args.append(int(limit))
         return [self._goal_row(r) for r in self._db().execute(q, args).fetchall()]
 
     def _append_goal_event_tx(self, db, goal_id, event_type, payload=None, *, step_id=None, run_id=None):
@@ -1921,17 +1972,8 @@ class Store:
         SQLite read transaction.  The returned counts and ``last_seq``
         therefore describe exactly the same committed state.
         """
-        db = self._db()
-        if getattr(self._local, "transaction", None) is not None:
+        with self.read_snapshot() as db:
             return self._batch_snapshot_in(db, goal_id)
-        db.execute("BEGIN")
-        try:
-            result = self._batch_snapshot_in(db, goal_id)
-            db.commit()
-        except Exception:
-            db.rollback()
-            raise
-        return result
 
     @staticmethod
     def _current_review_filter(review_ids):
@@ -2973,8 +3015,9 @@ class Store:
             "WHERE kind='batch' AND execution_owner=? AND status IN ('PAUSED','CANCELLED') "
             "AND (monitor_done=0 OR monitor_state IS NULL "
             "     OR monitor_state<>status) "
+            "AND (lease_until IS NULL OR lease_until<=?) "
             "ORDER BY updated_at ASC LIMIT ?",
-            (execution_owner, max(1, int(limit)))).fetchall()
+            (execution_owner, time.time(), max(1, int(limit)))).fetchall()
         return [self._goal_row(row) for row in rows]
 
     def transition_goal_item(self, goal_id, *, step_id, expected_version,

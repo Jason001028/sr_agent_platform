@@ -139,6 +139,12 @@ def _check_interested(disconnected):
         raise _TileAbandoned()
 
 
+def _check_batch_interest():
+    disconnects = _job_disconnects.get()
+    if disconnects and all(flag.is_set() for flag in disconnects):
+        raise _TileAbandoned()
+
+
 def tile_window(width, height, level, tx, ty):
     max_level = (max(width, height) - 1).bit_length()
     if not 0 <= level <= max_level or min(tx, ty) < 0:
@@ -155,11 +161,14 @@ def tile_window(width, height, level, tx, ty):
 @dataclass(eq=False)
 class Job:
     result: asyncio.Future
-    priority: int
-    consumers: int = 0
+    consumers: dict = field(default_factory=dict)
     started: bool = False
     stats_wait: Optional[tuple] = None
     disconnected: Event = field(default_factory=Event)
+
+    @property
+    def priority(self):
+        return min(self.consumers.values(), default=LOW_PRIORITY)
 
 
 class ImageTiles:
@@ -175,6 +184,7 @@ class ImageTiles:
         self.dispatch_scheduled = False
         self.closing = False
         self.max_pending = max_pending
+        self.max_stats_per_source = max(1, min(16, max_pending // 2))
         self.jobs = {}
         self.lock = Lock()
         self.tiles = OrderedDict()
@@ -196,28 +206,52 @@ class ImageTiles:
     async def serve(self, request, key, *, priority=1):
         if self.closing:
             raise HTTPException(503, "Tile service is closing", headers={"Retry-After": "1"})
-        if len(key) == 9 and key[1] == "tile":
-            with self.lock:
-                known = self.raster_infos.get((key[0], key[2]))
-                hot = known and (key[8] or self._tile_key(known[0], key[2], *key[3:8]) in self.tiles)
-            if hot:
-                fast = await self._check_hot_tile(request, key, known, priority)
-                if fast is not None:
-                    return fast
+        if len(key) != 9 or key[1] != "tile":
+            return await self._serve_job(request, key, priority)
+
+        ident, _, band, level, tx, ty, display, sampling, validators = key
+        with self.lock:
+            known = self.raster_infos.get((ident, band))
+            hot = known and (validators or self._tile_key(known[0], band, level, tx, ty, display, sampling) in self.tiles)
+        validated = False
+        if hot:
+            fast, validated = await self._check_hot_tile(request, key, known, priority)
+            if fast is not None:
+                return fast
+        if validators and not validated:
+            meta = await self._serve_job(request, (ident, "info", band), priority)
+            if meta.status_code == 499:
+                return meta
+            info = json.loads(meta.body)
+            try:
+                tile_window(info["width"], info["height"], level, tx, ty)
+            except RasterReadError as exc:
+                raise self._window_error(exc) from exc
+            cache_key = self._tile_key(info["rasterVersion"], band, level, tx, ty, display, sampling)
+            cached = self._not_modified('"' + self._tile_id(cache_key) + '"', validators)
+            if cached is not None:
+                return cached
+        response = await self._serve_job(request, key[:8], priority)
+        if response.status_code == 200 and validators:
+            return self._not_modified(response.headers["ETag"], validators) or response
+        return response
+
+    async def _serve_job(self, request, key, priority):
+        if self.closing:
+            raise HTTPException(503, "Tile service is closing", headers={"Retry-After": "1"})
         job = self.jobs.get(key)
         if job is None:
             # Keep admission space as well as an execution slot for visible L0.
             reserve = min(self.workers, self.max_pending - 1)
             limit = self.max_pending if priority == 0 else self.max_pending - reserve
-            if self.closing or len(self.jobs) >= limit:
+            if sum(item.stats_wait is None for item in self.jobs.values()) >= limit:
                 raise HTTPException(503, "Tile queue is full", headers={"Retry-After": "1"})
-            job = self.jobs[key] = Job(asyncio.get_running_loop().create_future(), priority)
-        else:
-            job.priority = min(job.priority, priority)
-            if job.stats_wait:
-                _, stats = job.stats_wait
-                self.statistics.promote(stats, job, job.priority)
-        job.consumers += 1
+            job = self.jobs[key] = Job(asyncio.get_running_loop().create_future())
+        consumer = object()
+        job.consumers[consumer] = priority
+        if job.stats_wait:
+            _, stats, _ = job.stats_wait
+            self.statistics.promote(stats, job, job.priority)
         job.disconnected.clear()
         self._schedule()
         disconnect = asyncio.create_task(self._disconnect(request))
@@ -231,15 +265,19 @@ class ImageTiles:
             return result
         finally:
             disconnect.cancel()
-            job.consumers -= 1
+            del job.consumers[consumer]
             if not job.consumers:
                 job.disconnected.set()
                 if not job.started and self.jobs.get(key) is job:
                     self.jobs.pop(key)
                     if job.stats_wait:
-                        stats_key, stats = job.stats_wait
+                        stats_key, stats, callback = job.stats_wait
+                        stats.result.remove_done_callback(callback)
                         self.statistics.leave(stats_key, stats, job)
                     job.result.cancel()
+            elif job.stats_wait:
+                _, stats, _ = job.stats_wait
+                self.statistics.promote(stats, job, job.priority)
 
     async def _check_hot_tile(self, request, key, known, priority):
         group = key[0], key[2], known[0]
@@ -249,9 +287,9 @@ class ImageTiles:
         try:
             await asyncio.wait((job.result, disconnect), return_when=asyncio.FIRST_COMPLETED)
             if disconnect.done() or job.result.cancelled():
-                return Response(status_code=499)
+                return Response(status_code=499), False
             version = job.result.result()
-            return self._hot_tile(key, known, version) if version else None
+            return (self._hot_tile(key, known, version), True) if version else (None, False)
         finally:
             disconnect.cancel()
             self.metadata.leave(group, job, consumer)
@@ -297,7 +335,7 @@ class ImageTiles:
     def _batch(self, key, job, pending):
         # Join already queued horizontal L0 neighbours at the same priority.
         # Start the leading request immediately even when no neighbours are queued.
-        if len(key) != 9 or key[1] != "tile" or key[3] != 0:
+        if len(key) != 8 or key[1] != "tile" or key[3] != 0:
             return [(key, job)]
         with self.lock:
             if (key[0], key[2]) not in self.strip_assets:
@@ -378,6 +416,12 @@ class ImageTiles:
         with self.lock:
             if pending.key in self.stats:
                 return
+        # Parked jobs have their own budget. Share a source's allowance across bands.
+        waiting = [item.stats_wait[0][0] for item in self.jobs.values() if item.stats_wait]
+        if len(waiting) >= self.max_pending or waiting.count(pending.key[0]) >= self.max_stats_per_source:
+            self._complete_tile(key, job, HTTPException(503, "Tile statistics wait queue is full",
+                                                        headers={"Retry-After": "1"}))
+            return
         try:
             work = partial(self._compute_stats, pending.key, pending.source, pending.info, pending.ident)
             stats = self.statistics.join(pending.key, job, job.priority, work)
@@ -386,8 +430,9 @@ class ImageTiles:
             job.result.set_exception(exc)
             job.result.exception()
             return
-        job.stats_wait = pending.key, stats
-        stats.result.add_done_callback(partial(self._stats_ready, key, job))
+        callback = partial(self._stats_ready, key, job)
+        job.stats_wait = pending.key, stats, callback
+        stats.result.add_done_callback(callback)
 
     def _stats_ready(self, key, job, future):
         if self.closing or self.jobs.get(key) is not job:
@@ -468,14 +513,20 @@ class ImageTiles:
             raise self._window_error(exc) from exc
         cache_key = self._tile_key(revision, band, level, tx, ty, display, sampling)
         etag = '"' + self._tile_id(cache_key) + '"'
-        if etag in validators or "*" in validators:
-            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": CACHE_CONTROL})
+        cached = self._not_modified(etag, validators)
+        if cached is not None:
+            return cached
         with self.lock:
             value = self.tiles.get(cache_key)
             if value is None:
                 return None
             self.tiles.move_to_end(cache_key)
         return self._png_response(*value, version, revision)
+
+    @staticmethod
+    def _not_modified(etag, validators):
+        if etag in validators or "*" in validators:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": CACHE_CONTROL})
 
     @staticmethod
     def _png_response(data, headers, version, revision):
@@ -532,16 +583,20 @@ class ImageTiles:
 
     @contextmanager
     def _asset_raster(self, ident, band):
+        checkpoint = _check_batch_interest
+        checkpoint()
         with self.manager.protecting(ident):
             try:
                 meta, source, version = self.manager.asset_source(ident)
             except PathDeniedError as exc:
                 raise HTTPException(403, "Source TIFF is outside the preview scope or unavailable") from exc
+            checkpoint()
             if source.suffix.lower() not in (".tif", ".tiff"):
                 raise HTTPException(415, "Window reads require TIFF")
-            revision = raster_revision(source, version)
+            revision = raster_revision(source, version, checkpoint=checkpoint)
             try:
-                info = self.reader.info(source, band, revision=revision)
+                info = self.reader.info(source, band, revision=revision, checkpoint=checkpoint)
+                checkpoint()
                 with self.lock:
                     asset_band = ident, band
                     self.raster_infos[asset_band] = (revision, info)
@@ -559,13 +614,13 @@ class ImageTiles:
             except RasterUnavailable as exc:
                 raise HTTPException(503, str(exc), headers={"X-SR-Tile-Unavailable": "gdal"}) from exc
             except WINDOW_ERRORS as exc:
-                if raster_revision(source) != revision:
+                if raster_revision(source, checkpoint=checkpoint) != revision:
                     raise HTTPException(409, "Source changed during window read") from exc
                 raise self._window_error(exc) from exc
             finally:
                 if meta["uploaded"]:
                     self.reader.release(source)
-            if raster_revision(source) != revision:
+            if raster_revision(source, checkpoint=checkpoint) != revision:
                 raise HTTPException(409, "Source changed during window read")
 
     @staticmethod
@@ -612,7 +667,7 @@ class ImageTiles:
         disconnects = _job_disconnects.get() or (None,) * len(requests)
         publish = _publish_tile.get()
         with self._asset_raster(ident, band) as (source, version, revision, info):
-            for index, (level, tx, ty, display, sampling, validators) in enumerate(requests):
+            for index, (level, tx, ty, display, sampling) in enumerate(requests):
                 try:
                     _check_interested(disconnects[index])
                     window = tile_window(info.width, info.height, level, tx, ty)
@@ -623,13 +678,6 @@ class ImageTiles:
                     responses[index] = self._window_error(exc)
                     continue
                 key = self._tile_key(revision, band, level, tx, ty, display, sampling)
-                if validators:
-                    etag = '"' + self._tile_id(key) + '"'
-                    if etag in validators or "*" in validators:
-                        responses[index] = Response(status_code=304, headers={
-                            "ETag": etag, "Cache-Control": CACHE_CONTROL,
-                        })
-                        continue
                 if len(requests) > 1:
                     with self.lock:
                         if key not in self.tiles:
@@ -640,7 +688,7 @@ class ImageTiles:
                     if (revision, band, STRETCH_VERSION) not in self.stats:
                         missing.clear()
             merged = self._native_spans(source, revision, band, info, missing)
-            for index, (level, tx, ty, display, sampling, _) in enumerate(requests):
+            for index, (level, tx, ty, display, sampling) in enumerate(requests):
                 if index in responses:
                     continue
                 try:
@@ -657,7 +705,7 @@ class ImageTiles:
                     continue
                 responses[index] = self._png_response(data, headers, version, revision)
                 if publish and index < len(requests) - 1:
-                    if raster_revision(source) != revision:
+                    if raster_revision(source, checkpoint=_check_batch_interest) != revision:
                         raise HTTPException(409, "Source changed during window read")
                     publish(index, responses[index])
         return [responses[index] for index in range(len(requests))]
@@ -667,7 +715,8 @@ class ImageTiles:
             return self._render_tile(ident, band, *coords)
         with self._asset_raster(ident, band) as (source, version, revision, info):
             if kind == "raw":
-                result = self.reader.read_window(source, *coords, band=band, revision=revision)
+                result = self.reader.read_window(source, *coords, band=band, revision=revision,
+                                                 checkpoint=_check_batch_interest)
                 dn = result.dn.astype(result.dn.dtype.newbyteorder("<"), copy=False)
                 data = dn.tobytes()
                 headers = dict(zip(("x", "y", "width", "height"), result.window))
@@ -688,8 +737,8 @@ class ImageTiles:
             "Cache-Control": "no-store",
         })
 
-    def _render_tile(self, ident, band, level, tx, ty, display=Display(), sampling="nearest", validators=()):
-        result, = self._render_tiles(ident, band, [(level, tx, ty, display, sampling, validators)])
+    def _render_tile(self, ident, band, level, tx, ty, display=Display(), sampling="nearest"):
+        result, = self._render_tiles(ident, band, [(level, tx, ty, display, sampling)])
         if isinstance(result, Exception):
             raise result
         return result

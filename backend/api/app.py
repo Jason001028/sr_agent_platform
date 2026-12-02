@@ -45,6 +45,7 @@ import json
 import threading
 import logging
 import os
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -754,7 +755,7 @@ def _eager_bake_tick(state, defer_nosr=False):
         return
     for cand in state.store.list_preview_candidates(
             max_age_sec=_product_preview_max_age(), limit=_EAGER_SCAN_LIMIT):
-        task = state.store.claim_preview_bake(cand["task_id"])
+        task = state.store.claim_preview_bake(cand["task_id"], expected_job_id=cand["job_id"])
         if task is None:
             continue        # 被别处抢先认领，或这行在认领的空隙里被重交了
         _bake_product_preview(state, task, div)
@@ -772,7 +773,7 @@ def _finish_preview(state, task: dict, state_name: str, note: str) -> None:
     """写回急生成结局并广播。任何结局都要走这里，不然行会永远停在 `running`。"""
     row = None
     try:
-        row = state.store.set_preview_state(task["task_id"], state_name, note)
+        row = state.store.finish_preview_bake(task, state_name, note)
     except Exception:  # noqa: BLE001 — 写库失败不该让这一轮炸掉
         return
     if row is None:
@@ -867,6 +868,8 @@ def _bake_product_preview(state, task: dict, div: int) -> None:
     2026-09-22 起点号那份（`<产物 stem>.preview.jpg`）不再产出，由
     `_sweep_legacy_preview` 顺手删掉。
     """
+    if not state.store.owns_preview_bake(task):
+        return
     params = task.get("params") or {}
     lq_path = params.get("lq_path")
     suffix = str(params.get("suffix") or "")
@@ -959,8 +962,14 @@ def _bake_product_preview(state, task: dict, div: int) -> None:
             _finish_preview(state, task, "skipped",
                             "source_changed: 产物在预览生成途中被改写，本次一个字节都没写")
             return
+        def check_publication():
+            if not state.store.owns_preview_bake(task):
+                raise PreviewError("预览认领已过期或作业已变更")
+            if _source_sig(product) != before or source_revision(product) != before_rev:
+                raise PreviewError("产物在预览编码途中已变更")
+
         out = write_preview_jpg(jpg, pixels, div=div, source=product, source_rev=before_rev,
-                                max_edge=cap)
+                                max_edge=cap, before_publish=check_publication)
         _finish_preview(state, task, "done",
                         f"baked: ÷{div}（{out['w']}×{out['h']}）")
     except (PreviewError, OSError) as e:
@@ -1164,25 +1173,27 @@ def _clear_one_scene(state, dirs: list[Path], scene_dir) -> dict:
     # 后台正在生成这一景 → 整景不动。删了也会被那个正在跑的 `_bake_product_preview`
     # 在几十秒后写回来（它是先写临时文件再 rename），用户只会看见「清了又回来」，
     # 然后怀疑这个功能是假的。如实说「稍后再清」比删一半诚实。
-    if any((r.get("preview_state") or "") == "running" for r in rows):
-        return {"status": "skipped", "dirs": dirs, "marked": 0,
-                "reason": "后台正在预览生成这一景（preview_state=running）—— "
-                          "等它跑完再清，否则它会把文件写回来",
-                "removed": [], "skipped": [], "failed": []}
-
-    # 先标后删：标记是**挡住后续认领**的那一步。顺序倒过来的话，两轮急生成之间
-    # （2 秒）就足够把刚删掉的文件重新生成出来。
     note = _clear_note()
-    marked = 0
-    for r in rows:
-        try:
-            if state.store.mark_preview_cleared(r["task_id"], note):
-                marked += 1
-                _broadcast(state, {"type": "preview_update",
-                                   "task_id": r["task_id"],
-                                   "state": "cleared", "note": note})
-        except Exception:  # noqa: BLE001 — 写库失败不该挡住删除动作
-            pass
+    marked_ids = []
+    if rows:
+        with state.store.worker_transaction():
+            current = []
+            for row in rows:
+                fresh = state.store.get_sr_task_by_id(row["task_id"])
+                if fresh and fresh["job_id"] == row["job_id"] and fresh["status"] == "COMPLETED":
+                    current.append(fresh)
+            now = time.time()
+            if any(row["preview_state"] == "running" and (row["preview_lease_until"] or 0) > now
+                   for row in current):
+                return {"status": "skipped", "dirs": dirs, "marked": 0,
+                        "reason": "后台正在预览生成这一景（preview_state=running）",
+                        "removed": [], "skipped": [], "failed": []}
+            marked_ids = [row["task_id"] for row in current
+                          if state.store.mark_preview_cleared(row["task_id"], note)]
+    for task_id in marked_ids:
+        _broadcast(state, {"type": "preview_update", "task_id": task_id,
+                           "state": "cleared", "note": note})
+    marked = len(marked_ids)
 
     removed, skipped, failed = [], [], []
     for d in dirs:
@@ -2682,7 +2693,12 @@ def create_app() -> FastAPI:
             dirs = _clear_dirs_for(abs_path, root)
             key = os.path.normcase(str(dirs[0]))
             if key not in outcomes:
-                outcomes[key] = _clear_one_scene(app.state, dirs, dirs[0])
+                try:
+                    outcomes[key] = _clear_one_scene(app.state, dirs, dirs[0])
+                except sqlite3.Error:
+                    logging.getLogger(__name__).exception("Cannot mark previews cleared for %s", dirs[0])
+                    outcomes[key] = {"status": "failed", "reason": "无法写入预览缓存清除状态",
+                                     "removed": [], "skipped": [], "failed": [], "marked": 0}
             o = outcomes[key]
             per_id[sid] = {**_clear_result(sid, o["status"], o["reason"]),
                            "dir": dirs[0].as_posix(),

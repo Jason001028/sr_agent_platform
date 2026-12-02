@@ -414,6 +414,140 @@ class PendingRequest:
         return {"type": "http.disconnect"}
 
 
+async def wait_for_tile_state(predicate):
+    async def poll():
+        while not predicate():
+            await asyncio.sleep(0.001)
+
+    await asyncio.wait_for(poll(), 3)
+
+
+def test_statistics_wait_budget_is_separate_and_shared_across_sources():
+    from backend.services.image_tiles import _StatsPending
+
+    async def run():
+        service = ImageTiles(None, max_pending=8)
+        release = Event()
+
+        def render(source, tile):
+            if source == "ready":
+                return "ready"
+            raise _StatsPending((source, 2 if tile == 4 else 1, "tone"), None, None, None)
+
+        def sample(*args):
+            assert release.wait(5)
+            raise RuntimeError("end sampling")
+
+        service.render = render
+        service._compute_stats = sample
+        waiting = []
+        try:
+            for source in ("one", "two"):
+                waiting.extend(asyncio.create_task(service.serve(PendingRequest(), (source, i), priority=0))
+                               for i in range(4))
+                await wait_for_tile_state(lambda: service.snapshot()["waiting_stats"] == len(waiting))
+                with pytest.raises(HTTPException, match="statistics wait queue") as rejected:
+                    await asyncio.wait_for(service.serve(PendingRequest(), (source, 4), priority=0), 2)
+                assert rejected.value.status_code == 503
+            assert service.snapshot()["running"] == 0
+            assert await asyncio.wait_for(service.serve(PendingRequest(), ("ready", 0), priority=0), 2) == "ready"
+            with pytest.raises(HTTPException, match="statistics wait queue"):
+                await asyncio.wait_for(service.serve(PendingRequest(), ("three", 0), priority=0), 2)
+        finally:
+            release.set()
+            await asyncio.gather(*waiting, return_exceptions=True)
+            await service.close()
+
+    asyncio.run(run())
+
+
+def test_disconnecting_stats_waiters_removes_their_completion_callbacks():
+    from backend.services.image_tiles import _StatsPending
+
+    async def run():
+        service = ImageTiles(None)
+        release = Event()
+        key = ("revision", 1, "tone")
+
+        def render(*args):
+            raise _StatsPending(key, None, None, None)
+
+        def sample(*args):
+            assert release.wait(10)
+            raise RuntimeError("end sampling")
+
+        service.render = render
+        service._compute_stats = sample
+        anchor = asyncio.create_task(service.serve(PendingRequest(), ("anchor",), priority=0))
+        try:
+            await wait_for_tile_state(lambda: service.snapshot()["waiting_stats"] == 1)
+            stats = service.statistics.jobs[key]
+            for offset in range(0, 64, 8):
+                requests = [PendingRequest() for _ in range(8)]
+                tasks = [asyncio.create_task(service.serve(req, (i,), priority=0))
+                         for i, req in enumerate(requests, offset)]
+                await wait_for_tile_state(lambda: service.snapshot()["waiting_stats"] == 9)
+                for req in requests:
+                    req.disconnected.set()
+                assert [result.status_code for result in await asyncio.gather(*tasks)] == [499] * 8
+            assert len(service.jobs) == len(stats.priorities) == len(stats.result._callbacks) == 1
+        finally:
+            release.set()
+            await asyncio.gather(anchor, return_exceptions=True)
+            await service.close()
+
+    asyncio.run(run())
+
+
+def test_render_priority_follows_only_live_consumers():
+    async def run():
+        service = ImageTiles(None, workers=2)
+        entered = {key: Event() for key in ("busy-a", "busy-b")}
+        release = {key: Event() for key in entered}
+        completed = []
+
+        def render(key):
+            if key in entered:
+                entered[key].set()
+                assert release[key].wait(5)
+            completed.append(key)
+            return key
+
+        service.render = render
+        tasks = []
+
+        def send(key, priority, request=None):
+            task = asyncio.create_task(service.serve(request or PendingRequest(), (key,), priority=priority))
+            tasks.append(task)
+            return task
+
+        try:
+            for key in entered:
+                send(key, 0)
+                assert await asyncio.to_thread(entered[key].wait, 2)
+            prefetch = send("prefetch", 2)
+            visible = PendingRequest()
+            promoted = send("prefetch", 0, visible)
+            current = send("overview", 1)
+            await wait_for_tile_state(lambda: ("prefetch",) in service.jobs
+                                      and len(service.jobs[("prefetch",)].consumers) == 2)
+            visible.disconnected.set()
+            assert (await promoted).status_code == 499
+            release["busy-a"].set()
+            assert await asyncio.wait_for(current, 2) == "overview"
+            assert not prefetch.done()
+            release["busy-b"].set()
+            assert await asyncio.wait_for(prefetch, 2) == "prefetch"
+            assert completed.index("overview") < completed.index("prefetch")
+        finally:
+            for gate in release.values():
+                gate.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await service.close()
+
+    asyncio.run(run())
+
+
 def test_same_tile_shares_work_and_disconnected_queued_job_is_cancelled():
     async def run():
         service = ImageTiles(None, workers=1)
@@ -619,6 +753,61 @@ def test_disconnected_tile_skips_read_after_shared_stats(gdal, image_api, monkey
         finally:
             release.set()
             await service.close()
+
+    asyncio.run(run())
+
+
+def test_disconnect_during_source_resolution_skips_dataset_open(gdal, image_api, monkeypatch):
+    from backend.services.raster_tone import parse_display
+
+    data, _, manager = image_api
+    for name in ("old-a", "old-b", "current"):
+        tifffile.imwrite(data / f"{name}.tif", np.zeros((32, 32), dtype=np.uint16))
+    old, second, current = [manager.asset(data / f"{name}.tif")["id"]
+                            for name in ("old-a", "old-b", "current")]
+    service = ImageTiles(manager, workers=2)
+    entered = {key: Event() for key in (old, second)}
+    release = Event()
+    opened = []
+    original_source = manager.asset_source
+    original_open = service.reader._open_dataset
+
+    def source(ident):
+        result = original_source(ident)
+        if ident in entered:
+            entered[ident].set()
+            assert release.wait(5)
+        return result
+
+    def open_dataset(path, *args):
+        opened.append(os.path.basename(path))
+        return original_open(path, *args)
+
+    monkeypatch.setattr(manager, "asset_source", source)
+    monkeypatch.setattr(service.reader, "_open_dataset", open_dataset)
+
+    async def run():
+        requests = [PendingRequest(), PendingRequest()]
+
+        def key(ident):
+            return ident, "tile", 1, 0, 0, 0, parse_display("window:0:65535"), "nearest", frozenset()
+
+        tasks = [asyncio.create_task(service.serve(req, key(ident), priority=0))
+                 for ident, req in zip(entered, requests)]
+        try:
+            for gate in entered.values():
+                assert await asyncio.to_thread(gate.wait, 2)
+            for req in requests:
+                req.disconnected.set()
+            assert [r.status_code for r in await asyncio.gather(*tasks)] == [499, 499]
+            release.set()
+            response = await asyncio.wait_for(service.serve(PendingRequest(), key(current), priority=0), 2)
+            assert response.status_code == 200
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await service.close()
+        assert opened == ["current.tif"]
 
     asyncio.run(run())
 
@@ -831,6 +1020,51 @@ def test_conditional_tile_skips_cold_png_and_checks_geometry_and_revision(gdal, 
     source.with_suffix(".tif.aux.xml").write_text("<PAMDataset/>", encoding="utf-8")
     fresh = client.get(url, headers=headers)
     assert fresh.status_code == 200 and fresh.headers["ETag"] != first.headers["ETag"]
+
+
+def test_conditional_and_plain_requests_share_cold_png_work(gdal, image_api, monkeypatch):
+    from backend.services.raster_tone import parse_display
+
+    data, _, manager = image_api
+    source = data / "shared-conditional.tif"
+    tifffile.imwrite(source, np.arange(512 * 512, dtype=np.uint16).reshape(512, 512), rowsperstrip=8)
+    asset = manager.asset(source)["id"]
+    service = ImageTiles(manager, workers=2)
+    entered, release = Event(), Event()
+    original_read = service.reader.read_window
+    reads = []
+
+    def read(*args, **kwargs):
+        reads.append(args)
+        entered.set()
+        assert release.wait(5)
+        return original_read(*args, **kwargs)
+
+    monkeypatch.setattr(service.reader, "read_window", read)
+    key = asset, "tile", 1, 0, 0, 0, parse_display("window:0:65535"), "nearest"
+
+    async def run():
+        tasks = []
+        try:
+            wildcard = await service.serve(PendingRequest(), (*key, frozenset({"*"})), priority=0)
+            assert wildcard.status_code == 304 and not wildcard.body and not reads
+            tasks.append(asyncio.create_task(service.serve(PendingRequest(), (*key, frozenset()), priority=0)))
+            assert await asyncio.to_thread(entered.wait, 2)
+            tasks.append(asyncio.create_task(service.serve(PendingRequest(), (*key, frozenset({'"expired"'})), priority=0)))
+            await wait_for_tile_state(lambda: len(service.jobs[key].consumers) == 2)
+            matched = await service.serve(PendingRequest(), (*key, frozenset({wildcard.headers["ETag"]})), priority=0)
+            assert matched.status_code == 304 and not matched.body
+            release.set()
+            first, second = await asyncio.gather(*tasks)
+            assert first.status_code == second.status_code == 200
+            assert first.body == second.body and first.headers["ETag"] == wildcard.headers["ETag"]
+            assert len(reads) == 1
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await service.close()
+
+    asyncio.run(run())
 
 
 def test_contiguous_native_tiles_share_a_strip_read_and_preserve_png_and_headers(gdal, image_api, monkeypatch):

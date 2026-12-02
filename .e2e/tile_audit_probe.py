@@ -86,6 +86,7 @@ def install(app):
     service.pool.submit = submit_timed
     run = service._run
     serve = service.serve
+    serve_job = service._serve_job
     schedule = service._schedule
 
     def schedule_timed():
@@ -139,12 +140,24 @@ def install(app):
             return response
         finally:
             current_request.reset(token)
+
+    async def serve_job_timed(request, key, priority):
+        parent = current_request.get()
+        record = {"key": key, "arrived": perf_counter()}
+        token = current_request.set(record)
+        try:
+            return await serve_job(request, key, priority)
+        finally:
+            current_request.reset(token)
+            if parent is not None and "marker" in record:
+                parent["marker"] = record["marker"]
             job = record.get("job")
             if job and not job.started and not job.consumers:
                 queued.pop(id(job), None)
 
     service._run = run_timed
     service.serve = serve_timed
+    service._serve_job = serve_job_timed
 
     @app.get("/fixture/tile-audit")
     async def snapshot(after: int = 0):

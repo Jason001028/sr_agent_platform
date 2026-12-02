@@ -26,11 +26,12 @@ from PIL import Image
 from backend.api import paths
 from backend.api.app import create_app, _bake_nosr_preview, _eager_bake_tick, _poll_once
 from backend.api.platform import (_Subscriber, _broadcast, _queue_state,
-                                  _task_state, chat_send, delete_session)
+                                  _task_state, chat_send, delete_session, get_messages)
 from backend.tests import allowed_roots_env
 from backend.tests.test_preview_jpg import make_strip_tif
 from backend.services import run_sr as svc
 from backend.services import slurm
+from backend.services.store import Store
 from backend.services.run_sr import task_fingerprint
 from backend.api import app as app_mod
 
@@ -256,12 +257,67 @@ class TestChat(PlatformBase):
             await lock.acquire()
             app.state.chat_locks[sid] = lock
             with self.assertRaises(HTTPException) as cm:
-                delete_session(sid, _Req(app))
+                await delete_session(sid, _Req(app))
             self.assertEqual(cm.exception.status_code, 409)
             self.assertIn("正忙", cm.exception.detail)
 
         asyncio.run(scenario())
         self.assertIsNotNone(app.state.store.get_session(sid))
+
+    def test_send_rechecks_session_after_reading_request(self):
+        app = self._make_app()
+        store = app.state.store
+        sid = store.create_session()
+
+        async def scenario():
+            body_started = asyncio.Event()
+            resume = asyncio.Event()
+
+            async def body():
+                body_started.set()
+                await resume.wait()
+                return b'{"content":"concurrent send"}'
+
+            request = mock.Mock(app=app, body=body, headers={})
+            pending = asyncio.create_task(chat_send(sid, request))
+            await asyncio.wait_for(body_started.wait(), 5)
+            self.assertEqual((await delete_session(sid, request)).status_code, 204)
+            resume.set()
+            with self.assertRaises(HTTPException) as caught:
+                await pending
+            self.assertEqual(caught.exception.status_code, 404)
+            self.assertNotIn(sid, app.state.chat_locks)
+
+        asyncio.run(scenario())
+        self.assertEqual(store.get_messages(sid), [])
+        self.assertEqual(store.list_agent_runs(sid), [])
+
+    def test_history_reads_a_snapshot_when_session_is_deleted(self):
+        app = self._make_app()
+        store = app.state.store
+        store._db().execute("PRAGMA journal_mode=WAL")
+        sid = store.create_session()
+        store.append_message(sid, {"role": "user", "content": "before delete"})
+        peer = Store(store.path)
+        peer._db()
+        read_messages = store.get_messages
+
+        def read_then_delete(session_id):
+            messages = read_messages(session_id)
+            self.assertTrue(peer.delete_session(session_id))
+            return messages
+
+        try:
+            request = mock.Mock(app=app)
+            with mock.patch.object(store, "get_messages", side_effect=read_then_delete):
+                snapshot = get_messages(sid, request)
+            self.assertEqual(snapshot["status"], "active")
+            self.assertEqual(snapshot["messages"][0]["content"], "before delete")
+            with self.assertRaises(HTTPException) as caught:
+                get_messages(sid, request)
+            self.assertEqual(caught.exception.status_code, 404)
+        finally:
+            peer.close()
 
     def test_send_streams_full_event_sequence(self):
         c = self.client()
@@ -408,6 +464,62 @@ class TestChat(PlatformBase):
         user = c.get(f"/api/chat/sessions/{sid}/messages").json()["messages"][0]
         self.assertEqual(user["content"], "")
         self.assertEqual(len(user["images"]), 1)
+
+    def test_failed_spatial_validation_discards_only_the_new_attachments(self):
+        from backend.services import chat_images
+
+        _, c = self.app_client()
+        sid = c.post("/api/chat/sessions").json()["session_id"]
+        url = f"/api/chat/sessions/{sid}/messages"
+        image = {"data": self.png_payload()}
+        self.assertEqual(c.post(url, json={"images": [image]}).status_code, 200)
+        directory = chat_images.session_dir(sid)
+        preserved = list(directory.glob("*.jpg"))
+        self.assertEqual(len(preserved), 1)
+
+        payload = {"images": [{**image, "spatial": {}}]}
+        self.assertEqual(c.post(url, json=payload).status_code, 400)
+        with mock.patch.object(chat_images, "image_path", return_value=directory / "missing.jpg"):
+            self.assertEqual(c.post(url, json=payload).status_code, 400)
+        self.assertEqual(list(directory.glob("*.jpg")), preserved)
+        self.assertEqual(c.post(url, json={"content": "after failure"}).status_code, 200)
+
+    def test_cancel_during_attachment_save_cleans_the_unaccepted_turn(self):
+        from threading import Event
+        from backend.services import chat_images
+
+        app = self._make_app()
+        sid = app.state.store.create_session()
+        saved, proceed = Event(), Event()
+        save = chat_images.save_images
+
+        def save_slowly(*args):
+            attachments = save(*args)
+            saved.set()
+            self.assertTrue(proceed.wait(5))
+            return attachments
+
+        async def scenario():
+            async def body():
+                return json.dumps({"images": [{"data": self.png_payload()}]}).encode()
+
+            request = mock.Mock(app=app, body=body, headers={})
+            task = asyncio.create_task(chat_send(sid, request))
+            try:
+                self.assertTrue(await asyncio.to_thread(saved.wait, 3))
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertTrue(app.state.chat_locks[sid].locked())
+            finally:
+                proceed.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+        with mock.patch.object(chat_images, "save_images", side_effect=save_slowly):
+            asyncio.run(scenario())
+        self.assertFalse(app.state.chat_locks[sid].locked())
+        self.assertEqual(list(chat_images.session_dir(sid).glob("*.jpg")), [])
+        self.assertEqual(app.state.store.get_messages(sid), [])
 
     def test_three_images_rejected_without_taking_the_lock(self):
         c = self.client()
@@ -1247,6 +1359,26 @@ class TestProductPreviewBake(PlatformBase):
         self.assertEqual(self._dims(jpg), (16, 8), "÷4：64×32 → 16×8")
         # 落点与**输入影像**那份天然不同名 —— 三类图互不覆盖的前提
         self.assertNotEqual(jpg, self._jpg(self.inp))
+
+    def test_old_job_cannot_publish_after_a_new_submission(self):
+        app, _ = self.app_client()
+        store = app.state.store
+        tid = self._row(app)
+        product = self._product()
+        old = store.get_sr_task_by_id(tid)
+        publish = app_mod.write_preview_jpg
+
+        def replace_job(*args, **kwargs):
+            store.put_sr_task(old["fingerprint"], old["params"], job_id=42)
+            return publish(*args, **kwargs)
+
+        with mock.patch.object(app_mod, "write_preview_jpg", side_effect=replace_job):
+            _eager_bake_tick(app.state)
+
+        current = store.get_sr_task_by_id(tid)
+        self.assertEqual(current["job_id"], 42)
+        self.assertIsNone(current["preview_state"])
+        self.assertFalse(self._jpg(product).is_file())
 
     def test_input_image_is_not_baked(self):
         """急生成只生成产物。输入影像那份是惰性的：用户看不看它，打开之前无从知道。"""

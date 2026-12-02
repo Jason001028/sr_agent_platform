@@ -316,6 +316,23 @@ class TestClearTaskRows(ClearBase):
         self.assertEqual(self.state_of(app, tid)[0], "running",
                          "running 不能被盖成 cleared（盖了它就再也不写回了）")
 
+    def test_expired_running_row_allows_manual_clear(self):
+        app, c = self.app_client()
+        prod, _ = make_strip_tif(self.scene_dir, f"{SCENE}_{SUFFIX}.tif", 64, 32)
+        jpg = make_preview(prod.with_name(prod.stem + "_preview.jpg"))
+        tid = self.add_row(app)
+        store = app.state.store
+        old = store.claim_preview_bake(tid)
+        with store.worker_transaction() as db:
+            db.execute("UPDATE sr_tasks SET preview_lease_until=0 WHERE id=?", (tid,))
+
+        result = self.clear([self.manual_id()], client=c).json()["results"][0]
+
+        self.assertEqual(result["status"], "cleared")
+        self.assertFalse(jpg.exists())
+        self.assertIsNone(store.finish_preview_bake(old, "done", "late"))
+        self.assertEqual(self.state_of(app, tid)[0], "cleared")
+
     def test_unmatched_dir_only_deletes_files(self):
         """库里没有这一景的任务行（从没提交过 / 行已超扫描上限）→ 照样删文件。"""
         app, c = self.app_client()

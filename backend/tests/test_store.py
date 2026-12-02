@@ -64,6 +64,50 @@ class TestSessions(unittest.TestCase):
         self.assertEqual(s["status"], "active")
         self.assertEqual(s["metadata"]["who"], "test")
 
+    def test_stale_connection_cannot_append_to_a_deleted_session(self):
+        sid = self.store.create_session()
+        peer = Store(self.store.path)
+        try:
+            self.assertTrue(peer.delete_session(sid))
+            for append in (lambda: self.store.append_message(sid, {"role": "user", "content": "late"}),
+                           lambda: self.store.create_agent_run(sid)):
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "Session does not exist"):
+                    append()
+            self.assertFalse(self.store._db().in_transaction)
+            self.assertEqual(self.store.get_messages(sid), [])
+            self.assertEqual(self.store.list_agent_runs(sid), [])
+        finally:
+            peer.close()
+
+    def test_message_failure_rolls_back_before_next_write(self):
+        sid = self.store.create_session()
+        self.store._db().executescript("""
+            CREATE TRIGGER reject_session_update BEFORE UPDATE ON sessions
+            BEGIN SELECT RAISE(ABORT, 'Injected update failure'); END;
+        """)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "Injected update failure"):
+            self.store.append_message(sid, {"role": "assistant", "content": "uncommitted"})
+        self.assertFalse(self.store._db().in_transaction)
+        self.store.create_session()
+        self.assertEqual(self.store.get_messages(sid), [])
+
+    def test_runnable_filter_precedes_worker_candidate_limit(self):
+        first = self.store.create_goal(title="ready chat")
+        batch = self.store.create_goal(title="ready batch")
+        now = time.time()
+        with self.store.worker_transaction() as db:
+            db.execute("UPDATE agent_goals SET kind='batch' WHERE goal_id=?", (batch["goal_id"],))
+            for kind in ("chat", "batch"):
+                for i in range(200):
+                    waiting = self.store.create_goal(title=f"waiting {kind} {i}")
+                    db.execute("UPDATE agent_goals SET kind=?,next_wake_at=?,lease_until=? WHERE goal_id=?",
+                               (kind, now + 3600 if i % 2 else None,
+                                now + 3600 if i % 2 == 0 else None, waiting["goal_id"]))
+        query = {"limit": 200, "statuses": {"QUEUED"}, "execution_owner": "worker", "runnable_at": now}
+        self.assertEqual(self.store.list_goals(exclude_kinds=("batch",), **query), [first])
+        self.assertEqual([job["goal_id"] for job in self.store.list_goals(kinds=("batch",), **query)],
+                         [batch["goal_id"]])
+
     def test_unknown_session_is_none(self):
         self.assertIsNone(self.store.get_session("nope"))
 
@@ -460,6 +504,33 @@ class TestPreviewBakeQueue(unittest.TestCase):
 
     def test_claim_unknown_id_is_none(self):
         self.assertIsNone(self.store.claim_preview_bake(99999))
+
+    def test_expired_claim_is_recovered_and_cannot_finish_new_claim_or_job(self):
+        tid = self._completed("stale", job_id=41)
+        old = self.store.claim_preview_bake(tid)
+        db = self.store._db()
+        db.execute("UPDATE sr_tasks SET preview_lease_until=0 WHERE id=?", (tid,))
+        db.commit()
+        self.store.close()
+
+        self.assertEqual([row["task_id"] for row in self.store.list_preview_candidates(max_age_sec=3600)], [tid])
+        renewed = self.store.claim_preview_bake(tid, expected_job_id=41)
+        self.assertNotEqual(old["preview_lease_token"], renewed["preview_lease_token"])
+        self.assertIsNone(self.store.finish_preview_bake(old, "done", "late"))
+        self.assertTrue(self.store.owns_preview_bake(renewed))
+
+        self._completed("stale", job_id=42)
+        current = self.store.claim_preview_bake(tid, expected_job_id=42)
+        self.assertIsNotNone(current)
+        self.assertIsNone(self.store.finish_preview_bake(renewed, "done", "previous job"))
+        self.assertEqual(self.store.finish_preview_bake(current, "done", "current job")["preview_note"], "current job")
+
+    def test_legacy_running_preview_can_be_cleared(self):
+        tid = self._completed("legacy")
+        self.store.set_preview_state(tid, "running")
+        self.assertTrue(self.store.mark_preview_cleared(tid))
+        self.assertEqual(self.store.get_sr_task_by_id(tid)["preview_state"], "cleared")
+        self.assertIsNone(self.store.claim_preview_bake(tid))
 
     def test_resubmit_rearms_the_bake(self):
         """同一 suffix 重跑必须重新武装急生成。

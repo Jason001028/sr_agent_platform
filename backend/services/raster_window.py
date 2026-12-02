@@ -90,6 +90,8 @@ def json_nodata(value):
 def raster_revision(source, version=None, *, checkpoint=None):
     """Extend the P0 revision to cover replacements and existing GDAL sidecars."""
     path = Path(source)
+    if checkpoint is not None:
+        checkpoint()
     stamps = [version if version is not None else source_revision(path)]
     for suffix in ("", ".ovr", ".aux.xml", ".msk", ".msk.ovr"):
         if checkpoint is not None:
@@ -216,21 +218,32 @@ class RasterWindowReader:
             raise RasterReadError("Cannot open TIFF for window reads")
         return ds
 
-    def _open(self, source, revision):
+    def _open(self, source, revision, checkpoint=None):
+        if checkpoint is not None:
+            checkpoint()
         handles = getattr(self.local, "handles", None)
         if handles is None:
             handles = self.local.handles = OrderedDict()
         path = str(Path(source).resolve())
         if revision is None:
-            revision = raster_revision(path)
+            revision = raster_revision(path, checkpoint=checkpoint)
         if path in handles and handles[path].revision == revision:
             handles.move_to_end(path)
             return handles[path]
         handles.pop(path, None)
         # GDAL can attach an older external pyramid to a replacement TIFF of
         # the same dimensions. An aligned grid alone cannot validate its pixels.
-        ds = self._open_dataset(path, "NONE" if _stale_external_overview(path) else None)
+        if checkpoint is not None:
+            checkpoint()
+        overview_level = "NONE" if _stale_external_overview(path) else None
+        if checkpoint is not None:
+            checkpoint()
+        ds = self._open_dataset(path, overview_level)
+        if checkpoint is not None:
+            checkpoint()
         probe = probe_tiff(path)
+        if checkpoint is not None:
+            checkpoint()
         sparse = SparseStrips.open(path, probe)
         opened = handles[path] = _OpenedRaster(revision, ds, probe, sparse)
         if len(handles) > 2:
@@ -253,10 +266,14 @@ class RasterWindowReader:
         if hasattr(self.local, "handles"):
             self.local.handles.pop(str(Path(source).resolve()), None)
 
-    def _band(self, source, band, revision):
+    def _band(self, source, band, revision, checkpoint=None):
+        if checkpoint is not None:
+            checkpoint()
         gdal = _gdal()
         from osgeo import gdal_array
-        opened = self._open(source, revision)
+        opened = self._open(source, revision, checkpoint)
+        if checkpoint is not None:
+            checkpoint()
         ds, probe, sparse = opened.dataset, opened.probe, opened.sparse
         if not 1 <= band <= ds.RasterCount:
             raise RasterReadError("Band is outside the raster")
@@ -287,9 +304,8 @@ class RasterWindowReader:
                           raster.GetUnitType() or "", categorical)
         return raster, info, overviews, sparse, bytes_per_pixel, opened
 
-    def info(self, source, band=1, *, revision=None):
-        _gdal()
-        return self._band(source, band, revision)[1]
+    def info(self, source, band=1, *, revision=None, checkpoint=None):
+        return self._band(source, band, revision, checkpoint)[1]
 
     def read_preview(self, source, width, height):
         """Sample band one into the delivered preview grid, with bounded GTiff blocks."""
@@ -310,7 +326,7 @@ class RasterWindowReader:
 
     def read_native_strip_span(self, source, x, y, width, height, *, band, revision, checkpoint=None):
         """Read a bounded horizontal run of native tiles when sparse Strip I/O applies."""
-        _, info, _, sparse, _, _ = self._band(source, band, revision)
+        _, info, _, sparse, _, _ = self._band(source, band, revision, checkpoint)
         if sparse is None:
             return None
         if (not 0 <= x < x + width <= info.width or not 0 <= y < y + height <= info.height
@@ -325,8 +341,8 @@ class RasterWindowReader:
         A tile grid uses fixed-size source footprints and clips the final pixel
         footprint independently on each axis.
         """
+        raster, info, overviews, sparse, bytes_per_pixel, opened = self._band(source, band, revision, checkpoint)
         gdal = _gdal()
-        raster, info, overviews, sparse, bytes_per_pixel, opened = self._band(source, band, revision)
         if not (0 <= x < info.width and 0 <= y < info.height and width > 0 and height > 0):
             raise RasterReadError("Window is outside the raster")
         if resampling not in RESAMPLING:
@@ -396,6 +412,8 @@ class RasterWindowReader:
             if (grid_step and not has_threshold and (dw < sw or dh < sh)
                     and (overviews or may_have_hidden_overviews)):
                 selected = self._isolated_band(opened, band, selected, overview_index)
+            if checkpoint is not None:
+                checkpoint()
             with _raster_io(gdal, options):
                 result = selected.ReadAsArray(sx, sy, sw, sh, dw, dh, resample_alg=algorithm)
             if result is None:
@@ -417,7 +435,7 @@ class RasterWindowReader:
         if (step not in (2, 4) or not 0 <= x < x+w <= info.width or not 0 <= y < y+h <= info.height
                 or (ow, oh) != ((w+step-1)//step, (h+step-1)//step) or max(ow, oh) > MAX_OUTPUT):
             raise RasterReadError("Invalid Area tile footprint")
-        raster, _, _, sparse, _, _ = self._band(source, band, revision)
+        raster, _, _, sparse, _, _ = self._band(source, band, revision, checkpoint)
         gdal = _gdal()
         dn = np.empty((oh, ow), dtype=np.float64)
         cols = np.arange(0, w, step)

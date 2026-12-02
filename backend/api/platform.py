@@ -65,6 +65,7 @@ from backend.services.skills import load_catalog
 from backend.services.tool_results import REPAIR_HISTORY_TOOLS
 from backend.services import slurm
 from backend.services import sr_timing
+from backend.services.async_work import run_sync
 #: 掩码命名的唯一实现搬到了 services（REST 与 agent 工具两个入口都要用同一份
 #: 推导，见 scene_search.derived_mask_path）；这里转出给既有调用方
 #: （本模块 bake_mask / _norm_sr_params、api/app.py::resolve）。
@@ -615,29 +616,33 @@ def _patch_session_sync(session_id, request, body):
 
 
 @router.delete("/api/chat/sessions/{session_id}", status_code=204)
-def delete_session(session_id: str, request: Request):
+async def delete_session(session_id: str, request: Request):
     """删除会话及其消息/用量/轨迹；回合进行中拒绝，避免删掉正在写的会话。"""
     state = request.app.state
-    _session_or_404(state, session_id)
-    lock = state.chat_locks.get(session_id)
-    if lock is not None and lock.locked():
+    lock = state.chat_locks.setdefault(session_id, asyncio.Lock())
+    if lock.locked():
         raise HTTPException(status_code=409, detail="会话正忙，回合结束后再删除")
-    if not state.store.delete_session(session_id):
-        raise HTTPException(status_code=404, detail=f"会话不存在：{session_id}")
-    state.chat_locks.pop(session_id, None)
-    # 截图目录随会话一起走（best-effort：删不掉也不能让 204 变成 500，
-    # 库里已经没有引用，留下的最多是孤儿文件）
-    chat_images.delete_session_images(session_id)
+
+    def remove():
+        if not state.store.delete_session(session_id):
+            raise HTTPException(status_code=404, detail=f"会话不存在：{session_id}")
+        chat_images.delete_session_images(session_id)
+
+    async with lock:
+        try:
+            await run_sync(remove)
+        finally:
+            state.chat_locks.pop(session_id, None)
     return Response(status_code=204)
 
 
 @router.get("/api/chat/sessions/{session_id}/messages")
 def get_messages(session_id: str, request: Request, request_id: Optional[str] = None):
     state = request.app.state
-    _session_or_404(state, session_id)
-    # Read the run before the messages so a terminal snapshot includes its committed results.
-    run = state.store.get_agent_run(_chat_run_id(session_id, request_id)) if request_id else None
-    wire_msgs = state.store.get_messages(session_id)
+    with state.store.read_snapshot():
+        sess = _session_or_404(state, session_id)
+        run = state.store.get_agent_run(_chat_run_id(session_id, request_id)) if request_id else None
+        wire_msgs = state.store.get_messages(session_id)
     # tool 行要还原工具名：先扫一遍建立 assistant tool_calls id → name 映射
     name_of_call = {}
     for wire in wire_msgs:
@@ -660,7 +665,6 @@ def get_messages(session_id: str, request: Request, request_id: Optional[str] = 
     projected = [_project_message(seq, wire, name_of_call)
                  for seq, wire in enumerate(wire_msgs, start=1)
                  if wire["role"] in ("user", "assistant", "tool")]
-    sess = state.store.get_session(session_id)
     return {"session_id": session_id, "status": sess["status"], "messages": projected,
             **({"run": {key: run[key] for key in ("run_id", "status", "error")} if run else None}
                if request_id else {})}
@@ -749,7 +753,6 @@ async def chat_send(session_id: str, request: Request):
     """
     state = request.app.state
     await run_in_threadpool(_session_or_404, state, session_id)
-    machine_id = _machine_id(request)
     raw = await request.body()
     try:
         body = json.loads(raw or b"{}")
@@ -793,39 +796,62 @@ async def chat_send(session_id: str, request: Request):
                             detail="会话正忙（同一会话已有回合在跑）")
     await lock.acquire()
 
-    # 落盘在锁内做：同一会话的两个回合不该同时往同一个目录写；失败必须释放锁。
+    saved = []
+    started = False
     try:
+        await run_in_threadpool(_session_or_404, state, session_id)
+        machine_id = await run_in_threadpool(_machine_id, request)
         if request_id and await run_in_threadpool(state.store.get_agent_run, run_id):
             raise HTTPException(status_code=409, detail="该回合已接收，请查询回合状态")
-        saved = await asyncio.to_thread(
-            chat_images.save_images, session_id, images or [])
+        prompt, viewer_snapshot = await run_sync(_prepare_chat_attachments, session_id, content,
+                                                 images or [], viewer_snapshot, saved)
+        response = _start_chat_run(request, session_id, run_id, machine_id, prompt,
+                                   viewer_snapshot, thinking_profile, stream_opt, lock)
+        started = True
+        return response
     except chat_images.ChatImageError as exc:
-        lock.release()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except BaseException:
-        lock.release()
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            state.chat_locks.pop(session_id, None)
         raise
+    finally:
+        if not started:
+            try:
+                if saved:
+                    await run_sync(chat_images.discard_saved_images, session_id, saved)
+            finally:
+                lock.release()
 
-    # Only mappings paired with actual, decoded attachments enter the frozen snapshot.
+
+def _prepare_chat_attachments(session_id, content, images, snapshot, saved):
+    saved.extend(chat_images.save_images(session_id, images))
     from backend.services.spatial_annotations import validate_input
     from PIL import Image
     try:
         visual_inputs = []
-        for attachment_index, (item, record) in enumerate(zip(images or [], saved)):
+        for attachment_index, (item, record) in enumerate(zip(images, saved)):
             if item.get('spatial') is None:
                 continue
             path = chat_images.image_path(session_id, record['url'].rsplit('/', 1)[-1])
+            if path is None:
+                raise chat_images.ChatImageError('截图无法读取')
             with Image.open(path) as im:
                 visual_inputs.append(dict(validate_input(item['spatial'], im.size), attachment_index=attachment_index, attachment_url=record['url']))
         if len({m['input_ref'] for m in visual_inputs}) != len(visual_inputs):
             raise ValueError('duplicate input_ref')
         if visual_inputs:
-            viewer_snapshot = dict(viewer_snapshot or {'version': 1}, visual_inputs=visual_inputs)
+            snapshot = dict(snapshot or {'version': 1}, visual_inputs=visual_inputs)
+    except OSError as exc:
+        raise chat_images.ChatImageError('截图无法读取') from exc
     except (ValueError, TypeError, KeyError) as exc:
-        lock.release()
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    prompt = chat_images.user_content(content, saved)
+        raise chat_images.ChatImageError(str(exc)) from exc
+    return chat_images.user_content(content, saved), snapshot
 
+
+def _start_chat_run(request, session_id, run_id, machine_id, prompt, viewer_snapshot,
+                    thinking_profile, stream_opt, lock):
+    state = request.app.state
     import threading
     q: asyncio.Queue = asyncio.Queue(maxsize=256)
     detached = threading.Event()
@@ -960,15 +986,6 @@ async def chat_send(session_id: str, request: Request):
             except RuntimeError:
                 pass  # Process/event-loop shutdown: in-process ownership expires.
 
-    try:
-        thread = threading.Thread(target=execute, daemon=True, name="chat-execution")
-        thread.start()
-    except BaseException:
-        lock.release()
-        raise
-    state.chat_workers.add(worker)
-    worker.add_done_callback(state.chat_workers.discard)
-
     async def gen():
         try:
             yield _frame({"type": "turn_start", "run_id": run_id,
@@ -993,8 +1010,16 @@ async def chat_send(session_id: str, request: Request):
             while not q.empty():
                 q.get_nowait()
 
-    return StreamingResponse(gen(), media_type="text/event-stream",
-                             headers=_sse_headers())
+    response = StreamingResponse(gen(), media_type="text/event-stream", headers=_sse_headers())
+    thread = threading.Thread(target=execute, daemon=True, name="chat-execution")
+    state.chat_workers.add(worker)
+    worker.add_done_callback(state.chat_workers.discard)
+    try:
+        thread.start()
+    except BaseException:
+        state.chat_workers.discard(worker)
+        raise
+    return response
 
 
 # --------------------------------------------------------------------------

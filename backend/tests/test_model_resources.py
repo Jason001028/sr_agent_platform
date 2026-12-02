@@ -1,5 +1,6 @@
 import asyncio
 import multiprocessing
+from threading import Event
 import time
 import pytest
 from backend.services.store import Store
@@ -37,6 +38,78 @@ def test_lease_expiry_and_stale_release_are_token_fenced(tmp_path):
         resources.release(a,'endpoint','old')
         assert b._db().execute('SELECT token FROM model_resource_leases').fetchone()[0]=='new'
     finally:a.close();b.close()
+
+
+def test_busy_admission_check_only_reads(tmp_path):
+    store = Store(tmp_path / 'shared.db')
+    try:
+        assert resources.acquire(store, 'endpoint', 'owner', 'evidence', time.time() + 60)
+        statements = []
+        store._db().set_trace_callback(statements.append)
+        assert not resources.acquire(store, 'endpoint', 'waiter', 'chat', time.time() + 60)
+        assert statements and all(statement.startswith('SELECT') for statement in statements)
+    finally:
+        store.close()
+
+
+def test_cancel_during_acquire_cleans_native_lease(tmp_path, monkeypatch):
+    store = Store(tmp_path / 'shared.db')
+    entered, proceed = Event(), Event()
+    acquire = resources.acquire
+
+    def slow_acquire(*args, **kwargs):
+        entered.set()
+        assert proceed.wait(3)
+        return acquire(*args, **kwargs)
+
+    async def wait_for_slot():
+        async with resources.model_slot(store, 'http://model/v1', kind='evidence',
+                                        deadline=time.monotonic() + 5, wait=False):
+            pytest.fail('cancelled caller entered the model slot')
+
+    async def scenario():
+        task = asyncio.create_task(wait_for_slot())
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            proceed.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    try:
+        store._db()
+        monkeypatch.setattr(resources, 'acquire', slow_acquire)
+        asyncio.run(scenario())
+        assert store._db().execute('SELECT COUNT(*) FROM model_resource_leases').fetchone()[0] == 0
+    finally:
+        store.close()
+
+
+def test_sqlite_write_lock_respects_model_admission_budget(tmp_path):
+    from backend.agent.request_budget import DeadlineExceeded
+
+    store = Store(tmp_path / 'shared.db')
+    peer = Store(store.path)
+
+    async def scenario():
+        with peer.worker_transaction():
+            start = time.monotonic()
+            with pytest.raises(DeadlineExceeded):
+                async with resources.model_slot(store, 'http://model/v1', deadline=start + 0.1):
+                    pytest.fail('admitted while the DB was write-locked')
+            assert time.monotonic() - start < 1
+        assert store._db().execute('SELECT COUNT(*) FROM model_resource_waiters').fetchone()[0] == 0
+
+    try:
+        store._db()
+        peer._db()
+        asyncio.run(scenario())
+    finally:
+        store.close()
+        peer.close()
 
 
 def test_waiting_chat_blocks_new_evidence_and_cancel_removes_waiter(tmp_path):

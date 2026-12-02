@@ -221,11 +221,14 @@ class BatchManifestTest(unittest.TestCase):
                 return []
 
         state = SimpleNamespace(store=RecordingStore())
-        asyncio.run(goal_worker.goal_tick(state))
+        with mock.patch.object(goal_worker.time, "time", return_value=1000.0):
+            asyncio.run(goal_worker.goal_tick(state))
         self.assertEqual(state.store.kwargs, {
             "limit": 200,
             "statuses": goal_worker.SCHEDULED,
             "exclude_kinds": ("batch",),
+            "execution_owner": "worker",
+            "runnable_at": 1000.0,
         })
 
     def test_tampered_manifest_and_corrupt_source_are_rejected(self):

@@ -1,4 +1,6 @@
 ﻿import asyncio
+from contextlib import contextmanager
+from threading import Event
 from types import SimpleNamespace
 import pytest
 from backend.services.heavy_work import HeavyWork
@@ -18,6 +20,87 @@ def test_global_jobs_block_evidence(tmp_path):
         store.put_sr_task('direct',{},status='UNKNOWN',job_id=99)
         assert busy(store)
     finally:store.close()
+
+
+def test_evidence_writer_wait_keeps_api_loop_responsive(tmp_path, monkeypatch):
+    from backend.services import evidence_worker
+
+    monkeypatch.setenv('SR_EVIDENCE_REPORT_ENABLED', '1')
+    monkeypatch.setenv('SR_EVIDENCE_ANALYSIS_ENABLED', '0')
+    monkeypatch.setattr(evidence_worker, 'admission', lambda state: True)
+    store = Store(tmp_path / 'test.db')
+    peer = Store(store.path)
+    entered, acquired, ended = Event(), Event(), Event()
+    transaction = store.worker_transaction
+
+    @contextmanager
+    def watched_transaction():
+        store._db().execute("PRAGMA busy_timeout=1200")
+        entered.set()
+        try:
+            with transaction() as db:
+                acquired.set()
+                yield db
+        finally:
+            ended.set()
+
+    async def scenario():
+        task = None
+        try:
+            with peer.worker_transaction():
+                task = asyncio.create_task(evidence_loop(SimpleNamespace(store=store)))
+                assert await asyncio.to_thread(entered.wait, 3)
+                tick = asyncio.Event()
+                asyncio.get_running_loop().call_soon(tick.set)
+                await asyncio.wait_for(tick.wait(), 0.5)
+                assert not ended.is_set()
+            assert await asyncio.to_thread(acquired.wait, 3)
+        finally:
+            if task is not None:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+    try:
+        store._db()
+        peer._db()
+        monkeypatch.setattr(store, 'worker_transaction', watched_transaction)
+        asyncio.run(scenario())
+    finally:
+        store.close()
+        peer.close()
+
+
+def test_shutdown_returns_a_claim_finished_during_cancellation(monkeypatch):
+    from backend.services import evidence_worker
+
+    monkeypatch.setenv('SR_EVIDENCE_REPORT_ENABLED', '1')
+    entered, proceed = Event(), Event()
+    state = SimpleNamespace(store=object())
+    claimed = {'task_id': 'late'}
+    deferred = []
+
+    def poll(*args):
+        entered.set()
+        assert proceed.wait(3)
+        return (0, ''), claimed
+
+    monkeypatch.setattr(evidence_worker, '_poll', poll)
+    monkeypatch.setattr(evidence_worker.ledger, 'defer', lambda *args: deferred.append(args))
+
+    async def scenario():
+        coordinator = asyncio.create_task(evidence_loop(state))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            coordinator.cancel()
+            await asyncio.sleep(0)
+        finally:
+            proceed.set()
+            with pytest.raises(asyncio.CancelledError):
+                await coordinator
+
+    asyncio.run(scenario())
+    assert deferred == [(state.store, claimed, 'shutdown')]
 
 
 def test_evidence_never_jumps_foreground_or_background():

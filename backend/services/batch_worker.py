@@ -2309,7 +2309,7 @@ async def batch_tick(state, *, execution_owner="worker", choose=None):
             produced = False
             candidates = await run_sync(state.store.list_goals,
                     limit=200, statuses=CLAIMABLE, kinds=("batch",),
-                    execution_owner=execution_owner)
+                    execution_owner=execution_owner, runnable_at=time.time())
             active = _rotate(candidates, state)
             for goal in active:
                 claimed = await run_sync(state.store.claim_goal,
