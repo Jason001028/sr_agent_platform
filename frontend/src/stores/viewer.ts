@@ -81,8 +81,10 @@ import { sourceFingerprint, localPreviewBudget, localTiffPreviewEdge, LARGE_LOCA
 import { LoadControl, isLoadAbort } from '../lib/loadControl';
 import { decodeLocalFile } from '../lib/localDecodeWorker';
 import { createPreviewAsset, uploadPreviewFile, fetchAssetTile, fetchAssetTileStats, fetchPreviewAsset, ImageOpenError } from '../lib/imageOpen';
-import { bootstrapTileLevel, openTileSource, overviewDiv, tileDisplayKey, TILE_OVERVIEW_EDGE, withTileDisplay } from '../lib/tileSource';
+import { bootstrapTileLevel, openTileSource, overviewDiv, retryableTileRead, tileDisplayKey, TILE_OVERVIEW_EDGE,
+  unavailableTiles, withTileDisplay } from '../lib/tileSource';
 import type { TileSource } from '../lib/tileSource';
+import { withRequestDeadline } from '../lib/signals';
 import type { PreviewAsset } from '../lib/imageOpen';
 import { IMPORT_SERIALS, IMPORT_TYPES, importFamily, readImportTypes, saveImportTypes, SHORT_IMPORT_TIFF } from '../lib/importTypes';
 import type { ImportSelection, ImportSerial, ImportType } from '../lib/importTypes';
@@ -1016,28 +1018,54 @@ export const useViewerStore = defineStore('viewer', () => {
     sideOfRec(id) !== null
     || (compareMode.value === 'flicker'
       && (flickerPair.value?.a === id || flickerPair.value?.b === id));
+  const previewRecords = computed(() => {
+    const records = new Map(recs.value.map(rec => [rec.id, rec]));
+    for (const snapshot of undoStack.value) {
+      for (const rec of snapshot.recs) if (!records.has(rec.id)) records.set(rec.id, rec);
+    }
+    return [...records.values()];
+  });
+  const canvasBytes = (canvas?: KitCanvas | null) => canvas ? canvas.width * canvas.height * 4 : 0;
+  const previewBytes = (rec: ViewerRec) => {
+    const { thumb, src, stretchPreview, progressivePreview, progressiveDN } = rec;
+    const edge = Math.max(thumb?.width ?? 0, thumb?.height ?? 0);
+    // Reserve backing storage for the gesture/eagle-eye copy while the source is retained.
+    const screenBytes = thumb && edge > SCREEN_PREVIEW_EDGE
+      ? 4 * Math.max(1, Math.round(thumb.width * SCREEN_PREVIEW_EDGE / edge))
+        * Math.max(1, Math.round(thumb.height * SCREEN_PREVIEW_EDGE / edge)) : 0;
+    return canvasBytes(thumb) + canvasBytes(stretchPreview) + canvasBytes(progressivePreview) + screenBytes
+      + (src?.byteLength ?? 0) + (progressiveDN?.src === src ? 0 : progressiveDN?.src.byteLength ?? 0);
+  };
   watch(() => [previewMemoryMB.value, activeId.value, split.value, paneA.value, paneB.value,
     flickerPair.value?.a, flickerPair.value?.b, compareMode.value,
-    ...recs.value.map((r) => r.thumb)], () => {
-    const resident = recs.value.filter((r) => r.thumb);
+    ...previewRecords.value.flatMap(r => [r.thumb, r.src, r.stretchPreview, r.progressivePreview, r.progressiveDN])], () => {
+    const resident = previewRecords.value.filter(r => previewBytes(r) > 0);
+    const residentIds = new Set(resident.map(r => r.id));
+    const liveIds = new Set(recs.value.map(r => r.id));
+    const visible = (id: number) => liveIds.has(id) && onScreenId(id);
     for (const r of resident) {
-      if (onScreenId(r.id) || !previewUse.has(r.id)) {
+      if (visible(r.id) || !previewUse.has(r.id)) {
         previewUse.set(r.id, ++previewClock);
       }
     }
-    const bytes = (r: ViewerRec) => (r.thumb ? r.thumb.width * r.thumb.height * 4 : 0)
-      + (r.src?.byteLength ?? 0);
-    let total = resident.reduce((sum, r) => sum + bytes(r), 0);
-    const idle = resident.filter((r) => !onScreenId(r.id))
-      .sort((a, b) => (previewUse.get(a.id) ?? 0) - (previewUse.get(b.id) ?? 0));
+    let total = resident.reduce((sum, r) => sum + previewBytes(r), 0);
+    const idle = resident.filter(r => !visible(r.id) && !loadControlFor(r))
+      .sort((a, b) => Number(liveIds.has(a.id)) - Number(liveIds.has(b.id))
+        || (previewUse.get(a.id) ?? 0) - (previewUse.get(b.id) ?? 0));
     while (idle.length && total > previewMemoryMB.value * 1024 * 1024) {
       const r = idle.shift()!;
-      total -= bytes(r);
+      total -= previewBytes(r);
       r.token++; // 已离屏的旧异步结果不能重新装回像素。
-      r.thumb!.width = 1;
-      r.thumb!.height = 1;
+      if (r.thumb) {
+        releaseScreenPreview(r.thumb);
+        r.thumb.width = 1;
+        r.thumb.height = 1;
+      }
       r.thumb = null;
       delete r.stretchPreview;
+      delete r.progressivePreview;
+      delete r.progressiveDN;
+      delete r.previewPixelsDeferred;
       r.src = null;
       r.stats = null;
       r.probe = null;
@@ -1045,7 +1073,7 @@ export const useViewerStore = defineStore('viewer', () => {
       previewUse.delete(r.id);
     }
     for (const id of previewUse.keys()) {
-      if (!recs.value.some((r) => r.id === id)) previewUse.delete(id);
+      if (!residentIds.has(id)) previewUse.delete(id);
     }
   }, { flush: 'post' });
 
@@ -2171,6 +2199,14 @@ export const useViewerStore = defineStore('viewer', () => {
   /** 缩略画布 → 降采样副本。键用 thumb 本身：换像素即换引用，旧副本自然作废。 */
   const screenPreviews = new WeakMap<object, KitCanvas>();
 
+  function releaseScreenPreview(thumb: KitCanvas) {
+    const copy = screenPreviews.get(thumb);
+    if (!copy) return;
+    screenPreviews.delete(thumb);
+    copy.width = 1;
+    copy.height = 1;
+  }
+
   /** 小副本；原图长边不超过阈值时返回 null（直接用 thumb 更省）。 */
   function screenPreviewFor(rec: ViewerRec): KitCanvas | null {
     const thumb = rec.thumb;
@@ -2862,9 +2898,8 @@ export const useViewerStore = defineStore('viewer', () => {
         :'服务端 JPG 已显示；未确认盘阵业务关联，仅预览。';
     }).finally(()=>{if(assetAssociations.get(rec.id)===job)assetAssociations.delete(rec.id);});
   }
-  async function coarseAssetOverview(source: TileSource, signal?: AbortSignal) {
+  async function coarseAssetTile(source: TileSource, level: number, signal?: AbortSignal) {
     const { asset, info } = source;
-    const level = bootstrapTileLevel(info);
     const display = source.display === 'binary' ? 'binary' : 'equal';
     const { tile, blob } = info.displayProfiles
       ? await fetchAssetTile(asset, level, 0, 0, signal, info.band, display, 'nearest', info.stretchVersion)
@@ -2876,10 +2911,33 @@ export const useViewerStore = defineStore('viewer', () => {
     return { blob, width: tile.width, height: tile.height };
   }
 
+  async function coarseAssetOverview(source: TileSource, div: number, signal?: AbortSignal) {
+    const level = bootstrapTileLevel(source.info);
+    try {
+      return await coarseAssetTile(source, level, signal);
+    } catch (error) {
+      if (signal?.aborted || !retryableTileRead(error)) throw error;
+      if (source.info.cacheOnlyPreview && source.display !== 'binary') {
+        try {
+          return await withRequestDeadline(2500, requestSignal =>
+            fetchPreviewAsset(source.asset, div, requestSignal, undefined, true), signal);
+        } catch (cacheError) {
+          if (signal?.aborted || (!retryableTileRead(cacheError)
+            && !(cacheError instanceof ImageOpenError && cacheError.status === 404))) throw cacheError;
+        }
+      }
+      return withRequestDeadline(3000, requestSignal =>
+        coarseAssetTile(source, Math.min(level + 1, source.info.maxLevel), requestSignal), signal);
+    }
+  }
+
   async function readAssetOverview(asset: PreviewAsset, source: TileSource | null, div: number,
     signal?: AbortSignal, phase?: (text: string) => void) {
-    if (source && (source.display === 'binary' || Math.max(asset.W, asset.H) / div > TILE_OVERVIEW_EDGE)) {
-      return coarseAssetOverview(source, signal);
+    const edge = Math.max(asset.W, asset.H);
+    if (source && (source.display === 'binary' || edge / div > TILE_OVERVIEW_EDGE
+        || (source.info.cacheOnlyPreview && edge > TILE_OVERVIEW_EDGE))) {
+      phase?.('正在读取整图瓦片概览…');
+      return coarseAssetOverview(source, div, signal);
     }
     try {
       return await (phase ? fetchPreviewAsset(asset, div, signal, phase) : fetchPreviewAsset(asset, div, signal));
@@ -2887,28 +2945,32 @@ export const useViewerStore = defineStore('viewer', () => {
       if (signal?.aborted || !source || !(error instanceof ImageOpenError) || error.status !== 422) throw error;
       // P0 guards its full-image decoder on large compressed TIFFs. A single
       // coarse P1 tile can still cover the complete raster in this case.
-      return coarseAssetOverview(source, signal);
+      return coarseAssetOverview(source, div, signal);
     }
   }
 
   async function fetchTiledSceneOverview(row: Pick<SceneRow, 'id'|'W'|'H'|'srcRev'>, div: number,
     phase?: (text: string) => void, stillWanted = () => true) {
+    let asset: PreviewAsset;
     try {
-      const asset = await createPreviewAsset({ sceneId: row.id });
-      if (!stillWanted() || asset.W !== row.W || asset.H !== row.H
-        || (row.srcRev && row.srcRev !== asset.sourceRev)) return null;
-      const source = await openTileSource(asset);
-      if (!source || !stillWanted()) return null;
-      const overview = overviewDiv(asset.W, asset.H, div);
-      const result = await readAssetOverview(asset, source, overview, undefined, phase);
-      return { source, blob: result.blob, div: overview };
-    } catch {
-      return null; // Legacy scene preview remains available on older deployments.
+      asset = await createPreviewAsset({ sceneId: row.id });
+    } catch (error) {
+      if (unavailableTiles(error)) return null;
+      throw error;
     }
+    if (!stillWanted()) return null;
+    if (asset.W !== row.W || asset.H !== row.H || (row.srcRev && row.srcRev !== asset.sourceRev)) {
+      throw new ImageOpenError('场景的源版本或尺寸已变化，请重新打开影像', 409);
+    }
+    const source = await openTileSource(asset);
+    if (!source || !stillWanted()) return null;
+    const overview = overviewDiv(asset.W, asset.H, div);
+    const result = await readAssetOverview(asset, source, overview, undefined, phase);
+    return stillWanted() ? { source, blob: result.blob, div: overview } : null;
   }
 
   async function loadPreviewAsset(rec:ViewerRec,asset:PreviewAsset,control:LoadControl) {
-    await control.checkpoint('获取服务端缓存 JPG');
+    await control.checkpoint('获取服务端影像概览');
     const selected = previewDiv.value;
     let source = rec.tileSource?.asset.id === asset.id ? rec.tileSource
       : await control.request(signal => openTileSource(asset, signal), '检查影像窗口');
@@ -2918,8 +2980,8 @@ export const useViewerStore = defineStore('viewer', () => {
     }
     const requested = effectivePreviewDiv(rec);
     const div = source ? overviewDiv(asset.W, asset.H, requested) : requested;
-    const result=await control.request(signal=>readAssetOverview(asset,source,div,signal),'服务端下采样 JPG（缓存）');
-    await control.checkpoint('装载服务端 JPG');
+    const result=await control.request(signal=>readAssetOverview(asset,source,div,signal),'服务端影像概览');
+    await control.checkpoint('装载服务端影像概览');
     if(!recs.value.includes(rec)||previewDiv.value!==selected)return;
     const note=previewResolutionNote(asset.W,asset.H,result.width,result.height,jpegPlans.get(result.blob)?.limits);
     const format = result.blob.type === 'image/png' ? '服务端 PNG' : '服务端缓存 JPG';
@@ -2935,9 +2997,9 @@ export const useViewerStore = defineStore('viewer', () => {
     rec.localPreviewJpeg=markRaw(result.blob);
     rec.status=rec.discoveredTiff ? '已打开' : layout;rec.statusCls='ok';
     if (!rec.discoveredTiff) {
-      rec.linkNote=rec.serverSourceVerified?'源文件已核对；使用服务端缓存 JPG。':'服务端临时 JPG，仅预览，未关联盘阵业务场景。';
+      rec.linkNote=rec.serverSourceVerified?`源文件已核对，使用${format}。`:`${format}用于预览，未关联盘阵业务场景。`;
     }
-    if(!rec.file.size)rec.file=markRaw(new File([result.blob],asset.name,{type:'image/jpeg'}));
+    if(!rec.file.size)rec.file=markRaw(new File([result.blob],asset.name,{type:result.blob.type}));
     // The asset already authorizes preview. Optional scene classification must
     // not hold up this JPG, the next image, or the foreground loading controls.
     if (rec.tileDisplay !== 'binary') associatePreviewAsset(rec,asset);
@@ -3434,9 +3496,9 @@ export const useViewerStore = defineStore('viewer', () => {
             source = withTileDisplay(source, 'binary');
           }
           if (source) div = overviewDiv(asset.W, asset.H, div);
-          const result=await owner.request(signal=>readAssetOverview(asset,source,div,signal,phase),'服务端下采样 JPG（缓存）');
+          const result=await owner.request(signal=>readAssetOverview(asset,source,div,signal,phase),'服务端影像概览');
           if(!stillWanted()||rec.token!==intent.token||!recs.value.includes(rec)||previewDiv.value!==selected)return;
-          phase('正在解码并装载 JPG…');intent.token++;
+          phase('正在解码并装载影像概览…');intent.token++;
           const note=previewResolutionNote(asset.W,asset.H,result.width,result.height,jpegPlans.get(result.blob)?.limits);
           const format = result.blob.type === 'image/png' ? '服务端 PNG' : '服务端缓存 JPG';
           const layout=`${format} · ${source ? '整图概览档位' : '概览请求'} ${previewDivLabel(div)}${note?' · '+note:''} · 缓存定期清理`;
@@ -3637,6 +3699,7 @@ export const useViewerStore = defineStore('viewer', () => {
     const tiles = tilePreferred
       ? await fetchTiledSceneOverview({ ...row, id: result.scene_id }, div, undefined, wanted)
       : null;
+    if (!wanted()) return false;
     const blob = tiles?.blob ?? await fetchDropSceneJpg(loadSrConfig(), result.scene_id, div);
     const plan = jpegPlans.get(blob);
     const fetchedRevision = tiles?.source.asset.sourceRev ?? plan?.source.version;
@@ -3706,6 +3769,9 @@ export const useViewerStore = defineStore('viewer', () => {
     selectedIds.value = selectedIds.value.filter((id) => recs.value.some((r) => r.id === id));
     const a = activeRec.value;
     if (a?.thumb) repaintOnActivate(a);
+    else if (a?.status === '预览已释放，点击重新加载' && !a.pending) {
+      void activate(a.id, activeSide.value, 'follow');
+    }
     renderTick.value++;
     return s.label;
   }
@@ -5406,7 +5472,9 @@ export const useViewerStore = defineStore('viewer', () => {
 
   function downloadLocalPreview(id: number) {
     const rec = recs.value.find(r => r.id === id);
-    if (rec?.localPreviewJpeg) downloadBlob(rec.localPreviewJpeg, rec.name.replace(/\.tiff?$/i, '') + '_local_preview.jpg');
+    if (!rec?.localPreviewJpeg) return;
+    const extension = rec.localPreviewJpeg.type === 'image/png' ? 'png' : 'jpg';
+    downloadBlob(rec.localPreviewJpeg, `${rec.name.replace(/\.tiff?$/i, '')}_local_preview.${extension}`);
   }
 
   async function linkServerPath(id: number, path: string): Promise<void> {

@@ -66,7 +66,9 @@ onMounted(() => {
   window.addEventListener('batch-task-open', open);
   document.addEventListener('pointerdown', outside); document.addEventListener('keydown', escape);
   void batch.associate(chat.sessionId);
-  discoveryTimer = setInterval(() => { void batch.discover(chat.sessionId); }, 5000);
+  discoveryTimer = setInterval(() => {
+    if (!document.hidden) void batch.discover(chat.sessionId);
+  }, 5000);
 });
 onBeforeUnmount(() => {
   window.removeEventListener('batch-task-open', open);

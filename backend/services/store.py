@@ -37,8 +37,23 @@ import uuid
 import threading
 from contextlib import contextmanager, nullcontext
 from functools import wraps
+from weakref import WeakSet
 
 from backend.services.goal_lease import current_lease, LeaseLost
+
+
+class _ThreadConnection:
+    """Own a connection for the lifetime of its thread-local state."""
+    def __init__(self, connection):
+        self.connection = connection
+
+    def close(self):
+        connection, self.connection = self.connection, None
+        if connection is not None:
+            connection.close()
+
+    def __del__(self):
+        self.close()
 
 
 class _Transaction:
@@ -476,7 +491,7 @@ CREATE TABLE IF NOT EXISTS batch_resource_locks (
 #: `list_preview_candidates` 那一段。补出来的列在老行里是 NULL，**这正是想要的**
 #: —— NULL 的含义是「没生成过」，急生成循环只认这个值，所以升级当天的历史 COMPLETED
 #: 行会被认领；挡它的是**年龄窗口**（`finished_at` 超出窗口就不生成），不是回填。
-_SR_TASK_ADDED_COLUMNS = (("started_at", "REAL"), ("finished_at", "REAL"),
+_SR_TASK_ADDED_COLUMNS = (("started_at", "REAL"), ("finished_at", "REAL"), ("failure_reason", "TEXT"),
                           ("preview_state", "TEXT"), ("preview_note", "TEXT"))
 
 #: sessions 里发布后新增的列。pinned（2026-10-19）：会话侧栏置顶。
@@ -550,6 +565,8 @@ def _ensure_columns(db: sqlite3.Connection) -> None:
     db.execute("BEGIN IMMEDIATE")
     try:
         _add_missing_columns(db, "sr_tasks", _SR_TASK_ADDED_COLUMNS)
+        db.execute("CREATE INDEX IF NOT EXISTS idx_sr_legacy_failure_reason ON sr_tasks(id) "
+                   "WHERE UPPER(status) = 'FAILED' AND failure_reason IS NULL")
         _add_missing_columns(db, "sessions", _SESSION_ADDED_COLUMNS)
         _add_missing_columns(db, "agent_goals", (
             ("lease_token", "TEXT"),
@@ -595,7 +612,8 @@ class Store:
     def __init__(self, path=None):
         self.path = str(path or default_db_path())
         self._local = threading.local()
-        self._connections = set()
+        # Teardown can close live connections without keeping retired threads' handles alive.
+        self._connections = WeakSet()
         self._connections_lock = threading.RLock()
         self._schema_ready = False
         self._generation = 0
@@ -604,15 +622,8 @@ class Store:
     def _conn(self):
         if getattr(self._local, "generation", None) != self._generation:
             return None
-        return getattr(self._local, "conn", None)
-
-    @_conn.setter
-    def _conn(self, value):
-        self._local.conn = value
-        self._local.generation = self._generation
-        if value is not None:
-            with self._connections_lock:
-                self._connections.add(value)
+        handle = getattr(self._local, "handle", None)
+        return handle.connection if handle else None
 
     def _db(self) -> sqlite3.Connection:
         if getattr(self._local, "transaction", None) is not None:
@@ -640,7 +651,10 @@ class Store:
                 except BaseException:
                     connection.close()
                     raise
-                self._conn = connection
+                handle = _ThreadConnection(connection)
+                self._local.handle = handle
+                self._local.generation = self._generation
+                self._connections.add(handle)
         return self._conn
 
     @contextmanager
@@ -676,21 +690,22 @@ class Store:
 
     def close_thread(self) -> None:
         """Release only this thread; a Goal round must not close HTTP handles."""
-        if self._conn is not None:
-            with self._connections_lock:
-                self._connections.discard(self._conn)
-            self._conn.close()
-            self._conn = None
+        with self._connections_lock:
+            handle = getattr(self._local, "handle", None)
+            if handle is not None:
+                handle.close()
+                self._connections.discard(handle)
+                del self._local.handle
 
     def close(self) -> None:
         """Application/test teardown closes all per-thread connections."""
         with self._connections_lock:
             self._generation += 1
             self._schema_ready = False
-            for connection in self._connections:
-                connection.close()
+            for handle in list(self._connections):
+                handle.close()
             self._connections.clear()
-        self._conn = None
+        self.close_thread()
 
     # ---- sessions ---------------------------------------------------------
 
@@ -1422,7 +1437,7 @@ class Store:
 
     _SR_TASK_COLS = ("id, fingerprint, session_id, job_id, status, params, "
                      "config_xml, batch_script, log_dir, created_at, updated_at, "
-                     "started_at, finished_at, preview_state, preview_note")
+                     "started_at, finished_at, preview_state, preview_note, failure_reason")
 
     @staticmethod
     def _sr_task_row(row) -> dict:
@@ -1431,7 +1446,7 @@ class Store:
                 "config_xml": row[6], "batch_script": row[7], "log_dir": row[8],
                 "created_at": row[9], "updated_at": row[10],
                 "started_at": row[11], "finished_at": row[12],
-                "preview_state": row[13], "preview_note": row[14]}
+                "preview_state": row[13], "preview_note": row[14], "failure_reason": row[15]}
 
     def get_sr_task(self, fingerprint: str) -> Optional[dict]:
         row = self._db().execute(
@@ -1461,9 +1476,29 @@ class Store:
         )
         return frozenset(row[0] for row in rows)
 
+    def list_sr_tasks_to_poll(self, *, after_id=0, limit=64):
+        rows = self._db().execute(
+            f"SELECT {self._SR_TASK_COLS} FROM sr_tasks WHERE id > ? AND job_id IS NOT NULL "
+            "AND UPPER(COALESCE(status, '')) NOT IN ('COMPLETED', 'FAILED', 'CANCELLED') "
+            "ORDER BY id LIMIT ?", (after_id, limit)).fetchall()
+        return [self._sr_task_row(row) for row in rows]
+
+    def list_sr_tasks_missing_failure_reason(self, limit=8):
+        rows = self._db().execute(
+            f"SELECT {self._SR_TASK_COLS} FROM sr_tasks WHERE UPPER(status) = 'FAILED' "
+            "AND failure_reason IS NULL ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [self._sr_task_row(row) for row in rows]
+
+    def save_legacy_sr_failure_reason(self, task_id, job_id, reason):
+        db = self._db()
+        with db:
+            db.execute("UPDATE sr_tasks SET failure_reason = ? WHERE id = ? AND job_id IS ? "
+                       "AND UPPER(status) = 'FAILED' AND failure_reason IS NULL",
+                       (reason or "", task_id, job_id))
+
     def set_sr_task_state(self, task_id: int, state: str, *,
                           mark_started: bool = False,
-                          mark_finished: bool = False) -> dict:
+                          mark_finished: bool = False, failure_reason=None, expected=None) -> Optional[dict]:
         """Write back a queue display state (阶段5 校准器) + bump updated_at.
 
         The idempotency layer (submit_run_sr) never reads `status`, so this
@@ -1481,8 +1516,8 @@ class Store:
         """
         db = self._db()
         now = time.time()
-        sets = ["status = ?", "updated_at = ?"]
-        vals: list = [state, now]
+        sets = ["status = ?", "updated_at = ?", "failure_reason = ?"]
+        vals: list = [state, now, (failure_reason or "") if state.upper() == "FAILED" else None]
         if mark_started:
             sets.append("started_at = ?")
             vals.append(now)
@@ -1490,8 +1525,18 @@ class Store:
             sets.append("finished_at = ?")
             vals.append(now)
         vals.append(task_id)
-        db.execute(f"UPDATE sr_tasks SET {', '.join(sets)} WHERE id = ?", vals)
-        db.commit()
+        predicate = "id = ?"
+        if expected is not None:
+            predicate += " AND job_id IS ? AND status IS ?"
+            vals.extend(expected)
+        try:
+            updated = db.execute(f"UPDATE sr_tasks SET {', '.join(sets)} WHERE {predicate}", vals).rowcount
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        if expected is not None and not updated:
+            return None
         row = self.get_sr_task_by_id(task_id)
         if row is None:      # 行在写回与读回之间消失（无删除 API，纯防御）
             return {"task_id": task_id, "status": state, "updated_at": now,

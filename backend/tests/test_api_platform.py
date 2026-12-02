@@ -24,7 +24,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from backend.api import paths
-from backend.api.app import create_app, _bake_nosr_preview, _eager_bake_tick
+from backend.api.app import create_app, _bake_nosr_preview, _eager_bake_tick, _poll_once
 from backend.api.platform import (_Subscriber, _broadcast, _queue_state,
                                   _task_state, chat_send, delete_session)
 from backend.tests import allowed_roots_env
@@ -624,6 +624,7 @@ class TestQueue(PlatformBase):
         states = []
         deadline = time.time() + timeout
         while time.time() < deadline:
+            _poll_once(c.app.state)
             tasks = c.get("/api/queue").json()["tasks"]
             st = next(t["state"] for t in tasks if t["task_id"] == tid)
             if not states or states[-1] != st:
@@ -984,7 +985,7 @@ class TestQueue(PlatformBase):
         with mock.patch.object(svc, "query_job_status",
                                return_value={"active": True,
                                              "state": "RUNNING"}):
-            self._task(c, tid)                      # GET 即校准一次
+            _poll_once(app.state)
         # 冻结成终态：绕过假调度器的时序，直接让校准器看到 COMPLETED
         with mock.patch.object(svc, "query_job_status",
                                return_value={"active": False,
@@ -1013,26 +1014,31 @@ class TestQueue(PlatformBase):
         self.assertIsNotNone(row["started_at"])     # RUNNING 那一步钉过
         self.assertGreaterEqual(row["finished_at"], row["started_at"])
 
-    def test_updated_at_is_not_broadcast_when_the_db_write_fails(self):
+    def test_failed_queue_write_is_retried_before_status_is_broadcast(self):
         app, c = self.app_client()
         tid = self._submit(c).json()["task_id"]
-        with mock.patch.object(svc, "query_job_status",
-                               return_value={"active": False,
-                                             "state": "COMPLETED"}), \
-             mock.patch.object(app.state.store, "set_sr_task_state",
-                               side_effect=RuntimeError("db down")):
 
-            async def scenario():
-                q = asyncio.Queue()
-                app.state.subscribers.add(
-                    _Subscriber(asyncio.get_running_loop(), q))
-                _task_state(app.state, app.state.store.get_sr_task_by_id(tid))
-                return sse_events(await asyncio.wait_for(q.get(), 1))
+        async def scenario():
+            q = asyncio.Queue()
+            app.state.subscribers.add(_Subscriber(asyncio.get_running_loop(), q))
+            with mock.patch.object(app.state.store, "set_sr_task_state", side_effect=RuntimeError("db down")):
+                _poll_once(app.state)
+            self.assertEqual(app.state.store.get_sr_task_by_id(tid)["status"], "SUBMITTING")
+            self.assertTrue(q.empty())
+            _poll_once(app.state)
+            return sse_events(await asyncio.wait_for(q.get(), 1))
 
+        with mock.patch.object(svc, "query_job_status", return_value={"active": False, "state": "COMPLETED"}):
             frames = asyncio.run(scenario())
+        self.assertEqual(frames[0]["state"], "COMPLETED")
+        self.assertEqual(frames[0]["updated_at"], app.state.store.get_sr_task_by_id(tid)["updated_at"])
 
-        self.assertEqual(frames[0]["state"], "COMPLETED")   # 状态照推
-        self.assertNotIn("updated_at", frames[0])
+    def test_queue_reads_persisted_state_without_touching_scheduler(self):
+        app, c = self.app_client()
+        tid = self._submit(c).json()["task_id"]
+        with mock.patch.object(svc, "query_job_status", side_effect=AssertionError("GET probed scheduler")) as status:
+            self.assertEqual(self._task(c, tid)["state"], "SUBMITTING")
+            status.assert_not_called()
 
     def test_failed_job_exposes_original_error_in_event_and_after_reload(self):
         app, c = self.app_client()
@@ -1057,8 +1063,15 @@ class TestQueue(PlatformBase):
 
             self.assertEqual(asyncio.run(scenario())[0]["error"], reason)
             self.assertEqual(self._task(c, tid)["failure_reason"], reason)
+            before = self._task(c, tid)["updated_at"]
+            db = app.state.store._db()
+            db.execute("UPDATE sr_tasks SET failure_reason = NULL WHERE id = ?", (tid,))
+            db.commit()
+            _poll_once(app.state)
+            self.assertEqual(self._task(c, tid)["updated_at"], before)
+            self.assertEqual(self._task(c, tid)["failure_reason"], reason)
             log.unlink()
-            self.assertEqual(self._task(c, tid)["failure_reason"], status["reason"])
+            self.assertEqual(self._task(c, tid)["failure_reason"], reason)
 
     def test_elapsed_counts_this_run_not_the_row_age(self):
         """重交复用的行：耗时必须是**这一次**跑的时长，不是这一行的年龄。
@@ -1108,6 +1121,7 @@ class TestQueue(PlatformBase):
         tid = self._submit(c).json()["task_id"]
         with mock.patch.object(svc, "query_job_status",
                                return_value={"active": False, "state": "COMPLETED"}):
+            _poll_once(c.app.state)
             row = self._task(c, tid)                    # 第一次校准就直接看见终态
 
         self.assertEqual(row["state"], "COMPLETED")

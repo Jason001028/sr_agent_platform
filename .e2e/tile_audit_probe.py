@@ -113,16 +113,28 @@ def install(app):
         finally:
             dispatch.reset(token)
             started = trace.pop("worker_start", None)
-            for (_, job), marker in zip(batch, trace["jobs"]):
+            completed = []
+            for (key, job), marker in zip(batch, trace["jobs"]):
+                if service.jobs.get(key) is job:
+                    marker["prior_dispatches"] = marker.get("prior_dispatches", 0) + 1
+                    continue
                 queued.pop(id(job), None)
                 marker["server_queue_ms"] = (started - marker.pop("arrived")) * 1000 if started else None
-            history.append(trace)
+                completed.append(marker)
+            if completed:
+                trace["jobs"] = completed
+                history.append(trace)
 
     async def serve_timed(request, key, **kwargs):
         record = {"key": key, "arrived": perf_counter()}
         token = current_request.set(record)
         try:
             response = await serve(request, key, **kwargs)
+            if "marker" not in record:
+                marker = {"id": next(ids), "kind": key[1], "tile": key[3:6]}
+                record["marker"] = marker
+                history.append({"jobs": [marker], "metadata_lane_ms": (perf_counter() - record["arrived"]) * 1000,
+                                "statuses": [response.status_code]})
             response.headers["X-Tile-Audit-Job"] = str(record["marker"]["id"])
             return response
         finally:

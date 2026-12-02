@@ -15,6 +15,7 @@ import tifffile
 from backend.services.heavy_work import HeavyWork
 from backend.services.image_open import ImageOpen, router_for
 from backend.services.image_tiles import ImageTiles, tile_window
+from backend.services.raster_tone import Display
 from backend.services.raster_window import (
     RasterReadError, RasterUnavailable, RasterWindowReader, _gdal, _has_overview_threshold,
 )
@@ -574,6 +575,220 @@ def test_disconnected_running_native_jobs_keep_both_worker_slots():
         loop.run_until_complete(run())
     finally:
         loop.close()
+
+
+def test_disconnected_tile_skips_read_after_shared_stats(gdal, image_api, monkeypatch):
+    data, _, manager = image_api
+    source = data / "cancelled-window.tif"
+    tifffile.imwrite(source, np.arange(512 * 512, dtype=np.uint16).reshape(512, 512))
+    asset = manager.asset(source)["id"]
+    service = ImageTiles(manager, workers=1)
+    entered, release = Event(), Event()
+    original_stats = service._source_stats
+    original_read = service.reader.read_window
+    reads = []
+
+    def held_stats(*args):
+        # Warm the shared statistics before blocking this particular tile's render.
+        result = original_stats(*args)
+        entered.set()
+        assert release.wait(5)
+        return result
+
+    def record_read(*args, **kwargs):
+        reads.append(args)
+        return original_read(*args, **kwargs)
+
+    async def run():
+        request = PendingRequest()
+        key = (asset, "tile", 1, 0, 0, 0, Display(), "nearest", frozenset())
+        await service.serve(PendingRequest(), (asset, "stats", 1))
+        monkeypatch.setattr(service, "_source_stats", held_stats)
+        task = asyncio.create_task(service.serve(request, key, priority=0))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            monkeypatch.setattr(service.reader, "read_window", record_read)
+            request.disconnected.set()
+            assert (await task).status_code == 499
+            release.set()
+            await asyncio.gather(*service.running)
+            assert reads == []
+            assert len(service.tiles) == 0
+            assert (await service.serve(PendingRequest(), key, priority=0)).status_code == 200
+            assert len(reads) == 1
+        finally:
+            release.set()
+            await service.close()
+
+    asyncio.run(run())
+
+
+def test_cold_stats_waiters_release_render_workers(gdal, image_api, monkeypatch):
+    from backend.services import image_tiles
+    from backend.services.raster_tone import parse_display
+
+    data, _, manager = image_api
+    image = np.arange(512 * 1024, dtype=np.uint16).reshape(512, 1024)
+    for name in ("cold.tif", "other.tif"):
+        tifffile.imwrite(data / name, image, rowsperstrip=8)
+    cold, other = [manager.asset(data / name)["id"] for name in ("cold.tif", "other.tif")]
+    service = ImageTiles(manager, workers=2)
+    gate, entered = Event(), Event()
+    sample = image_tiles.sample_source_stats
+
+    def hold(*args, **kwargs):
+        entered.set()
+        assert gate.wait(5)
+        return sample(*args, **kwargs)
+
+    monkeypatch.setattr(image_tiles, "sample_source_stats", hold)
+
+    async def run():
+        tasks = [asyncio.create_task(service.serve(
+            PendingRequest(), (cold, "tile", 1, 0, x, 0, Display(), "nearest", frozenset()), priority=0,
+        )) for x in (0, 1)]
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            key = (other, "tile", 1, 0, 0, 0, parse_display("window:0:65535"), "nearest", frozenset())
+            response = await asyncio.wait_for(service.serve(PendingRequest(), key, priority=0), 2)
+            assert response.status_code == 200
+            assert all(not task.done() for task in tasks)
+            assert len(service.statistics.jobs) == 1
+        finally:
+            gate.set()
+            await asyncio.gather(*tasks)
+            await service.close()
+
+    asyncio.run(run())
+
+
+def test_hot_validations_coalesce_and_disconnect_before_waiting_for_native_io(monkeypatch):
+    from types import SimpleNamespace
+
+    service = ImageTiles(None, workers=2)
+    info = SimpleNamespace(width=1024, height=512)
+    for ident in ("slow", "obsolete", "visible"):
+        service.raster_infos[ident, 1] = ("revision", info)
+    opened, release = Event(), Event()
+    calls = []
+
+    def validate(group, disconnected):
+        ident, *_ = group
+        calls.append(ident)
+        if ident == "slow":
+            opened.set()
+            assert release.wait(5)
+        return "source-version"
+
+    monkeypatch.setattr(service, "_validate_hot_source", validate)
+
+    def key(ident, x=0):
+        return ident, "tile", 1, 0, x, 0, Display(), "nearest", frozenset({"*"})
+
+    async def run():
+        requests = [PendingRequest(), PendingRequest(), PendingRequest()]
+        slow = [asyncio.create_task(service.serve(requests[i], key("slow", i), priority=2)) for i in (0, 1)]
+        obsolete = None
+        try:
+            assert await asyncio.to_thread(opened.wait, 2)
+            obsolete = asyncio.create_task(service.serve(requests[2], key("obsolete"), priority=2))
+            await asyncio.sleep(0)
+            assert len(service.metadata.jobs) == 2
+            for request in requests:
+                request.disconnected.set()
+            outcomes = await asyncio.wait_for(asyncio.gather(*slow, obsolete), 2)
+            assert [response.status_code for response in outcomes] == [499, 499, 499]
+            visible = await asyncio.wait_for(service.serve(PendingRequest(), key("visible"), priority=0), 2)
+            assert visible.status_code == 304
+            assert calls == ["slow", "visible"]
+        finally:
+            release.set()
+            await asyncio.gather(*slow, *([obsolete] if obsolete else []), return_exceptions=True)
+            await service.close()
+
+    asyncio.run(run())
+
+
+def test_auxiliary_queue_promotes_waiters_and_drops_unobserved_jobs():
+    from backend.services.image_tiles import _AuxQueue
+
+    async def run():
+        queue = _AuxQueue("test", 1)
+        opened, release = Event(), Event()
+        calls = []
+
+        def sample(name, disconnected):
+            calls.append(name)
+            if name == "running":
+                opened.set()
+                assert release.wait(5)
+                assert disconnected.is_set()
+            return name
+
+        from functools import partial
+        running = queue.join("running", "r", 2, partial(sample, "running"))
+        try:
+            assert await asyncio.to_thread(opened.wait, 2)
+            queued = queue.join("background", "b", 2, partial(sample, "background"))
+            obsolete = queue.join("obsolete", "o", 2, partial(sample, "obsolete"))
+            visible = queue.join("visible", "v", 2, partial(sample, "visible"))
+            queue.promote(visible, "v", 0)
+            queue.leave("obsolete", obsolete, "o")
+            queue.leave("running", running, "r")
+            assert obsolete.result.cancelled()
+            release.set()
+            await asyncio.wait_for(asyncio.gather(visible.result, queued.result), 2)
+            assert calls == ["running", "visible", "background"]
+        finally:
+            release.set()
+            await queue.close()
+
+    asyncio.run(run())
+
+
+def test_strip_batch_returns_first_png_while_neighbor_is_still_processing(gdal, image_api, monkeypatch):
+    from backend.services.raster_tone import parse_display
+
+    data, _, manager = image_api
+    source = data / "batch-progress.tif"
+    tifffile.imwrite(source, np.zeros((512, 1024), dtype=np.uint16), rowsperstrip=8)
+    asset = manager.asset(source)["id"]
+    service = ImageTiles(manager, workers=1)
+    reached, release = Event(), Event()
+    original = service._tile
+    span_read = service.reader.read_native_strip_span
+    spans = []
+
+    def track_span(_source, x, y, width, height, **kwargs):
+        spans.append((x, y, width, height))
+        return span_read(_source, x, y, width, height, **kwargs)
+
+    def hold_second(src, revision, band, info, level, x, *args, **kwargs):
+        if x == 1:
+            reached.set()
+            assert release.wait(5)
+        return original(src, revision, band, info, level, x, *args, **kwargs)
+
+    monkeypatch.setattr(service, "_tile", hold_second)
+    monkeypatch.setattr(service.reader, "read_native_strip_span", track_span)
+
+    async def run():
+        await service.serve(PendingRequest(), (asset, "info", 1))
+        display = parse_display("window:0:65535")
+        tasks = [asyncio.create_task(service.serve(
+            PendingRequest(), (asset, "tile", 1, 0, x, 0, display, "nearest", frozenset()), priority=0,
+        )) for x in (0, 1)]
+        try:
+            assert await asyncio.to_thread(reached.wait, 2)
+            assert (await asyncio.wait_for(tasks[0], 2)).status_code == 200
+            assert not tasks[1].done()
+            assert spans == [(0, 0, 1024, 512)]
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await service.close()
+
+    asyncio.run(run())
 
 
 def test_expired_asset_rejects_even_a_cached_or_conditional_tile(gdal, image_api, monkeypatch):

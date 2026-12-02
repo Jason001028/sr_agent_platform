@@ -25,6 +25,8 @@ export const useImageRefreshStore = defineStore('imageRefresh', () => {
   let active = false, scanning = false, again = false, poll: ReturnType<typeof setInterval> | undefined;
   let stopWatch: (() => void) | undefined;
   const signatures = new Map<number, string>();
+  const failures = new Map<number, { count: number; retryAt: number }>();
+  let polling = false, queueFailures = 0, nextQueuePoll = 0;
   const pendingTasks = new Map<number, string>();
   const dismissed = new Set<string>();
   const warmDone = new Set<string>();
@@ -75,7 +77,10 @@ export const useImageRefreshStore = defineStore('imageRefresh', () => {
         .sort((a, b) => (a.finished_at || a.updated_at) - (b.finished_at || b.updated_at));
       const taskIds = new Set(tasks.map(t => t.task_id));
       for (const id of pendingTasks.keys()) if (!taskIds.has(id)) pendingTasks.delete(id);
+      for (const id of signatures.keys()) if (!taskIds.has(id)) signatures.delete(id);
+      for (const id of failures.keys()) if (!taskIds.has(id)) failures.delete(id);
       const jobs = tasks.filter(t => {
+        if (Date.now() < (failures.get(t.task_id)?.retryAt ?? 0)) return false;
         const key = `${t.updated_at}|${t.finished_at}|${t.preview_state}`;
         // Recheck real source versions even when the task row itself did not change.
         if (signatures.get(t.task_id) === key && !retry) return false;
@@ -89,6 +94,7 @@ export const useImageRefreshStore = defineStore('imageRefresh', () => {
           try {
             const result = await apiImageRefresh(task.task_id);
             if (!active) return;
+            failures.delete(task.task_id);
             const latest = useQueueStore().tasks.find(t => t.task_id === task.task_id);
             if (!latest || latest.state !== 'COMPLETED' || latest.updated_at !== task.updated_at) continue;
             const group = normDir(task.params.lq_path);
@@ -98,7 +104,11 @@ export const useImageRefreshStore = defineStore('imageRefresh', () => {
             pendingTasks.delete(task.task_id);
             if (result.state === 'preparing') pendingTasks.set(task.task_id, group);
             else if (result.state === 'ready') accept(result);
-          } catch { signatures.delete(task.task_id); }
+          } catch {
+            signatures.delete(task.task_id);
+            const count = Math.min((failures.get(task.task_id)?.count ?? 0) + 1, 4);
+            failures.set(task.task_id, { count, retryAt: Date.now() + Math.min(120_000, 15_000 * 2 ** count) });
+          }
         }
       }));
       // A ready older result must not hide a newer job still preparing in the same group.
@@ -161,12 +171,27 @@ export const useImageRefreshStore = defineStore('imageRefresh', () => {
   }
   function groupCount(group: string) { return Object.values(entries.value).filter(e => e.unread && normDir(e.result.group || '') === normDir(group)).length; }
   function onVisibility() { if (document.hidden) warmController?.abort(); else { void scan(true); void warm(); } }
+  async function pollRefresh() {
+    const viewer = useViewerStore(), queue = useQueueStore();
+    if (!active || document.hidden || polling || !viewer.recs.some(r => r.sceneDir)) return;
+    polling = true;
+    try {
+      if (Date.now() >= nextQueuePoll) {
+        await queue.list();
+        queueFailures = queue.error ? Math.min(queueFailures + 1, 4) : 0;
+        nextQueuePoll = queueFailures ? Date.now() + Math.min(120_000, 15_000 * 2 ** queueFailures) : 0;
+      }
+      await scan(true);
+    } finally {
+      polling = false;
+    }
+  }
   function start() {
     if (active) return; active = true;
     const queue = useQueueStore(), viewer = useViewerStore();
     stopWatch = watch(() => [queue.tasks.map(t => `${t.task_id}:${t.state}:${t.updated_at}:${t.preview_state}`).join(','), viewer.recs.map(r => `${r.id}:${r.sceneDir}`).join(',')], () => { void scan(); }, { immediate: true });
     void queue.list();
-    poll = setInterval(() => { if (!document.hidden && viewer.recs.some(r => r.sceneDir)) { void queue.list(); void scan(true); } }, 15000);
+    poll = setInterval(() => { void pollRefresh(); }, 15000);
     document.addEventListener('visibilitychange', onVisibility);
   }
   function stop() { active = false; stopWatch?.(); if (poll) clearInterval(poll); warmController?.abort(); document.removeEventListener('visibilitychange', onVisibility); }

@@ -71,7 +71,8 @@ from backend.pathguard import (
     strip_raster_ext, to_posix_array_path)
 from backend.services import image_diff
 from backend.services import platform_settings
-from backend.services.heavy_work import HeavyWork
+from backend.services.heavy_work import HeavyWork, WorkCapacityError
+from backend.services.async_work import run_sync
 from backend.services import preview_cache
 from backend.services.image_open import (ImageOpen, clear_mapped_previews, mapped_preview_snapshot, retier_preview_response,
                                          router_for as image_open_router, purge_loop as image_open_purge_loop)
@@ -94,7 +95,8 @@ from backend.services.preview_jpg import (PREVIEW_DIVISORS, PREVIEW_JPG_QUALITY,
                                           ensure_preview_jpg,
                                           preview_candidates, preview_max_edge, preview_pixel_key,
                                           preview_plan, preview_source, scene_dims,
-                                          source_revision, write_preview_jpg, versioned_preview_path)
+                                          source_revision, write_preview_jpg, versioned_preview_path,
+                                          preview_read_threads, purge_scene_preview_versions, track_scene_preview)
 
 # W/H 探测缓存：LRU，key = (绝对路径, mtime)，header 级读取很廉价但盘阵文件多
 _DIMS_CACHE: dict[tuple[str, int, int], dict] = {}
@@ -611,20 +613,42 @@ def _manual_row(abs_path: Path, dir_path: Path, root: Optional[Path]) -> dict:
 async def _poll_loop(state) -> None:
     """队列后台校准广播（api-contract.md §4.3）：周期扫 job_id 非空任务，
     slurm.job_status 状态变化 → 写回 sr_tasks.status + 广播 job_update."""
+    failures = 0
     while True:
         await asyncio.sleep(state.poll_sec)
         try:
-            await asyncio.to_thread(_poll_once, state)
+            await run_sync(_poll_once, state)
+            failures = 0
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001 — 单轮失败不 kill 循环
-            pass
+        except Exception:
+            failures += 1
+            if failures & (failures - 1) == 0:
+                logging.getLogger(__name__).exception("Queue polling failed (%s consecutive failures)", failures)
 
 
 def _poll_once(state) -> None:
-    for task in state.store.list_sr_tasks():
-        if task["job_id"] is not None:
-            _task_state(state, task)
+    limit = 64
+    tasks = state.store.list_sr_tasks_to_poll(after_id=state.queue_poll_after, limit=limit)
+    state.queue_poll_after = tasks[-1]["task_id"] if len(tasks) == limit else 0
+    active_snapshot = None
+    if tasks and sr_runtime().executor == "slurm":
+        from backend.services.demo_exec import MARKER
+        from backend.services.slurm import active_queue_snapshot
+        demo = [task for task in tasks if (task.get("params") or {}).get(MARKER) == 1]
+        if len(demo) != len(tasks):
+            try:
+                active_snapshot = active_queue_snapshot()
+            except Exception:
+                for task in demo:
+                    _task_state(state, task)
+                raise
+    for task in tasks:
+        _task_state(state, task, active_snapshot=active_snapshot)
+    from backend.services.run_sr import task_failure_reason
+    for task in state.store.list_sr_tasks_missing_failure_reason():
+        reason = task_failure_reason(task, {})
+        state.store.save_legacy_sr_failure_reason(task["task_id"], task["job_id"], reason)
 
 
 # --------------------------------------------------------------------------
@@ -691,28 +715,40 @@ async def _eager_preview_loop(state) -> None:
     `SR_QUEUE_POLL_SEC` 在这里复用为「两件之间的间隔」：生成一份 40000² 产物真机要
     几十秒，2 秒的间隔等于每 ~30 秒一件，够快也不会把磁盘占满。
     """
+    pending_nosr = None
+
+    def background_bake(fn, *args):
+        token = preview_read_threads.set(2)
+        try:
+            return fn(*args)
+        finally:
+            preview_read_threads.reset(token)
+
+    async def bake_pair():
+        nonlocal pending_nosr
+        if pending_nosr is None:
+            pending_nosr = await state.heavy_work.run(background_bake, _eager_bake_tick, state, True, background=True)
+        if pending_nosr is not None:
+            await state.heavy_work.run(background_bake, _bake_nosr_and_log, *pending_nosr, background=True)
+            pending_nosr = None
+
     while True:
         await asyncio.sleep(state.poll_sec)
+        baking = asyncio.create_task(bake_pair())
         try:
-            await state.heavy_work.run(_eager_bake_tick, state, background=True)
+            await asyncio.shield(baking)
         except asyncio.CancelledError:
+            await asyncio.gather(baking, return_exceptions=True)
             raise
+        except WorkCapacityError:
+            continue
         except Exception:  # noqa: BLE001 — 单轮失败不 kill 循环
-            pass
+            pending_nosr = None
+            logging.getLogger(__name__).exception("Background preview failed")
 
 
-def _eager_bake_tick(state) -> None:
-    """生成**一件**产物的预览（同步函数，由 `to_thread` 调用），外加该场景未超分那
-    一份（`_bake_nosr_preview`，2026-09-21 用户口径：超分跑完就顺带把它生成出来）。
-
-    每轮只生成一件是**有意选的**：÷4 生成一份 40000² 产物的峰值内存约 400MB、要把整个
-    文件读一遍，并发会把内存乘上去、把盘阵的带宽占满。单消费者 + 并发 1 的代价只是
-    「一次性完成 20 个作业时最后一件要等十分钟」，而那是可解释的。顺带那一份**不改**
-    这条并发纪律：它跟在产物后面、同一个线程里、还是串行，只是这一轮多读一个文件
-    （且盘上已是当前档位时连读都不读）。成本交代清楚：一个场景目录里没有未超分
-    那份时，它只花几条固定候选名的 `is_file()`（不列举目录，见
-    `scene_search.nosr_candidates`）。
-    """
+def _eager_bake_tick(state, defer_nosr=False):
+    """生成一件产物预览。后台循环独立派发 NOSR，给交互读取留出调度机会。"""
     div = _product_preview_div()
     if not div:
         return
@@ -722,11 +758,14 @@ def _eager_bake_tick(state) -> None:
         if task is None:
             continue        # 被别处抢先认领，或这行在认领的空隙里被重交了
         _bake_product_preview(state, task, div)
-        # 顺带生成**未超分**那一份（用户 2026-09-21 口径）。它与本行的结论无关，
-        # 所以不碰 preview_state / 不广播，只写盘 + 打一行 stdout 供排查。
-        print(f"[nosr-preview] task={task.get('task_id')} "
-              f"{_bake_nosr_preview(task, div)}")
+        if defer_nosr:
+            return task, div
+        _bake_nosr_and_log(task, div)
         return
+
+
+def _bake_nosr_and_log(task, div):
+    print(f"[nosr-preview] task={task.get('task_id')} {_bake_nosr_preview(task, div)}")
 
 
 def _finish_preview(state, task: dict, state_name: str, note: str) -> None:
@@ -920,7 +959,7 @@ def _bake_product_preview(state, task: dict, div: int) -> None:
             _finish_preview(state, task, "skipped",
                             "source_changed: 产物在预览生成途中被改写，本次一个字节都没写")
             return
-        out = write_preview_jpg(jpg, pixels, div=div, source_rev=before_rev,
+        out = write_preview_jpg(jpg, pixels, div=div, source=product, source_rev=before_rev,
                                 max_edge=cap)
         _finish_preview(state, task, "done",
                         f"baked: ÷{div}（{out['w']}×{out['h']}）")
@@ -994,7 +1033,7 @@ def _bake_nosr_preview(task: dict, div: int) -> str:
         # 落盘前复核，理由同产物那一份：读到一半源被改写会留下半截图
         if _source_sig(source) != before:
             return "skipped: 源在预览生成途中被改写，本次一个字节都没写"
-        res = write_preview_jpg(out, pixels, div=div, source_rev=before_rev,
+        res = write_preview_jpg(out, pixels, div=div, source=source, source_rev=before_rev,
                                 max_edge=cap)
         return f"baked: {out.name} ÷{div}（{res['w']}×{res['h']}）"
     except (PreviewError, OSError) as e:
@@ -1416,6 +1455,14 @@ def create_app() -> FastAPI:
                 logging.getLogger(__name__).exception("PAN cache cleanup failed")
             await asyncio.sleep(30)
 
+    async def maintain_scene_previews():
+        while True:
+            await asyncio.sleep(300)
+            try:
+                await asyncio.to_thread(purge_scene_preview_versions)
+            except Exception:
+                logging.getLogger(__name__).exception("Scene preview cache cleanup failed")
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         from backend.services import local_exec
@@ -1441,6 +1488,7 @@ def create_app() -> FastAPI:
             asyncio.create_task(title_loop(app.state)),
             asyncio.create_task(_poll_loop(app.state)),
             asyncio.create_task(_tmp_preview_purge_loop()),
+            asyncio.create_task(maintain_scene_previews()),
             asyncio.create_task(image_open_purge_loop(app.state.image_open)),
             asyncio.create_task(_eager_preview_loop(app.state)),
         ]
@@ -1500,7 +1548,7 @@ def create_app() -> FastAPI:
     app.state.chat_locks = {}                    # session_id → asyncio.Lock
     app.state.chat_workers = set()               # rounds may outlive an SSE connection
     app.state.subscribers = set()                # /api/queue/events 订阅者
-    app.state.task_cache = {}                    # task_id → queue display state
+    app.state.queue_poll_after = 0
     app.state.poll_sec = float(os.environ.get("SR_QUEUE_POLL_SEC", "2"))
     # 场景根快照：`/api/scenes` 一直用的是 create_app 时的这个值，急生成循环在模块级
     # 函数里跑、拿不到闭包，所以放到 state 上让两条路看同一个根。
@@ -2292,23 +2340,33 @@ def create_app() -> FastAPI:
         if asset not in ASSETS:
             raise HTTPException(404, '水体产物不存在')
         try:
-            key, output, *_ = await app.state.heavy_work.read(_water_plan, scene_id)
+            def find_asset():
+                key, output, *_ = _water_plan(scene_id)
+                if revision == key and (output / 'metadata.json').is_file() and (output / asset).is_file():
+                    return output / asset
+                return None
+            path = await app.state.heavy_work.read(find_asset)
         except (PathDeniedError, scene_resolve.SceneLookupError, WaterUnavailable, OSError) as exc:
             raise HTTPException(404, '水体产物源不可访问') from exc
-        if revision != key or not (output / 'metadata.json').is_file() or not (output / asset).is_file():
+        if path is None:
             raise HTTPException(404, '水体产物不存在或对应的源版本已更改')
         inline = asset in ('overlay.png', 'mss-preview.png')
         media = 'image/png' if inline else 'application/json' if asset == 'metadata.json' else 'image/tiff'
-        return FileResponse(output / asset, media_type=media, headers={'Cache-Control': 'no-store'},
+        return FileResponse(path, media_type=media, headers={'Cache-Control': 'no-store'},
                             filename=None if inline else asset)
 
     @app.get("/api/work-status")
     async def work_status():
-        return {**app.state.heavy_work.snapshot(), "event_loop_delay_ms": app.state.heavy_work.loop_delay_ms}
+        work = app.state.heavy_work
+        return {**work.snapshot(), "event_loop_delay_ms": work.loop_delay_ms,
+                "read_admitted": work.read_admitted, "resolve_admitted": work.resolve_admitted,
+                "tiles": app.state.image_open.tiles.snapshot()}
 
     @app.get("/api/scenes/{scene_id}/preview-status")
-    async def preview_status(scene_id: str, div: int = Query(2)):
+    async def preview_status(scene_id: str, div: int = Query(2), progress_only: bool = False):
         div = _check_div(div)
+        if progress_only:
+            return {"state": app.state.heavy_work.preview_progress(("scene", scene_id, div))}
         try:
             ready = await app.state.heavy_work.read(_ready_preview, scene_id, div, True)
             if ready is not None:
@@ -2330,8 +2388,9 @@ def create_app() -> FastAPI:
             raise HTTPException(404, f"场景不可访问：{exc}") from exc
         if ready_only:
             return await app.state.heavy_work.run(_preview_sync, scene_id, div, ready_only, key=key)
+        app.state.heavy_work.track_preview(("scene", scene_id, div), key)
         result = await app.state.heavy_work.preview_request(request, _preview_sync, scene_id, div, ready_only, key=key)
-        return retier_preview_response(result, div)
+        return await retier_preview_response(result, div)
 
     def _preview_job_key(scene_id, div, ready_only):
         source = _diff_source_path(scene_id, root)
@@ -2350,6 +2409,7 @@ def create_app() -> FastAPI:
         if source.suffix.lower() in (".jpg", ".jpeg"):
             return {"ready": True} if ready_only else FileResponse(str(source), media_type="image/jpeg")
         jpg = paths.preview_jpg_for(source, root)
+        track_scene_preview(source, jpg)
         rev = source_revision(source)
         cap = configured_preview_max_edge()
         plan = _source_preview_plan(source, div, cap)
@@ -2450,7 +2510,7 @@ def create_app() -> FastAPI:
         if cached is not None:
             return cached
         result = await app.state.heavy_work.preview_request(request, _preview_drop_sync, scene_id, div, key=key)
-        return retier_preview_response(result, div)
+        return await retier_preview_response(result, div)
 
     def _ready_drop_preview(scene_id, div):
         # Keep drop's write-capable whitelist, including sibling substitution.
@@ -2463,6 +2523,7 @@ def create_app() -> FastAPI:
             return FileResponse(str(source), media_type="image/jpeg", headers=headers), None
         rev = source_revision(source)
         main = paths.drop_preview_path(source)
+        track_scene_preview(source, main)
         tmp = preview_cache.tmp_preview_path(source, create=False)
         key = ("preview-drop", str(source), rev, div, str(main), str(tmp))
         if rev is None:
@@ -2780,7 +2841,8 @@ def create_app() -> FastAPI:
                 return {"status": "busy"}
         else:
             pan_prepare_key = key
-            pan_prepare = asyncio.create_task(asyncio.to_thread(prepare_scene_pan, scene_id, revision))
+            pan_prepare = asyncio.create_task(app.state.heavy_work.run(
+                prepare_scene_pan, scene_id, revision, background=True))
         return {"status": await asyncio.shield(pan_prepare)}
 
     @app.get("/api/scenes/{scene_id}/siblings")

@@ -18,6 +18,24 @@ export function throwIfAborted(signal: AbortSignal): void {
   }
 }
 
+/** A cancellable network deadline that releases its timer and listener when the body settles. */
+export async function withRequestDeadline<T>(
+  milliseconds: number, request: (signal: AbortSignal) => Promise<T>, upstream?: AbortSignal,
+): Promise<T> {
+  if (upstream) throwIfAborted(upstream);
+  const controller = new AbortController();
+  const abort = () => abortWithReason(controller, upstream?.reason);
+  upstream?.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(() => abortWithReason(controller,
+    new DOMException('请求超时', 'TimeoutError')), milliseconds);
+  try {
+    return await request(controller.signal);
+  } finally {
+    clearTimeout(timer);
+    upstream?.removeEventListener('abort', abort);
+  }
+}
+
 /** 原生 @types 里这两个是只读静态方法，安装时要按可变对象写。 */
 type SignalStatics = {
   timeout?: (milliseconds: number) => AbortSignal;

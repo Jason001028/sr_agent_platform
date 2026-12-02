@@ -649,7 +649,7 @@ def task_fingerprint(params: dict) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def query_job_status(job_id, task: Optional[dict] = None, run_cmd=None) -> dict:
+def query_job_status(job_id, task: Optional[dict] = None, run_cmd=None, *, active_snapshot=None) -> dict:
     """Scheduler status for a task, pointing it at that task's verdict file.
 
     A job's *terminal* state lives in `<DatarootLQ>/Debug/_SREXIT_<job_id>.txt`
@@ -668,9 +668,14 @@ def query_job_status(job_id, task: Optional[dict] = None, run_cmd=None) -> dict:
     from backend.services import demo_exec
     if ((task or {}).get('params') or {}).get(demo_exec.MARKER) == 1:
         return demo_exec.status(job_id, task)
+    local = sr_runtime().executor == "local"
+    if not local and active_snapshot is not None and (active := active_snapshot.get(str(job_id))):
+        return {"job_id": job_id, "active": True, "state": active, "exit_code": None}
     exit_file = exit_code_file_for((task or {}).get("config_xml"), job_id)
-    if sr_runtime().executor == "local":
+    if local:
         return local_exec.status(job_id, exit_code_file=exit_file)
+    if active_snapshot is not None:
+        return slurm.terminal_from_exit_file(job_id, exit_file)
     if run_cmd is not None:
         return slurm.job_status(job_id, run_cmd=run_cmd, exit_code_file=exit_file)
     return slurm.job_status(job_id, exit_code_file=exit_file)

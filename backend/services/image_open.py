@@ -17,6 +17,7 @@ import secrets
 import shutil
 import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -113,7 +114,27 @@ def _cached_jpeg(path, *, size=None):
     return None
 
 
-def retier_preview_response(result, div):
+def _jpeg_stamp(path):
+    try:
+        info = path.stat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    except OSError:
+        return None
+
+
+def _publish_jpeg(path, data):
+    temporary = path.with_suffix('.' + secrets.token_hex(8) + '.tmp')
+    try:
+        temporary.write_bytes(data)
+        before = _jpeg_stamp(temporary)
+        temporary.replace(path)
+        after = _jpeg_stamp(path)
+        return after if after and before and after[:4] == before[:4] else None
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+async def retier_preview_response(result, div):
     if not isinstance(result, Response) or result.status_code != 200:
         return result
     raw = result.headers.get('X-SR-Preview-Plan')
@@ -124,7 +145,8 @@ def retier_preview_response(result, div):
         return result
     from backend.services.preview_jpg import configured_preview_max_edge
     source = plan['source']
-    adapted = preview_plan(source['width'], source['height'], div, configured_preview_max_edge(),
+    cap = await run_in_threadpool(configured_preview_max_edge)
+    adapted = preview_plan(source['width'], source['height'], div, cap,
                            source=source, delivered=(plan['width'], plan['height']))
     headers = dict(result.headers)
     headers['x-sr-preview-plan'] = json.dumps({**plan, **adapted}, separators=(',', ':'))
@@ -144,6 +166,7 @@ class ImageOpen:
         self.tickets = {}
         self.active = {}
         self.removing = set()
+        self.jpeg_headers = OrderedDict()
         self.upload_slots = asyncio.Semaphore(4)
         self.tiles = ImageTiles(self, workers=max(2, min(4, int(os.environ.get('SR_TILE_WORKERS', '2')))))
 
@@ -418,10 +441,10 @@ class ImageOpen:
                 if not self.active[ident]:
                     del self.active[ident]
 
-    def preview(self, ident, div, ready_only=False):
+    def preview(self, ident, div, ready_only=False, validators=()):
         with self.protecting(ident):
             try:
-                return self._preview(ident,div,ready_only)
+                return self._preview(ident, div, ready_only, validators)
             except HTTPException:
                 raise
             except Exception as exc:
@@ -435,7 +458,7 @@ class ImageOpen:
         plan = preview_plan(meta['W'], meta['H'], div, configured_preview_max_edge())
         return ('image-open', ident, meta['sourceRev'], plan['width'], plan['height'])
 
-    def _preview(self, ident, div, ready_only):
+    def _preview(self, ident, div, ready_only, validators=()):
         started=time.monotonic();sample_ms=0
         from backend.services.preview_jpg import (
             PREVIEW_DIVISORS, configured_preview_max_edge)
@@ -451,7 +474,22 @@ class ImageOpen:
         jpg = self.directory(ident) / _pixel_filename(pixel_key)
         if jpg.is_symlink():
             raise HTTPException(403, '预览缓存不能是符号链接')
+        stamp = _jpeg_stamp(jpg)
+        header_key = jpg, div, cap
+        if validators and stamp:
+            validated = None
+            with self.lock:
+                saved = self.jpeg_headers.get(header_key)
+                if saved and saved[0] == stamp and (saved[1]['ETag'] in validators or '*' in validators):
+                    self.jpeg_headers.move_to_end(header_key)
+                    validated = saved[1]
+            if validated:
+                if source_revision(source) != rev:
+                    raise HTTPException(409, '源文件已变化，请重新选择')
+                return Response(status_code=304, headers=validated)
         data = _cached_jpeg(jpg)
+        if data is None or _jpeg_stamp(jpg) != stamp:
+            stamp = None
         if is_tiff and data is None:
             legacy = jpg.with_name(f'preview-v1-{PREVIEW_RULE_VERSION}-{edge}.jpg')
             if not legacy.is_symlink():
@@ -477,8 +515,8 @@ class ImageOpen:
                     continue  # The scene cache can be cleared concurrently.
                 if cache_meta(io.BytesIO(candidate_data), source_rev=rev, size=expected) and source_revision(source)==rev:
                     data = candidate_data
-                    temp=jpg.with_name(jpg.name+'.'+secrets.token_hex(8)+'.tmp')
-                    temp.write_bytes(data);temp.replace(jpg);cache_kind='production-reuse';break
+                    stamp = _publish_jpeg(jpg, data)
+                    cache_kind='production-reuse';break
         if ready_only and data is None:
             elapsed=(time.monotonic()-started)*1000
             if elapsed>2000:logging.getLogger(__name__).warning('image_preview cache=miss check_ms=%.0f edge=%d div=%d',elapsed,edge,div)
@@ -501,7 +539,7 @@ class ImageOpen:
             if source_revision(source) != rev:
                 raise HTTPException(409, '源文件在预览生成期间变化')
             data = buf.getvalue()
-            temporary = jpg.with_suffix('.'+secrets.token_hex(8)+'.tmp'); temporary.write_bytes(data); temporary.replace(jpg)
+            stamp = _publish_jpeg(jpg, data)
         if source_revision(source) != rev:
             raise HTTPException(409, '源文件已变化，请重新选择')
         with Image.open(io.BytesIO(data)) as result:
@@ -514,6 +552,12 @@ class ImageOpen:
                        'X-SR-Preview-Plan':json.dumps(plan, separators=(',', ':')),
                        'Cache-Control':'private, no-cache',
                        'ETag': '"' + hashlib.sha256(data).hexdigest() + '"'}
+        if stamp:
+            with self.lock:
+                self.jpeg_headers[header_key] = stamp, headers
+                self.jpeg_headers.move_to_end(header_key)
+                while len(self.jpeg_headers) > 256:
+                    self.jpeg_headers.popitem(last=False)
         elapsed=(time.monotonic()-started)*1000
         logging.getLogger(__name__).log(logging.WARNING if elapsed>2000 else logging.INFO,
             'image_preview cache=%s elapsed_ms=%.0f sample_ms=%.0f source=%dx%d target=%dx%d div=%d bytes=%d',
@@ -605,7 +649,7 @@ def router_for(manager: ImageOpen):
 
     @router.put('/tickets/{token}/files/{ident}/chunks')
     async def upload(token: str, ident: str, request: Request, offset: int = 0, brief:bool=False):
-        manager.directory(ident)
+        await request.app.state.heavy_work.resolve(manager.directory, ident)
         await run_in_threadpool(manager.view,token)
         async with manager.upload_slots:
             data = bytearray()
@@ -623,25 +667,34 @@ def router_for(manager: ImageOpen):
         return await request.app.state.heavy_work.resolve(manager.resolve,await body(request))
 
     @router.get('/assets/{ident}/preview')
-    async def preview(ident: str, request: Request, div: int = 2):
+    async def preview(ident: str, request: Request, div: int = 2, cache_only: bool = False):
         work = request.app.state.heavy_work
-        result = await work.read(manager.preview, ident, div, True)
+        validators = frozenset(tag.strip().removeprefix('W/') for tag in
+                               request.headers.get('If-None-Match', '').split(',') if tag.strip())
+        result = await work.read(manager.preview, ident, div, True, validators)
         if result is None:
+            if cache_only:
+                raise HTTPException(404, '该档位尚无已生成的预览')
             key = await work.read(manager.preview_key, ident, div)
+            work.track_preview(("asset", ident, div), key)
             result = await work.preview_request(request, manager.preview, ident, div, key=key,
                                                 ownership=manager.protecting(ident))
         if result.status_code != 200:
             return result
-        result = retier_preview_response(result, div)
+        result = await retier_preview_response(result, div)
         headers = dict(result.headers)
-        validators = (tag.strip().removeprefix('W/') for tag in request.headers.get('If-None-Match', '').split(','))
         if any(tag in ('*', headers['etag']) for tag in validators):
             headers.pop('content-length', None)
             return Response(status_code=304, headers=headers)
         return result
 
     @router.get('/assets/{ident}/preview-status')
-    async def preview_status(ident: str, request: Request, div: int = 2):
+    async def preview_status(ident: str, request: Request, div: int = 2, progress_only: bool = False):
+        if progress_only:
+            from backend.services.preview_jpg import PREVIEW_DIVISORS
+            if div not in PREVIEW_DIVISORS:
+                raise HTTPException(400, '预览档位无效')
+            return {'state': request.app.state.heavy_work.preview_progress(("asset", ident, div))}
         key = await run_in_threadpool(manager.preview_key, ident, div)
         return {'state': request.app.state.heavy_work.states.get(key, 'checking')}
 

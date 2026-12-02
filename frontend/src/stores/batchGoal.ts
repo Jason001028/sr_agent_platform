@@ -129,19 +129,47 @@ export const useBatchGoalStore = defineStore('batchGoal', () => {
   /* Same-goal refreshes may also resolve out of order; only the newest one
    * may commit, so an older response cannot roll the snapshot back. */
   let refreshSeq = 0;
-  let discoverySeq = 0;
+  let discoveryRunning = false;
+  let discoverySession: string | null = null;
+  let discoveryFailures = 0;
+  let nextDiscoveryAt = 0;
+  const goalLists = new Map<string | null, ReturnType<typeof apiBatchGoals>>();
+
+  function readGoalList(sessionId: string | null) {
+    const pending = goalLists.get(sessionId);
+    if (pending) return pending;
+    const request = apiBatchGoals(cfg(), 100, sessionId).finally(() => goalLists.delete(sessionId));
+    goalLists.set(sessionId, request);
+    return request;
+  }
 
   async function discover(sessionId: string | null): Promise<void> {
-    const seq = ++discoverySeq;
+    if (discoveryRunning) return;
+    if (discoverySession !== sessionId) {
+      discoverySession = sessionId;
+      discoveryFailures = 0;
+      nextDiscoveryAt = 0;
+    }
+    if (Date.now() < nextDiscoveryAt) return;
+    discoveryRunning = true;
     const gen = loadGen;
     try {
-      const goals = await apiBatchGoals(cfg(), 100, sessionId);
-      if (seq !== discoverySeq || gen !== loadGen) return;
+      const goals = await readGoalList(sessionId);
+      if (gen !== loadGen) return;
+      discoveryFailures = 0;
+      nextDiscoveryAt = 0;
       availableGoals.value = goals.filter(g => g.session_id === sessionId || g.goal_id === goalId.value);
       // An explicit or remembered selection remains authoritative. New work
       // appears in the existing selector, without stealing the current view.
-      if (!goalId.value && sessionId) await associate(sessionId);
-    } catch { /* Discovery must not replace the active stream's error state. */ }
+      if (!goalId.value && sessionId) await associate(sessionId, goals);
+    } catch {
+      if (gen === loadGen) {
+        discoveryFailures = Math.min(discoveryFailures + 1, 4);
+        nextDiscoveryAt = Date.now() + Math.min(60_000, 5_000 * 2 ** discoveryFailures);
+      }
+    } finally {
+      discoveryRunning = false;
+    }
   }
 
   function isCurrent(gen: number, gid: string | null): boolean {
@@ -285,13 +313,13 @@ export const useBatchGoalStore = defineStore('batchGoal', () => {
    *  A remembered goal that provably belongs to another chat session is not a
    *  user choice for this context; it is ignored so the Panel never auto-binds
    *  work from an unrelated session. */
-  async function associate(sessionId: string | null): Promise<boolean> {
+  async function associate(sessionId: string | null, discovered?: Awaited<ReturnType<typeof apiBatchGoals>>): Promise<boolean> {
     // The list request is part of the association: if a newer associate or a
     // direct attach starts meanwhile, this one must not bind afterwards.
     const gen = ++loadGen;
     loadError.value = '';
     try {
-      const goals = await apiBatchGoals(cfg(), 100, sessionId);
+      const goals = discovered ?? await readGoalList(sessionId);
       if (gen !== loadGen) return false;
       availableGoals.value = goals.filter(g => g.session_id === sessionId || g.goal_id === goalId.value);
     } catch (e) {

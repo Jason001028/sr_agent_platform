@@ -46,8 +46,12 @@ import os
 import re
 import tempfile
 import threading
+import time
+from collections import OrderedDict
+from contextvars import ContextVar
 from functools import lru_cache, wraps
 from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 from pathlib import Path
 
 import numpy as np
@@ -88,6 +92,7 @@ PREVIEW_RULE_VERSION = "v5"  # Preserve native grayscale DN through Pillow resam
 PARALLEL_MIN_ROWS = 512
 #: 并行度。盘阵若是单块 HDD，磁头竞争可能让更高并发反而更慢，故取保守的 8。
 READ_THREADS = 8
+preview_read_threads = ContextVar("preview_read_threads", default=READ_THREADS)
 #: 直方图均衡的桶数，与前端 computeStats 的 BINS 一致。
 EQUAL_BINS = 1024
 #: 拉伸的行块大小（4M px ≈ 32MB float64）：避免在 1.5 亿像素量级上整图转 float64。
@@ -578,8 +583,9 @@ def sample_strips(path, endian, scalars, arrays, max_edge: int, *, output_shape=
                 out[i] = arr[col_idx]
 
     n_rows = len(row_idx)
-    if n_rows >= PARALLEL_MIN_ROWS:
-        step = -(-n_rows // READ_THREADS)          # ceil，均分成 READ_THREADS 段
+    read_threads = preview_read_threads.get()
+    if read_threads > 1 and n_rows >= PARALLEL_MIN_ROWS:
+        step = -(-n_rows // read_threads)
         spans = [(s, min(s + step, n_rows)) for s in range(0, n_rows, step)]
         with ThreadPoolExecutor(max_workers=len(spans)) as ex:
             # 必须消费 map 的结果：异常在线程里抛出，迭代时才转交给调用方
@@ -1041,6 +1047,85 @@ def cache_hit(dst: Path, quality: int, div: int, *,
 
 
 _PREVIEW_LOCKS = [threading.RLock() for _ in range(64)]
+_RECENT_PREVIEW_SOURCES = OrderedDict()
+_RETENTION_LOCK = threading.Lock()
+
+
+def _preview_lock(path):
+    return _PREVIEW_LOCKS[hash(str(Path(path).absolute())) % len(_PREVIEW_LOCKS)]
+
+
+def track_scene_preview(source, destination):
+    """Remember known cache directories without listing the scene tree."""
+    item = Path(source).absolute(), Path(destination).absolute()
+    with _RETENTION_LOCK:
+        _RECENT_PREVIEW_SOURCES.setdefault(item, None)
+        while len(_RECENT_PREVIEW_SOURCES) > 1024:
+            _RECENT_PREVIEW_SOURCES.popitem(last=False)
+
+
+def purge_scene_preview_versions(*, now=None, limit=8):
+    from backend.pathguard import ensure_preview_allowed, PathDeniedError
+
+    with _RETENTION_LOCK:
+        known = list(islice(_RECENT_PREVIEW_SOURCES, limit))
+        for item in known:
+            _RECENT_PREVIEW_SOURCES.move_to_end(item)
+    cutoff = (time.time() if now is None else now) - 7 * 86400
+    cap = configured_preview_max_edge()
+    removed = 0
+    for source, destination in known:
+        try:
+            if ensure_preview_allowed(source, kind="file") != source.resolve() or destination.parent.resolve() != destination.parent:
+                continue
+            revision = source_revision(source)
+            dims = scene_dims(source, prefer_tiff=True)
+            if not revision or not dims:
+                continue
+            keep = set()
+            for div in PREVIEW_DIVISORS:
+                plan = preview_plan(dims["W"], dims["H"], div, cap)
+                keep.update(preview_candidates(destination, revision, div, (plan["width"], plan["height"]), cap=cap))
+            prefix = source_key(source) + "-"
+            with os.scandir(destination.parent) as entries:
+                for entry in islice(entries, 2048):
+                    path = Path(entry.path)
+                    if path in keep or not re.fullmatch(r"v_[0-9a-f]{24}_preview\.jpg", entry.name):
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    old = path.lstat()
+                    if old.st_mtime >= cutoff:
+                        continue
+                    raw = _comment_of(path)
+                    stamp = _STAMP_RE.fullmatch(str(raw or "").strip())
+                    if not stamp or not (stamp.group("src") or "").startswith(prefix):
+                        continue
+                    try:
+                        with Image.open(path) as image:
+                            size = image.size
+                    except OSError:
+                        continue
+                    canonical = versioned_preview_path(destination, stamp.group("src"), int(stamp.group("div")),
+                                                       int(stamp.group("q")), size=size)
+                    legacy_id = hashlib.sha256(destination.name.encode() + raw.encode()).hexdigest()[:24]
+                    if path != canonical and entry.name != f"v_{legacy_id}_preview.jpg":
+                        continue
+                    lock = _preview_lock(destination)
+                    if not lock.acquire(blocking=False):
+                        continue
+                    try:
+                        current = path.lstat()
+                        if (current.st_ino, current.st_mtime_ns, current.st_size) != (old.st_ino, old.st_mtime_ns, old.st_size):
+                            continue
+                        if source_revision(source) == revision:
+                            path.unlink(missing_ok=True)
+                            removed += 1
+                    finally:
+                        lock.release()
+        except (OSError, PathDeniedError, PreviewError):
+            continue
+    return removed
 
 
 def _serialize_preview(fn):
@@ -1048,7 +1133,7 @@ def _serialize_preview(fn):
     def wrapped(*args, **kwargs):
         index = 1 if fn.__name__ == "ensure_preview_jpg" else 0
         dst = args[index] if len(args) > index else kwargs["jpg_path"]
-        with _PREVIEW_LOCKS[hash(str(Path(dst).absolute())) % len(_PREVIEW_LOCKS)]:
+        with _preview_lock(dst):
             return fn(*args, **kwargs)
     return wrapped
 
@@ -1117,6 +1202,8 @@ def write_preview_jpg(jpg_path, pixels, *,
     if rev is not None:
         _copy_preview(dst, versioned_preview_path(dst, rev, div, quality,
                                                   max_edge=max_edge, size=(w, h)))
+        if source is not None:
+            track_scene_preview(source, dst)
     return {"path": str(dst), "w": w, "h": h}
 
 
@@ -1125,6 +1212,7 @@ def ensure_preview_jpg(source_path, jpg_path, div: int = LEGACY_PREVIEW_DIV,
                        quality: int = PREVIEW_JPG_QUALITY) -> dict:
     """Return the immutable JPEG for this source revision and effective grid."""
     src, dst = Path(source_path), Path(jpg_path)
+    track_scene_preview(src, dst)
     # 上限读一次，像素尺寸与规则戳共用，避免生成途中改设置造成「旧尺寸配新戳」。
     cap = configured_preview_max_edge()
     # 源身份在动手前记一次、落盘前再核一次：读到一半源被换掉（重跑覆盖产物、

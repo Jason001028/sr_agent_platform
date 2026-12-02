@@ -2,7 +2,7 @@
 
 契约基准：docs/planning/api-contract.md（§2 端点清单总览 / §3 细节 / §4 机制）。
 挂载在 create_app 返回的 FastAPI 实例上；运行时状态挂在 app.state
-（store/cfg/会话锁/SSE 订阅者/任务状态缓存），由 create_app 初始化、lifespan
+（store/cfg/会话锁/SSE 订阅者），由 create_app 初始化、lifespan
 启动轮询。各端点只依赖 env + request.app.state —— 模块层不持有跨 app 状态。
 
 实现要点
@@ -13,10 +13,8 @@
   asyncio.Lock，占用期再 POST → 409。
 * 队列状态：SUBMITTING/PENDING/RUNNING/COMPLETED/FAILED/UNKNOWN（§3.3）。
   sr_tasks.status 列语义升级为展示状态（幂等层只读 job_id，无回归）。
-  GET /api/queue 对每个 job_id 非空任务当场校准一次（假调度器下每次可见推进），
-  变化写回 DB + 广播；lifespan 轮询（SR_QUEUE_POLL_SEC）同理驱动广播。
-  校准只写**真的变了**的状态：比较基准是内存缓存，缺失时回落到库里存的状态，
-  所以重启后的第一轮不会把整表已终态的老行重新写一遍。
+  GET /api/queue 读取数据库快照。lifespan 轮询（SR_QUEUE_POLL_SEC）校准活动任务，
+  状态变化持久化后广播。
 * 队列「耗时」= 本次运行的时间窗（sr_tasks.started_at → finished_at，见
   _task_state 的两个锚点），不是行的年龄 —— 一行 = 一个指纹，重复提交复用同一行，
   行的 created_at 停在第一次提交（2026-09-18 修的正是把它当耗时用）。
@@ -29,6 +27,7 @@
 """
 
 from __future__ import annotations
+import logging
 from typing import Optional
 
 import asyncio
@@ -146,7 +145,7 @@ def _queue_state(st: dict) -> str:
     return "COMPLETED" if raw == "COMPLETED" else "FAILED"
 
 
-def _task_state(state, task: dict, *, details: Optional[dict] = None) -> tuple[str, bool, Optional[dict]]:
+def _task_state(state, task: dict, *, active_snapshot=None) -> tuple[str, bool, Optional[dict]]:
     """Calibrate one sr_task row against the scheduler.
 
     Returns (state, changed, fresh_row) — `fresh_row` 是这次**写回后**从库里读回的
@@ -154,37 +153,28 @@ def _task_state(state, task: dict, *, details: Optional[dict] = None) -> tuple[s
     用它算/回显时间戳，第一次 GET 会给出写之前的值，与随后的 SSE 帧、下一次 GET
     都对不上。
 
-    Caches the queue display state in state.task_cache and writes it back to
-    sr_tasks.status on change, broadcasting a job_update frame. A task with no
+    Persists a change before broadcasting a job_update frame. A task with no
     job_id (interrupted submit) has no scheduler record — surface its stored
     status verbatim and never invent a terminal state for it.
 
-    比较基准是内存缓存，缓存缺失（sr-api 刚重启）回落到**库里存的状态**：不回落的
-    话重启后每一行都被判成「状态变了」，于是每个已跑完的老行都被写回一次、updated_at
-    被抬到「现在」，耗时列集体变成行龄（2026-09-18 实测：30 小时前跑完的行显示
-    「30 时 00 分」）。回落之后，重启只补发真正变了的那些行。
+    以持久状态为基准，写失败由下一轮校准重试。
     """
     task_id = task["task_id"]
-    cache = state.task_cache
     if task["job_id"] is None:
         return (task.get("status") or "UNKNOWN").upper(), False, None
-    prev = cache.get(task_id) or ((task.get("status") or "").upper() or None)
+    prev = (task.get("status") or "").upper() or None
     try:
         # Terminal states come from the job's own verdict file, which lives in
         # the task's <DatarootLQ>/Debug/ — hence query_job_status(task=…)
         # rather than a bare slurm.job_status (§一 "C 方案").
-        st = run_sr_svc.query_job_status(task["job_id"], task=task)
+        kwargs = {} if active_snapshot is None else {"active_snapshot": active_snapshot}
+        st = run_sr_svc.query_job_status(task["job_id"], task=task, **kwargs)
     except Exception:  # noqa: BLE001 — scheduler hiccup → keep last known
         return prev or "UNKNOWN", False, None
     state_name = _queue_state(st)
-    reason = (run_sr_svc.task_failure_reason(task, st)
-              if state_name == "FAILED" and (details is not None or state_name != prev) else None)
-    if details is not None:
-        details["failure_reason"] = reason
     if state_name == prev:
         return state_name, False, None
-    cache[task_id] = state_name
-    fresh = None
+    reason = run_sr_svc.task_failure_reason(task, st) if state_name == "FAILED" else None
     try:
         # 本次运行的时间窗就钉在这两个转换点上：首次看到 RUNNING = 排队结束、真开始
         # 跑；看到终态 = 跑完。`prev != "RUNNING"` 让重排队（Slurm requeue）只以
@@ -193,9 +183,13 @@ def _task_state(state, task: dict, *, details: Optional[dict] = None) -> tuple[s
         fresh = state.store.set_sr_task_state(
             task_id, state_name,
             mark_started=state_name == "RUNNING" and prev != "RUNNING",
-            mark_finished=state_name in _RUN_ENDED_STATES)
-    except Exception:  # noqa: BLE001 — DB write must not break the list
-        pass
+            mark_finished=state_name in _RUN_ENDED_STATES, failure_reason=reason,
+            expected=(task["job_id"], task.get("status")))
+    except Exception:
+        logging.getLogger(__name__).exception("Queue state write failed for task %s", task_id)
+        return state_name, False, None
+    if fresh is None:
+        return state_name, False, None
     frame = {"type": "job_update", "task_id": task_id,
              "job_id": task["job_id"], "state": state_name,
              "prev_state": prev,
@@ -230,18 +224,15 @@ def _run_dataroot(task: dict) -> Optional[str]:
     return (sandbox or {}).get("scene") or p.get("lq_path")
 
 
-def _task_view(state, task: dict) -> dict:
+def _task_view(task: dict) -> dict:
     """Project an sr_task row onto the /api/queue response shape (params subset)."""
-    details = {}
-    state_name, _, fresh = _task_state(state, task, details=details)
-    if fresh is not None:
-        task = fresh          # 刚写回的行：传进来那份是写之前的快照
+    state_name = (task.get("status") or "UNKNOWN").upper()
     p = task.get("params") or {}
     return {
         "task_id": task["task_id"], "fingerprint": task["fingerprint"],
         "session_id": task["session_id"], "job_id": task["job_id"],
         "state": state_name,
-        "failure_reason": details.get("failure_reason"),
+        "failure_reason": (task.get("failure_reason") or None) if state_name == "FAILED" else None,
         "params": {
             "lq_path": p.get("lq_path"),
             "mask_path": p.get("mask_path"),
@@ -1197,7 +1188,7 @@ async def _json_body(request: Request) -> dict:
 @router.get("/api/queue")
 def list_queue(request: Request):
     state = request.app.state
-    tasks = [_task_view(state, t) for t in state.store.list_sr_tasks()]
+    tasks = [_task_view(t) for t in state.store.list_sr_tasks()]
     return {"tasks": tasks, "server_now": time.time()}
 
 
@@ -1269,7 +1260,6 @@ def _submit_queue_sync(request: Request, body: dict):
     if data.get("status") == "SUBMITTED":
         state_name = "SUBMITTING"              # 刚提交，等校准器/GET 推进
         state.store.set_sr_task_state(task["task_id"], "SUBMITTING")
-        state.task_cache[task["task_id"]] = "SUBMITTING"
     else:                                       # RESUMED_ACTIVE / RESUMED_COMPLETED
         state_name, *_ = _task_state(state, task)
     out = {"task_id": task["task_id"], "job_id": data["job_id"],

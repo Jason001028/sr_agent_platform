@@ -5,6 +5,9 @@ import { sourceFingerprint } from './local_preview';
 import { LoadControl } from './loadControl';
 import { isZeroLengthImageFile, zeroLengthImageMessage } from './imageFiles';
 import { previewBlobs } from './api';
+import { withRequestDeadline } from './signals';
+
+const TILE_REQUEST_TIMEOUT_MS = 10_000;
 
 export interface PreviewAsset {
   id: string; name: string; W: number; H: number; size: number; uploaded: boolean;
@@ -17,7 +20,8 @@ export interface PickerFile { id: string; name: string; size: number; received: 
 export interface PickerState { state: string; files: PickerFile[]; error?:string }
 const api = (path: string) => joinBase(loadSrConfig().apiBase,'/api/image-open'+path);
 export class ImageOpenError extends Error {
-  constructor(message: string, public status: number, public retryAfterMs?: number) { super(message); }
+  constructor(message: string, public status: number, public retryAfterMs?: number,
+    public tileUnavailable = false) { super(message); }
 }
 
 function retryAfterMs(value: string | null) {
@@ -30,13 +34,15 @@ async function json<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(api(path),init);
   if (!response.ok) {
     const body = await response.json().catch(()=>({detail:`HTTP ${response.status}`}));
-    throw new ImageOpenError(body.detail ?? `HTTP ${response.status}`,response.status);
+    throw new ImageOpenError(body.detail ?? `HTTP ${response.status}`, response.status,
+      retryAfterMs(response.headers.get('Retry-After')), response.headers.has('X-SR-Tile-Unavailable'));
   }
   return response.json();
 }
 const post = (value: unknown, signal?: AbortSignal): RequestInit => ({ method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(value),signal });
 export function createPreviewAsset(value: { path?: string; sceneId?: string; expectedSourceRev?: string; fingerprint?: PreviewAsset['fingerprint'] }, signal?: AbortSignal) {
-  return json<PreviewAsset>('/assets',post(value,signal));
+  return withRequestDeadline(TILE_REQUEST_TIMEOUT_MS, requestSignal =>
+    json<PreviewAsset>('/assets', post(value, requestSignal)), signal);
 }
 
 export interface AssetTileInfo {
@@ -48,6 +54,7 @@ export interface AssetTileInfo {
   photometric?: number | null;
   scale?: number; offset?: number; unit?: string;
   categorical?: boolean;
+  cacheOnlyPreview?: boolean;
 }
 
 export interface AssetTileStats {
@@ -64,7 +71,8 @@ export interface AssetTile {
 }
 
 export function fetchAssetTileInfo(asset: PreviewAsset, signal?: AbortSignal, band = 1) {
-  return json<AssetTileInfo>(`/assets/${asset.id}/tiles?band=${band}`, { signal });
+  return withRequestDeadline(TILE_REQUEST_TIMEOUT_MS, requestSignal =>
+    json<AssetTileInfo>(`/assets/${asset.id}/tiles?band=${band}`, { signal: requestSignal }), signal);
 }
 
 export function fetchAssetTileStats(asset: PreviewAsset, band: number, signal?: AbortSignal) {
@@ -73,22 +81,25 @@ export function fetchAssetTileStats(asset: PreviewAsset, band: number, signal?: 
 
 export async function fetchAssetTile(asset: PreviewAsset, level: number, tileX: number,
   tileY: number, signal?: AbortSignal, band = 1, display?: string, sampling?: 'nearest' | 'area',
-  stretchVersion?: string, prefetch = false) {
+  stretchVersion?: string, prefetch = false, onHeaders?: () => void) {
   const query = new URLSearchParams({ band: String(band) });
   if (display) query.set('display', display);
   if (sampling) query.set('sampling', sampling);
   if (stretchVersion) query.set('stretchVersion', stretchVersion);
-  const options: RequestInit = { signal };
-  if (prefetch) options.headers = { 'X-SR-Tile-Priority': 'prefetch' };
-  const response = await fetch(api(`/assets/${asset.id}/tiles/${level}/${tileX}/${tileY}?${query}`), options);
-  if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    throw new ImageOpenError(body.detail ?? `HTTP ${response.status}`, response.status,
-      retryAfterMs(response.headers.get('Retry-After')));
-  }
-  const header = response.headers.get('X-SR-Tile');
-  if (!header) throw new ImageOpenError('Missing tile metadata', response.status);
-  return { tile: JSON.parse(header) as AssetTile, blob: await response.blob() };
+  return withRequestDeadline(TILE_REQUEST_TIMEOUT_MS, async requestSignal => {
+    const options: RequestInit = { signal: requestSignal };
+    if (prefetch) options.headers = { 'X-SR-Tile-Priority': 'prefetch' };
+    const response = await fetch(api(`/assets/${asset.id}/tiles/${level}/${tileX}/${tileY}?${query}`), options);
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new ImageOpenError(body.detail ?? `HTTP ${response.status}`, response.status,
+        retryAfterMs(response.headers.get('Retry-After')), response.headers.has('X-SR-Tile-Unavailable'));
+    }
+    const header = response.headers.get('X-SR-Tile');
+    if (!header) throw new ImageOpenError('Missing tile metadata', response.status);
+    onHeaders?.();
+    return { tile: JSON.parse(header) as AssetTile, blob: await response.blob() };
+  }, signal);
 }
 export async function createPickerSession() {
   const value = await json<{token:string;chunkBytes:number}>('/tickets',{method:'POST'});
@@ -155,14 +166,15 @@ export async function uploadPreviewFile(file: File, control: LoadControl, progre
 }
 const assetPreviewTags = new WeakMap<Blob, string>();
 
-export async function fetchPreviewAsset(asset: PreviewAsset, div: number, signal?: AbortSignal, onPhase?:(text:string)=>void) {
+export async function fetchPreviewAsset(asset: PreviewAsset, div: number, signal?: AbortSignal,
+  onPhase?:(text:string)=>void, cacheOnly = false) {
   const statusAbort=new AbortController();let finished=false,downloading=false;
   let timer:ReturnType<typeof setTimeout>|undefined;
   const started=Date.now();
   const stop=()=>{finished=true;clearTimeout(timer);statusAbort.abort();};
   const poll=async()=>{
     try {
-      const status=await json<{state:string}>(`/assets/${asset.id}/preview-status?div=${div}`,{signal:statusAbort.signal});
+      const status=await json<{state:string}>(`/assets/${asset.id}/preview-status?div=${div}&progress_only=true`,{signal:statusAbort.signal});
       if(!finished&&!downloading){
         const phase=status.state==='queued'?'服务端预览正在排队':status.state==='running'?'服务端正在采样并生成 JPG':'正在核对服务端 JPG 缓存';
         onPhase?.(`${phase} · 已等待 ${Math.floor((Date.now()-started)/1000)} 秒`);
@@ -178,7 +190,7 @@ export async function fetchPreviewAsset(asset: PreviewAsset, div: number, signal
     const key = `asset|${url}|${asset.sourceRev}`;
     const cached = previewBlobs.get(key);
     const etag = cached && assetPreviewTags.get(cached);
-    const response = await fetch(url, etag
+    const response = await fetch(cacheOnly ? url + '&cache_only=true' : url, etag
       ? { signal, cache: 'no-store', headers: { 'If-None-Match': etag } }
       : { signal });
     if (response.status === 304 && cached && etag) {

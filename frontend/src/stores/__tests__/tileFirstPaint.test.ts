@@ -103,6 +103,25 @@ function delayedTiles() {
   return { requests, release };
 }
 
+it('counts deleted previews held by undo and evicts them before live cards', async () => {
+  const { store } = mountCanvas();
+  const scene = store.recs[0];
+  const large = (id: number): ViewerRec => ({
+    ...scene, id, thumb: markRaw(browserKit.createCanvas(23_000, 23_000)),
+  });
+  const deleted = [large(2), large(3), large(4)];
+  store.recs.push(...deleted);
+  await nextTick();
+  expect(deleted.every(rec => rec.thumb?.width === 23_000)).toBe(true);
+  expect(store.removeAll()).toBe(4);
+  store.recs.push(large(5), large(6));
+  await nextTick();
+  expect(store.recs.every(rec => rec.thumb?.width === 23_000)).toBe(true);
+  expect(deleted.some(rec => rec.thumb === null)).toBe(true);
+  expect(store.undo()).toBeTruthy();
+  expect(store.recs.map(rec => rec.id)).toEqual([1, 2, 3, 4]);
+});
+
 it.each(['target', 'overview'])('shows the whole JPEG until an opaque %s layer can replace it', async layer => {
   const tiles = delayedTiles();
   const { thumb, render } = mountCanvas();

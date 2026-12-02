@@ -3,6 +3,7 @@
 import os
 import sqlite3
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -40,6 +41,21 @@ class TestSessions(unittest.TestCase):
     def tearDown(self):
         self.store.close()
         self._tmp.cleanup()
+
+    def test_worker_exit_closes_its_connection(self):
+        self.store.list_sr_tasks()
+        caller_connection = self.store._conn
+        retired = []
+        for _ in range(4):
+            worker = threading.Thread(target=lambda: retired.append(self.store._db()))
+            worker.start()
+            worker.join()
+        self.assertEqual(len(retired), 4)
+        self.assertEqual(len(self.store._connections), 1)
+        for connection in retired:
+            with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed database"):
+                connection.execute("SELECT 1")
+        self.assertEqual(caller_connection.execute("SELECT 1").fetchone(), (1,))
 
     def test_create_and_get(self):
         sid = self.store.create_session({"who": "test"})

@@ -1,17 +1,28 @@
-import { fetchAssetTile, fetchAssetTileInfo } from './imageOpen';
+import { fetchAssetTile, fetchAssetTileInfo, ImageOpenError } from './imageOpen';
 import type { AssetTile, AssetTileInfo, PreviewAsset } from './imageOpen';
 import type { DisplayStretch } from './histogramStretch';
 import { throwIfAborted } from './signals';
 
 export const TILE_OVERVIEW_EDGE = 3200;
+const STRIP_OVERVIEW_BYTES = 12 * 1024 ** 2;
 
 export function bootstrapTileLevel(info: AssetTileInfo) {
-  const whole = Math.ceil(Math.log2(Math.max(info.width, info.height) / info.tileSize));
+  const whole = Math.max(0, Math.ceil(Math.log2(Math.max(info.width, info.height) / info.tileSize)));
+  const alignedOverview = info.overviews.some(([width, height]) => {
+    const level = Math.round(Math.log2(Math.max(info.width / width, info.height / height)));
+    return level > 0 && level <= whole && Math.ceil(info.width / 2 ** level) === width
+      && Math.ceil(info.height / 2 ** level) === height;
+  });
   // The first frame only needs one sample per two TIFF blocks on each axis.
   // The viewport scheduler supplies the normal display LOD once it is visible.
-  const sparse = info.layout === 'tiled' && !info.overviews.length
+  const sparse = info.layout === 'tiled' && !alignedOverview
     ? Math.ceil(Math.log2(Math.max(...info.block_size))) + 1 : 0;
-  return Math.min(info.maxLevel, Math.max(0, whole, sparse));
+  let level = Math.min(info.maxLevel, Math.max(whole, sparse));
+  if (info.layout === 'strip' && !alignedOverview) {
+    const bytesPerPixel = (Number(/\d+$/.exec(info.dtype)?.[0]) || 16) / 8 * info.band_count;
+    while (level < info.maxLevel && info.width * bytesPerPixel * Math.ceil(info.height / 2 ** level) > STRIP_OVERVIEW_BYTES) level++;
+  }
+  return level;
 }
 
 export interface TileSource {
@@ -39,15 +50,27 @@ export function withTileDisplay(source: TileSource, display: string): TileSource
 export async function openTileSource(asset: PreviewAsset, signal?: AbortSignal): Promise<TileSource | null> {
   try {
     const info = await fetchAssetTileInfo(asset, signal);
-    if (info.sourceVersion !== asset.sourceRev || info.width !== asset.W || info.height !== asset.H
-      || info.band_count !== 1 || info.tileSize !== 512 || !info.rasterVersion) return null;
+    if (info.band_count !== 1 || info.tileSize !== 512 || !info.rasterVersion) return null;
+    if (info.sourceVersion !== asset.sourceRev || info.width !== asset.W || info.height !== asset.H) {
+      throw new ImageOpenError('影像窗口的源版本或尺寸已变化，请重新打开影像', 409);
+    }
     return { asset, info, key: JSON.stringify([
       asset.source?.identity ?? asset.id, info.rasterVersion, info.band, info.stretchVersion,
     ]) };
   } catch (error) {
-    if (signal?.aborted) throw error;
-    return null; // Older API, unavailable GDAL or unsupported raster can still display JPEG.
+    if (!signal?.aborted && unavailableTiles(error)) return null;
+    throw error;
   }
+}
+
+export function unavailableTiles(error: unknown): boolean {
+  return error instanceof SyntaxError || (error instanceof ImageOpenError
+    && (error.tileUnavailable || [404, 405, 415, 422, 501].includes(error.status)));
+}
+
+export function retryableTileRead(error: unknown): boolean {
+  return (error instanceof Error && error.name === 'TimeoutError')
+    || (error instanceof ImageOpenError && error.status === 503 && !error.tileUnavailable);
 }
 
 export function overviewDiv(width: number, height: number, requested: number) {
@@ -55,11 +78,44 @@ export function overviewDiv(width: number, height: number, requested: number) {
   return Math.min(32, Math.max(requested, 2 ** Math.ceil(Math.log2(required))));
 }
 
+const MAX_TILE_DECODES = 4;
+let decoding = 0;
+const decodeQueue = new Set<() => void>();
+
+/** Abort retires the consumer immediately. Native decodes keep their own bounded slot. */
+export async function decodeTileBitmap(blob: Blob, signal: AbortSignal): Promise<ImageBitmap> {
+  throwIfAborted(signal);
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      decodeQueue.delete(start);
+      reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+    };
+    const start = () => {
+      decodeQueue.delete(start);
+      decoding++;
+      void Promise.resolve().then(() => {
+        throwIfAborted(signal);
+        return createImageBitmap(blob);
+      }).then(bitmap => {
+        if (signal.aborted) bitmap.close();
+        else resolve(bitmap);
+      }, reject).finally(() => {
+        signal.removeEventListener('abort', abort);
+        decoding--;
+        decodeQueue.values().next().value?.();
+      });
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    if (decoding < MAX_TILE_DECODES) start();
+    else decodeQueue.add(start);
+  });
+}
+
 export async function loadTile(source: TileSource, level: number, x: number, y: number, signal: AbortSignal,
-  prefetch = false) {
+  prefetch = false, onHeaders?: () => void) {
   const { tile, blob } = await fetchAssetTile(source.asset, level, x, y, signal, source.info.band,
     source.info.displayProfiles ? (source.display ?? 'equal') : undefined,
-    source.sampling, source.info.displayProfiles ? source.info.stretchVersion : undefined, prefetch);
+    source.sampling, source.info.displayProfiles ? source.info.stretchVersion : undefined, prefetch, onHeaders);
   const { info } = source;
   const step = 2 ** level, span = info.tileSize * step;
   const w = Math.min(span, info.width - x * span), h = Math.min(span, info.height - y * span);
@@ -75,7 +131,7 @@ export async function loadTile(source: TileSource, level: number, x: number, y: 
     throw new Error('Tile source or geometry changed');
   }
   throwIfAborted(signal);
-  const bitmap = await createImageBitmap(blob);
+  const bitmap = await decodeTileBitmap(blob, signal);
   if (signal.aborted || bitmap.width !== tile.width || bitmap.height !== tile.height) {
     bitmap.close();
     throwIfAborted(signal);

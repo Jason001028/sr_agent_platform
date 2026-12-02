@@ -238,7 +238,7 @@ submit_run_sr 返回 → 队列状态：
 > 调度器存量分支（`SR_EXECUTOR=slurm`）落 `slurm.job_status`：squeue 给 PENDING/RUNNING，
 > 终态同样读判定文件，`sacct` 不用。当前部署一律 `local`。
 
-- `GET /api/queue` → `200 {"tasks":[{task_id, fingerprint, session_id, job_id, state, params:{lq_path,mask_path,sr_scale,suffix,gpu,cloud_limit,delete_ori,grid_align}, config_xml, batch_script, log_dir, created_at, updated_at, started_at, finished_at, preview_state, preview_note}, …], "server_now": <Unix 秒>}`，按 created_at 倒序。`state` 取内存最近校准结果（缓存），无缓存则当场校准一次（`run_sr.query_job_status`，按执行器分派）。运行中耗时以 `server_now` 为基准，用浏览器单调时钟推进。
+- `GET /api/queue` → `200 {"tasks":[{task_id, fingerprint, session_id, job_id, state, params:{lq_path,mask_path,sr_scale,suffix,gpu,cloud_limit,delete_ori,grid_align}, config_xml, batch_script, log_dir, created_at, updated_at, started_at, finished_at, preview_state, preview_note}, …], "server_now": <Unix 秒>}`，按 created_at 倒序。状态和失败原因来自最近一次成功持久化的队列快照。运行中耗时以 `server_now` 为基准，用浏览器单调时钟推进。
   **`preview_state` / `preview_note`（2026-09-20 增）**：产物预览急生成的结局，见 §4.5。
   `preview_state ∈ {null, "running", "done", "skipped", "failed", "cleared"}`（null = 从没生成过；
   `cleared`（2026-09-22 增）= 场景库「清除缓存」把它人工清了，**只由那条端点写**，见 §3.9），
@@ -255,7 +255,7 @@ submit_run_sr 返回 → 队列状态：
   校验：`lq_path` 必填 + 绝对路径 + 不含 `<fake>`（复用 tools/run_sr `_bad_path` 语义）；mask_path 同规则；执行器不可用 → 422（本机路线缺 bash / 调度器存量缺 `sbatch`，文案会点明缺哪一样）。
   **`suffix` 的默认值来源（2026-09-16 改，见 §7 评审挂起）**：body 省略或留空 → 平台读 `$SR_BUNDLE_DIR` 下 SR 团队自己的配置文件（`sfsr_confgig_test_espan2_cuda1.xml`，兼容另一种拼写 `sfsr_config_…`）里的 `<Suffix>` 作默认值；文件缺失 / 坏 XML / 标签缺失或为空 / 值不合白名单 → 回落到内置 `"sr"`。**每次提交现读**，不缓存（`task_fingerprint` 把 `suffix` 文本哈希在内，缓存会让指纹变成进程启动时刻的函数 → 重启或双 worker 对同一逻辑提交得出不同指纹，正是幂等层要防的重复投作业）。显式传值仍走白名单 `^[A-Za-z0-9_-]{1,16}$`，不合法 400（`detail` 含「suffix 非法」）。**agent 工具 `run_sr` 共用同一套归一化**（`services/run_sr.py::normalize_suffix`），同一逻辑提交在两入口得到同一 `task_fingerprint`。原 `SR_SUFFIX_DEFAULT` 环境变量同日作废，设了不读。
 - `POST /api/queue/{task_id}/cancel` → 查 task（404 无），`job_id` 非空则执行器 cancel（本机：整组 `SIGTERM`）→ `200 {"task_id","cancelled":bool,"state":…}`；无 job_id（中断遗留）→ 400。
-- `GET /api/queue/events` — SSE：订阅所有任务的 `state` 变化。**驱动** = app 生命周期后台 asyncio 任务（§4.3）：周期（`SR_QUEUE_POLL_SEC`，缺省 2s）对每个 `job_id` 非空 task 调 `run_sr.query_job_status`，状态与前值不同 → 更新内存缓存 + 写回 `sr_tasks.status` + 广播一帧。事件 schema：
+- `GET /api/queue/events` — SSE：订阅任务状态变化。后台按 `SR_QUEUE_POLL_SEC` 指定的周期分批校准具有作业 ID 的未结束任务，默认间隔 2 秒。状态成功写入 `sr_tasks` 后才广播，写入失败由下次校准重试。事件 schema：
 
 ```json
 {"type":"job_update","task_id":3,"job_id":12345,"state":"RUNNING","prev_state":"PENDING","ok":true,"error":null,"updated_at":1789000000.12,"started_at":1789000000.12,"finished_at":null}
@@ -963,11 +963,7 @@ turn_done/error 在返回前）。默认 `None` → 与现状逐字节一致，�
 **只生成产物**，输入影像与 `_NOSR` 两份不生成：那两份「用户到底要不要看」在打开之前无法知道
 （对比 UI 还没做），而产物是刚跑完的、几乎一定会被打开。三类落点天然独立，各生成各的。
 
-**关键结构选择：不挂在状态转换上，改成从库派生。** `platform._task_state` 是唯二写终态的
-地方，但它的调用者有两个 —— 后台 `_poll_once` 与**请求路径** `_task_view`（`GET /api/queue`）。
-谁先观测到 RUNNING→COMPLETED 谁把 `changed` 拿走，另一个看到的是「没变化」，在那里挂入队
-钩子必然偶发漏生成；而它又有请求路径调用者，也不能在那里做重活。改成「`sr_tasks` 里有
-COMPLETED 且 `preview_state IS NULL` 的行」之后，这个竞态**在结构上不存在**了。
+急生成从数据库查找状态为 COMPLETED 且 `preview_state IS NULL` 的任务。队列查询只读取快照，既不校准调度器，也不生成预览。
 
 - 后台循环 `_eager_preview_loop(state)`（`app.py`，加入 `lifespan` 的 `app.state.tasks`，
   与 `_poll_loop`、临时预览清扫同列）每轮 `await asyncio.to_thread(_eager_bake_tick, state)`；

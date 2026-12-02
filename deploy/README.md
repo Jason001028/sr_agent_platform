@@ -117,6 +117,16 @@ release/
 
 ## 二、内网机部署：前端 + 盘阵静态（nginx，CentOS7）
 
+### 浏览器并发连接
+
+在内网反代启用 HTTPS 和 HTTP/2，瓦片、预览和 SSE 可以在同一浏览器连接上并发传输。若 TLS 终止在网关，由网关启用 HTTP/2。若由本机 nginx 终止 TLS，将内网 CA 签发的证书路径及监听指令写入 `/etc/nginx/sr-agent-listeners/tls.conf`。模板读取该目录下的配置，现有 HTTP 入口可用于兼容验证。
+
+    listen 443 ssl http2;
+    ssl_certificate /etc/nginx/tls/sr-platform.crt;
+    ssl_certificate_key /etc/nginx/tls/sr-platform.key;
+
+上例适用于部署基线 nginx 1.20。支持独立 `http2` 指令的版本可使用 `listen 443 ssl;` 和 `http2 on;`。部署后用 `sudo nginx -t` 检查配置，在浏览器 Network 的 Protocol 列确认瓦片及 SSE 显示 `h2`，并确认 SSE 仍逐帧到达。
+
 1. **装 nginx**（EPEL 源，联网装一次即可，后续部署不再需要外网）：
 
    ```bash
