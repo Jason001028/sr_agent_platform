@@ -104,7 +104,7 @@ export class TileScheduler {
   bytes = 0;
   peakBytes = 0;
   private demand = new Map<string, TileRequest>();
-  private pending = new Map<string, { controller: AbortController; prefetch: boolean }>();
+  private pending = new Map<string, { controller: AbortController; prefetch: boolean; hasHeaders: boolean }>();
   private failed = new Set<string>();
   private sources = new Set<string>();
   private protected = new Set<string>();
@@ -139,8 +139,9 @@ export class TileScheduler {
     }
     this.demand = next;
     this.protected = protectedKeys;
-    for (const [key, { controller }] of this.pending) {
-      if (!next.has(key)) controller.abort();
+    for (const [key, work] of this.pending) {
+      const request = next.get(key);
+      if (!request || (request.priority < VISIBLE && work.prefetch && !work.hasHeaders)) work.controller.abort();
     }
     for (const key of this.failed) if (!next.has(key)) this.failed.delete(key);
     for (const [key, timer] of this.retryTimers) {
@@ -247,8 +248,9 @@ export class TileScheduler {
   private start(request: TileRequest, prefetch: boolean) {
     const { key, source, level, x, y } = request;
     const controller = new AbortController();
-    this.pending.set(key, { controller, prefetch });
-    void this.read(source, level, x, y, controller.signal, prefetch).then(decoded => {
+    const work = { controller, prefetch, hasHeaders: false };
+    this.pending.set(key, work);
+    void this.read(source, level, x, y, controller.signal, prefetch, () => { work.hasHeaders = true; }).then(decoded => {
       const current = this.demand.get(key);
       const bytes = decoded.bitmap.width * decoded.bitmap.height * 4;
       if (controller.signal.aborted || !current || !this.sources.has(source.key)

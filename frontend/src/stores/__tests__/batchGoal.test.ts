@@ -168,6 +168,26 @@ describe('attach / associate', () => {
     expect(batch.availableGoals.map(g => g.goal_id)).toEqual(['new']);
     expect(batch.goalId).toBe('g1');
   });
+
+  it('does not overlap slow discovery and backs off after a failed poll', async () => {
+    const batch = useBatchGoalStore();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    let fail!: (error: Error) => void;
+    vi.mocked(apiBatchGoals).mockImplementationOnce(() => new Promise((_resolve, reject) => {
+      fail = reject;
+    }));
+    const running = batch.discover('s1');
+    await batch.discover('s1');
+    expect(apiBatchGoals).toHaveBeenCalledTimes(1);
+    fail(new Error('HTTP 500'));
+    await running;
+    now.mockReturnValue(6000);
+    await batch.discover('s1');
+    expect(apiBatchGoals).toHaveBeenCalledTimes(1);
+    now.mockReturnValue(11_000);
+    await batch.discover('s1');
+    expect(apiBatchGoals).toHaveBeenCalledTimes(2);
+  });
   it('显式选择批次同步 URL，刷新不会回到旧链接任务', async () => {
     window.history.replaceState(null, '', '/viewer?batch_goal=old&batch_item=old-item');
     vi.mocked(apiBatchSnapshot).mockResolvedValue(snapshot({ goal_id: 'g-selected' }));

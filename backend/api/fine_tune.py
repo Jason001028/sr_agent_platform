@@ -9,7 +9,6 @@ import time
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, StrictInt
-from starlette.concurrency import run_in_threadpool
 
 from SR_code.variants import repair_sr
 from backend.api.paths import scene_id_abs
@@ -95,10 +94,12 @@ def fine_tune_router(resolve):
             return {'eligible': False}
         return {'eligible': True}
 
-    def preview(store, req):
+    def preview(store, req, recover=False):
         body = source_body(req)
         state = tune.read_state(body)
         if state['pending']:
+            if not recover:
+                return None
             with repair_sr.repair_run_directory(body.parent / 'Debug', body):
                 state = tune.read_state(body)
                 tune.recover(body, state)
@@ -141,18 +142,23 @@ def fine_tune_router(resolve):
 
     @router.post('/eligibility')
     async def eligibility(req: SourceRequest, request: Request):
-        return await run_in_threadpool(eligible, request.app.state.store, req)
+        state = request.app.state
+        return await state.heavy_work.read(eligible, state.store, req)
 
     @router.post('/open')
     async def open_region(req: OpenRequest, request: Request):
-        return await run_in_threadpool(handle, preview, request.app.state.store, req)
+        state = request.app.state
+        result = await state.heavy_work.read(handle, preview, state.store, req)
+        if result is None:
+            return await state.heavy_work.run(handle, preview, state.store, req, True)
+        return result
 
     @router.post('/apply')
     async def apply_region(req: ApplyRequest, request: Request):
-        return await run_in_threadpool(handle, submit, request.app.state.store, req, False)
+        return await request.app.state.heavy_work.run(handle, submit, request.app.state.store, req, False)
 
     @router.post('/undo')
     async def undo_region(req: SessionRequest, request: Request):
-        return await run_in_threadpool(handle, submit, request.app.state.store, req, True)
+        return await request.app.state.heavy_work.run(handle, submit, request.app.state.store, req, True)
 
     return router

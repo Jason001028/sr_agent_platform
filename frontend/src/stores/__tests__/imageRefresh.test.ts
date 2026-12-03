@@ -43,6 +43,22 @@ function task(id = 1) {
 }
 async function idle() { await vi.waitFor(() => expect(apiImageRefresh).toHaveBeenCalled()); await new Promise(resolve => setTimeout(resolve, 0)); }
 
+it('backs off failed background metadata checks and resumes when their delay expires', async () => {
+  const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+  try {
+    state.queue.tasks = [task()];
+    vi.mocked(apiImageRefresh).mockRejectedValueOnce(new Error('HTTP 500'));
+    const store = useImageRefreshStore(); store.start(); await idle();
+    now.mockReturnValue(16_000);
+    await store.scan(true);
+    expect(apiImageRefresh).toHaveBeenCalledTimes(1);
+    now.mockReturnValue(31_000);
+    await store.scan(true);
+    expect(apiImageRefresh).toHaveBeenCalledTimes(2);
+    expect(store.unreadCount).toBe(1);
+  } finally { now.mockRestore(); }
+});
+
 it('keeps preparing across unrelated events, then discovers a ready preview without a task timestamp change', async () => {
   state.queue.tasks = [task()];
   vi.mocked(apiImageRefresh).mockResolvedValue({ ...result(), state: 'preparing' });

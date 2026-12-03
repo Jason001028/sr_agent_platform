@@ -790,7 +790,7 @@ async def goal_tick(state):
         try:
             candidates = await run_sync(state.store.list_goals,
                     limit=200, statuses=SCHEDULED, exclude_kinds=("batch",),
-                    execution_owner="worker")
+                    execution_owner="worker", runnable_at=time.time())
             for goal in candidates:
                 # Batch Goals belong to the deterministic Producer/Monitor
                 # (PR C). They are excluded inside the query, before LIMIT, so a

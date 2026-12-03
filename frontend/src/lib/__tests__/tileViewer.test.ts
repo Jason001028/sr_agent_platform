@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { TileScheduler, tileRequests } from '../tileScheduler';
 import { TileRenderer, tileAxis } from '../tileRenderer';
-import { bootstrapTileLevel, loadTile, openTileSource, overviewDiv, withTileDisplay } from '../tileSource';
+import { bootstrapTileLevel, decodeTileBitmap, loadTile, openTileSource, overviewDiv, withTileDisplay } from '../tileSource';
 import type { DecodedTile, TileSource } from '../tileSource';
 import { nativePreviewScale, rasterTransform, tileLevel } from '../viewMath';
 import { ImageOpenError } from '../imageOpen';
@@ -15,6 +15,28 @@ const source = {
 function bitmap(width = 512, height = 512) {
   return { width, height, close: vi.fn() } as unknown as ImageBitmap;
 }
+
+it('retires a cancelled decode without launching extra native decodes or leaking its bitmap', async () => {
+  const pending: Array<(value: ImageBitmap) => void> = [];
+  vi.stubGlobal('createImageBitmap', vi.fn(() => new Promise<ImageBitmap>(resolve => pending.push(resolve))));
+  try {
+    const controllers = Array.from({ length: 5 }, () => new AbortController());
+    const images = controllers.map(controller => decodeTileBitmap(new Blob(), controller.signal));
+    const firstAborted = expect(images[0]).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.waitFor(() => expect(pending).toHaveLength(4));
+    controllers[0].abort();
+    await firstAborted;
+    expect(pending).toHaveLength(4);
+    const late = bitmap();
+    pending[0](late);
+    await vi.waitFor(() => expect(pending).toHaveLength(5));
+    expect(late.close).toHaveBeenCalledOnce();
+    for (const resolve of pending.slice(1)) resolve(bitmap());
+    await Promise.all(images.slice(1));
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 function decoded(level = 0, x = 0, y = 0): DecodedTile {
   const span = 512 * 2 ** level;
@@ -69,6 +91,13 @@ it('uses a cheap tiled bootstrap and maps a rounded overview at native scale on 
     expect([t.x*dpr,t.y*dpr]).toEqual([1,1]);
     expect((350-t.oy)/t.y).toBeCloseTo((350-v.oy)/(scale*49/49454),8);
   }
+});
+
+it('keeps a large native Strip overview within its source-read budget', () => {
+  const info = { ...source.info, layout: 'strip', dtype: 'uint16', band_count: 1, overviews: [] } as TileSource['info'];
+  expect(bootstrapTileLevel(info)).toBe(9);
+  expect(bootstrapTileLevel({ ...info, overviews: [[387, 387]] })).toBe(7);
+  expect(bootstrapTileLevel({ ...info, overviews: [[97, 97]] })).toBe(9);
 });
 
 it('deduplicates, cancels queued and stale work, and closes a late Bitmap', async () => {
@@ -149,7 +178,7 @@ it('backs off a visible tile after repeated 503s, honors Retry-After and cancels
   }
 });
 
-it('waits for visible tiles and idle time, then promotes a running warm tile without a second read', async () => {
+it('keeps a useful prefetch after response headers have arrived', async () => {
   vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
   const completions: Array<(value: DecodedTile) => void> = [];
   const read = vi.fn<typeof loadTile>(() => new Promise(resolve => completions.push(resolve)));
@@ -166,6 +195,7 @@ it('waits for visible tiles and idle time, then promotes a running warm tile wit
     expect(read).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(read.mock.calls.map(args => [args[2], args[3], args[5]])).toEqual([[first.x, first.y, false], [warm.x, warm.y, true]]);
+    read.mock.calls[1][6]?.();
     const newVisible = { ...warm, priority: .1 };
     scheduler.update([...demand, newVisible, newVisible], [source], new Set(), true);
     await vi.advanceTimersByTimeAsync(200);
@@ -219,10 +249,12 @@ it('prepares three leading tiles after visible decode and waits before dispatchi
   }
 });
 
-it('keeps useful work on a small pan and resets the warm delay as the camera moves', async () => {
+it('reissues a queued prefetch at visible priority once after the camera moves', async () => {
   vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
-  const read = vi.fn<typeof loadTile>().mockImplementation((_source, level, x, y, _signal, prefetch) =>
-    prefetch ? new Promise(() => {}) : Promise.resolve(decoded(level, x, y)));
+  const read = vi.fn<typeof loadTile>().mockImplementation((_source, level, x, y, signal, prefetch) =>
+    prefetch ? new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }) : Promise.resolve(decoded(level, x, y)));
   const scheduler = new TileScheduler(vi.fn(), undefined, 6, read);
   const first = tileRequests(pane(), 1).requests;
   try {
@@ -235,9 +267,10 @@ it('keeps useful work on a small pan and resets the warm delay as the camera mov
     expect(read).toHaveBeenCalledTimes(2);
     const signal = read.mock.calls[1][4];
     scheduler.update(tileRequests(pane(-128), 1).requests, [source], new Set(), true);
-    expect(signal.aborted).toBe(false);
-    scheduler.update(tileRequests(pane(-8192), 1).requests, [source], new Set(), true);
     expect(signal.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    const [, , x, y] = read.mock.calls[1];
+    expect(read.mock.calls.filter(args => args[2] === x && args[3] === y).map(args => args[5])).toEqual([true, false]);
   } finally {
     scheduler.close();
     vi.useRealTimers();

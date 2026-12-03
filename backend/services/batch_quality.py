@@ -183,7 +183,10 @@ def enqueue_no_candidates(store,goal,item,lease):
     return updated
 
 
-def validate_current(store,review,*,contract=True):
+_LOOK_UP_TASK = object()
+
+
+def validate_current(store,review,*,contract=True,task=_LOOK_UP_TASK):
     item=store.get_goal_item(review["goal_id"],review["item_id"])
     if not item or item["checkpoint"].get("quality_review_id") != review["review_id"]:
         raise ReviewConflict("审核对象已被替代")
@@ -215,7 +218,8 @@ def validate_current(store,review,*,contract=True):
         raise ReviewConflict("Mask 内容摘要已改变")
     if contract:
         from backend.services.goal_worker import sr_contract
-        task=store.get_sr_task(b["fingerprint"])
+        if task is _LOOK_UP_TASK:
+            task = store.get_sr_task(b["fingerprint"])
         if not task or str(task.get("job_id")) != b["job_id"]:
             raise ReviewConflict("缺少对应 Job 记录")
         if (_hash(task.get("params") or {})!=b["task_params_sha256"]
@@ -263,14 +267,32 @@ def decide(store,goal_id,item_id,body):
     if not isinstance(key,str) or not key or len(key)>200 or isinstance(version,bool) or not isinstance(version,int):
         raise ValueError("request_key and integer expected_version required")
     payload={k:body.get(k) for k in ("action","decision","reason","reviewer","region_id")}
+    binding = review["binding"]
+    fingerprint = binding.get("fingerprint")
+    task = store.get_sr_task(fingerprint) if fingerprint else None
+    verified_item = validate_current(store, review, task=task)
     with store.worker_transaction() as db:
+        # Recheck the DB binding after file validation, before publishing the decision.
+        review = get_review(store, rid)
+        item = store.get_goal_item(goal_id, item_id)
+        if not review or review["binding"] != binding or not item:
+            raise ReviewConflict("审核对象已被替代")
+        binding_fields = ("quality_review_id", "sr_fingerprint", "target_image", "reference_image",
+                          "mask", "detection", "job_status")
+        if (item["external_job_id"] != verified_item["external_job_id"]
+                or any(item["checkpoint"].get(field) != verified_item["checkpoint"].get(field)
+                       for field in binding_fields)):
+            raise ReviewConflict("审核对象已被替代")
+        if task is not None:
+            current_task = store.get_sr_task(fingerprint)
+            if (not current_task or any(current_task[field] != task[field]
+                                        for field in ("job_id", "status", "params", "config_xml"))):
+                raise ReviewConflict("Job 配置身份已改变")
         previous=db.execute("SELECT payload FROM batch_quality_events WHERE review_id=? AND request_key=?",(rid,key)).fetchone()
         if previous:
             if json.loads(previous[0])!=payload:
                 raise ReviewConflict("重复请求键对应不同审核内容")
-            validate_current(store,get_review(store,rid))
-            return get_review(store,rid)
-        review=get_review(store,rid); item=validate_current(store,review)
+            return review
         goal=store.get_goal(goal_id)
         if goal["status"] in {"CANCELLED","FAILED","BLOCKED","COMPLETED"} or item["status"] not in {"AWAITING_REVIEW","REVIEW_REJECTED"}:
             raise ReviewConflict("任务状态已改变，不能修改历史审核")

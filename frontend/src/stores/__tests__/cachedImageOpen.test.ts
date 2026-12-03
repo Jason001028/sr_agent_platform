@@ -24,6 +24,7 @@ import type { TileSource } from '../../lib/tileSource';
 const asset=():PreviewAsset=>({id:'a'.repeat(64),name:'a.tif',W:64,H:32,size:3,uploaded:true,serverPath:null,sourceRev:'rev',fingerprint:{name:'a.tif',size:3,samples:['','','']}});
 beforeEach(()=>{
   vi.clearAllMocks();localStorage.clear();setActivePinia(createPinia());
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 404 })));
   vi.mocked(sourceFingerprint).mockResolvedValue({name:'a.tif',size:3,samples:['','','']});
   vi.stubGlobal('createImageBitmap',vi.fn().mockResolvedValue({width:4,height:2,close(){}}));
   vi.stubGlobal('ImageData',class{constructor(public data:unknown,public width:number,public height:number){}});
@@ -87,7 +88,8 @@ it('imports a mask without NOSR and opens it with the fixed binary tile profile'
     if (url.includes('/siblings?includeMask=true')) return Response.json({ items: [], lqPath: '/scene',
       mask: { id: 'scene-mask', name: source.name, exists: true, kind: 'product', W: 4, H: 2 } });
     if (url.includes('/tiles?')) return Response.json({ width: 4, height: 2, tileSize: 512, maxLevel: 2,
-      band: 1, band_count: 1, sourceVersion: 'rev', rasterVersion: 'raster', stretchVersion: 'tone', displayProfiles: true });
+      band: 1, band_count: 1, sourceVersion: 'rev', rasterVersion: 'raster', stretchVersion: 'tone', displayProfiles: true,
+      layout: 'strip', overviews: [] });
     if (url.includes('/tiles/0/0/0?')) return new Response('png', { headers: { 'Content-Type': 'image/png',
       'X-SR-Tile': JSON.stringify({ rasterVersion: 'raster', sourceWidth: 4, sourceHeight: 2,
         width: 4, height: 2, displayKey: 'binary', stretchVersion: 'tone' }) } });

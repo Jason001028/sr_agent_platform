@@ -1,6 +1,7 @@
 """Plugin catalog, per-machine state and control-plane API tests."""
 
 import os
+import sqlite3
 import tempfile
 import unittest
 from unittest import mock
@@ -49,6 +50,25 @@ class TestPluginStore(unittest.TestCase):
         self.assertEqual(done["status"], "COMPLETED")
         self.assertEqual(self.store.get_machine_plugin(
             "node-2", "run_sr")["actual_state"], "enabled")
+
+    def test_operation_and_machine_state_roll_back_together(self):
+        op = request_operation(self.store, "node-2", "run_sr", action="enable")
+        operation_id = op["operation_id"]
+        self.store._db().executescript("""
+            CREATE TRIGGER reject_actual_state BEFORE UPDATE OF actual_state ON machine_plugins
+            BEGIN SELECT RAISE(ABORT, 'Injected machine update failure'); END;
+        """)
+        peer = Store(self.store.path)
+        try:
+            peer._db().execute("PRAGMA busy_timeout=100")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "Injected machine update failure"):
+                self.store.finish_plugin_operation(operation_id, status="COMPLETED", actual_state="enabled")
+            self.assertFalse(self.store._db().in_transaction)
+            peer.create_session()
+            self.store.create_session()
+            self.assertEqual(peer.get_plugin_operation(operation_id), op)
+        finally:
+            peer.close()
 
     def test_llm_usage_summary_preserves_provider_counts(self):
         sid = self.store.create_session()

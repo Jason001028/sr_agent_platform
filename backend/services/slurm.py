@@ -132,6 +132,21 @@ def squeue_status(job_id, run_cmd: Callable = _run):
     return line.split()[-1] if line else None
 
 
+def active_queue_snapshot():
+    """One scheduler call per poll round. Fake jobs keep their deterministic clock."""
+    if _fake_enabled():
+        return None
+    proc = _run(["squeue", "--noheader", "--format=%i|%T"], timeout=5)
+    if proc.returncode != 0:
+        raise RuntimeError(f"squeue failed: {proc.stderr.strip()}")
+    states = {}
+    for line in proc.stdout.splitlines():
+        job, separator, state = line.partition("|")
+        if separator and job.strip().isdecimal() and state.strip():
+            states[job.strip()] = state.strip()
+    return states
+
+
 def sacct_status(job_id, run_cmd: Callable = _run):
     """(state, exit_code) from sacct, or (None, None) if the job is unknown.
 

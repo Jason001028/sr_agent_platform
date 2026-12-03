@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -16,6 +17,7 @@ import pytest
 from SR_code.variants import repair_sr
 from backend.api import fine_tune
 from backend.services import fine_tune as tune
+from backend.services.heavy_work import HeavyWork
 from backend.services.preview_jpg import source_revision
 from backend.tests import allowed_roots_env
 
@@ -214,7 +216,15 @@ def test_fine_tune_eligibility_requires_the_exact_published_revision(tmp_path, m
             return [{"status": "COMPLETED", "config_xml": str(config), "task_id": 1,
                      "params": {"lq_path": str(scene)}}]
 
-    app = FastAPI()
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.heavy_work = HeavyWork()
+        try:
+            yield
+        finally:
+            await app.state.heavy_work.close()
+
+    app = FastAPI(lifespan=lifespan)
     app.state.store = Store()
     sources = {"body": body, "sibling": sibling}
     app.include_router(fine_tune.fine_tune_router(sources.__getitem__))
@@ -235,5 +245,25 @@ def test_fine_tune_eligibility_requires_the_exact_published_revision(tmp_path, m
         assert eligible(client, "body", source_revision(body))
         assert not eligible(client, "body", "stale")
         assert not eligible(client, "sibling")
+        with monkeypatch.context() as pending:
+            calls = []
+
+            def recover(path, state):
+                assert path == body
+                calls.append(threading.current_thread().name)
+                state["pending"] = None
+
+            pending.setattr(tune, "read_state", lambda _: {"current": None, "active": None, "pending": {"id": "pending"}})
+            pending.setattr(tune, "recover", recover)
+            pending.setattr(repair_sr, "repair_run_directory", lambda *_: nullcontext())
+            pending.setattr(tune, "frozen_window", lambda *_: (
+                np.zeros((1, 1), dtype=np.uint16), np.zeros((1, 1), dtype=np.uint8), {"upper": 255},
+            ))
+            assert eligible(client, "body")
+            assert not calls
+            response = client.post("/api/fine-tune/open", json={"scene_id": "body", "center": [0, 0]})
+            assert response.status_code == 200
+            assert response.headers["content-type"] == "application/octet-stream"
+            assert len(calls) == 1 and calls[0].startswith("raster")
         mask.write_bytes(b"changed mask")
         assert not eligible(client, "body")

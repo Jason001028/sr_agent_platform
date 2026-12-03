@@ -168,7 +168,7 @@ BLOCK_LIMIT = 128
 BLOCK_BYTES_LIMIT = 128 * 1024**2
 
 
-def sample_source_stats(reader, source, revision, band, info):
+def sample_source_stats(reader, source, revision, band, info, *, checkpoint=None):
     """Jittered strata; charge each selected physical TIFF block at full decoded size."""
     dtype = np.dtype(info.dtype)
     bw, bh = info.block_size
@@ -187,7 +187,9 @@ def sample_source_stats(reader, source, revision, band, info):
         if (count > BLOCK_LIMIT or count * block_bytes > BLOCK_BYTES_LIMIT
                 or attempted + width*height > SAMPLE_LIMIT):
             return False
-        dn = reader.read_window(source, x, y, width, height, band=band, revision=revision).dn
+        if checkpoint is not None:
+            checkpoint()
+        dn = reader.read_window(source, x, y, width, height, band=band, revision=revision, checkpoint=checkpoint).dn
         blocks.update(touched)
         block_reads = count
         windows.append((x, y, width, height))

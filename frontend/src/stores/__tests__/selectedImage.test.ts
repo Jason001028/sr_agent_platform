@@ -32,6 +32,7 @@ let app: App, root: HTMLDivElement;
 const dir = '/DiskArray/selected-scene';
 beforeEach(() => {
   localStorage.clear(); vi.clearAllMocks();
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 404 })));
   const pinia = createPinia(); setActivePinia(pinia);
   vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() })));
   vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ width: 2, height: 2, close() {} }));
@@ -104,6 +105,40 @@ it('offers native tiles for a small TIFF opened through the same-scene shortcut'
   expect(await store.openSceneSibling('nosr')).toBe(true);
   expect(store.activeRec?.tileSource?.asset.id).toBe('asset-nosr');
   await vi.waitFor(() => expect(root.querySelector('[data-e2e="native-zoom"]')).toBeTruthy());
+});
+
+it('keeps a slow large-image bootstrap on bounded tile and cache-only paths', async () => {
+  const store = await selectTiff();
+  const scenes = await apiSceneSiblings({ apiBase: '', staticBase: '' }, 'selected');
+  const width = 49475, height = 49454;
+  vi.mocked(apiSceneSiblings).mockResolvedValue({ ...scenes, items: scenes.items.map(item =>
+    item.kind === 'nosr' ? { ...item, W: width, H: height } : item) });
+  const fetcher = vi.fn(async (url: string) => {
+    if (url.endsWith('/assets')) {
+      return Response.json({ id: 'large', name: 'selected_NOSR.tif', W: width, H: height, sourceRev: 'rev' });
+    }
+    if (url.includes('/tiles?')) {
+      return Response.json({ width, height, tileSize: 512, band_count: 1, band: 1, layout: 'strip',
+        dtype: 'uint16', overviews: [], maxLevel: 16, sourceVersion: 'rev', rasterVersion: 'raster',
+        stretchVersion: 'tone', displayProfiles: true, cacheOnlyPreview: true });
+    }
+    if (url.includes('/tiles/9/')) return new Response(null, { status: 503 });
+    if (url.includes('cache_only=true')) return new Response(null, { status: 404 });
+    if (url.includes('/tiles/10/')) {
+      return new Response('png', { headers: { 'Content-Type': 'image/png', 'X-SR-Tile': JSON.stringify({
+        rasterVersion: 'raster', sourceWidth: width, sourceHeight: height, displayKey: 'equal',
+        stretchVersion: 'tone', width: 49, height: 49,
+      }) } });
+    }
+    if (url.includes('/tiles/stats?')) return new Response(null, { status: 404 });
+    throw new Error('Unexpected image request: ' + url);
+  });
+  vi.stubGlobal('fetch', fetcher);
+  vi.mocked(fetchSceneJpg).mockClear();
+  expect(await store.openSceneSibling('nosr')).toBe(true);
+  expect(fetcher.mock.calls.map(([url]) => url).filter(url => /\/tiles\/\d+\//.test(url) || url.includes('/preview?')))
+    .toEqual([expect.stringContaining('/tiles/9/'), expect.stringContaining('cache_only=true'), expect.stringContaining('/tiles/10/')]);
+  expect(fetchSceneJpg).not.toHaveBeenCalled();
 });
 
 it('keeps the PAN tier while smaller NOSR opens at half size and follows fine PAN tiers at full size',async()=>{

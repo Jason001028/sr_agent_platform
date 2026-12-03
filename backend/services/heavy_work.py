@@ -40,6 +40,9 @@ class HeavyWork:
         self.read_slots = asyncio.Semaphore(2)
         self.resolver = ThreadPoolExecutor(max_workers=2, thread_name_prefix="scene-resolve")
         self.resolve_slots = asyncio.Semaphore(2)
+        self.read_admitted = 0
+        self.resolve_admitted = 0
+        self.preview_aliases = OrderedDict()
         self.drain = None
         self.closed = False
         self.active = 0
@@ -51,20 +54,36 @@ class HeavyWork:
         self.loop = None
 
     async def read(self, fn, *args):
-        return await self._read(self.reader, self.read_slots, fn, args)
+        return await self._read(self.reader, self.read_slots, "read_admitted", fn, args)
 
     async def resolve(self, fn, *args):
-        return await self._read(self.resolver, self.resolve_slots, fn, args)
+        return await self._read(self.resolver, self.resolve_slots, "resolve_admitted", fn, args)
 
-    async def _read(self, executor, slots, fn, args):
-        async with slots:
-            # Shield native I/O and retain its slot until the thread exits.
-            task = asyncio.get_running_loop().run_in_executor(executor, fn, *args)
-            try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await asyncio.shield(task)
-                raise
+    async def _read(self, executor, slots, counter, fn, args):
+        admitted = getattr(self, counter)
+        if self.closed or admitted >= self.limit:
+            raise WorkCapacityError("影像读取队列已满，请稍后重试")
+        setattr(self, counter, admitted + 1)
+        try:
+            async with slots:
+                # Keep the slot until native I/O exits even if the caller leaves.
+                task = asyncio.get_running_loop().run_in_executor(executor, fn, *args)
+                try:
+                    return await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    await asyncio.shield(task)
+                    raise
+        finally:
+            setattr(self, counter, getattr(self, counter) - 1)
+
+    def track_preview(self, alias, key):
+        self.preview_aliases[alias] = key
+        self.preview_aliases.move_to_end(alias)
+        while len(self.preview_aliases) > 256:
+            self.preview_aliases.popitem(last=False)
+
+    def preview_progress(self, alias):
+        return self.states.get(self.preview_aliases.get(alias), "checking")
 
     async def run(self, fn, *args, key=None, background=False, evidence=False, _ticket=None,
                   cancel_unobserved=False, ownership=None):

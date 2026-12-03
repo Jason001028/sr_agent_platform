@@ -14,6 +14,15 @@ from unittest import mock
 from backend.services import slurm
 
 
+class SchedulerSnapshotTest(unittest.TestCase):
+    def test_reads_all_active_jobs_in_one_bounded_command(self):
+        reply = mock.Mock(returncode=0, stdout="101|PENDING\n 102|RUNNING\n104_2|RUNNING\n")
+        with mock.patch.object(slurm, "_fake_enabled", return_value=False), \
+             mock.patch.object(slurm, "_run", return_value=reply) as run:
+            self.assertEqual(slurm.active_queue_snapshot(), {"101": "PENDING", "102": "RUNNING"})
+        run.assert_called_once_with(["squeue", "--noheader", "--format=%i|%T"], timeout=5)
+
+
 class _Clock:
     """Mutable monotonic clock for deterministic fake-stage transitions."""
 

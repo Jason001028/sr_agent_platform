@@ -24,13 +24,14 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from backend.api import paths
-from backend.api.app import create_app, _bake_nosr_preview, _eager_bake_tick
+from backend.api.app import create_app, _bake_nosr_preview, _eager_bake_tick, _poll_once
 from backend.api.platform import (_Subscriber, _broadcast, _queue_state,
-                                  _task_state, chat_send, delete_session)
+                                  _task_state, chat_send, delete_session, get_messages)
 from backend.tests import allowed_roots_env
 from backend.tests.test_preview_jpg import make_strip_tif
 from backend.services import run_sr as svc
 from backend.services import slurm
+from backend.services.store import Store
 from backend.services.run_sr import task_fingerprint
 from backend.api import app as app_mod
 
@@ -173,6 +174,7 @@ class TestChat(PlatformBase):
         os.environ["SR_LLM_MOCK"] = "1"
         os.environ.pop("SR_SCENES_ROOT", None)     # fake 场景（确定性 12 个）
 
+    @mock.patch.dict(os.environ, {"SR_LLM_THINKING_PROFILE": "balanced"})
     def test_request_thinking_profiles_are_isolated(self):
         c = self.client()
         sid = c.post("/api/chat/sessions").json()["session_id"]
@@ -256,12 +258,67 @@ class TestChat(PlatformBase):
             await lock.acquire()
             app.state.chat_locks[sid] = lock
             with self.assertRaises(HTTPException) as cm:
-                delete_session(sid, _Req(app))
+                await delete_session(sid, _Req(app))
             self.assertEqual(cm.exception.status_code, 409)
             self.assertIn("正忙", cm.exception.detail)
 
         asyncio.run(scenario())
         self.assertIsNotNone(app.state.store.get_session(sid))
+
+    def test_send_rechecks_session_after_reading_request(self):
+        app = self._make_app()
+        store = app.state.store
+        sid = store.create_session()
+
+        async def scenario():
+            body_started = asyncio.Event()
+            resume = asyncio.Event()
+
+            async def body():
+                body_started.set()
+                await resume.wait()
+                return b'{"content":"concurrent send"}'
+
+            request = mock.Mock(app=app, body=body, headers={})
+            pending = asyncio.create_task(chat_send(sid, request))
+            await asyncio.wait_for(body_started.wait(), 5)
+            self.assertEqual((await delete_session(sid, request)).status_code, 204)
+            resume.set()
+            with self.assertRaises(HTTPException) as caught:
+                await pending
+            self.assertEqual(caught.exception.status_code, 404)
+            self.assertNotIn(sid, app.state.chat_locks)
+
+        asyncio.run(scenario())
+        self.assertEqual(store.get_messages(sid), [])
+        self.assertEqual(store.list_agent_runs(sid), [])
+
+    def test_history_reads_a_snapshot_when_session_is_deleted(self):
+        app = self._make_app()
+        store = app.state.store
+        store._db().execute("PRAGMA journal_mode=WAL")
+        sid = store.create_session()
+        store.append_message(sid, {"role": "user", "content": "before delete"})
+        peer = Store(store.path)
+        peer._db()
+        read_messages = store.get_messages
+
+        def read_then_delete(session_id):
+            messages = read_messages(session_id)
+            self.assertTrue(peer.delete_session(session_id))
+            return messages
+
+        try:
+            request = mock.Mock(app=app)
+            with mock.patch.object(store, "get_messages", side_effect=read_then_delete):
+                snapshot = get_messages(sid, request)
+            self.assertEqual(snapshot["status"], "active")
+            self.assertEqual(snapshot["messages"][0]["content"], "before delete")
+            with self.assertRaises(HTTPException) as caught:
+                get_messages(sid, request)
+            self.assertEqual(caught.exception.status_code, 404)
+        finally:
+            peer.close()
 
     def test_send_streams_full_event_sequence(self):
         c = self.client()
@@ -408,6 +465,62 @@ class TestChat(PlatformBase):
         user = c.get(f"/api/chat/sessions/{sid}/messages").json()["messages"][0]
         self.assertEqual(user["content"], "")
         self.assertEqual(len(user["images"]), 1)
+
+    def test_failed_spatial_validation_discards_only_the_new_attachments(self):
+        from backend.services import chat_images
+
+        _, c = self.app_client()
+        sid = c.post("/api/chat/sessions").json()["session_id"]
+        url = f"/api/chat/sessions/{sid}/messages"
+        image = {"data": self.png_payload()}
+        self.assertEqual(c.post(url, json={"images": [image]}).status_code, 200)
+        directory = chat_images.session_dir(sid)
+        preserved = list(directory.glob("*.jpg"))
+        self.assertEqual(len(preserved), 1)
+
+        payload = {"images": [{**image, "spatial": {}}]}
+        self.assertEqual(c.post(url, json=payload).status_code, 400)
+        with mock.patch.object(chat_images, "image_path", return_value=directory / "missing.jpg"):
+            self.assertEqual(c.post(url, json=payload).status_code, 400)
+        self.assertEqual(list(directory.glob("*.jpg")), preserved)
+        self.assertEqual(c.post(url, json={"content": "after failure"}).status_code, 200)
+
+    def test_cancel_during_attachment_save_cleans_the_unaccepted_turn(self):
+        from threading import Event
+        from backend.services import chat_images
+
+        app = self._make_app()
+        sid = app.state.store.create_session()
+        saved, proceed = Event(), Event()
+        save = chat_images.save_images
+
+        def save_slowly(*args):
+            attachments = save(*args)
+            saved.set()
+            self.assertTrue(proceed.wait(5))
+            return attachments
+
+        async def scenario():
+            async def body():
+                return json.dumps({"images": [{"data": self.png_payload()}]}).encode()
+
+            request = mock.Mock(app=app, body=body, headers={})
+            task = asyncio.create_task(chat_send(sid, request))
+            try:
+                self.assertTrue(await asyncio.to_thread(saved.wait, 3))
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertTrue(app.state.chat_locks[sid].locked())
+            finally:
+                proceed.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+        with mock.patch.object(chat_images, "save_images", side_effect=save_slowly):
+            asyncio.run(scenario())
+        self.assertFalse(app.state.chat_locks[sid].locked())
+        self.assertEqual(list(chat_images.session_dir(sid).glob("*.jpg")), [])
+        self.assertEqual(app.state.store.get_messages(sid), [])
 
     def test_three_images_rejected_without_taking_the_lock(self):
         c = self.client()
@@ -624,6 +737,7 @@ class TestQueue(PlatformBase):
         states = []
         deadline = time.time() + timeout
         while time.time() < deadline:
+            _poll_once(c.app.state)
             tasks = c.get("/api/queue").json()["tasks"]
             st = next(t["state"] for t in tasks if t["task_id"] == tid)
             if not states or states[-1] != st:
@@ -984,7 +1098,7 @@ class TestQueue(PlatformBase):
         with mock.patch.object(svc, "query_job_status",
                                return_value={"active": True,
                                              "state": "RUNNING"}):
-            self._task(c, tid)                      # GET 即校准一次
+            _poll_once(app.state)
         # 冻结成终态：绕过假调度器的时序，直接让校准器看到 COMPLETED
         with mock.patch.object(svc, "query_job_status",
                                return_value={"active": False,
@@ -1013,26 +1127,31 @@ class TestQueue(PlatformBase):
         self.assertIsNotNone(row["started_at"])     # RUNNING 那一步钉过
         self.assertGreaterEqual(row["finished_at"], row["started_at"])
 
-    def test_updated_at_is_not_broadcast_when_the_db_write_fails(self):
+    def test_failed_queue_write_is_retried_before_status_is_broadcast(self):
         app, c = self.app_client()
         tid = self._submit(c).json()["task_id"]
-        with mock.patch.object(svc, "query_job_status",
-                               return_value={"active": False,
-                                             "state": "COMPLETED"}), \
-             mock.patch.object(app.state.store, "set_sr_task_state",
-                               side_effect=RuntimeError("db down")):
 
-            async def scenario():
-                q = asyncio.Queue()
-                app.state.subscribers.add(
-                    _Subscriber(asyncio.get_running_loop(), q))
-                _task_state(app.state, app.state.store.get_sr_task_by_id(tid))
-                return sse_events(await asyncio.wait_for(q.get(), 1))
+        async def scenario():
+            q = asyncio.Queue()
+            app.state.subscribers.add(_Subscriber(asyncio.get_running_loop(), q))
+            with mock.patch.object(app.state.store, "set_sr_task_state", side_effect=RuntimeError("db down")):
+                _poll_once(app.state)
+            self.assertEqual(app.state.store.get_sr_task_by_id(tid)["status"], "SUBMITTING")
+            self.assertTrue(q.empty())
+            _poll_once(app.state)
+            return sse_events(await asyncio.wait_for(q.get(), 1))
 
+        with mock.patch.object(svc, "query_job_status", return_value={"active": False, "state": "COMPLETED"}):
             frames = asyncio.run(scenario())
+        self.assertEqual(frames[0]["state"], "COMPLETED")
+        self.assertEqual(frames[0]["updated_at"], app.state.store.get_sr_task_by_id(tid)["updated_at"])
 
-        self.assertEqual(frames[0]["state"], "COMPLETED")   # 状态照推
-        self.assertNotIn("updated_at", frames[0])
+    def test_queue_reads_persisted_state_without_touching_scheduler(self):
+        app, c = self.app_client()
+        tid = self._submit(c).json()["task_id"]
+        with mock.patch.object(svc, "query_job_status", side_effect=AssertionError("GET probed scheduler")) as status:
+            self.assertEqual(self._task(c, tid)["state"], "SUBMITTING")
+            status.assert_not_called()
 
     def test_failed_job_exposes_original_error_in_event_and_after_reload(self):
         app, c = self.app_client()
@@ -1057,8 +1176,15 @@ class TestQueue(PlatformBase):
 
             self.assertEqual(asyncio.run(scenario())[0]["error"], reason)
             self.assertEqual(self._task(c, tid)["failure_reason"], reason)
+            before = self._task(c, tid)["updated_at"]
+            db = app.state.store._db()
+            db.execute("UPDATE sr_tasks SET failure_reason = NULL WHERE id = ?", (tid,))
+            db.commit()
+            _poll_once(app.state)
+            self.assertEqual(self._task(c, tid)["updated_at"], before)
+            self.assertEqual(self._task(c, tid)["failure_reason"], reason)
             log.unlink()
-            self.assertEqual(self._task(c, tid)["failure_reason"], status["reason"])
+            self.assertEqual(self._task(c, tid)["failure_reason"], reason)
 
     def test_elapsed_counts_this_run_not_the_row_age(self):
         """重交复用的行：耗时必须是**这一次**跑的时长，不是这一行的年龄。
@@ -1108,6 +1234,7 @@ class TestQueue(PlatformBase):
         tid = self._submit(c).json()["task_id"]
         with mock.patch.object(svc, "query_job_status",
                                return_value={"active": False, "state": "COMPLETED"}):
+            _poll_once(c.app.state)
             row = self._task(c, tid)                    # 第一次校准就直接看见终态
 
         self.assertEqual(row["state"], "COMPLETED")
@@ -1233,6 +1360,26 @@ class TestProductPreviewBake(PlatformBase):
         self.assertEqual(self._dims(jpg), (16, 8), "÷4：64×32 → 16×8")
         # 落点与**输入影像**那份天然不同名 —— 三类图互不覆盖的前提
         self.assertNotEqual(jpg, self._jpg(self.inp))
+
+    def test_old_job_cannot_publish_after_a_new_submission(self):
+        app, _ = self.app_client()
+        store = app.state.store
+        tid = self._row(app)
+        product = self._product()
+        old = store.get_sr_task_by_id(tid)
+        publish = app_mod.write_preview_jpg
+
+        def replace_job(*args, **kwargs):
+            store.put_sr_task(old["fingerprint"], old["params"], job_id=42)
+            return publish(*args, **kwargs)
+
+        with mock.patch.object(app_mod, "write_preview_jpg", side_effect=replace_job):
+            _eager_bake_tick(app.state)
+
+        current = store.get_sr_task_by_id(tid)
+        self.assertEqual(current["job_id"], 42)
+        self.assertIsNone(current["preview_state"])
+        self.assertFalse(self._jpg(product).is_file())
 
     def test_input_image_is_not_baked(self):
         """急生成只生成产物。输入影像那份是惰性的：用户看不看它，打开之前无从知道。"""

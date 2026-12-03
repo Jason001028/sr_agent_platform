@@ -129,6 +129,15 @@ def image_path(session_id: str, filename: str) -> Optional[Path]:
     return candidate
 
 
+def discard_saved_images(session_id: str, saved: list[dict]) -> None:
+    """Discard attachments belonging to a single unaccepted turn."""
+    directory = session_dir(session_id)
+    for record in saved:
+        match = _URL_RE.fullmatch(record["url"])
+        if match and match[1] == session_id:
+            _unlink_quiet(directory / match[2])
+
+
 def delete_session_images(session_id: str) -> None:
     """删掉一个会话的截图目录。会话 id 非法就当没有（best-effort，不抛错）。"""
     if not isinstance(session_id, str) or not _SESSION_RE.match(session_id):

@@ -2,10 +2,12 @@
 import asyncio
 from contextlib import asynccontextmanager
 import hashlib
+import sqlite3
 import time
 import uuid
 from urllib.parse import urlsplit, urlunsplit
 from backend.agent.request_budget import DeadlineExceeded
+from backend.services.async_work import run_sync
 
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS model_resource_leases (
@@ -32,13 +34,19 @@ def resource_key(base_url):
     return hashlib.sha256(endpoint.encode()).hexdigest()
 
 
+def _available(db, key, kind, now):
+    if kind!='chat' and db.execute('SELECT 1 FROM model_resource_waiters WHERE resource_key=? AND expires_at>? LIMIT 1',(key,now)).fetchone():
+        return False
+    old=db.execute('SELECT lease_until FROM model_resource_leases WHERE resource_key=?',(key,)).fetchone()
+    return not old or old[0] <= now
+
+
 def acquire(store,key,token,kind,lease_until,*,now=None):
-    now=time.time() if now is None else now
+    if not _available(store._db(), key, kind, time.time() if now is None else now):
+        return False
     with store.worker_transaction() as db:
-        if kind!='chat' and db.execute('SELECT 1 FROM model_resource_waiters WHERE resource_key=? AND expires_at>? LIMIT 1',(key,now)).fetchone():
+        if not _available(db, key, kind, time.time() if now is None else now):
             return False
-        old=db.execute('SELECT lease_until FROM model_resource_leases WHERE resource_key=?',(key,)).fetchone()
-        if old and old[0]>now:return False
         db.execute('INSERT INTO model_resource_leases VALUES(?,?,?,?) ON CONFLICT(resource_key) DO UPDATE SET token=excluded.token,kind=excluded.kind,lease_until=excluded.lease_until',
                    (key,token,kind,lease_until))
     return True
@@ -48,6 +56,33 @@ def release(store,key,token):
     with store.worker_transaction() as db:
         db.execute('DELETE FROM model_resource_leases WHERE resource_key=? AND token=?',(key,token))
         db.execute('DELETE FROM model_resource_waiters WHERE token=?',(token,))
+
+
+def _register_waiter(store, key, token, expiry):
+    with store.worker_transaction() as db:
+        db.execute('DELETE FROM model_resource_waiters WHERE expires_at<=?',(time.time(),))
+        db.execute('INSERT INTO model_resource_waiters VALUES(?,?,?)',(token,key,expiry))
+
+
+def _with_admission_budget(store, deadline, operation, *args):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise DeadlineExceeded('model admission deadline reached')
+    try:
+        db = store._db(opening_timeout=min(remaining, store.SQLITE_BUSY_TIMEOUT_SEC))
+        previous = db.execute('PRAGMA busy_timeout').fetchone()[0]
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            raise DeadlineExceeded('model admission deadline reached')
+        db.execute(f'PRAGMA busy_timeout={min(remaining_ms, previous)}')
+        try:
+            return operation(store, *args)
+        finally:
+            db.execute(f'PRAGMA busy_timeout={previous}')
+    except sqlite3.OperationalError as exc:
+        if (getattr(exc, 'sqlite_errorcode', 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise DeadlineExceeded('model admission waited for SQLite') from exc
+        raise
 
 
 @asynccontextmanager
@@ -62,19 +97,34 @@ async def model_slot(store,base_url,*,kind='chat',deadline,wait=True,on_wait=Non
     remaining=deadline-time.monotonic()
     if remaining<=0:raise DeadlineExceeded('model admission deadline reached')
     expiry=time.time()+remaining+GRACE_SECONDS
+    cleanup = False
+
+    def register():
+        nonlocal cleanup
+        _with_admission_budget(store, deadline, _register_waiter, key, token, expiry)
+        cleanup = True
+
+    def try_acquire():
+        nonlocal cleanup
+        acquired = _with_admission_budget(store, deadline, acquire, key, token, kind, expiry)
+        cleanup = cleanup or acquired
+        return acquired
+
     try:
         if kind=='chat':
-            with store.worker_transaction() as db:
-                db.execute('DELETE FROM model_resource_waiters WHERE expires_at<=?',(time.time(),))
-                db.execute('INSERT INTO model_resource_waiters VALUES(?,?,?)',(token,key,expiry))
+            await run_sync(register)
         while True:
             if time.monotonic()>=deadline:raise DeadlineExceeded('model admission deadline reached')
-            if acquire(store,key,token,kind,expiry):break
+            if await run_sync(try_acquire):
+                break
             if not wait:raise ModelBusy('waiting_model_idle')
             if on_wait is not None:
                 on_wait()
                 on_wait = None
             await asyncio.sleep(min(.05,max(0,deadline-time.monotonic())))
+        if time.monotonic() >= deadline:
+            raise DeadlineExceeded('model admission deadline reached')
         yield
     finally:
-        release(store,key,token)
+        if cleanup:
+            await run_sync(release, store, key, token)

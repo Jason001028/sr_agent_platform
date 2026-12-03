@@ -21,6 +21,75 @@ from backend.tests import allowed_roots_env
 
 
 class WorkQueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_background_product_and_nosr_yield_to_interactive_work(self):
+        from types import SimpleNamespace
+        from backend.api import app as app_module
+        from backend.services.preview_jpg import preview_read_threads
+
+        work = HeavyWork()
+        state = SimpleNamespace(poll_sec=0, heavy_work=work)
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+        order = []
+
+        def product(_state, defer_nosr):
+            if finished.is_set():
+                return None
+            self.assertTrue(defer_nosr)
+            self.assertEqual(preview_read_threads.get(), 2)
+            order.append("product")
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return {"task_id": 1}, 4
+
+        def nosr(_task, _div):
+            self.assertEqual(preview_read_threads.get(), 2)
+            order.append("nosr")
+            finished.set()
+
+        with mock.patch.object(app_module, "_eager_bake_tick", side_effect=product), \
+             mock.patch.object(app_module, "_bake_nosr_and_log", side_effect=nosr):
+            bake = asyncio.create_task(app_module._eager_preview_loop(state))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                foreground = asyncio.create_task(work.run(order.append, "interactive"))
+                await asyncio.sleep(0)
+                release.set()
+                await foreground
+                self.assertTrue(await asyncio.to_thread(finished.wait, 2))
+                self.assertEqual(order, ["product", "interactive", "nosr"])
+            finally:
+                release.set()
+                bake.cancel()
+                await asyncio.gather(bake, return_exceptions=True)
+                await work.close()
+
+    async def test_slow_upload_path_check_does_not_block_async_status(self):
+        app = create_app()
+        manager = app.state.image_open
+        entered, release = threading.Event(), threading.Event()
+        original = manager.directory
+
+        def slow_directory(ident):
+            entered.set()
+            if not release.wait(3):
+                raise AssertionError("upload path check blocked the ASGI loop")
+            return original(ident)
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            with mock.patch.object(manager, "directory", side_effect=slow_directory):
+                upload = asyncio.create_task(client.put("/api/image-open/tickets/invalid/files/" + "a" * 64 + "/chunks"))
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                    status = await asyncio.wait_for(client.get("/api/work-status"), 1)
+                    self.assertEqual(status.status_code, 200)
+                    self.assertFalse(upload.done())
+                finally:
+                    release.set()
+                    await asyncio.gather(upload, return_exceptions=True)
+                    await manager.tiles.close()
+                    await app.state.heavy_work.close()
+                    app.state.store.close()
+
     async def test_queued_preview_is_removed_only_after_last_waiter_leaves(self):
         queue = HeavyWork()
         entered, release = threading.Event(), threading.Event()
@@ -224,7 +293,9 @@ class PreviewConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 release.set()
             results = await asyncio.gather(*tasks)
-            self.assertTrue(all(r.status_code == 200 for r in results))
+            self.assertTrue(all(r.status_code in (200, 503) for r in results))
+            self.assertTrue(any(r.status_code == 200 for r in results))
+            self.assertTrue(any(r.status_code == 503 and r.headers.get("Retry-After") for r in results))
 
     async def test_background_database_waits_do_not_block_page_requests(self):
         from backend.services.goal_worker import goal_tick

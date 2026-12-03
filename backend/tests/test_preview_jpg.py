@@ -19,6 +19,33 @@ from backend.services.preview_jpg import (PREVIEW_JPG_QUALITY, PreviewError,
                                           write_preview_jpg)
 
 
+def test_scene_retention_only_removes_old_owned_variants(tmp_path, monkeypatch):
+    import time
+    from collections import OrderedDict
+    from backend.services import preview_jpg as pj
+    from backend.tests import allowed_roots_env
+
+    for key, value in allowed_roots_env(tmp_path).items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(pj, "_RECENT_PREVIEW_SOURCES", OrderedDict())
+    source = tmp_path / "scene.tif"
+    destination = tmp_path / "scene_preview.jpg"
+    pixels = np.arange(16 * 16, dtype=np.uint16).reshape(16, 16)
+    tifffile.imwrite(source, pixels)
+    stale = Path(ensure_preview_jpg(source, destination, div=2)["path"])
+    tifffile.imwrite(source, pixels + 1)
+    now = time.time()
+    os.utime(source, (now - 10, now - 10))
+    current = Path(ensure_preview_jpg(source, destination, div=2)["path"])
+    foreign = tmp_path / ("v_" + "a" * 24 + "_preview.jpg")
+    Image.new("L", (8, 8)).save(foreign)
+    for path in (stale, current, foreign):
+        os.utime(path, (now - 9 * 86400, now - 9 * 86400))
+    assert pj.purge_scene_preview_versions(now=now) == 1
+    assert not stale.exists()
+    assert current.exists() and foreign.exists() and destination.exists()
+
+
 _old_db = None
 _db_dir = None
 

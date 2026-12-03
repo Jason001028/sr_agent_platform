@@ -37,8 +37,29 @@ it('fetches the asset Tile and geometry with cancellation and the requested band
   const result = await fetchAssetTile(asset, 1, 1, 0, signal, 2);
   expect(result.tile).toEqual(tile);
   expect(result.blob.type).toBe('image/png');
-  expect(mockedFetch).toHaveBeenNthCalledWith(1, expect.stringContaining(`/assets/${id}/tiles?band=2`), { signal });
-  expect(mockedFetch).toHaveBeenNthCalledWith(2, expect.stringContaining(`/assets/${id}/tiles/1/1/0?band=2`), { signal });
+  expect(mockedFetch).toHaveBeenNthCalledWith(1, expect.stringContaining(`/assets/${id}/tiles?band=2`), { signal: expect.any(AbortSignal) });
+  expect(mockedFetch).toHaveBeenNthCalledWith(2, expect.stringContaining(`/assets/${id}/tiles/1/1/0?band=2`), { signal: expect.any(AbortSignal) });
+});
+
+it('releases a stalled tile body on timeout or viewport cancellation', async () => {
+  vi.useFakeTimers();
+  const mockedFetch = vi.fn(async (_url, { signal }: RequestInit) => ({
+    ok: true,
+    headers: new Headers({ 'X-SR-Tile': '{}' }),
+    blob: () => new Promise((_resolve, reject) => {
+      signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+    }),
+  }));
+  vi.stubGlobal('fetch', mockedFetch);
+  const stalled = expect(fetchAssetTile(asset, 0, 0, 0)).rejects.toMatchObject({ name: 'TimeoutError' });
+  await vi.advanceTimersByTimeAsync(10_000);
+  await stalled;
+  const viewport = new AbortController();
+  const cancelled = expect(fetchAssetTile(asset, 0, 0, 0, viewport.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  await vi.advanceTimersByTimeAsync(0);
+  viewport.abort();
+  await cancelled;
+  expect(vi.getTimerCount()).toBe(0);
 });
 
 it('marks prefetch without changing the URL and returns the server retry delay', async () => {
@@ -50,7 +71,7 @@ it('marks prefetch without changing the URL and returns the server retry delay',
   await expect(fetchAssetTile(asset, 0, 0, 0, signal, 1, undefined, undefined, undefined, true))
     .rejects.toMatchObject({ status: 503, retryAfterMs: 3000 });
   expect(fetch).toHaveBeenCalledWith(expect.stringContaining(`/assets/${id}/tiles/0/0/0?band=1`),
-    { signal, headers: { 'X-SR-Tile-Priority': 'prefetch' } });
+    { signal: expect.any(AbortSignal), headers: { 'X-SR-Tile-Priority': 'prefetch' } });
 });
 
 it('encodes an exact callback URL as data in the native protocol',async()=>{

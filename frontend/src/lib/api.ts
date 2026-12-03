@@ -1,4 +1,5 @@
 import { previewResponseBlob } from './previewPlan';
+import { withRequestDeadline } from './signals';
 /**
  * api.ts — 阶段5 平台 REST/SSE 客户端（纯函数 + fetch 封装）
  * ------------------------------------------------------------------
@@ -259,8 +260,7 @@ export const goalEventsStreamUrl = (cfg: SrConfig, goalId: string,
 /** Batch Goals only (server filters by kind before LIMIT). */
 export async function apiBatchGoals(cfg: SrConfig, limit = 20, sessionId?: string | null): Promise<DurableGoal[]> {
   const session = sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : '';
-  const r = await http(apiUrl(cfg, `/api/goals?kind=batch&limit=${Math.max(1, limit)}${session}`));
-  return await r.json() as DurableGoal[];
+  return timedJson(apiUrl(cfg, `/api/goals?kind=batch&limit=${Math.max(1, limit)}${session}`));
 }
 
 export async function apiBatchSnapshot(
@@ -858,6 +858,13 @@ async function http(url: string, init?: RequestInit): Promise<Response> {
   return resp;
 }
 
+async function timedJson<T>(url: string, init?: RequestInit): Promise<T> {
+  return withRequestDeadline(10_000, async signal => {
+    const response = await http(url, { ...init, signal });
+    return await response.json() as T;
+  }, init?.signal ?? undefined);
+}
+
 export async function apiCreateSession(cfg: SrConfig): Promise<string> {
   const r = await http(sessionsUrl(cfg), { method: 'POST' });
   return ((await r.json()) as { session_id: string }).session_id;
@@ -1016,8 +1023,7 @@ export async function apiChatSend(
 }
 
 export async function apiListQueue(cfg: SrConfig): Promise<{ tasks: QueueTask[]; server_now?: number }> {
-  const r = await http(queueUrl(cfg), { cache: 'no-store' });
-  return r.json();
+  return timedJson(queueUrl(cfg), { cache: 'no-store' });
 }
 
 export async function apiQueueTimingReport(cfg: SrConfig, taskId: number, jobId: number): Promise<Blob> {
@@ -1382,7 +1388,7 @@ export async function requestPreview(
   const poll = async () => {
     try {
       const r = await fetch(joinBase(cfg.apiBase,
-        `/api/scenes/${encodeURIComponent(id)}/preview-status?div=${div}`),
+        `/api/scenes/${encodeURIComponent(id)}/preview-status?div=${div}&progress_only=true`),
       { signal: statusAbort.signal, cache: 'no-store' });
       if (r.ok && !finished) {
         const status = await r.json() as { state: string };
@@ -1780,8 +1786,7 @@ export interface ImageRefreshResult {
   finished_at?: number;
 }
 export async function apiImageRefresh(taskId: number): Promise<ImageRefreshResult> {
-  const r = await http(apiUrl(loadSrConfig(), `/api/queue/${taskId}/image-refresh`));
-  return r.json();
+  return timedJson(apiUrl(loadSrConfig(), `/api/queue/${taskId}/image-refresh`));
 }
 /** Only reads already generated JPEGs. Shares the versioned Viewer Blob LRU. */
 export async function fetchImageRefreshPreview(result: ImageRefreshResult, signal?: AbortSignal, maxBytes = 128 * 1024 * 1024): Promise<Blob> {
