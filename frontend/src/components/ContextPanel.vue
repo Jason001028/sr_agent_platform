@@ -50,19 +50,29 @@ const collapsed = computed({
   get: () => !store.ctxRailOpen,
   set: (v: boolean) => store.setCtxRailOpen(!v),
 });
+const railToggle = ref<HTMLButtonElement>();
+const rail = ref<HTMLElement>();
+watch(collapsed, value => {
+  if (value && rail.value?.contains(document.activeElement)) railToggle.value?.focus();
+});
 
 const toggleGlyph = () => (collapsed.value ? '«' : '»');
 const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起上下文侧舱');
 </script>
 
 <template>
-  <div
+  <button
+    ref="railToggle"
+    type="button"
     class="ctx-toggle"
+    :aria-label="toggleTitle()"
+    :aria-expanded="!collapsed"
+    aria-controls="viewer-context-panel"
     :title="toggleTitle()"
     @click="collapsed = !collapsed"
-  >{{ toggleGlyph() }}</div>
+  >{{ toggleGlyph() }}</button>
 
-  <aside class="ctx-rail" :class="{ collapsed }">
+  <aside id="viewer-context-panel" ref="rail" class="ctx-rail" :class="{ collapsed }" :inert="collapsed">
     <div class="ctx-tabs">
       <button
         type="button"
@@ -106,14 +116,16 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
   flex: none;
   width: 26px;
   background: var(--surface-2);
-  border-right: none;
+  border: 0;
   border-left: 1px solid var(--line);
+  padding: 0;
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   color: var(--ink-sub);
   font-size: 13px;
+  font-family: inherit;
   user-select: none;
   transition: color var(--motion-hover) var(--ease-standard), background var(--motion-hover) var(--ease-standard);
 }

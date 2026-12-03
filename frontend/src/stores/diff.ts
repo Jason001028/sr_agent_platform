@@ -248,7 +248,7 @@ export const useDiffStore = defineStore('diff', () => {
 
   /* ---------------- 参数 ---------------- */
   const open = ref(false);
-  const resultVisible = ref(true);
+  const resultVisible = ref(false);
   const opacity = ref(0.45);
   const busy = ref(false);
   const error = ref('');
@@ -1066,7 +1066,6 @@ export const useDiffStore = defineStore('diff', () => {
       };
     }
     result.value = res;
-    resultVisible.value = true;
     resultKey.value = key;
     lastWarnings.value = [...(res.warnings ?? [])];
     selectedId.value = null;
@@ -1453,7 +1452,7 @@ export const useDiffStore = defineStore('diff', () => {
         notice.value = '所选方法检测失败，已显示成功方法；失败原因见对照摘要。';
       }
       installLayers(layers);
-      display.value = 'overlay'; opacity.value = .6; toneWeight.value = true;
+      toneWeight.value = true;
       analysisState.value = '已完成';
       return true;
     } catch (e) {
@@ -1518,7 +1517,7 @@ export const useDiffStore = defineStore('diff', () => {
       if(seq!==requestSeq||key!==currentKey())return false;
       if(old && !baseSnapshot.value) baseSnapshot.value={result:old,heat:heatLayer.value,mask:maskLayer.value,
         maskSource:rawMask.value,paramsKey:resultKey.value,rawHeat:rawHeat.value,toneSource:toneSource.value,toneMap:toneMap.value};
-      applyResult(res,key);installLayers(layers);display.value='overlay';opacity.value=.6;analysisState.value='已完成';return true;
+      applyResult(res,key);installLayers(layers);analysisState.value='已完成';return true;
     }catch(e){if(seq===requestSeq){error.value=e instanceof Error?e.message:String(e);analysisState.value='检测失败';}return false;}
     finally{if(seq===requestSeq){busy.value=false;analysisController=null;}}
   }
@@ -1745,7 +1744,7 @@ export const useDiffStore = defineStore('diff', () => {
     busy.value = false; analysisState.value = '待分析'; savedViews = null;
     requestSeq++;                          // 作废仍在途的分析/精算响应
     result.value = null;
-    resultVisible.value = true;
+    resultVisible.value = false;
     resultKey.value = '';
     baseSnapshot.value = null;
     releaseLayers();

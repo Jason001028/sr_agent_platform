@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -47,6 +49,44 @@ def test_compute_and_graphics_lists_do_not_double_count_process():
         nvmlDeviceGetGraphicsRunningProcesses=lambda handle: [process(7, 32), process(9, 10)],
     )
     assert gpu.nvml_processes(nvml, object()) == ({7: 32, 9: 10}, False)
+
+
+def test_missing_nvml_falls_back_to_device_totals_without_inventing_attribution(monkeypatch):
+    monkeypatch.setitem(sys.modules, "pynvml", None)
+    monkeypatch.setenv("SR_NVIDIA_SMI", "/opt/nvidia/bin/nvidia-smi")
+    result = subprocess.CompletedProcess([], 0, '0, GPU-one, "Test, GPU", 8192, 1024\n', "")
+    with patch.object(gpu.subprocess, "run", return_value=result) as run:
+        sampler = gpu.NodeSampler()
+        snapshot = sampler.sample()
+        assert sampler.sample() is snapshot
+    assert run.call_count == 1
+    assert run.call_args.args[0][0] == "/opt/nvidia/bin/nvidia-smi"
+    public = gpu.public_node(snapshot, local=True, slurm_nodes={}, agent_node=sampler.name)
+    assert public["source"] == "nvidia-smi"
+    [device] = public["gpus"]
+    assert device["name"] == "Test, GPU"
+    assert device["used_bytes"] == 1024**3 and device["total_bytes"] == 8 * 1024**3
+    assert device["process_complete"] is False
+    assert public["agent_configured"] is False
+
+
+def test_nvml_driver_error_reports_cli_failure_or_no_devices(monkeypatch):
+    class NvmlError(Exception):
+        pass
+
+    def unavailable():
+        raise NvmlError
+
+    monkeypatch.setitem(sys.modules, "pynvml", SimpleNamespace(NVMLError=NvmlError, nvmlInit=unavailable))
+    monkeypatch.delenv("SR_NVIDIA_SMI", raising=False)
+    with patch.object(gpu.shutil, "which", return_value=None):
+        assert gpu.NodeSampler().sample()["reason"] == "nvidia_smi_missing"
+    monkeypatch.setenv("SR_NVIDIA_SMI", "test-smi")
+    with patch.object(gpu.subprocess, "run", side_effect=subprocess.TimeoutExpired("test-smi", 1)):
+        assert gpu.NodeSampler().sample()["reason"] == "gpu_query_failed"
+    with patch.object(gpu.subprocess, "run",
+                      return_value=subprocess.CompletedProcess([], 6, "", "No devices were found")):
+        assert gpu.NodeSampler().sample()["state"] == "no_gpu"
 
 
 def test_process_owner_uses_cgroups_and_real_local_roots():

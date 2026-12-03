@@ -6,30 +6,19 @@
  *   点行选中 → 侧舱显示该 ROI 在「当前显示层（stretch 后 8bit thumb 像素）」的统计；
  *   选中 ROI 由 viewer store 按对象身份维护（TifCanvas 非绘制模式画高亮）。
  * - 统计全走 lib/roiStats.buildStats（与掩码栅格化同源判定；阈值 200/250 模块常量）。
- * - 任务状态：当前盘阵场景的最近 SR 队列任务（关联 lqPath + <stem>_mask.tif），
- *   queue store 实时 SSE；无 sceneId / 离开页面 → 整块隐藏/断开。
- * - 空态：无图 / 无 ROI 时给操作提示；无 sceneId 时任务块隐藏。
+ * - 空态：无图 / 无 ROI 时给操作提示。
  * - 置顶「待修复清单」（QcListPanel）：质检部门给的 .txt 的导入/标记/写回，自成一块，
  *   与本 tab 其余部分没有数据往来（它只借这里的显隐位置）。
  */
-import { computed, onUnmounted, ref, watch } from 'vue';
-import { useDiffStore } from '../stores/diff';
+import { computed, onUnmounted, watch } from 'vue';
 import { useViewerStore } from '../stores/viewer';
-import {
-  useQueueStore, tasksForScene, stateTone, pathLeafOf,
-} from '../stores/queue';
-import type { QueueTask } from '../lib/api.js';
 import type { RoiStats } from '../lib/roiStats.js';
 import { roiOrigGeom, STAT_HI, STAT_CLIP } from '../lib/roiStats.js';
 import QcListPanel from './QcListPanel.vue';
 import CompareListPanel from './CompareListPanel.vue';
 import DiffCandidatesPanel from './DiffCandidatesPanel.vue';
-import FineTuneTool from './FineTuneTool.vue';
 
 const viewer = useViewerStore();
-const diff = useDiffStore();
-const inspectOpen = ref(false);
-const queue = useQueueStore();
 
 const rec = computed(() => viewer.activeRec);
 const rois = computed(() => rec.value?.maskRois ?? []);
@@ -74,48 +63,6 @@ const selGeom = computed(() => {
   return rows.value[i]?.g ?? null;
 });
 
-/* ---------------- 任务状态（仅盘阵场景） ---------------- */
-const hasScene = computed(() => Boolean(rec.value?.sceneId));
-const sceneTasks = computed(() => {
-  const r = rec.value;
-  if (!r?.lqPath) return [];
-  return tasksForScene(queue.tasks, { lqPath: r.lqPath, stem: r.name }).slice(0, 8);
-});
-
-const STATE_TEXT: Record<string, string> = {
-  SUBMITTING: '提交中', PENDING: '排队', RUNNING: '运行中',
-  COMPLETED: '完成', FAILED: '失败', UNKNOWN: '未知',
-};
-function stateText(t: QueueTask): string {
-  return STATE_TEXT[t.state] ?? t.state;
-}
-function toneCls(t: QueueTask): string {
-  return 'st-' + stateTone(String(t.state));
-}
-function failReason(t: QueueTask): string {
-  if (t.state !== 'FAILED') return '';
-  if (t.failure_reason) return '失败原因：' + t.failure_reason;
-  return t.log_dir
-    ? '失败（历史记录，原因见目录 ' + pathLeafOf(t.log_dir) + '）'
-    : '任务失败';
-}
-
-// 任务实时跟踪只在「盘阵场景在场」时连（本地 TIF / 离线 / 面板未开 = 不发起网络）：
-// 一旦 activeRec 带 sceneId → SSE 订阅 + 拉一次（connect 幂等，切场景只刷新列表）；
-// 回到本地 / 页面离开 → 断开。
-watch(
-  () => viewer.activeRec?.sceneId,
-  (id) => {
-    if (id) {
-      queue.connect();
-      queue.list().catch(() => { /* list 内部已置 error，无需再抛 */ });
-    } else {
-      queue.disconnect();
-    }
-  },
-  { immediate: true },
-);
-
 /* 云量「当前视野」：pan/zoom 停稳后防抖刷新（只刷 cloudView，不重算整景/红叠）。 */
 let cloudTimer: ReturnType<typeof setTimeout> | null = null;
 watch(
@@ -127,7 +74,6 @@ watch(
   },
 );
 onUnmounted(() => {
-  queue.disconnect();
   if (cloudTimer) clearTimeout(cloudTimer);
 });
 
@@ -151,14 +97,10 @@ function areaText(a: number): string {
   if (a >= 1e3) return (a / 1e3).toFixed(1) + ' kpx²';
   return a + ' px²';
 }
-function fmtTime(ts: number): string {
-  return ts ? new Date(ts * 1000).toLocaleString() : '—';
-}
 </script>
 
 <template>
   <div class="rt">
-    <FineTuneTool />
     <!-- 置顶、不折叠：质检 TXT 是这块标签页的主入口，每次都要看，折起来只会多一次点击。
          「自动修复」开关也在这一块里（见 QcListPanel 的 .qc-go-row）。 -->
     <QcListPanel />
@@ -169,10 +111,13 @@ function fmtTime(ts: number): string {
 
     <!-- 差异候选：与点选清单相邻 —— 同样是「一列可点的区域」，但来自只读分析，
          点「加入掩码」才写进人工掩码。 -->
-    <details class="tool-group" :open="!!diff.result"><summary>差异定位 · 差异候选</summary><DiffCandidatesPanel /></details>
+    <section class="tool-group" aria-labelledby="diff-tools-title">
+      <h3 id="diff-tools-title" class="tool-group-title">差异定位 · 差异候选</h3>
+      <DiffCandidatesPanel />
+    </section>
 
-    <details class="tool-group" :open="inspectOpen" @toggle="inspectOpen = ($event.target as HTMLDetailsElement).open"><summary>影像工具 · ROI、云量与场景任务</summary>
-    <template v-if="inspectOpen">
+    <section class="tool-group" aria-labelledby="image-tools-title">
+      <h3 id="image-tools-title" class="tool-group-title">影像工具 · ROI 与云量</h3>
 
     <!-- 云量估算（阶段6 启发：无真实云掩码时 = 显示层高亮占比估算 + 疑似云区红叠） -->
     <section class="rt-sec">
@@ -263,39 +208,7 @@ function fmtTime(ts: number): string {
       <p v-else class="rt-empty">未选中 ROI —— 点上方「掩码区域」行看统计。</p>
     </section>
 
-    <!-- 任务状态（仅盘阵场景；本地 TIF / 离开页面隐藏） -->
-    <section v-if="hasScene" class="rt-sec">
-      <h4 class="rt-h hrow">
-        <span>任务状态</span>
-        <router-link class="goq" to="/queue">去队列页 →</router-link>
-      </h4>
-      <p v-if="queue.error" class="rt-err">{{ queue.error }}</p>
-      <ul v-if="sceneTasks.length" class="qt-list">
-        <li v-for="t in sceneTasks" :key="t.task_id" class="qt">
-          <div class="qt-l1">
-            <span class="tag" :class="toneCls(t)">{{ stateText(t) }}</span>
-            <span class="qt-id">#{{ t.task_id }}</span>
-            <span class="qt-scale">×{{ t.params.sr_scale }}</span>
-          </div>
-          <div class="qt-l2" :title="t.params.mask_path ?? ''">
-            掩码 {{ pathLeafOf(t.params.mask_path ?? '') }}
-            <span class="qt-time">{{ fmtTime(t.updated_at) }}</span>
-          </div>
-          <p v-if="t.state === 'FAILED'" class="qt-reason">{{ failReason(t) }}</p>
-          <details v-if="t.log_dir || t.fingerprint" class="qt-more">
-            <summary>明细</summary>
-            <p class="qt-mono">fp: {{ t.fingerprint }}</p>
-            <p class="qt-mono">log_dir: {{ t.log_dir }}</p>
-          </details>
-        </li>
-      </ul>
-      <div v-else-if="!queue.loading" class="rt-empty">
-        <p>该场景暂无 SR 提交。在「绘制掩码」框选后点工具栏「提交 SR」，即在此实时跟踪。</p>
-        <router-link class="goq" to="/queue">去队列页填写 →</router-link>
-      </div>
-      <p v-else class="rt-empty">加载队列中…</p>
     </section>
-    </template></details>
   </div>
 </template>
 
@@ -311,17 +224,15 @@ function fmtTime(ts: number): string {
   background: var(--surface);
 }
 .tool-group > summary { min-height: 36px; align-content: center; cursor: pointer; font-size: 12px; color: var(--ink-sub); }
+.tool-group-title { display: flex; align-items: center; min-height: 36px; margin: 0; font-size: 12px; font-weight: 600; color: var(--ink); }
 .tool-group { border-bottom: 1px solid var(--line); }
 .tool-group[open] > summary { color: var(--ink); }
 .rt-sec { background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-ctrl); padding: 8px 10px; }
 .rt-h { margin: 0 0 6px; font-size: 12px; font-weight: 600; color: var(--ink); }
 .rt-h.hrow { display: flex; align-items: center; justify-content: space-between; }
-.goq { font-size: 11px; color: var(--accent-ink); text-decoration: none; font-weight: 500; }
-.goq:hover { text-decoration: underline; }
 
 .rt-empty { margin: 0; color: var(--ink-sub); font-size: 12px; line-height: 1.7; }
 .rt-empty p { margin: 0 0 6px; }
-.rt-err { margin: 0 0 6px; color: var(--err); font-size: 12px; }
 
 .cbtn {
   height: 26px; padding: 0 12px;
@@ -366,32 +277,6 @@ function fmtTime(ts: number): string {
 .st-grid dd { margin: 0; font-size: 12.5px; font-weight: 600; color: var(--ink); font-family: var(--font-mono); }
 .st-grid .pct dd { color: var(--accent-deep); }
 .st-note { margin: 6px 0 0; font-size: 11px; color: var(--ink-faint); }
-
-/* 任务列表 */
-.qt-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-.qt { border: 1px solid var(--line); border-radius: var(--r-ctrl); background: var(--surface); padding: 6px 8px; }
-.qt-l1 { display: flex; align-items: center; gap: 7px; }
-.tag {
-  display: inline-block; font-size: 10px; padding: 1px 8px;
-  border-radius: var(--r-pill); white-space: nowrap; border: 1px solid transparent;
-}
-.st-pending { background: var(--warn-bg); color: var(--warn); border-color: var(--warn-line); }
-.st-run { background: var(--accent-soft); color: var(--accent-deep); border-color: rgba(61,169,164,0.3); }
-.st-ok { background: var(--ok-bg); color: var(--ok); border-color: var(--ok-line); }
-.st-fail { background: var(--err-bg); color: var(--err); border-color: var(--err-line); }
-.st-muted { background: var(--surface-2); color: var(--ink-sub); border-color: var(--line); }
-.qt-id { font-family: var(--font-mono); font-size: 11px; color: var(--ink-sub); }
-.qt-scale { font-size: 11px; color: var(--ink-faint); }
-.qt-l2 {
-  margin-top: 3px; font-size: 11px; color: var(--ink-body);
-  display: flex; justify-content: space-between; align-items: center; gap: 6px;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.qt-time { color: var(--ink-faint); font-size: 10px; flex: none; }
-.qt-reason { margin: 4px 0 0; font-size: 11px; color: var(--err); word-break: break-all; }
-.qt-more { margin-top: 4px; font-size: 11px; color: var(--ink-sub); }
-.qt-more summary { cursor: pointer; color: var(--ink-sub); }
-.qt-mono { margin: 2px 0 0; font-size: 10px; font-family: var(--font-mono); color: var(--ink-faint); word-break: break-all; }
 
 /* 云量卡「叠加」开关 */
 .ob {

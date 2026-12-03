@@ -19,9 +19,12 @@ from backend.services.preview_jpg import source_revision
 from backend.services.raster_window import RasterUnavailable
 
 
-class OpenRequest(BaseModel):
+class SourceRequest(BaseModel):
     scene_id: str
     revision: str | None = None
+
+
+class OpenRequest(SourceRequest):
     center: tuple[StrictInt, StrictInt]
     polygon: list[tuple[StrictInt, StrictInt]] | None = None
 
@@ -69,7 +72,7 @@ def fine_tune_router(resolve):
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(422, str(exc)) from exc
 
-    def preview(store, req):
+    def source_body(req):
         source = ensure_allowed(resolve(req.scene_id), kind='file')
         if is_preview_only(source):
             raise tune.FineTuneConflict('当前影像仅供预览')
@@ -77,13 +80,29 @@ def fine_tune_router(resolve):
         _, body = repair_sr.repair_body(source.parent, pinned)
         if body != source:
             raise tune.FineTuneConflict('请打开已完成局部 SR 的正式 PAN')
+        return body
+
+    def assert_revision(req, body):
+        if req.revision and source_revision(body) != req.revision:
+            raise tune.FineTuneConflict('Viewer 中的 PAN 已过期，请刷新影像后重试')
+
+    def eligible(store, req):
+        try:
+            body = source_body(req)
+            assert_revision(req, body)
+            tune.bind(store, body, tune.read_state(body))
+        except (OSError, PathDeniedError, RuntimeError, ValueError):
+            return {'eligible': False}
+        return {'eligible': True}
+
+    def preview(store, req):
+        body = source_body(req)
         state = tune.read_state(body)
         if state['pending']:
             with repair_sr.repair_run_directory(body.parent / 'Debug', body):
                 state = tune.read_state(body)
                 tune.recover(body, state)
-        if req.revision and source_revision(body) != req.revision:
-            raise tune.FineTuneConflict('Viewer 中的 PAN 已过期，请刷新影像后重试')
+        assert_revision(req, body)
         binding = tune.bind(store, body, state)
         pixels, flags, meta = tune.frozen_window(binding, req.center, req.polygon)
         token = put(binding, req.center, req.polygon, meta['upper'])
@@ -119,6 +138,10 @@ def fine_tune_router(resolve):
             pass
         return {**result, 'scene_id': scene_id_abs(binding.body), 'token': token,
                 'undo_available': bool(token) and result['undo_available']}
+
+    @router.post('/eligibility')
+    async def eligibility(req: SourceRequest, request: Request):
+        return await run_in_threadpool(eligible, request.app.state.store, req)
 
     @router.post('/open')
     async def open_region(req: OpenRequest, request: Request):

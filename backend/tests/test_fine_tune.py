@@ -6,12 +6,17 @@ import shutil
 import threading
 from types import SimpleNamespace
 from unittest.mock import patch
+from xml.etree import ElementTree as ET
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 import numpy as np
 import pytest
 
 from SR_code.variants import repair_sr
+from backend.api import fine_tune
 from backend.services import fine_tune as tune
+from backend.services.preview_jpg import source_revision
 from backend.tests import allowed_roots_env
 
 
@@ -182,3 +187,53 @@ def test_worker_compensation_golden_vector():
     np.testing.assert_array_equal(tune.adjust(pixels, flags, meta,
                                                dict(brightness=7, sharpness=50, contrast=10)),
                                   [[10, 20, 30, 40], [50, 27, 79, 80], [90, 100, 110, 120]])
+
+
+def test_fine_tune_eligibility_requires_the_exact_published_revision(tmp_path, monkeypatch):
+    for name, value in allowed_roots_env(tmp_path).items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("SR_PREVIEW_ROOTS", raising=False)
+    scene = tmp_path / "scene"
+    debug = scene / "Debug"
+    debug.mkdir(parents=True)
+    (scene / "scene_meta.xml").write_text("<root><SolarAzimuth/></root>")
+    body, sibling, mask = (scene / name for name in ("PAN.tif", "PAN_sr.tif", "PAN_mask.tif"))
+    for path in (body, sibling, mask):
+        path.write_bytes(b"fixture")
+    config = tmp_path / "run.xml"
+    root = ET.Element("config")
+    for name, value in (
+        ("RepairMode", fine_tune.repair_sr.MODE), ("DatarootLQ", str(scene)), ("MaskPath", str(mask)),
+    ):
+        ET.SubElement(root, name).text = value
+    ET.ElementTree(root).write(config, encoding="utf-8")
+    receipt = debug / ("_SRREPAIR_" + hashlib.sha256(config.read_bytes()).hexdigest() + ".json")
+
+    class Store:
+        def list_sr_tasks(self, limit):
+            return [{"status": "COMPLETED", "config_xml": str(config), "task_id": 1,
+                     "params": {"lq_path": str(scene)}}]
+
+    app = FastAPI()
+    app.state.store = Store()
+    sources = {"body": body, "sibling": sibling}
+    app.include_router(fine_tune.fine_tune_router(sources.__getitem__))
+
+    def eligible(client, scene_id, revision=None):
+        response = client.post("/api/fine-tune/eligibility",
+                               json={"scene_id": scene_id, "revision": revision})
+        assert response.status_code == 200
+        return response.json()["eligible"]
+
+    with TestClient(app) as client:
+        assert not eligible(client, "body")
+        receipt.write_text(json.dumps({
+            "mode": fine_tune.repair_sr.MODE, "output": str(body),
+            "output_signature": fine_tune.repair_sr.signature(body),
+            "publication_mask": {"path": str(mask), "identity": fine_tune.repair_sr.pan_identity(mask)},
+        }), encoding="utf-8")
+        assert eligible(client, "body", source_revision(body))
+        assert not eligible(client, "body", "stale")
+        assert not eligible(client, "sibling")
+        mask.write_bytes(b"changed mask")
+        assert not eligible(client, "body")

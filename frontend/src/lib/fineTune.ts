@@ -27,16 +27,21 @@ export interface FineTuneMeta extends FineTuneRevision {
   brightness_step: number;
 }
 
-async function send(action: string, body: object) {
+async function send(action: string, body: object, signal?: AbortSignal) {
   const response = await fetch(apiUrl(loadSrConfig(), `/api/fine-tune/${action}`), {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-    cache: 'no-store',
+    cache: 'no-store', signal,
   });
   if (!response.ok) {
     const failure = await response.json().catch(() => null);
     throw new Error(typeof failure?.detail === 'string' ? failure.detail : `微调请求失败（${response.status}）`);
   }
   return response;
+}
+
+export async function fineTuneEligible(scene_id: string, revision: string | null | undefined, signal: AbortSignal) {
+  const response = await send('eligibility', { scene_id, revision }, signal);
+  return (await response.json()).eligible === true;
 }
 
 export async function openFineTune(target: FineTuneTarget) {

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
 import { useViewerStore } from '../stores/viewer';
-import { openFineTune, writeFineTune, type FineTuneMeta, type FineTuneParams, type FineTuneRevision } from '../lib/fineTune';
+import { fineTuneEligible, openFineTune, writeFineTune, type FineTuneMeta, type FineTuneParams, type FineTuneRevision } from '../lib/fineTune';
 import FineTuneComparison from './FineTuneComparison.vue';
 
 const viewer = useViewerStore();
@@ -12,7 +12,6 @@ const busy = ref(false);
 const opening = ref(false);
 const refreshing = ref(false);
 const error = ref('');
-const notice = ref('');
 const before = shallowRef<Uint8ClampedArray | null>(null);
 const after = shallowRef<Uint8ClampedArray | null>(null);
 const outline = ref('');
@@ -24,9 +23,26 @@ const rendering = ref(false);
 const params = reactive<FineTuneParams>({ brightness: 0, sharpness: 0, contrast: 0 });
 const brightnessRange = ref(128);
 const latest = shallowRef<{ id: number; revision: FineTuneRevision }>();
-const canOpen = computed(() => !!viewer.activeRec?.lqPath && !!viewer.activeRec.sceneId
-  && !viewer.activeRec.previewOnly && !viewer.drawMode);
-const canUndo = computed(() => latest.value?.id === viewer.activeId && latest.value.revision.undo_available);
+const eligible = ref(false);
+const checking = ref(false);
+const canOpen = computed(() => eligible.value && !!viewer.activeRec?.thumb && !viewer.drawMode);
+const canUndo = computed(() => canOpen.value && latest.value?.id === viewer.activeRec?.id && latest.value?.revision.undo_available);
+watch([
+  () => viewer.activeRec?.id, () => viewer.activeRec?.sceneId, () => viewer.activeRec?.srcRev,
+  () => viewer.activeRec?.lqPath, () => viewer.activeRec?.previewOnly, () => viewer.activeRec?.stageKind,
+], (_, __, cleanup) => {
+  eligible.value = false;
+  checking.value = false;
+  const rec = viewer.activeRec;
+  if (!rec?.sceneId || !rec.lqPath || rec.previewOnly || rec.stageKind === 'nosr' || rec.stageKind === 'mask') return;
+  const request = new AbortController();
+  cleanup(() => request.abort());
+  checking.value = true;
+  void fineTuneEligible(rec.sceneId, rec.srcRev, request.signal)
+    .then(result => { if (!request.signal.aborted) eligible.value = result; })
+    .catch(() => { /* Keep the entry disabled while the product cannot be verified. */ })
+    .finally(() => { if (!request.signal.aborted) checking.value = false; });
+}, { immediate: true });
 const roiLabel = ref('');
 let sourceId = 0;
 let generation = 0;
@@ -84,13 +100,11 @@ watch(params, () => {
 });
 
 async function open() {
+  if (!canOpen.value) return;
   const target = viewer.fineTuneTarget();
-  if (!target) {
-    notice.value = '请打开已完成局部 SR 的盘阵 PAN';
-    return;
-  }
+  if (!target) return;
   close();
-  error.value = notice.value = '';
+  error.value = '';
   sourceId = target.id;
   const roi = viewer.roiSelIndex();
   const total = viewer.activeRec?.maskRois?.length ?? 0;
@@ -152,7 +166,7 @@ async function publish(undo = false) {
   if (!revision?.token || busy.value || (!undo && (invalid.value || rendering.value || !changed.value))) return;
   const id = active.value ? sourceId : latest.value!.id;
   busy.value = true;
-  error.value = notice.value = '';
+  error.value = '';
   try {
     const result = await writeFineTune(revision.token, undo ? undefined : { ...params });
     latest.value = { id, revision: result };
@@ -160,14 +174,13 @@ async function publish(undo = false) {
     let displayed = false;
     try { displayed = await viewer.refreshFineTunedPan(id, result); }
     catch { /* The committed revision can be refreshed from the Viewer later. */ }
-    notice.value = displayed ? (undo ? '已撤销微调' : '微调已应用')
-      : (undo ? '已撤销微调，请刷新 Viewer 影像' : '微调已应用，请刷新 Viewer 影像');
-    viewer.showToast(notice.value);
+    viewer.showToast(displayed ? (undo ? '已撤销微调' : '微调已应用')
+      : (undo ? '已撤销微调，请刷新 Viewer 影像' : '微调已应用，请刷新 Viewer 影像'));
     busy.value = false;
     close();
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err);
-    if (!active.value) notice.value = error.value;
+    if (!active.value) viewer.showErr(error.value);
   } finally {
     busy.value = refreshing.value = false;
   }
@@ -177,16 +190,16 @@ onBeforeUnmount(() => { generation++; stopWorker(); });
 
 <template>
   <div class="fine-entry">
-    <button type="button" class="fine-launch" :disabled="!canOpen || busy"
-      title="选中局部 ROI，或将修复区域置于视野中央" @click="open">超分局部微调</button>
-    <button v-if="canUndo" type="button" class="fine-undo-entry" :disabled="busy" @click="publish(true)">撤销微调</button>
-    <p v-if="notice" role="status">{{ notice }}</p>
+    <button v-if="canUndo" type="button" class="outbtn" :disabled="busy" @click="publish(true)">撤销微调</button>
+    <button type="button" class="outbtn" :disabled="!canOpen || busy" data-e2e="fine-tune"
+      :title="canOpen ? '选中局部 ROI，或将修复区域置于视野中央' : checking ? '正在核对超分结果' : viewer.drawMode ? '请先退出掩码绘制' : '仅已核验的局部超分产物可微调'"
+      @click="open">超分结果微调</button>
   </div>
   <Teleport to="body">
     <dialog v-if="active" ref="dialog" class="fine-dialog" aria-labelledby="fine-title"
       @cancel.prevent="close" @keydown.stop>
       <header class="fine-head">
-        <h2 id="fine-title">超分局部微调</h2><span>{{ roiLabel }}</span>
+        <h2 id="fine-title">超分结果微调</h2><span>{{ roiLabel }}</span>
         <button type="button" aria-label="关闭" :disabled="busy" @click="close">×</button>
       </header>
       <div v-if="opening" class="fine-wait" role="status">正在读取原生 DN 和修复掩码…</div>
@@ -225,10 +238,9 @@ onBeforeUnmount(() => { generation++; stopWorker(); });
 </template>
 
 <style scoped>
-.fine-entry{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:8px 0}
-.fine-entry button,.fine-footer button{border:1px solid #bfd3c9;border-radius:9px;padding:8px 12px;background:#edf5ef;color:#183f39;font:inherit;font-weight:650;cursor:pointer}
-.fine-entry button:disabled,.fine-footer button:disabled{opacity:.45;cursor:default}
-.fine-entry p{width:100%;margin:1px 0 0;font-size:12px;color:var(--ink-sub)}
+.fine-entry{display:flex;align-items:center;gap:6px;flex:none}
+.fine-footer button{border:1px solid #bfd3c9;border-radius:9px;padding:8px 12px;background:#edf5ef;color:#183f39;font:inherit;font-weight:650;cursor:pointer}
+.fine-footer button:disabled{opacity:.45;cursor:default}
 .fine-dialog{width:min(1168px,calc(100vw - 32px));max-width:none;max-height:calc(100vh - 26px);box-sizing:border-box;padding:21px 24px 19px;border:1px solid #e0e9e2;border-radius:16px;background:#f8faf8;color:#183f39;box-shadow:0 8px 28px #183f3918;overflow:auto;animation:fine-open 215ms cubic-bezier(.22,1,.36,1)}
 .fine-dialog::backdrop{background:#102a2357}
 .fine-head{display:flex;align-items:center;gap:16px;margin:0 0 15px}

@@ -14,7 +14,8 @@
 *.tar.gz
 
 # 离线交付打包产物
-release/
+release/*
+!release/deploy_v1.3_logo.sh
 
 # 实施计划（内部参考，不入库）
 docs/planning/web-plan.md

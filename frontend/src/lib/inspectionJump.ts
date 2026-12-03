@@ -166,6 +166,7 @@ export async function jumpToInspectionScene(name: string, imageUrl?: string | nu
     return msg;
   }
 
+  diff.resultVisible = true;
   viewer.setCompareMode('click');
   // 「点选对比」要让人看得见：把工具栏下方那条对比条展开，同时调出差异定位的
   // 设置浮层（显示方式那一栏正停在「独立热力图」）。

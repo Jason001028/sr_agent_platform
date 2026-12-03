@@ -211,11 +211,11 @@ onBeforeUnmount(() => {
           <div class="diff-section-title">显示方式<span v-if="diff.result">{{ diff.resultVisible ? '显示中' : '已隐藏' }}</span></div>
           <div class="seg" role="radiogroup" aria-label="显示方式">
             <button type="button" :class="{ on: diff.display === 'regions' }" role="radio"
-              :aria-checked="diff.display === 'regions'" @click="diff.display = 'regions'">原图标记</button>
+              :aria-checked="diff.display === 'regions'" @click="diff.display = 'regions'; diff.resultVisible = true">原图标记</button>
             <button type="button" :class="{ on: diff.display === 'heat' }" role="radio"
-              :aria-checked="diff.display === 'heat'" @click="diff.display = 'heat'">独立热力图</button>
+              :aria-checked="diff.display === 'heat'" @click="diff.display = 'heat'; diff.resultVisible = true">独立热力图</button>
             <button type="button" :class="{ on: diff.display === 'overlay' }" role="radio"
-              :aria-checked="diff.display === 'overlay'" @click="diff.display = 'overlay'">热力叠加</button>
+              :aria-checked="diff.display === 'overlay'" @click="diff.display = 'overlay'; diff.resultVisible = true">热力叠加</button>
           </div>
           <template v-if="diff.display === 'overlay'">
             <label class="diff-field diff-inline">

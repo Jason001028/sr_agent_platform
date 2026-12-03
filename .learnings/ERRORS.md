@@ -155,3 +155,19 @@ Bash brace expansion in a file argument is parsed as invalid syntax by PowerShel
 ## 2026-11-30 Vitest targeted runs
 
 Vitest 3 interprets a test path immediately after `--silent` as the option value. Place file filters before `--silent` or pass `--silent=true` explicitly.
+
+## 2026-12-02 Testing a CentOS deployment in Git Bash
+
+Git Bash lacks `flock` and GNU tar treats drive-prefixed archive names as remote paths. Stub the lock in an isolated deployment fixture and use relative archive names. When capturing native Python output in Bash, write LF-delimited digests to binary stdout to avoid a trailing CR in SHA256 comparisons. The Python 3.9 install lacked pytest, so the fixture ran with the existing Python 3.11 install.
+
+## 2026-12-02 SR deployment and systemd KillMode
+
+Production loaded both staged scripts with Python 3.6, then the deploy stopped before any code switch because the installed service did not match the repository template's KillMode. Preflight now checks the live service. For modes that clean up the service cgroup, verify that only the API main process remains before stopping it. Retain the queue and detached-worker checks.
+
+## 2026-12-02 SR deployment batch diagnosis
+
+Preflight printed only an ID for a persisted batch that blocked deployment. Print its status and phase, and exclude explicitly read-only inspection goals, which share the batch kind and can also have production mode.
+
+## 2026-12-02 Fine-tune eligibility fixture on Windows
+
+The array path guard interprets drive letters through `SR_DRIVE_MAP`. Map the temporary fixture drive to itself when testing real path checks on Windows, so the receipt checks receive the same paths on Windows and Linux.

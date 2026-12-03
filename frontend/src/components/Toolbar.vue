@@ -19,6 +19,7 @@ import { isIntermediateStage } from '../lib/stage';
 import HistogramStretch from './HistogramStretch.vue';
 import AppIcon from './AppIcon.vue';
 import SRSubmitFeedback from './SRSubmitFeedback.vue';
+import FineTuneTool from './FineTuneTool.vue';
 import { useQueueStore } from '../stores/queue';
 import { useRouter } from 'vue-router';
 
@@ -192,17 +193,20 @@ function onPick(e: Event) {
          （分屏点哪半哪半就是活动侧，与掩码/云量/统计跟随活动侧同一条规则），所以不再是
          「画到哪一格不明确」。仍置灰的只有一件事：活动侧是本轮超分产物 / NOSR
          （掩码建在本体影像网格上，在产物上画，坐标写进掩码文件整片都是错的）。 -->
-    <button
-      type="button"
-      class="outbtn mask-draw-button"
-      :class="{ on: store.drawMode }"
-      :aria-pressed="store.drawMode"
-      :disabled="intermediate"
-      :title="intermediate ? roTitle : ''"
-      @click="toggleMask"
-    >
-      绘制掩码
-    </button>
+    <div class="tb-mask-actions">
+      <FineTuneTool />
+      <button
+        type="button"
+        class="outbtn mask-draw-button"
+        :class="{ on: store.drawMode }"
+        :aria-pressed="store.drawMode"
+        :disabled="intermediate"
+        :title="intermediate ? roTitle : ''"
+        @click="toggleMask"
+      >
+        绘制掩码
+      </button>
+    </div>
     <button type="button" class="btn" :disabled="store.busy" @click="store.genMask()">
       生成掩码
     </button>
@@ -270,14 +274,16 @@ function onPick(e: Event) {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 16px;
-  height: 48px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 7px 16px;
+  min-height: 48px;
   color: var(--tb-fg);
   background: var(--tb-bg);
   border-bottom: 1px solid var(--tb-divider);
   z-index: 5;
 }
+.tb-mask-actions { display: inline-flex; flex: none; align-items: center; gap: 8px; }
 
 /* ---- 控件共通骨架：高度 / 圆角 / 描边 / 字号 / 过渡只写这一处 ---- */
 .diff-visibility{display:inline-flex;align-items:center;gap:4px;flex:none;height:32px;padding:0 7px;border:1px solid var(--tb-border);border-radius:8px;background:var(--tb-surface);color:var(--tb-fg);font:inherit;font-size:12px;cursor:pointer}
@@ -286,6 +292,7 @@ function onPick(e: Event) {
 .toolbar.toolbar-popover-open { z-index:7 }
 .btn,
 .outbtn,
+:deep(.fine-entry .outbtn),
 .cmp-btn,
 .set-btn,
 .loc-btn {
@@ -314,12 +321,14 @@ function onPick(e: Event) {
 }
 .btn:hover:not(:disabled),
 .outbtn:hover:not(:disabled),
+:deep(.fine-entry .outbtn:hover:not(:disabled)),
 .cmp-btn:hover,
 .loc-btn:hover {
   background: var(--tb-hover);
 }
 .btn:focus-visible,
 .outbtn:focus-visible,
+:deep(.fine-entry .outbtn:focus-visible),
 .cmp-btn:focus-visible,
 .set-btn:focus-visible,
 .loc-btn:focus-visible {
@@ -327,6 +336,7 @@ function onPick(e: Event) {
   outline-offset: 1px;
 }
 .btn:disabled,
+.toolbar :deep(.fine-entry .outbtn:disabled),
 .outbtn:disabled {
   background: var(--tb-disabled-bg);
   color: var(--tb-disabled-fg);

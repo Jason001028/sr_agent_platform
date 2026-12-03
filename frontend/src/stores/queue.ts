@@ -449,9 +449,7 @@ export const useQueueStore = defineStore('queue', () => {
     }
   }
 
-  /** 订阅队列 SSE。**引用计数**：同一个订阅被多处持有（App 外壳常驻、任务队列页、
-      查看器侧舱），每处 mount/进入场景各 connect 一次、unmount/离开各 disconnect 一次，
-      计数归零才真的断开。所以任何一处退订都不会掐掉别人的提醒。 */
+  /** 订阅队列 SSE。App 外壳和任务队列页各持一份引用，计数归零时关闭连接。 */
   function connect(): void {
     _refs++;
     if (_dispose || _retry !== null) return;      // 已在连 / 正在等重连

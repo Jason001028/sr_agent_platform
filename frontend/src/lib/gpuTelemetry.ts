@@ -19,6 +19,8 @@ export interface GpuNode {
   sampled_at: number | null;
   agent_configured: boolean;
   gpus: GpuSample[];
+  source?: 'nvidia-smi';
+  reason?: 'nvidia_smi_missing' | 'gpu_query_failed';
 }
 
 export interface GpuTelemetrySnapshot {

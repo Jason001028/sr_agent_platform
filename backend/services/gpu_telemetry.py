@@ -1,5 +1,6 @@
 """On-demand NVML sampling and process attribution for Compute Pulse."""
 from concurrent.futures import ThreadPoolExecutor
+import csv
 from functools import lru_cache
 import getpass
 import json
@@ -65,8 +66,48 @@ def process_owner(pid, local_roots, agent_cgroups):
         return "unreadable", None
 
 
-def unavailable(node, state="unavailable"):
-    return {"node": node, "state": state, "sampled_at": None, "gpus": []}
+def unavailable(node, state="unavailable", reason=None):
+    return {"node": node, "state": state, "sampled_at": None, "gpus": [],
+            **({"reason": reason} if reason else {})}
+
+
+def sample_smi(node):
+    executable = os.environ.get("SR_NVIDIA_SMI") or shutil.which("nvidia-smi")
+    if not executable:
+        return unavailable(node, reason="nvidia_smi_missing")
+    try:
+        result = subprocess.run(
+            [executable, "--query-gpu=index,uuid,name,memory.total,memory.used",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return unavailable(node, reason="gpu_query_failed")
+    if any(line.strip().rstrip(".").lower() == "no devices were found"
+           for line in (result.stdout + "\n" + result.stderr).splitlines()):
+        return unavailable(node, "no_gpu")
+    if result.returncode:
+        return unavailable(node, reason="gpu_query_failed")
+    devices = []
+    rows = list(csv.reader(result.stdout.splitlines(), skipinitialspace=True))
+    for row in rows:
+        if len(row) != 5:
+            continue
+        index, uuid, name, total, used = (value.strip() for value in row)
+        try:
+            index, total, used = int(index), int(total), int(used)
+        except ValueError:
+            continue
+        if index < 0 or not uuid or not name or not 0 <= used <= total or total <= 0:
+            continue
+        devices.append({"index": index, "uuid": uuid, "name": name,
+                        "total_bytes": total * 1024**2, "used_bytes": used * 1024**2,
+                        "process_complete": False})
+    if not devices:
+        return unavailable(node, reason="gpu_query_failed")
+    return {"node": node, "state": "ok" if len(devices) == len(rows) else "partial",
+            "sampled_at": time.time(), "gpus": devices, "source": "nvidia-smi"}
 
 
 def nvml_text(value):
@@ -76,16 +117,16 @@ def nvml_text(value):
 def nvml_processes(nvml, handle):
     processes = {}
     complete = True
-    for read in (nvml.nvmlDeviceGetComputeRunningProcesses, nvml.nvmlDeviceGetGraphicsRunningProcesses):
+    for name in ("nvmlDeviceGetComputeRunningProcesses", "nvmlDeviceGetGraphicsRunningProcesses"):
         try:
-            for process in read(handle):
+            for process in getattr(nvml, name)(handle):
                 memory = process.usedGpuMemory
                 if memory is None or memory < 0 or memory >= 2**63:
                     complete = False
                     continue
                 # NVML can report the same CUDA/graphics PID in both lists.
                 processes[process.pid] = max(processes.get(process.pid, 0), memory)
-        except nvml.NVMLError:
+        except (nvml.NVMLError, AttributeError):
             complete = False
     return processes, complete
 
@@ -112,21 +153,22 @@ class NodeSampler:
     def _read(self, local_roots):
         try:
             import pynvml as nvml
-        except ImportError:
-            return unavailable(self.name)
+            nvml_error = nvml.NVMLError
+        except (ImportError, AttributeError, OSError):
+            return sample_smi(self.name)
         try:
             if self._nvml is None:
                 nvml.nvmlInit()
                 self._nvml = nvml
             count = nvml.nvmlDeviceGetCount()
-        except nvml.NVMLError:
+        except (nvml_error, AttributeError, OSError):
             if self._nvml is not None:
                 try:
                     nvml.nvmlShutdown()
-                except nvml.NVMLError:
+                except (nvml_error, AttributeError, OSError):
                     pass
                 self._nvml = None
-            return unavailable(self.name)
+            return sample_smi(self.name)
         owners = {}
         devices = []
         for index in range(count):
@@ -138,7 +180,7 @@ class NodeSampler:
                     "name": nvml_text(nvml.nvmlDeviceGetName(handle)),
                     "total_bytes": int(memory.total), "used_bytes": int(memory.used),
                 }
-            except nvml.NVMLError:
+            except (nvml_error, AttributeError):
                 continue
             processes, complete = nvml_processes(nvml, handle)
             claims = {"agent": 0, "local": 0, "resident": 0, "slurm": {}}
@@ -154,7 +196,7 @@ class NodeSampler:
                     claims[owner] += amount
             devices.append({**device, "claims": claims, "process_complete": complete})
         if not devices:
-            return unavailable(self.name, "no_gpu" if count == 0 else "unavailable")
+            return unavailable(self.name, "no_gpu") if count == 0 else sample_smi(self.name)
         return {"node": self.name, "state": "ok" if len(devices) == count else "partial",
                 "sampled_at": time.time(), "gpus": devices,
                 "agent_configured": bool(self.agent_groups) and os.name == "posix"}
@@ -255,9 +297,14 @@ def public_node(snapshot, *, local, slurm_nodes, agent_node):
     state = snapshot["state"]
     if len(devices) != len(snapshot["gpus"]):
         state = "partial" if devices else "unavailable"
-    return {"node": node, "state": state, "sampled_at": snapshot["sampled_at"],
+    public = {"node": node, "state": state, "sampled_at": snapshot["sampled_at"],
             "agent_configured": node == agent_node and snapshot.get("agent_configured") is True,
             "gpus": sorted(devices, key=lambda gpu: gpu["index"])}
+    if snapshot.get("source") == "nvidia-smi":
+        public["source"] = "nvidia-smi"
+    if snapshot.get("reason") in ("nvidia_smi_missing", "gpu_query_failed"):
+        public["reason"] = snapshot["reason"]
+    return public
 
 
 class GpuTelemetry:

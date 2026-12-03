@@ -3611,7 +3611,8 @@ export const useViewerStore = defineStore('viewer', () => {
 
   function fineTuneTarget(): FineTuneTarget | null {
     const rec = activeRec.value;
-    if (!rec?.thumb || !rec.sceneId || !rec.lqPath || rec.previewOnly || isIntermediateStage(rec.stageKind)) return null;
+    if (!rec?.thumb || !rec.sceneId || !rec.lqPath || rec.previewOnly
+        || rec.stageKind === 'nosr' || rec.stageKind === 'mask' || drawMode.value) return null;
     const area = currentViewRect();
     const middle: Pt = area ? [(area.x0 + area.x1) / 2, (area.y0 + area.y1) / 2]
       : [rec.thumb.width / 2, rec.thumb.height / 2];
@@ -3929,7 +3930,7 @@ export const useViewerStore = defineStore('viewer', () => {
     if (rec.tileDisplay === 'binary' || !rec.thumb) return;
     if(rec.displayStretch){renderDisplayStretch(rec,false);return;}
     if (!materializePreviewPixels(rec) || !rec.src) return;
-    const ctx = (rec.thumb as unknown as HTMLCanvasElement).getContext('2d');
+    const ctx = rec.thumb.getContext('2d');
     if (!ctx) return;
     // 逐带拉伸/上屏：16384 档位整幅 RGBA 又是约 1GB，一次分配会把
     // 「画布 + Float32 + RGBA」叠到 3GB 以上。带高按约 16MB 输出反推，
@@ -3942,7 +3943,7 @@ export const useViewerStore = defineStore('viewer', () => {
       const rgba = stretchRgba(rec.src.subarray(y * w * nb, (y + rows) * w * nb),
         w, rows, nb, rec.stats, baked ? 'linear' : mode, rec.invert, undefined,
         baked ? { low: 0, high: 255 } : undefined);
-      ctx.putImageData(new ImageData(rgba as Uint8ClampedArray<ArrayBuffer>, w, rows), 0, y);
+      ctx.putImageData(browserKit.createImageData(rgba, w, rows), 0, y);
     }
     rec.paintedMode = mode;
   }
@@ -4068,11 +4069,43 @@ export const useViewerStore = defineStore('viewer', () => {
         rec.progressivePreview?'TIFF 采样 DN · 渐进概览':'TIFF 采样 DN · '+(p.nb===1?'单波段':'首波段直方图，RGB 共用范围')};
   }
   function histogramSnapshot(scope=histogramScope.value){return histogramForRec(histogramRec.value,scope);}
-  let repairTone: {
+  type RepairTone = {
     automatic: boolean;
     saved: { rec: ViewerRec; key: string; display?: string; settings?: DisplayStretch;
       defaultMode?: StretchMode; paintedMode: ViewerRec['paintedMode'] }[];
-  } | null = null;
+  };
+  let repairTone: RepairTone | null = null;
+
+  type StretchPresetChange = {
+    mode: StretchMode;
+    before: ReturnType<typeof capturePresetDisplay>[];
+    after: DisplayStretch[];
+    linkBefore: typeof stretchLink.value;
+    linkAfter: typeof stretchLink.value;
+    repair: RepairTone | null;
+    automatic?: boolean;
+    globalBefore: StretchMode;
+    previousGlobalVersion?: number;
+    sharedPair?: string;
+  };
+  const stretchPresets = new WeakMap<DisplayStretch, StretchPresetChange>();
+  let globalPresetVersion: number | undefined;
+
+  function capturePresetDisplay(rec: ViewerRec) {
+    return { id: rec.id, settings: rec.displayStretch, display: rec.tileDisplay, painted: rec.paintedMode,
+      defaultMode: rec.stretchDefaultMode, sourceRev: rec.srcRev };
+  }
+
+  function currentStretchPreset() {
+    const settings = histogramRec.value?.displayStretch;
+    const change = settings && stretchPresets.get(settings);
+    if (change?.linkAfter === stretchLink.value && change.repair === repairTone
+      && change.before.every(({ id, sourceRev }, i) => {
+        const rec = recs.value.find(target => target.id === id);
+        return rec?.displayStretch === change.after[i] && rec.srcRev === sourceRev;
+      })) return change;
+  }
+  const activeStretchPreset = computed(() => currentStretchPreset()?.mode);
 
   function restoreRepairTone() {
     if (!repairTone) return;
@@ -4211,8 +4244,62 @@ export const useViewerStore = defineStore('viewer', () => {
   function setStretch(mode:StretchMode){
     const rec=histogramRec.value;
     if(rec)rec.stretchDefaultMode??=rec.paintedMode??startStretch(rec.route,stretchMode.value);
-    if(!rec||rec.route!=='jpg')stretchMode.value=mode;
+    if(!rec||rec.route!=='jpg'){
+      stretchMode.value=mode;
+      globalPresetVersion=undefined;
+    }
     applyHistogramStretch(mode);
+  }
+  function toggleStretchPreset(mode: StretchMode) {
+    const rec = histogramRec.value;
+    if (!rec) return;
+    const current = currentStretchPreset();
+    if (current?.mode === mode) {
+      noteUserIntent();
+      if (globalPresetVersion === current.after[0].version) {
+        stretchMode.value = current.globalBefore;
+        globalPresetVersion = current.previousGlobalVersion;
+      }
+      if (current.repair && current.automatic !== undefined) current.repair.automatic = current.automatic;
+      if (current.linkBefore !== current.linkAfter && !sharedStretchReason.value
+        && current.sharedPair === comparisonStretchPair().map(target => target?.id).join('/')) {
+        stretchLink.value = current.linkBefore;
+      }
+      for (const saved of current.before) {
+        const target = recs.value.find(rec => rec.id === saved.id)!;
+        displayJobs.set(target.id, (displayJobs.get(target.id) ?? 0) + 1);
+        delete target.stretchPreview;
+        target.displayStretch = saved.settings;
+        target.tileDisplay = saved.display;
+        target.paintedMode = saved.painted;
+        target.stretchDefaultMode = saved.defaultMode;
+        if (saved.settings) renderDisplayStretch(target, false);
+        else if (!target.tileSource?.info.displayProfiles && !target.progressivePreview) {
+          paintStretch(target, saved.painted ?? startStretch(target.route, current.globalBefore));
+        }
+      }
+      renderTick.value++;
+      refreshRoiStats();
+      refreshCloudStats();
+      return;
+    }
+
+    const linkBefore = stretchLink.value;
+    const targets = linkBefore === 'shared' ? comparisonStretchPair() : [rec];
+    const before = targets.filter((target): target is ViewerRec => !!target)
+      .map(target => ({ target, saved: capturePresetDisplay(target) }));
+    const sharedPair = linkBefore === 'shared' ? targets.map(target => target?.id).join('/') : undefined;
+    const automatic = repairTone?.automatic;
+    const globalBefore = stretchMode.value;
+    const previousGlobalVersion = globalPresetVersion;
+    setStretch(mode);
+    const changed = before.filter(({ target, saved }) => target.displayStretch && target.displayStretch !== saved.settings);
+    if (!changed.length) return;
+    const after = changed.map(({ target }) => target.displayStretch!);
+    const change = { mode, before: changed.map(({ saved }) => saved), after, linkBefore, linkAfter: stretchLink.value,
+      repair: repairTone, automatic, globalBefore, previousGlobalVersion, sharedPair };
+    for (const settings of after) stretchPresets.set(settings, change);
+    if (rec.route !== 'jpg') globalPresetVersion = after[0].version;
   }
   function setStretchBounds(low:number,high:number,preview=false){applyHistogramStretch('linear',{low,high,curve:histogramRec.value?.displayStretch?.curve},preview);}
   function setToneAdjustment(which: 'brightness' | 'contrast', value: number) {
@@ -5867,7 +5954,7 @@ export const useViewerStore = defineStore('viewer', () => {
     // 一键解析：先排满占位卡，再原地补齐 / 标红 / 收尾
     insertPendingCards, fillPendingCard, setPendingStatus, failPendingCard, finishPendingCards,
     // 拉伸 / 视图
-    setStretch, setPreviewDiv, setCanvasSize, fit, zoomNative, onWheel, onPan, locatePixel, focusSourceBounds,
+    setStretch, toggleStretchPreset, activeStretchPreset, setPreviewDiv, setCanvasSize, fit, zoomNative, onWheel, onPan, locatePixel, focusSourceBounds,
     focusPaneRect, addMaskPolygon, addMaskPolygonBatch, redoRoi, canRedoMask,
     // 掩码
     enterDraw, exitDraw, setDrawTool, commitRect, closePolygon, polygonCanCloseAt, undoRoi, clearRois,

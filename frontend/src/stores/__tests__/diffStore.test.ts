@@ -808,6 +808,9 @@ describe('diff visualization controls', () => {
     const diff = useDiffStore();
     diff.aId = 1; diff.bId = 2;
     await diff.analyze();
+    expect(diff.resultVisible).toBe(false);
+    expect(diff.layerFor(mocks.viewer.recs[0])).toBeNull();
+    diff.resultVisible = true;
     diff.display = 'heat';
     diff.selectRegion('r001');
     const result = diff.result, heat = diff.heatLayer, regions = diff.regions;
@@ -852,6 +855,7 @@ describe('diff visualization controls', () => {
     const diff = useDiffStore();
     diff.aId = 1; diff.bId = 2;
     await diff.analyze();
+    diff.resultVisible = true;
     const result = diff.result!, heat = diff.heatLayer, key = diff.currentKey();
     result.analysisGrid = { ...result.analysisGrid, width: 8, height: 8, fullWidth: 32, fullHeight: 32, scopeX: 8, scopeY: 16 };
     for (const mode of ['regions', 'heat', 'overlay'] as const) {

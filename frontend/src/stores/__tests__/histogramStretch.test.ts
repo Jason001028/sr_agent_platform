@@ -4,7 +4,7 @@ import {createPinia,setActivePinia} from 'pinia';
 import {nextTick} from 'vue';
 vi.mock('../../router/index.js',()=>({default:{}}));
 import {useViewerStore} from '../viewer';
-import {computeStats} from '../../lib/tifDecode';
+import {computeStats, stretchRgba} from '../../lib/tifDecode';
 import {browserKit} from '../../lib/browserKit';
 import type {ViewerRec} from '../viewer';
 import type { TileSource } from '../../lib/tileSource';
@@ -83,6 +83,13 @@ it('keeps a repair pair on the backup DN window and restores independent display
  expect(s.stretchLink).toBe('shared');
  expect(a.tileDisplay).toBe('window:1.10000000000e+2:6.50000000000e+2');
  expect(b.tileDisplay).toBe(a.tileDisplay);
+ const automatic=[a.displayStretch,b.displayStretch];
+ s.toggleStretchPreset('linear');
+ expect(s.activeStretchPreset).toBe('linear');
+ expect(a.tileDisplay).toBe(b.tileDisplay);
+ s.toggleStretchPreset('linear');
+ expect(s.activeStretchPreset).toBeUndefined();
+ expect([a.displayStretch,b.displayStretch]).toEqual(automatic);
  s.setStretchBounds(90,450);
  expect(b.tileDisplay).toBe('window:9.00000000000e+1:4.50000000000e+2');
  expect(a.tileDisplay).toBe(b.tileDisplay);
@@ -132,4 +139,68 @@ it('brightens inverted imagery in the opposite DN direction and clears sliders o
  expect(s.recs[0].displayStretch).toMatchObject({low:50,high:250});
  s.resetHistogramStretch();
  expect(s.recs[0].displayStretch?.toneAdjustment).toBeUndefined();
+});
+
+it.each(['linear', 'linear2', 'equal', 'sqrt', 'log'] as const)('toggles %s and restores the prior display', async mode => {
+ const s=useViewerStore();
+ s.recs.push(record(1,[0,75,100,300]));s.activeId=1;
+ const rec=s.recs[0],initialDefault=s.stretchMode;
+ const original=stretchRgba(rec.src!,rec.srcw,rec.srch,rec.nbands,rec.stats,'linear',rec.invert);
+ s.toggleStretchPreset(mode);
+ expect(s.activeStretchPreset).toBe(mode);
+ s.toggleStretchPreset(mode);
+ expect(s.activeStretchPreset).toBeUndefined();
+ expect(rec.displayStretch).toBeUndefined();
+ expect(rec.stretchPreview).toBeUndefined();
+ expect(rec.paintedMode).toBe('linear');
+ expect(s.stretchMode).toBe(initialDefault);
+ await new Promise(resolve=>setTimeout(resolve,5));
+ expect(rec.paintedMode).toBe('linear');
+ expect(ctx.putImageData.mock.lastCall?.[0].data).toEqual(original);
+ expect(rec.src).toEqual(new Float32Array([0,75,100,300]));
+});
+
+it('keeps independent preset toggles on their own image',()=>{
+ const s=useViewerStore();
+ s.recs.push(record(1,[0,75,100]),record(2,[100,150,200]));s.activeId=1;
+ s.toggleStretchPreset('log');
+ s.activeId=2;s.toggleStretchPreset('log');
+ const other=s.recs[1].displayStretch;
+ s.activeId=1;s.toggleStretchPreset('log');
+ expect(s.recs[0].displayStretch).toBeUndefined();
+ expect(s.recs[1].displayStretch).toBe(other);
+ s.activeId=2;
+ expect(s.activeStretchPreset).toBe('log');
+});
+
+it('restores the previous preset, then its original custom window and tone',()=>{
+ const s=useViewerStore();
+ s.recs.push(record(1,[0,75,100,300]));s.activeId=1;
+ s.setStretchCurve([{x:0,y:0},{x:.5,y:.8},{x:1,y:1}]);
+ s.setStretchBounds(30,210);
+ s.setToneAdjustment('brightness',25);
+ const before=s.recs[0].displayStretch;
+ s.toggleStretchPreset('log');
+ s.toggleStretchPreset('sqrt');
+ s.toggleStretchPreset('sqrt');
+ expect(s.activeStretchPreset).toBe('log');
+ s.toggleStretchPreset('log');
+ expect(s.activeStretchPreset).toBeUndefined();
+ expect(s.recs[0].displayStretch).toBe(before);
+ expect(s.histogramSnapshot()?.curve).toEqual([{x:0,y:0},{x:.5,y:.8},{x:1,y:1}]);
+});
+
+it('toggles both sides in a shared comparison from either side',async()=>{
+ const s=useViewerStore();
+ s.recs.push(record(1,[0,75,100]),record(2,[100,150,200]));s.activeId=1;
+ s.setCompareMode('split');s.paneA=1;s.paneB=2;await nextTick();
+ s.setStretchLink('shared');
+ s.setStretchBounds(20,180);
+ const [a,b]=s.recs.map(rec=>rec.displayStretch);
+ s.toggleStretchPreset('equal');
+ s.histogramTarget='B';
+ expect(s.activeStretchPreset).toBe('equal');
+ s.toggleStretchPreset('equal');
+ expect(s.stretchLink).toBe('shared');
+ expect(s.recs.map(rec=>rec.displayStretch)).toEqual([a,b]);
 });

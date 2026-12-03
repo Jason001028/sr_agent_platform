@@ -13,8 +13,7 @@ const queue = useQueueStore();
 const extensionNavigation = enabledExtensionNavigation();
 
 // 队列 SSE 的**常驻**订阅（2026-09-22）：持外壳这一份，切到任何页面都能收到「任务跑完了」
-// 的提醒。队列页与查看器侧舱各自还会 connect 一次，计数归零才真的断（stores/queue 里有
-// 引用计数）——所以它们 unmount 时的 disconnect 不会把这一份带走。
+// 的提醒。队列页也会持有一份订阅，离开队列页时应用外壳仍保持连接。
 // 放在外壳而不是某个页面里，正是因为提醒要在**用户不在**那个页面时也能到。
 const imageRefresh = useImageRefreshStore();
 onMounted(() => { queue.connect(); imageRefresh.start(); });

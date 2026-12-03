@@ -6,7 +6,7 @@ const path = require('node:path');
 const { launchBrowser } = require('./launchBrowser');
 
 const dist = path.resolve(__dirname, '../frontend/dist');
-const shots = path.resolve(__dirname, '../work/visualizations/compute-pulse');
+const shots = process.env.SR_E2E_COMPUTE_SHOTS || path.resolve(__dirname, '../work/visualizations/compute-pulse');
 const endpoint = '/api/telemetry/gpus';
 const liveApi = process.env.SR_E2E_GPU_API;
 const gib = 1024 ** 3;
@@ -99,7 +99,7 @@ async function run() {
       }
     });
     await page.goto(base + '/viewer?batch_goal=pulse');
-    await page.waitForFunction(() => document.querySelector('.pulse-toggle')?.textContent.includes('41.6'));
+    await page.waitForFunction(() => document.querySelector('.pulse-toggle-status')?.textContent.trim() === '运行中');
     const layout = () => page.evaluate(() => {
       const rect = selector => {
         const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
@@ -109,16 +109,17 @@ async function run() {
     });
     const initial = await layout();
     assert.equal(initial.rail.width, 400);
-    assert.equal(initial.pulse.height, 42);
+    assert.equal(await page.$eval('.pulse-toggle', el => el.offsetHeight), 42);
     const clip = { x: initial.rail.x, y: initial.rail.y, width: 400, height: 590 };
     await page.screenshot({ path: path.join(shots, 'collapsed.png'), clip });
     await page.click('.pulse-toggle');
     await page.waitForFunction(() => document.querySelector('.pulse-tracks')?.textContent.includes('1 / 4'));
+    await page.waitForFunction(() => document.querySelector('.pulse-headline strong')?.textContent === '41.6');
     const expanded = await layout();
     assert.deepEqual(expanded, initial);
     assert.deepEqual(await page.$$eval('.pulse-count', spans => spans.map(span => span.textContent)), ['4 / 4', '3 / 4', '1 / 4']);
-    assert.equal(await page.$eval('.pulse-panel', el => el.offsetHeight), 472);
-    assert.equal(await page.$eval('.pulse-bar i', el => getComputedStyle(el).transitionDuration), '0.35s');
+    assert.equal(await page.$eval('.pulse-headline strong', el => el.textContent), '41.6');
+    const panelHeight = await page.$eval('.pulse-panel', el => el.offsetHeight);
     await new Promise(resolve => setTimeout(resolve, 250));
     await page.screenshot({ path: path.join(shots, 'expanded.png'), clip });
     await page.setViewport({ width: 1366, height: 480, deviceScaleFactor: 1 });
@@ -130,17 +131,23 @@ async function run() {
         && rail.getBoundingClientRect().width === 400;
     });
     await page.setViewport({ width: 1440, height: 900, deviceScaleFactor: 1 });
-    await page.waitForFunction(() => document.querySelector('.pulse-panel')?.offsetHeight === 472);
+    await page.waitForFunction(height => document.querySelector('.pulse-panel')?.offsetHeight === height, {}, panelHeight);
+    await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
+    assert.equal(await page.$eval('.pulse-dot', el => getComputedStyle(el).animationName), 'none');
+    await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'no-preference' }]);
     await page.hover('.pulse-gpu');
-    await page.waitForSelector('.pulse-tooltip', { visible: true });
-    assert.match(await page.$eval('.pulse-tooltip', el => el.textContent), /GPU-fixture-0/);
+    await page.waitForSelector('.pulse-gpu .pulse-tooltip', { visible: true });
+    assert.match(await page.$eval('.pulse-gpu .pulse-tooltip', el => el.textContent), /GPU-fixture-0/);
     await page.mouse.move(100, 100);
     telemetry = metrics([[12, 0, 2.4], [10, 0, 2.2], [0, 8.6, 2.6], [0, 0, 1.8], [0, 0, 0, 12]], true);
     await page.waitForFunction(() => document.querySelectorAll('.pulse-gpu').length === 5
-      && document.querySelector('.pulse-toggle')?.textContent.includes('39.6'));
-    assert.match(await page.$eval('.pulse-node:last-of-type', el => el.textContent), /数据不可用/);
-    assert.match(await page.$eval('.pulse-memory header small', el => el.textContent), /部分节点可用/);
-    assert.equal(await page.$$eval('.pulse-bar i.free', items => items.at(-1).style.width), '50%');
+      && document.querySelector('.pulse-headline strong')?.textContent === '39.6');
+    assert.match(await page.$$eval('.pulse-node', items => items.at(-1).textContent), /数据不可用/);
+    assert.match(await page.$eval('.pulse-memory-note', el => el.textContent), /部分节点可用/);
+    assert.equal(await page.$$eval('.pulse-gpu .pulse-bar i.free', items => items.at(-1).style.width), '100%');
+    telemetry = metrics([[12, 0, 2.4]]);
+    await page.waitForFunction(() => document.querySelector('.pulse-total')?.textContent.includes('24.0'));
+    assert.equal(await page.$eval('.pulse-headline strong', el => el.textContent), '14.4');
     await page.evaluate(() => {
       Object.defineProperty(document, 'hidden', { configurable: true, value: true });
       document.dispatchEvent(new Event('visibilitychange'));
@@ -154,17 +161,21 @@ async function run() {
     });
     telemetry = { sampled_at: Date.now() / 1000, nodes: [{ node: 'gpu01', state: 'unavailable',
       sampled_at: null, agent_configured: false, gpus: [] }], agent_node: 'gpu01', sr_attribution_known: false };
-    await page.waitForFunction(() => document.querySelector('.pulse-memory')?.textContent.includes('数据不可用')
-      && document.querySelector('.pulse-headline strong')?.textContent === '—');
-    assert.equal(await page.$eval('.pulse-toggle-total', el => el.textContent.trim()), '— GB');
+    await page.waitForFunction(() => document.querySelector('.pulse-memory-note')?.textContent.includes('上次采样'));
+    assert.equal(await page.$eval('.pulse-headline strong', el => el.textContent), '14.4');
+    await page.waitForFunction(() => document.querySelector('.pulse-empty')?.textContent.includes('数据不可用'),
+      { timeout: 26000 });
+    assert.equal(await page.$('.pulse-headline'), null);
     await page.screenshot({ path: path.join(shots, 'unavailable.png'), clip });
     telemetry = null;
     await page.waitForFunction(() => !document.querySelector('.pulse-node')
-      && document.querySelector('.pulse-memory header small')?.textContent === '数据不可用');
+      && document.querySelector('.pulse-empty')?.textContent.includes('数据不可用'));
     await page.click('.ctx-tabs button:nth-child(2)');
     await page.waitForSelector('.pulse-panel', { hidden: true });
     assert.deepEqual(await layout(), initial);
     await page.click('.ctx-toggle');
+    assert.equal(await page.$eval('.ctx-rail', el => el.inert), true);
+    assert.equal(await page.$eval('.pulse-toggle', el => el.disabled), true);
     const before = polls;
     await new Promise(resolve => setTimeout(resolve, 2200));
     assert.equal(polls, before);
@@ -185,7 +196,7 @@ async function run() {
       await page.goto(base + '/viewer');
       await page.waitForSelector('.pulse-toggle', { visible: true });
       await page.click('.pulse-toggle');
-      await page.waitForSelector('.pulse-gpu[tabindex]');
+      await page.waitForSelector('.pulse-allocation[tabindex]');
       assert.match(await page.$eval('.pulse-job', el => el.textContent), /暂无活动作业/);
       await new Promise(resolve => setTimeout(resolve, 250));
       await page.screenshot({ path: path.join(shots, 'live-nvml.png'), clip });
