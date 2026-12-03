@@ -29,6 +29,24 @@ class WorkFuture(Future):
         self.started_at = None
 
 
+async def until_disconnect(request, operation, on_disconnect=None):
+    async def disconnected():
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    work = asyncio.create_task(operation)
+    disconnect = asyncio.create_task(disconnected())
+    try:
+        await asyncio.wait((work, disconnect), return_when=asyncio.FIRST_COMPLETED)
+        return work.result() if work.done() else Response(status_code=499)
+    finally:
+        if not work.done() and on_disconnect is not None:
+            on_disconnect()
+        work.cancel()
+        disconnect.cancel()
+        await asyncio.gather(work, disconnect, return_exceptions=True)
+
+
 class HeavyWork:
     def __init__(self, limit=32):
         self.limit = limit
@@ -40,6 +58,9 @@ class HeavyWork:
         self.read_slots = asyncio.Semaphore(2)
         self.resolver = ThreadPoolExecutor(max_workers=2, thread_name_prefix="scene-resolve")
         self.resolve_slots = asyncio.Semaphore(2)
+        self.scorer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="raster-score")
+        self.score_slots = asyncio.Semaphore(1)
+        self.score_admitted = 0
         self.read_admitted = 0
         self.resolve_admitted = 0
         self.preview_aliases = OrderedDict()
@@ -58,6 +79,9 @@ class HeavyWork:
 
     async def resolve(self, fn, *args):
         return await self._read(self.resolver, self.resolve_slots, "resolve_admitted", fn, args)
+
+    async def score(self, fn, *args):
+        return await self._read(self.scorer, self.score_slots, "score_admitted", fn, args)
 
     async def _read(self, executor, slots, counter, fn, args):
         admitted = getattr(self, counter)
@@ -138,20 +162,8 @@ class HeavyWork:
                             break
 
     async def preview_request(self, request, fn, *args, key, ownership=None):
-        async def disconnected():
-            while (await request.receive())["type"] != "http.disconnect":
-                pass
-
-        work = asyncio.create_task(self.run(fn, *args, key=key, cancel_unobserved=True,
-                                            ownership=ownership))
-        disconnect = asyncio.create_task(disconnected())
-        try:
-            await asyncio.wait((work, disconnect), return_when=asyncio.FIRST_COMPLETED)
-            return work.result() if work.done() else Response(status_code=499)
-        finally:
-            work.cancel()
-            disconnect.cancel()
-            await asyncio.gather(work, disconnect, return_exceptions=True)
+        return await until_disconnect(request, self.run(fn, *args, key=key,
+                                      cancel_unobserved=True, ownership=ownership))
 
     async def _drain(self):
         streak = 0
@@ -250,3 +262,4 @@ class HeavyWork:
         self.executor.shutdown(wait=True)
         self.reader.shutdown(wait=True)
         self.resolver.shutdown(wait=True)
+        self.scorer.shutdown(wait=True)

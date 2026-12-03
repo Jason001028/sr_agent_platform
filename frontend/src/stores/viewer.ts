@@ -72,7 +72,8 @@ import {
   apiGetSettings, apiSaveSettings,
   forgetScenePreviewBlobs,
 } from '../lib/api.js';
-import type { FineTuneRevision, FineTuneTarget } from '../lib/fineTune';
+import type { FineTuneParams, FineTuneRevision, FineTuneTarget } from '../lib/fineTune';
+import { fineTuneCompare as fetchFineTunePair, fineTuneCompareDisplay, FineTuneRequestError, writeFineTune, type FineTuneCompareVersion } from '../lib/fineTune';
 import type { RepairCompensationBounds, RepairCompensationKey, RepairCompensationSettings, SceneResolveResult, SceneSibling, SceneSiblings } from '../lib/api.js';
 import { classifyImages, imageKindOf, isZeroLengthImageFile,
   zeroLengthImageMessage } from '../lib/imageFiles.js';
@@ -80,7 +81,7 @@ import type { SceneOpenMeta, SceneRow } from '../lib/scene.js';
 import { sourceFingerprint, localPreviewBudget, localTiffPreviewEdge, LARGE_LOCAL_TIFF_BYTES } from '../lib/local_preview.js';
 import { LoadControl, isLoadAbort } from '../lib/loadControl';
 import { decodeLocalFile } from '../lib/localDecodeWorker';
-import { createPreviewAsset, uploadPreviewFile, fetchAssetTile, fetchAssetTileStats, fetchPreviewAsset, ImageOpenError } from '../lib/imageOpen';
+import { createPreviewAsset, uploadPreviewFile, fetchAssetTile, fetchAssetTileStats, fetchPreviewAsset, ImageOpenError, waitPicker } from '../lib/imageOpen';
 import { bootstrapTileLevel, openTileSource, overviewDiv, retryableTileRead, tileDisplayKey, TILE_OVERVIEW_EDGE,
   unavailableTiles, withTileDisplay } from '../lib/tileSource';
 import type { TileSource } from '../lib/tileSource';
@@ -1111,6 +1112,104 @@ export const useViewerStore = defineStore('viewer', () => {
   const activeRec = computed<ViewerRec | null>(() =>
     recs.value.find((r) => r.id === activeId.value) || null,
   );
+
+  const fineTuneCompare = shallowRef<{ id: number; version: string; before: TileSource; after: TileSource;
+    stats: Awaited<ReturnType<typeof fetchAssetTileStats>> } | null>(null);
+  const fineTuneCompareVersion = ref<FineTuneCompareVersion>('after');
+  const fineTuneCompareWanted = ref<FineTuneCompareVersion>('after');
+  const fineTuneCompareOpening = ref(false);
+  let fineTuneCompareRequest: AbortController | undefined;
+  const fineTuneCompareIdentity = computed(() => {
+    const rec = activeRec.value;
+    return compareMode.value === 'off' && rec?.thumb && rec.sceneId && rec.lqPath && rec.srcRev && !rec.previewOnly
+      ? JSON.stringify([rec.id, rec.sceneId, rec.srcRev]) : null;
+  });
+  const fineTuneCompareAvailable = ref(false);
+  function closeFineTuneCompare(message?: string) {
+    fineTuneCompareRequest?.abort();
+    fineTuneCompareRequest = undefined;
+    fineTuneCompareOpening.value = false;
+    fineTuneCompare.value = null;
+    fineTuneCompareVersion.value = fineTuneCompareWanted.value = 'after';
+    if (message) showToast(message);
+  }
+  watch(fineTuneCompareIdentity, (identity, _, cleanup) => {
+    closeFineTuneCompare();
+    fineTuneCompareAvailable.value = false;
+    if (!identity) return;
+    const [, scene, revision] = JSON.parse(identity) as [number, string, string];
+    const request = new AbortController();
+    cleanup(() => request.abort());
+    void fetchFineTunePair(scene, revision, request.signal, true).then(result => {
+      if (!request.signal.aborted) fineTuneCompareAvailable.value = result.available;
+    }).catch(() => { /* A missing or invalid version remains unavailable. */ });
+  }, { flush: 'post' });
+
+  async function toggleFineTuneCompare() {
+    if (fineTuneCompare.value || fineTuneCompareOpening.value) { closeFineTuneCompare(); return; }
+    const identity = fineTuneCompareIdentity.value;
+    if (!identity || !fineTuneCompareAvailable.value) return;
+    const [id, scene, revision] = JSON.parse(identity) as [number, string, string];
+    const request = new AbortController();
+    fineTuneCompareRequest = request;
+    fineTuneCompareOpening.value = true;
+    try {
+      const pair = await fetchFineTunePair(scene, revision, request.signal);
+      if (!pair.available || pair.revision !== revision || pair.after.sourceRev !== revision) {
+        fineTuneCompareAvailable.value = false;
+        throw new Error('微调对比版本已失效');
+      }
+      const [before, after] = await Promise.all([openTileSource(pair.before, request.signal), openTileSource(pair.after, request.signal)]);
+      if (!before?.info.displayProfiles || !after?.info.displayProfiles || before.key === after.key
+          || before.info.width !== after.info.width || before.info.height !== after.info.height
+          || after.info.width !== activeRec.value?.W || after.info.height !== activeRec.value?.H) {
+        throw new Error('无法核对微调对比的原生瓦片');
+      }
+      const stats = await fetchAssetTileStats(pair.after, after.info.band, request.signal);
+      if (stats.rasterVersion !== after.info.rasterVersion) throw new Error('微调对比的显示版本已变化');
+      if (!request.signal.aborted && fineTuneCompareIdentity.value === identity) {
+        fineTuneCompare.value = markRaw({ id, version: pair.version, before, after, stats });
+      }
+    } catch (error) {
+      if (!request.signal.aborted && fineTuneCompareIdentity.value === identity) {
+        closeFineTuneCompare(error instanceof Error ? error.message : '无法打开微调对比');
+      }
+    } finally {
+      if (fineTuneCompareRequest === request) {
+        request.abort();
+        fineTuneCompareRequest = undefined;
+        fineTuneCompareOpening.value = false;
+      }
+    }
+  }
+  async function selectFineTuneCompare(version: FineTuneCompareVersion) {
+    const pair = fineTuneCompare.value;
+    const rec = activeRec.value;
+    if (!pair || !rec?.srcRev || !rec.sceneId || version === fineTuneCompareWanted.value) return;
+    fineTuneCompareWanted.value = version;
+    fineTuneCompareRequest?.abort();
+    const request = new AbortController();
+    fineTuneCompareRequest = request;
+    const invalidate = () => {
+      if (request.signal.aborted || fineTuneCompare.value !== pair) return;
+      fineTuneCompareAvailable.value = false;
+      closeFineTuneCompare('微调对比版本已失效，已恢复正式成品');
+    };
+    try {
+      if (!(await fetchFineTunePair(rec.sceneId, rec.srcRev, request.signal, true)).available) invalidate();
+    } catch (error) {
+      if (error instanceof FineTuneRequestError && [403, 404, 409, 410, 422].includes(error.status)) invalidate();
+    } finally {
+      if (fineTuneCompareRequest === request) fineTuneCompareRequest = undefined;
+    }
+  }
+  const fineTuneCompareSources = computed(() => {
+    const pair = fineTuneCompare.value;
+    const rec = activeRec.value;
+    if (!pair || !rec || rec.id !== pair.id || rec.srcRev !== pair.after.asset.sourceRev || compareMode.value !== 'off') return null;
+    const display = fineTuneCompareDisplay(rec.tileDisplay ?? rec.paintedMode ?? 'equal', pair.stats);
+    return { before: withTileDisplay(pair.before, display), after: withTileDisplay(pair.after, display) };
+  });
 
   /** 当前这张图**实际**的拉伸模式 —— 工具栏下拉显示它。
      不是 stretchMode：那份全局值只决定「新打开的图用什么起手」（盘阵场景另有
@@ -2559,8 +2658,41 @@ export const useViewerStore = defineStore('viewer', () => {
     } else addOrdinaryFiles(files, side, listOnly, anchor);
   }
 
-  function importPickerAssets(assets: PreviewAsset[]) {
-    return queueImportBatch(assets, sceneDirOf(activeRec.value) ?? lastSceneDir);
+  function importPickerAssets(assets: PreviewAsset[], anchor = sceneDirOf(activeRec.value) ?? lastSceneDir) {
+    return queueImportBatch(assets, anchor);
+  }
+
+  const nativePicker = ref({ pending: false, paused: false, error: '', label: '' });
+  let nativePickerControl: LoadControl | undefined;
+  function stopNativePicker() { nativePickerControl?.stop(); }
+  function toggleNativePickerPause() {
+    const control = nativePickerControl;
+    if (!control) return;
+    if (control.paused) control.resume(); else control.pause();
+    nativePicker.value.paused = control.paused;
+  }
+  async function completeNativePicker(token: string) {
+    if (nativePickerControl) return;
+    const control = new LoadControl();
+    nativePickerControl = control;
+    nativePicker.value = { pending: true, paused: false, error: '', label: '等待选择影像…' };
+    const anchor = sceneDirOf(activeRec.value) ?? lastSceneDir;
+    const assets: PreviewAsset[] = [];
+    try {
+      await waitPicker(token, control, state => {
+        nativePicker.value.label = state.files.length ? state.files.map(file => {
+          const status = file.state === 'error' ? '失败' : file.state === 'ready' ? '已就绪'
+            : `${Math.floor(file.received / Math.max(1, file.size) * 100)}% 已上传`;
+          return `${file.name}：${status}`;
+        }).join('；') : '等待 Windows 文件选择框；未弹出时请停止并升级组件';
+      }, async asset => { assets.push(asset); });
+    } catch (error) {
+      if (!isLoadAbort(error)) nativePicker.value.error = error instanceof Error ? error.message : String(error);
+    } finally {
+      nativePickerControl = undefined;
+      nativePicker.value.pending = nativePicker.value.paused = false;
+    }
+    if (!control.signal.aborted && assets.length) await importPickerAssets(assets, anchor);
   }
 
   function addOrdinaryFiles(files: File[], side: 'A' | 'B' | undefined, listOnly: boolean, anchor: string | null) {
@@ -2934,8 +3066,7 @@ export const useViewerStore = defineStore('viewer', () => {
   async function readAssetOverview(asset: PreviewAsset, source: TileSource | null, div: number,
     signal?: AbortSignal, phase?: (text: string) => void) {
     const edge = Math.max(asset.W, asset.H);
-    if (source && (source.display === 'binary' || edge / div > TILE_OVERVIEW_EDGE
-        || (source.info.cacheOnlyPreview && edge > TILE_OVERVIEW_EDGE))) {
+    if (source && (source.display === 'binary' || edge / div > TILE_OVERVIEW_EDGE)) {
       phase?.('正在读取整图瓦片概览…');
       return coarseAssetOverview(source, div, signal);
     }
@@ -3684,9 +3815,36 @@ export const useViewerStore = defineStore('viewer', () => {
       polygon: selected ? maskExportPoints(rec, selected) : undefined };
   }
 
+  const fineTunePublication = ref({ busy: false, refreshing: false, error: '' });
+  const lastFineTunePublication = shallowRef<{ id: number; revision: FineTuneRevision }>();
+  async function publishFineTune(id: number, token: string, params?: FineTuneParams): Promise<boolean> {
+    if (fineTunePublication.value.busy) return false;
+    fineTunePublication.value = { busy: true, refreshing: false, error: '' };
+    const label = params ? '微调已应用' : '已撤销微调';
+    try {
+      const result = await writeFineTune(token, params);
+      lastFineTunePublication.value = { id, revision: result };
+      fineTunePublication.value.refreshing = true;
+      let displayed = false;
+      try { displayed = await refreshFineTunedPan(id, result); }
+      catch { /* The write is committed even when display refresh fails. */ }
+      showToast(displayed ? label : `${label}，请刷新 Viewer 影像`);
+      return true;
+    } catch (error) {
+      fineTunePublication.value.error = error instanceof Error ? error.message : String(error);
+      return false;
+    } finally {
+      fineTunePublication.value.busy = fineTunePublication.value.refreshing = false;
+    }
+  }
+
   async function refreshFineTunedPan(id: number, result: FineTuneRevision): Promise<boolean> {
     const rec = recs.value.find(row => row.id === id);
     if (!rec?.sceneId || !rec.lqPath) return false;
+    if (activeId.value === id && rec.srcRev !== result.revision) {
+      closeFineTuneCompare();
+      fineTuneCompareAvailable.value = false;
+    }
     const revisionBefore = rec.srcRev;
     const wanted = () => recs.value.includes(rec) && rec.srcRev === revisionBefore;
     const tilePreferred = !!rec.tileSource;
@@ -4670,14 +4828,15 @@ export const useViewerStore = defineStore('viewer', () => {
 
   function maxWheelScale(rec: ViewerRec | null) {
     const t = rec?.thumb;
-    return rec?.tileSource && t ? Math.max(64, nativePreviewScale(t.width, t.height, rec.W, rec.H, 1) * 4) : 64;
+    const hasNative = rec?.tileSource || (rec?.id === fineTuneCompare.value?.id && fineTuneCompareSources.value);
+    return rec && hasNative && t ? Math.max(64, nativePreviewScale(t.width, t.height, rec.W, rec.H, 1) * 4) : 64;
   }
 
 
   function zoomNative() {
     const pane = panes.value.find(p => p.active);
     const rec = pane?.rec;
-    if (!pane || !rec?.tileSource || !rec.thumb) return;
+    if (!pane || !rec?.thumb || (!rec.tileSource && !fineTuneCompareSources.value)) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const scale = nativePreviewScale(rec.thumb.width, rec.thumb.height, rec.W, rec.H, dpr);
     onWheel(pane.rect.x + pane.rect.w / 2, pane.rect.y + pane.rect.h / 2, scale / pane.view.scale);
@@ -6003,10 +6162,13 @@ export const useViewerStore = defineStore('viewer', () => {
     imageLoad, pauseImageLoad, resumeImageLoad, stopImageLoad, downloadLocalPreview,
     sidebarCollapsed, busy, srBusy,
     // 文件 / 解码
-    addFiles, importPickerAssets, importPanel, importSubmitting, importError,
+    addFiles, importPickerAssets, nativePicker, completeNativePicker, stopNativePicker, toggleNativePickerPause,
+    importPanel, importSubmitting, importError,
     openImportPreferences, confirmImportPanel, cancelImportPanel,
     removeRec, activate, openSceneJpg, fetchTiledSceneOverview, openLocalImage, openPreviewAsset, displayImageRefresh,
-    fineTuneTarget, refreshFineTunedPan,
+    fineTuneTarget, refreshFineTunedPan, fineTunePublication, lastFineTunePublication, publishFineTune,
+    fineTuneCompare, fineTuneCompareSources, fineTuneCompareVersion,
+    fineTuneCompareWanted, fineTuneCompareAvailable, fineTuneCompareOpening, toggleFineTuneCompare, closeFineTuneCompare, selectFineTuneCompare,
     // 左侧列表工具条：收藏（置顶）/ 多选 / 批量清理 / 撤回
     recsOrdered, favCount, selectMode, selectedIds, isSelected,
     toggleSelectMode, toggleSelected, clearSelection,

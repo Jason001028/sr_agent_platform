@@ -1,4 +1,5 @@
 """Deployment preflight and isolated update archive contract checks."""
+from contextlib import closing, nullcontext
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -104,7 +105,7 @@ def test_update_archive_carries_dependencies_without_machine_templates(tmp_path,
         assert not any(name.endswith(('nginx.conf', 'sr-api.service')) for name in names)
 
 
-@pytest.mark.parametrize('case', ['check', 'success', 'second-sr-rename',
+@pytest.mark.parametrize('case', ['check', 'locked-db-precheck', 'success', 'second-sr-rename',
                                   'post-start-failure', 'active-after-stop',
                                   'active-production-batch', 'inspection-precheck', 'control-group-success',
                                   'control-group-child', 'mixed-precheck-child',
@@ -155,6 +156,8 @@ def test_sr_release_switch_and_rollback(tmp_path, case):
                             "if False:")  # Production uses its real Python 3.6.
     script = script.replace("proc_root = Path('/proc')",
                             "proc_root = Path(os.environ['TEST_PROC'])")
+    if case == 'locked-db-precheck':
+        script = script.replace('db_timeout = 15', 'db_timeout = 0.1')
     driver = tmp_path / 'deploy-fixture.sh'
     driver.write_bytes(('''#!/usr/bin/env bash
 systemctl() {
@@ -192,7 +195,7 @@ mv() {
     }), encoding='utf-8')
     stale_case = case.startswith('stale-')
     db = work / 'sr_agent.db'
-    if stale_case or case in ('active-production-batch', 'inspection-precheck'):
+    if stale_case or case in ('active-production-batch', 'inspection-precheck', 'locked-db-precheck'):
         checkpoint = {'mode': 'production'}
         if case == 'inspection-precheck':
             checkpoint['pipeline'] = 'inspection'
@@ -230,7 +233,7 @@ mv() {
                TEST_KILL_MODE=kill_mode, TEST_PROC=proc.as_posix(),
                DB_BACKUP='0', CONFIRM_SR_IDLE='1', FRONTEND_URL='http://fixture/')
     command = [bash_executable(), driver.as_posix()]
-    if case in ('check', 'mixed-precheck-child', 'inspection-precheck', 'stale-preview'):
+    if case in ('check', 'mixed-precheck-child', 'inspection-precheck', 'stale-preview', 'locked-db-precheck'):
         command.append('--check')
     if stale_case:
         env['CLEAN_STALE_SR_BATCHES'] = '0' if case == 'stale-default' else '1'
@@ -259,8 +262,12 @@ mv() {
         server.start()
         try:
             env['API_HEALTH_URL'] = f'http://127.0.0.1:{api.server_port}/openapi.json'
-            result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True,
-                                    encoding='utf-8', errors='replace', timeout=45)
+            lock = closing(sqlite3.connect(db)) if case == 'locked-db-precheck' else nullcontext()
+            with lock as conn:
+                if conn is not None:
+                    conn.execute('BEGIN EXCLUSIVE')
+                result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True,
+                                        encoding='utf-8', errors='replace', timeout=45)
         finally:
             api.shutdown()
             server.join()
@@ -295,6 +302,11 @@ mv() {
         assert service_log.read_text().splitlines() == ['stop', 'start']
     elif case == 'active-production-batch':
         assert 'Production batch can still submit or verify SR: goal-1 (status=QUEUED, phase=queued)' in output
+        assert not service_log.exists()
+    elif case == 'locked-db-precheck':
+        assert 'Cannot verify SR is idle: SQLite database is locked or busy:' in output
+        assert 'sr_agent.db' in output
+        assert 'Traceback' not in output
         assert not service_log.exists()
     elif case.endswith('-child'):
         assert 'API service cgroup still has a child process: PID 8124' in output

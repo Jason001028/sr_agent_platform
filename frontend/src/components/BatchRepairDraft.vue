@@ -2,9 +2,9 @@
 import RepairLandSummary from './RepairLandSummary.vue';
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useViewerStore } from '../stores/viewer';
-import { useBatchGoalStore } from '../stores/batchGoal';
 import { useChatStore } from '../stores/chat';
-import { apiBatchImport, apiConfirmRepair, apiPrepareRepair, apiStartRepair, HttpError } from '../lib/api';
+import { useRepairLaunchStore } from '../stores/repairLaunch';
+import { apiBatchImport, apiPrepareRepair, HttpError } from '../lib/api';
 import type { RepairPlan } from '../lib/api';
 import { registerViewerObservation } from '../lib/viewerContext';
 import { compactBatchError, importProblem, viewerRepairSequences } from '../lib/batchSequences';
@@ -12,15 +12,22 @@ import type { RepairSequence } from '../lib/batchSequences';
 import { REPAIR_EXECUTION_MODE } from '../lib/repairExecution';
 import { agentRepairSettings } from '../lib/agentRepairSettings';
 const emit = defineEmits<{ created: [] }>();
-const viewer = useViewerStore(), batch = useBatchGoalStore(), chat = useChatStore();
-const groups = ref<RepairSequence[]>([]), busy = ref(false), loading = ref(false), error = ref('');
-const detectionMethod = ref<'absdiff' | 'ssim' | 'smart'>('ssim');
+const viewer = useViewerStore(), chat = useChatStore();
+const repairLaunch = useRepairLaunchStore();
+const groups = ref<RepairSequence[]>([]), startingHere = ref(false), loading = ref(false), error = ref('');
+const detectionMethod = ref<'absdiff' | 'ssim' | 'smart'>(repairLaunch.draft?.method ?? 'ssim');
 const mode = ref(REPAIR_EXECUTION_MODE);
 const strategy = computed<'automatic' | 'review'>(() => detectionMethod.value === 'smart' ? 'review' : 'automatic');
 const chosen = computed(() => groups.value.filter(g => g.checked && g.count && !g.reason && !g.loading));
 // A prepared plan is shown first; the second click is the real user
 // confirmation, recorded server-side. The Agent cannot produce that record.
-const pendingPlan = ref<RepairPlan | null>(null);
+const signature = () => JSON.stringify([chat.sessionId, chosen.value.map(g => g.path), mode.value, detectionMethod.value, strategy.value, agentRepairSettings.value.require_mss_land]);
+const currentDraft = computed(() => repairLaunch.draft?.key === signature() ? repairLaunch.draft : undefined);
+const pendingPlan = computed(() => currentDraft.value?.plan);
+const statusError = computed(() => error.value || currentDraft.value?.error
+  || (repairLaunch.lastFailure?.planId === pendingPlan.value?.plan_id ? repairLaunch.lastFailure?.message : ''));
+const busy = computed(() => startingHere.value || !!repairLaunch.draft?.preparing
+  || (!!pendingPlan.value && repairLaunch.launching.has(pendingPlan.value.plan_id)));
 const selectionVersion = ref(0);
 watch(groups, () => { selectionVersion.value++; }, {deep:true, flush:'sync'});
 const unregisterSelection = registerViewerObservation('repair_selection', () => ({
@@ -31,10 +38,9 @@ const unregisterSelection = registerViewerObservation('repair_selection', () => 
 onBeforeUnmount(unregisterSelection);
 let generation = 0;
 onBeforeUnmount(() => { generation++; });
-const signature = () => JSON.stringify([chat.sessionId, chosen.value.map(g => g.path), mode.value, detectionMethod.value, strategy.value, agentRepairSettings.value.require_mss_land]);
 watch(() => JSON.stringify([viewer.recsOrdered.map(r => [r.id, r.sceneDir, r.previewOnly]), mode.value, detectionMethod.value]), async () => {
   const token = ++generation;
-  pendingPlan.value = null;
+  const savedPaths = repairLaunch.draft?.method === detectionMethod.value ? repairLaunch.draft.paths : undefined;
   groups.value = viewerRepairSequences(viewer.recsOrdered, viewer.sceneOrdinalOf);
   loading.value = true;
   // Freeze metadata only. No Goal, detector, mask or SR starts during selection.
@@ -44,7 +50,7 @@ watch(() => JSON.stringify([viewer.recsOrdered.map(r => [r.id, r.sceneDir, r.pre
       if (token !== generation) return;
       group.reason = compactBatchError(importProblem(result));
       group.count = group.reason ? 0 : result.counts.items;
-      group.checked = group.count > 0;
+      group.checked = group.count > 0 && (!savedPaths || savedPaths.includes(group.path));
     } catch (e) { if (token !== generation) return; group.reason = compactBatchError(String(e)); }
     finally { group.loading = false; }
   }
@@ -58,63 +64,48 @@ function planProblem(plan: RepairPlan): string {
   if (!plan.targets.applicable) return '计划里没有可执行的目标项';
   return '';
 }
-async function prepareOnly(sessionId: string | null, token: number, key: string): Promise<RepairPlan> {
+async function prepareOnly(sessionId: string, key: string) {
+  const token = generation;
   const sources = chosen.value.map(g => ({ path: g.path, name: g.name, evidence: `Viewer 序列 ${g.ordinal}；自动批量修复` }));
-  const plan = await apiPrepareRepair({
+  const request: Parameters<typeof apiPrepareRepair>[0] = {
     session_id: sessionId, sources, mode: mode.value,
     strategy: strategy.value, detection_method: detectionMethod.value,
     mask_policy: agentRepairSettings.value.require_mss_land ? 'auto' : 'auto_diff',
     title: `批量自动修复 · ${sources.length} 组`, created_by: 'tool_panel',
+  };
+  await repairLaunch.prepareDraft(key, sources.map(s => s.path), detectionMethod.value, async () => {
+    const plan = await apiPrepareRepair(request);
+    if (chat.sessionId !== sessionId) throw new Error('会话已变化，请重新准备');
+    const problem = planProblem(plan);
+    if (problem) throw new Error(problem);
+    if (plan.targets.applicable !== sources.length) throw new Error('核验数量与所选 PAN 本体不一致，请重新核对');
+    return plan;
   });
-  if (key !== signature() || token !== generation) throw new Error('序列、模式或会话已变化，请重新开始');
-  const problem = planProblem(plan);
-  if (problem) throw new Error(problem);
-  if (plan.targets.applicable !== sources.length) throw new Error('核验数量与所选 PAN 本体不一致，请重新核对');
-  return plan;
+  if (token === generation && signature() !== key) error.value = '序列、模式或会话已变化，请重新准备';
 }
 async function start() {
   if (busy.value || loading.value || !chosen.value.length) return;
   error.value = '';
-  if (!chat.sessionId) await chat.newSession();
-  const sessionId = chat.sessionId;
-  if (!sessionId) { error.value = chat.error || '无法创建修复会话'; return; }
-  const token = generation, key = signature();
-  if (pendingPlan.value && key === signature()) {
-    const pending = pendingPlan.value;
-    if (!pending.execution.allowed) return;
-    busy.value = true;
-    try {
-      await apiConfirmRepair(pending.plan_id, { session_id: sessionId });
-      const started = await apiStartRepair(pending.plan_id, {
-        session_id: sessionId, plan_version: pending.version,
-      });
-      if (chat.sessionId !== sessionId) throw new Error(`批次 ${started.goal.goal_id} 已在原会话创建，请返回原会话查看`);
-      pendingPlan.value = null;
-      batch.setFollow(false);
-      await batch.selectGoal(started.goal.goal_id);
-      emit('created');
-    } catch (e) {
-      if (e instanceof HttpError && e.status === 409) {
-        // Expired/stale plan: discard the confirmation and prepare a fresh
-        // plan so the user can confirm again without guessing.
-        pendingPlan.value = null;
-        error.value = '计划已失效，已重新准备；请再次确认后启动。' + compactBatchError(String(e));
-        try { pendingPlan.value = await prepareOnly(sessionId, token, key); }
-        catch (again) { error.value = compactBatchError(String(again)); }
-      } else {
-        error.value = compactBatchError(String(e));
-      }
-    } finally { busy.value = false; }
-    return;
-  }
-  busy.value = true;
+  startingHere.value = true;
   try {
-    // A stale pending plan is never reused; prepare against the current
-    // selection/detection method first.
-    pendingPlan.value = null;
-    pendingPlan.value = await prepareOnly(sessionId, token, key);
-  } catch (e) { error.value = compactBatchError(String(e)); }
-  finally { busy.value = false; }
+    if (!chat.sessionId) await chat.newSession();
+    const sessionId = chat.sessionId;
+    if (!sessionId) { error.value = chat.error || '无法创建修复会话'; return; }
+    const key = signature();
+    const pending = pendingPlan.value;
+    if (!pending) { await prepareOnly(sessionId, key); return; }
+    if (!pending.execution.allowed) return;
+    const token = generation;
+    try {
+      const result = await repairLaunch.launch(pending, { automatic: false, confirmed: false, autoPreview: false, manualBatch: true });
+      if (result && token === generation) emit('created');
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 409 && signature() === key) {
+        error.value = '计划已失效，已重新准备；请再次确认后启动。' + compactBatchError(String(e));
+        await prepareOnly(sessionId, key);
+      } else error.value = compactBatchError(String(e));
+    }
+  } finally { startingHere.value = false; }
 }
 </script>
 <template>
@@ -141,7 +132,7 @@ async function start() {
       计划已准备，当前环境暂不能启动：{{ compactBatchError(pendingPlan.execution.reason || '执行条件未满足') }}
     </p>
     <RepairLandSummary v-if="pendingPlan?.land_constraint" :plan="pendingPlan" />
-    <p v-if="error" class="error" role="alert">{{ error }}</p>
+    <p v-if="statusError" class="error" role="alert">{{ statusError }}</p>
     <p class="note">自动配对、检测、绘制掩码并提交验收；沿用生产提交限制和成果保护。</p>
     <button class="primary" :disabled="busy || loading || !chosen.length || !!(pendingPlan && !pendingPlan.execution.allowed)" @click="start">{{ busy ? '正在核验并创建任务…' : pendingPlan && !pendingPlan.execution.allowed ? '计划已准备 · 当前环境不可启动' : pendingPlan ? `确认并启动 · ${pendingPlan.targets.applicable} 景` : `准备修复计划 · 已选 ${chosen.length} 组` }}</button>
   </div>

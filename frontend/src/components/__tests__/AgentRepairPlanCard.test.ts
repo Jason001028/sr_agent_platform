@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createApp, h, nextTick, reactive } from 'vue';
 import type { App } from 'vue';
+import { createPinia } from 'pinia';
 
 const state = vi.hoisted(() => ({
   chat: {} as any, batch: {} as any, viewer: {} as any, playback: {} as any,
@@ -85,7 +86,7 @@ async function mount(data: unknown, props: Record<string, unknown> = {}) {
     } }),
     h('p', { class: 'test-plan-reply' }, '计划正文'),
   ] });
-  app.mount(root);
+  app.use(createPinia()).mount(root);
   await flush();
 }
 beforeEach(() => {
@@ -210,6 +211,24 @@ it('deduplicates rapid clicks and confirms before starting production', async ()
   await flush();
   expect(apiStartRepair).toHaveBeenCalledTimes(1);
   expect(apiStartRepair).toHaveBeenCalledWith(PLAN_ID,expect.objectContaining({plan_version:1}));
+});
+
+it('starts once and selects the batch when its card unmounts during confirmation', async () => {
+  const p = plan({ mode: 'production' });
+  vi.mocked(apiRepairStatus).mockResolvedValue(status({ plan: p }) as never);
+  let confirm!: (value: never) => void;
+  vi.mocked(apiConfirmRepair).mockImplementation(() => new Promise(resolve => { confirm = resolve; }));
+  vi.mocked(apiStartRepair).mockResolvedValue({ plan: plan({ status: 'STARTED' }), goal: { goal_id: 'away' }, reused: false } as never);
+  await mount(p);
+  root.querySelector<HTMLButtonElement>('[data-e2e=repair-plan-start]')!.click();
+  await flush();
+  app?.unmount();
+  app = undefined;
+  expect(apiStartRepair).not.toHaveBeenCalled();
+  confirm(plan({ status: 'CONFIRMED' }) as never);
+  await flush();
+  expect(apiStartRepair).toHaveBeenCalledOnce();
+  expect(state.batch.selectGoal).toHaveBeenCalledWith('away', expect.any(Object));
 });
 
 it('starts a live ready plan without a second click', async () => {

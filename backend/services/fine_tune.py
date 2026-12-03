@@ -256,22 +256,25 @@ def frozen_window(binding, center, polygon):
     }
 
 
+def sharpen_detail(pixels, flags, target):
+    original = pixels[target]
+    h, w = pixels.shape
+    data = np.pad(pixels, 1)
+    available = np.pad((flags & (MASK | VALID)) == (MASK | VALID), 1)
+    detail = np.zeros(original.shape, dtype=np.float64)
+    neighbors = np.zeros(original.shape, dtype=np.uint8)
+    for dx, dy in ((0, 1), (2, 1), (1, 0), (1, 2)):
+        use = available[dy:dy + h, dx:dx + w][target]
+        other = data[dy:dy + h, dx:dx + w][target]
+        detail[use] += original[use].astype(np.int32) - other[use]
+        neighbors += use
+    return detail / np.maximum(neighbors, 1)
+
+
 def adjust(pixels, flags, meta, params):
     target = (flags & SELECTED) != 0
     original = pixels[target]
-    detail = None
-    if params['sharpness']:
-        h, w = pixels.shape
-        data = np.pad(pixels, 1)
-        available = np.pad((flags & (MASK | VALID)) == (MASK | VALID), 1)
-        detail = np.zeros(original.shape, dtype=np.float64)
-        neighbors = np.zeros(original.shape, dtype=np.uint8)
-        for dx, dy in ((0, 1), (2, 1), (1, 0), (1, 2)):
-            use = available[dy:dy + h, dx:dx + w][target]
-            other = data[dy:dy + h, dx:dx + w][target]
-            detail[use] += original[use].astype(np.int32) - other[use]
-            neighbors += use
-        detail /= np.maximum(neighbors, 1)
+    detail = sharpen_detail(pixels, flags, target) if params['sharpness'] else None
     result, _, _ = repair_sr.compensate_dn(original, detail, meta['pivot'], params['brightness'],
                                            params['sharpness'], params['contrast'], 0, meta['upper'])
     if meta['nodata'] is not None and np.any(result == meta['nodata']):

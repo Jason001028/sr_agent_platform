@@ -4,12 +4,15 @@ import { createPinia, setActivePinia } from 'pinia';
 import { createApp, nextTick } from 'vue';
 import { getActivePinia } from 'pinia';
 import DecodeOverlay from '../../components/DecodeOverlay.vue';
+import ImagePickerDialog from '../../components/ImagePickerDialog.vue';
 vi.mock('../../router/index.js',()=>({default:{}}));
 vi.mock('../../lib/api.js',async original=>({...await original<typeof import('../../lib/api.js')>(),apiResolveScene:vi.fn(),fetchSceneJpg:vi.fn(),ensureScenePreviewReady:vi.fn()}));
-vi.mock('../../lib/imageOpen',async original=>({...await original<typeof import('../../lib/imageOpen')>(),createPreviewAsset:vi.fn(),uploadPreviewFile:vi.fn(),fetchPreviewAsset:vi.fn()}));
+vi.mock('../../lib/imageOpen',async original=>({...await original<typeof import('../../lib/imageOpen')>(),createPreviewAsset:vi.fn(),uploadPreviewFile:vi.fn(),fetchPreviewAsset:vi.fn(),waitPicker:vi.fn()}));
+vi.mock('../../lib/fineTune', async original => ({ ...await original<typeof import('../../lib/fineTune')>(), writeFineTune: vi.fn() }));
 vi.mock('../../lib/local_preview',async original=>({...await original<typeof import('../../lib/local_preview')>(),sourceFingerprint:vi.fn().mockResolvedValue({name:'a.tif',size:3,samples:['','','']})}));
 vi.mock('../../lib/localDecodeWorker',()=>({decodeLocalFile:vi.fn()}));
-import { createPreviewAsset, uploadPreviewFile, fetchPreviewAsset } from '../../lib/imageOpen';
+import { createPreviewAsset, uploadPreviewFile, fetchPreviewAsset, waitPicker } from '../../lib/imageOpen';
+import { writeFineTune } from '../../lib/fineTune';
 import type { PreviewAsset } from '../../lib/imageOpen';
 import { apiResolveScene,fetchSceneJpg,ensureScenePreviewReady } from '../../lib/api';
 import type { SceneResolveResult } from '../../lib/api';
@@ -34,6 +37,40 @@ beforeEach(()=>{
   vi.mocked(fetchPreviewAsset).mockResolvedValue({blob:new Blob(['jpeg']),width:4,height:2});
 });
 afterEach(()=>{useViewerStore().stopImageLoad();useViewerStore().clearRecs();vi.restoreAllMocks();vi.unstubAllGlobals();});
+it('keeps a launched native picker alive after its dialog component unmounts', async () => {
+  const store = useViewerStore();
+  let finish!: () => Promise<void>;
+  vi.mocked(waitPicker).mockImplementation((_token, _control, _progress, ready) => new Promise(resolve => {
+    finish = async () => { await ready(asset()); resolve(); };
+  }));
+  const root = document.createElement('div');
+  const app = createApp(ImagePickerDialog).use(getActivePinia()!);
+  app.mount(root);
+  const pending = store.completeNativePicker('opened-token');
+  const control = vi.mocked(waitPicker).mock.calls[0][1];
+  app.unmount();
+  expect(store.nativePicker.pending).toBe(true);
+  expect(control.signal.aborted).toBe(false);
+  await finish();
+  await pending;
+  expect(store.nativePicker.pending).toBe(false);
+  expect(store.recs.some(rec => rec.previewAsset?.id === asset().id)).toBe(true);
+});
+
+it('keeps the committed micro-adjustment receipt with no viewer canvas attached', async () => {
+  const store = useViewerStore();
+  let finish!: (result: Awaited<ReturnType<typeof writeFineTune>>) => void;
+  vi.mocked(writeFineTune).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  store.setCanvasAttached(true);
+  const pending = store.publishFineTune(81, 'current');
+  store.setCanvasAttached(false);
+  expect(store.fineTunePublication.busy).toBe(true);
+  const result = { token: 'latest', scene_id: 'pan', revision: 'new', undo_available: true, version: 'v', changed: 1 };
+  finish(result);
+  expect(await pending).toBe(true);
+  expect(store.lastFineTunePublication).toEqual({ id: 81, revision: result });
+  expect(store.fineTunePublication.busy).toBe(false);
+});
 it('opens an unassociated local TIFF through server JPG instead of local sparse decoding',async()=>{
   const store=useViewerStore();store.addFiles(new File(['raw'],'a.tif'));
   await vi.waitFor(()=>expect(store.recs[0]?.route).toBe('jpg'));
@@ -111,17 +148,20 @@ it('imports a mask without NOSR and opens it with the fixed binary tile profile'
   store.setStretch('log');
   expect(store.activeRec?.tileDisplay).toBe('binary');
 });
-it('labels the automatic TIFF overview separately from the selected native-size tier', async () => {
+it('uses the selected bounded JPEG overview for a large TIFF even when a coarse tile is available', async () => {
   const source = { ...asset(), W: 49481, H: 32 };
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ width: source.W, height: source.H,
-    tileSize: 512, band_count: 1, band: 1, sourceVersion: 'rev', rasterVersion: 'raster', displayProfiles: true })));
-  vi.mocked(fetchPreviewAsset).mockResolvedValue({ blob: new Blob(['jpeg']), width: 3093, height: 2 });
+    tileSize: 512, band_count: 1, band: 1, sourceVersion: 'rev', rasterVersion: 'raster',
+    displayProfiles: true, cacheOnlyPreview: true })));
+  vi.mocked(fetchPreviewAsset).mockResolvedValue({ blob: new Blob(['jpeg'], { type: 'image/jpeg' }), width: 3093, height: 2 });
   vi.mocked(createImageBitmap).mockResolvedValue({ width: 3093, height: 2, close() {} });
   const store = useViewerStore();
   store.setPreviewDiv(1);
   await store.openPreviewAsset(source);
   expect(store.previewDiv).toBe(1);
   expect(store.activeRec?.tileSource).toBeTruthy();
+  expect(fetchPreviewAsset).toHaveBeenCalledWith(source, 16, expect.any(AbortSignal));
+  expect(store.activeRec?.thumb?.width).toBe(3093);
   expect(store.activeRec?.detailDiv).toBe(16);
   expect(store.activeRec?.layout).toContain('整图概览档位 1/16');
   expect(store.activeRec?.layout).toContain('实际约 1/16');

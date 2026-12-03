@@ -482,7 +482,6 @@ watch(
 
 /* 三个入口依次使用雾霭蓝、烟晶紫、香槟砂金，文字统一为白色。 */
 .qc-go-row {
-  --repair-blue: #58758F;
   --agent-purple: #817095;
   --parse-gold: #A08767;
   display: flex; align-items: center; gap: 6px; margin: 0 0 6px;

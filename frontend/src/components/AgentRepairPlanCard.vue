@@ -13,12 +13,13 @@ import { isDeveloperMode } from '../lib/developerMode.js';
 import { useBatchGoalStore } from '../stores/batchGoal';
 import { useBatchPlaybackStore } from '../stores/batchPlayback';
 import { useChatStore } from '../stores/chat';
+import { useRepairLaunchStore } from '../stores/repairLaunch';
 import AgentTodoList from './AgentTodoList.vue';
 import HoldConfirmButton from './HoldConfirmButton.vue';
 import type { BatchTodo } from '../lib/api';
 import { useViewerStore } from '../stores/viewer';
 import { snapshotWorkspace } from '../lib/viewerContext';
-import { apiPrepareRepair, apiConfirmRepair, apiRepairStatus, apiStartRepair, apiRepairTargets, HttpError } from '../lib/api';
+import { apiPrepareRepair, apiRepairStatus, apiRepairTargets, HttpError } from '../lib/api';
 import type { RepairPlan, RepairPlanTargetItem, RepairStatus, RepairStatusItem } from '../lib/api';
 import ExplorerButton from './ExplorerButton.vue';
 import RepairTargetDrawer from './RepairTargetDrawer.vue';
@@ -43,6 +44,7 @@ const executionBody = ref<HTMLElement | null>(null);
 const developerMode = computed(() => props.developerMode ?? isDeveloperMode());
 const chat = useChatStore();
 const batch = useBatchGoalStore();
+const repairLaunch = useRepairLaunchStore();
 const playback = useBatchPlaybackStore();
 const viewer = useViewerStore();
 const cardRoot = ref<HTMLElement | null>(null);
@@ -62,7 +64,8 @@ const canStop = computed(() => started.value && !!goalId.value && !terminalMissi
 const plan = ref<RepairPlan | null>(repairPlanData(props.data));
 const status = ref<RepairStatus | null>(null);
 const goalId = ref(plan.value?.goal_id ?? '');
-const action = ref<'idle' | 'starting'>('idle');
+const runningLaunch = computed(() => repairLaunch.launching.get(plan.value?.plan_id ?? ''));
+const action = computed(() => runningLaunch.value ? 'starting' : 'idle');
 const synchronized = ref(false);
 const drawerOpen = ref(false);
 const drawerLoading = ref(false);
@@ -247,7 +250,7 @@ const historyExpanded = ref(false);
 const canExclude = computed(() => conflicts.value.some(r => r.code === 'pan_backup_exists' && r.scene_ref && Number.isInteger(r.line)));
 const copyNotice = ref('');
 const primaryFeedback = computed(() => preparing.value ? '正在重新准备…'
-  : action.value === 'starting' ? (autoLaunching.value ? '正在自动启动…' : '正在确认并启动…')
+  : action.value === 'starting' ? (runningLaunch.value?.automatic ? '正在自动启动…' : '正在确认并启动…')
   : !synchronized.value ? '正在核对计划…'
   : error.value ? '操作失败 · 点击重试'
   : canExclude.value && planStatus.value === 'BLOCKED' ? '排除冲突项并重新准备' : '确认并启动');
@@ -462,11 +465,6 @@ const summary = computed(() => {
   return text;
 });
 
-async function ensureSession(): Promise<string | null> {
-  if (!chat.sessionId) await chat.newSession();
-  if (!chat.sessionId) { error.value = chat.error || '无法创建修复会话'; return null; }
-  return chat.sessionId;
-}
 function scheduleStatusRefresh(delay = 800): void {
   if (disposed || refreshTimer != null) return;
   refreshTimer = setTimeout(() => {
@@ -501,46 +499,36 @@ async function linkBatch(): Promise<void> {
   if (batch.goalId) return;
   try { await batch.attach(goalId.value); } catch { /* REST status remains usable */ }
 }
-const autoLaunching = ref(false);
+let launchRequestedHere = false;
+const launchFailure = computed(() => repairLaunch.lastFailure?.planId === planId.value ? repairLaunch.lastFailure?.message : '');
+watch(action, (state, previous) => {
+  if (previous === 'starting' && state === 'idle' && !launchRequestedHere) void refreshStatus();
+});
 async function startPlan(automatic = false): Promise<void> {
   const current = plan.value;
   if (!current || action.value !== 'idle' || !synchronized.value || !canAct.value) return;
-  action.value = 'starting';
-  autoLaunching.value = automatic;
+  launchRequestedHere = true;
   error.value = '';
   try {
-    const sessionId = await ensureSession();
-    if (!sessionId || disposed) return;
-    if (!confirmed.value) {
-      const checked = await apiConfirmRepair(current.plan_id, { session_id: sessionId });
-      if (disposed || chat.sessionId !== sessionId || planId.value !== current.plan_id) return;
-      plan.value = checked;
-      if (checked.version !== current.version) {
-        await refreshStatus();
-        error.value = '计划版本已变化，请核对新计划后再次确认。';
-        return;
-      }
-    }
-    const startedResult = await apiStartRepair(current.plan_id, {
-      session_id: sessionId, plan_version: current.version, local_agent: true,
-      workspace_version: viewer.workspaceVersion,
+    const sessionId = chat.sessionId;
+    const startedResult = await repairLaunch.launch(current, {
+      automatic, confirmed: confirmed.value, autoPreview: agentRepairSettings.value.auto_play_preview,
+      workspaceVersion: viewer.workspaceVersion,
       workspace: snapshotWorkspace(viewer.recsOrdered, viewer.workspaceVersion),
     });
-    if (disposed || chat.sessionId !== sessionId || planId.value !== current.plan_id) return;
+    if (!startedResult || disposed || (sessionId && chat.sessionId !== sessionId) || planId.value !== current.plan_id) return;
     plan.value = startedResult.plan;
     goalId.value = startedResult.goal.goal_id;
-    await batch.selectGoal(startedResult.goal.goal_id, {
-      autoPreview: startedResult.reused === false && agentRepairSettings.value.auto_play_preview,
-    });
     await refreshStatus();
   } catch (e) {
+    if (disposed || planId.value !== current.plan_id) return;
     if (e instanceof HttpError && e.status === 409) {
       await refreshStatus();
       error.value = '计划状态已变化，已重新读取；请核对后再次确认。';
     } else {
       error.value = (automatic ? '自动启动失败：' : '') + (e instanceof Error ? e.message : String(e));
     }
-  } finally { action.value = 'idle'; autoLaunching.value = false; }
+  } finally { launchRequestedHere = false; }
 }
 async function focusProgress(): Promise<void> {
   const gid = goalId.value;
@@ -789,7 +777,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="plan-footer"><button class="list-link" data-e2e="repair-targets-open" :aria-expanded="drawerOpen" @click="openTargets">查看目标清单 · {{ plan.targets.total }} 景 <span class="chevron" :class="{ expanded: drawerOpen }" aria-hidden="true">›</span></button></div>
       <div v-if="canExclude && planStatus === 'BLOCKED'" class="actions plan-actions"><button class="primary" data-e2e="repair-plan-exclude" :aria-busy="preparing" :disabled="preparing || !synchronized" @click="excludeConflicts"><Transition name="button-label" mode="out-in"><span :key="primaryFeedback">{{ primaryFeedback }}</span></Transition></button></div>
-      <p v-if="error" class="warn action-error" role="alert">{{ error }}</p>
+      <p v-if="error || launchFailure" class="warn action-error" role="alert">{{ error || launchFailure }}</p>
       <div v-if="canAct" class="actions plan-actions">
         <button class="primary" data-e2e="repair-plan-start"
           :aria-busy="action === 'starting'" :disabled="action !== 'idle' || !synchronized" @click="startPlan()">
@@ -856,7 +844,7 @@ onBeforeUnmount(() => {
       <p v-if="controlNotice" class="note" role="status">{{ controlNotice }}</p>
       <div v-if="goalId || resultItem || reviewTarget" class="actions" data-e2e="repair-task-actions">
         <button v-if="goalId" class="primary" @click="focusProgress">查看进度</button>
-        <button v-if="canTogglePause" :disabled="!!pausePending || cancelBusy || batch.controlBusy" @click="togglePause">
+        <button v-if="canTogglePause" class="pause-task" :disabled="!!pausePending || cancelBusy || batch.controlBusy" @click="togglePause">
           {{ pauseLabel }}
         </button>
         <HoldConfirmButton v-if="canStop" :key="goalId" class="stop-task" data-e2e="repair-stop-task"
@@ -950,6 +938,7 @@ button { min-height: 26px; padding: 0 9px; border: 1px solid var(--line); border
 button.primary { background:var(--nav-bg); border-color:var(--nav-bg); color:var(--nav-fg); }
 button.mask-review-button{margin-left:auto;background:#b85120;border-color:#b85120;color:#fff;font-weight:500}
 button.mask-review-button:hover:enabled{background:#9e4319;border-color:#9e4319}
+button.pause-task{min-height:24px;padding-inline:7px}
 button.stop-task{color:#9b5145;border-color:#d9b7ae;background:var(--surface)}
 button:disabled { opacity: .55; cursor: default; }
 @media (prefers-reduced-motion: reduce) { *, :deep(*) { transition:none !important; } }

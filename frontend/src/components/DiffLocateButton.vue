@@ -9,12 +9,13 @@
  * 切换方法 / 显示方式不会关闭面板；显示方式 / 羽化只是前端图层的开关，
  * 不会重新发包（见 stores/diff.ts）。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useDiffStore } from '../stores/diff';
 import { useViewerStore } from '../stores/viewer';
 import { DIFF_THRESHOLD_PRESETS } from '../lib/diffLocate';
 import DiffColorLegend from './DiffColorLegend.vue';
 import AppIcon from './AppIcon.vue';
+import HoldConfirmButton from './HoldConfirmButton.vue';
 import { isDeveloperMode } from '../lib/developerMode';
 import { differenceSourceLabel } from '../lib/smartCompareLabels';
 
@@ -23,6 +24,13 @@ const methodLabel = (method: string) => (({ absdiff: 'AbsDiff', ssim: 'SSIM', sm
 const diff = useDiffStore();
 const viewer = useViewerStore();
 const entry = ref<HTMLElement | null>(null);
+
+watch(() => diff.busy, async () => {
+  const focused = document.activeElement;
+  if (!focused || focused !== entry.value?.querySelector('.diff-start')) return;
+  await nextTick();
+  if (document.activeElement === document.body) entry.value?.querySelector<HTMLButtonElement>('.diff-start')?.focus();
+});
 
 const autoThreshold = computed(() =>
   DIFF_THRESHOLD_PRESETS[diff.method][diff.sensitivity]);
@@ -347,14 +355,15 @@ onBeforeUnmount(() => {
       </div>
 
       <footer class="diff-footer">
-        <button class="diff-start" type="button" :disabled="diff.busy || !diff.aRec || !diff.bRec || diff.aId === diff.bId || !!diff.precisionReason"
+        <HoldConfirmButton v-if="diff.busy" class="diff-start" data-e2e="diff-cancel"
+          label="取消分析" @confirm="diff.cancelAnalysis()">分析中 · 长按取消</HoldConfirmButton>
+        <button v-else class="diff-start" type="button" :disabled="!diff.aRec || !diff.bRec || diff.aId === diff.bId || !!diff.precisionReason"
           data-e2e="diff-analyze" @click="run">
-          {{ diff.busy ? '分析中…' : diff.result ? '重新分析' : '开始分析' }}
+          {{ diff.result ? '重新分析' : '开始分析' }}
         </button>
         <button class="diff-clear" type="button" :disabled="diff.busy || !diff.result" @click="clear">
           清除结果
         </button>
-        <button v-if="diff.busy" type="button" @click="diff.cancelAnalysis()">取消</button>
       </footer>
     </div>
   </span>

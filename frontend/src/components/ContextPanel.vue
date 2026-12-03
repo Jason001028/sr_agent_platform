@@ -94,6 +94,9 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
            的那 100ms 里各块各占 100% 高度，正在进入的那块会被挤出可视区。 -->
       <Transition name="ctx-content-fade">
         <div v-show="shownTab === 'roi'" class="ctx-pane tools-pane">
+          <button v-if="store.fineTuneCompareAvailable || store.fineTuneCompareOpening"
+            type="button" class="outbtn fine-tune-compare-entry" :aria-pressed="!!store.fineTuneCompare"
+            :aria-busy="store.fineTuneCompareOpening" @click="store.toggleFineTuneCompare()">对比微调效果</button>
           <BatchTaskDock />
         </div>
       </Transition>
@@ -193,6 +196,23 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
 }
 .task-dot { color: var(--accent-deep); font-size: 14px; }
 .tools-pane { display: flex; flex-direction: column; min-height: 0; }
+.fine-tune-compare-entry {
+  align-self: flex-start;
+  flex: none;
+  margin: 8px 12px 4px;
+  padding: 6px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-1);
+  color: var(--ink-sub);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.fine-tune-compare-entry:hover, .fine-tune-compare-entry[aria-pressed='true'] {
+  color: var(--accent-deep);
+  background: var(--accent-soft);
+}
 .ctx-pane { position: absolute; inset: 0; }
 /* 只给**进入**的那块做淡入：离场留空反而干净（交叉淡化会让两段内容叠字）。
    没有 leave 规则 = Vue 认为无过渡，切 tab 时旧内容立即隐藏。 */

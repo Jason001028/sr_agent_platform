@@ -168,8 +168,8 @@ function onPick(e: Event) {
       :title="store.activeRec?.tileSource
         ? '设置整图概览精度，超大图会自动降低概览档位；查看原始像素请点「原生 1:1」'
         : 'PAN／通用预览档位；同景较小的 NOSR 默认使用 1/2，PAN 为 1/2 或 1:1 时 NOSR 使用 1:1'" />
-    <button v-if="store.activeRec?.tileSource && (store.activeRec.tileSource.info.displayProfiles
-      || (!store.activeRec.displayStretch && store.activeRec.paintedMode === 'equal'))"
+    <button v-if="store.fineTuneCompareSources || (store.activeRec?.tileSource && (store.activeRec.tileSource.info.displayProfiles
+      || (!store.activeRec.displayStretch && store.activeRec.paintedMode === 'equal')))"
       type="button" class="cmp-btn" data-e2e="native-zoom" title="一个原图像素对应一个 Canvas 背板像素"
       @click="store.zoomNative()">原生 1:1</button>
     <AutoTourButton v-model:open="tourSettingsOpen" />

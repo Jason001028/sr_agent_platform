@@ -69,8 +69,6 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
-  useDiffStore().cancelAnalysis();
-  viewer.stopImageLoad();
   document.removeEventListener('visibilitychange', onVisibility);
   window.removeEventListener('focus', syncPlatformSettings);
   viewer.flickerStop();            // 组件卸载 / 换页：不留计时器

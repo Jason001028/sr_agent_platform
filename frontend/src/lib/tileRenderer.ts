@@ -16,20 +16,19 @@ export function tileAxis(start: number, span: number, pixels: number, step: numb
 interface Camera {
   key: string; level: number; left: number; top: number; scale: number; width: number; height: number;
   dpr: number; levelChanged: number; time: number;
-  moved: boolean;
+  zoomingOut: boolean;
 }
-type TileCoverage = 'pending' | 'fading' | 'opaque';
 
 export class TileRenderer {
   readonly scheduler: TileScheduler;
   private cameras = new Map<string, Camera>();
   private layers = new Map<string, { pane: TilePane; tiles: CachedTile[]; level: number; ready: number;
-    total: number; opaque: boolean; coverage: TileCoverage; drawn: number; transform: ReturnType<typeof rasterTransform> }>();
+    total: number; opaque: boolean; drawn: number; transform: ReturnType<typeof rasterTransform> }>();
   private recent = new Map<string, { at: number; x: number; y: number; speed: number }>();
   private geometry = new WeakMap<CachedTile, { x: ReturnType<typeof tileAxis>; y: ReturnType<typeof tileAxis> }>();
 
-  constructor(frame: () => void) {
-    this.scheduler = new TileScheduler(frame);
+  constructor(frame: () => void, onFailure?: (source: TileSource) => void) {
+    this.scheduler = new TileScheduler(frame, undefined, undefined, undefined, onFailure);
   }
 
   update(panes: Map<string, TilePane>, sources: TileSource[], now: number, dpr: number, reducedMotion: boolean) {
@@ -56,10 +55,8 @@ export class TileRenderer {
       const direction = this.recent.get(id);
       const { level, requests } = tileRequests(pane, dpr, old?.level, direction, Math.floor(96 / panes.size));
       const levelChanged = old && old.level !== level ? now : old?.levelChanged ?? -Infinity;
-      const moved = !!old && (old.moved || !sameScale || panned);
+      const zoomingOut = !!old && (scale < old.scale || (sameScale && !panned && old.zoomingOut));
       viewportChanged ||= !sameScale || panned || old.width !== rect.w || old.height !== rect.h;
-      this.cameras.set(id, { key: cameraKey, level, left, top, scale, width: rect.w, height: rect.h,
-        dpr, levelChanged, time: now, moved });
       const span = info.tileSize * 2 ** level;
       const intersects = (start: number, end: number, offset: number, size: number) =>
         Math.round(start * dpr) < Math.round(end * dpr)
@@ -73,34 +70,40 @@ export class TileRenderer {
         const tile = this.scheduler.cache.get(req.key);
         return tile ? [tile] : [];
       });
-      if (panned && level === 0 && old?.level === level) {
+      if (zoomingOut || (panned && level === 0 && old?.level === level)) {
         for (const tile of target) tile.fade = 0;
       }
       const opaque = (entry: CachedTile) => reducedMotion || now - entry.ready >= entry.fade;
       const complete = target.length === visible.length && target.every(opaque);
-      const fallback = complete ? [] : (cached ??= [...this.scheduler.cache.values()]).filter(entry => {
+      this.cameras.set(id, { key: cameraKey, level, left, top, scale, width: rect.w, height: rect.h,
+        dpr, levelChanged, time: now, zoomingOut: zoomingOut && !complete });
+      const hasBase = pane.hasOverview || pane.hasJpegFallback;
+      const candidates = complete || hasBase ? [] : (cached ??= [...this.scheduler.cache.values()]).filter(entry => {
         const t = entry.tile;
         return entry.sourceKey === pane.source.key && t.level !== level
           && s.ox + (t.x + t.sourceWidth) * s.x > 0 && s.ox + t.x * s.x < pane.rect.w
           && s.oy + (t.y + t.sourceHeight) * s.y > 0 && s.oy + t.y * s.y < pane.rect.h;
-      }).sort((a, b) => b.tile.level - a.tile.level).slice(-Math.floor(24 / panes.size));
-      const wholeOverview = fallback.find(({ tile }) => tile.x === 0 && tile.y === 0
+      }).sort((a, b) => b.tile.level - a.tile.level);
+      const wholeOverview = candidates.find(({ tile }) => tile.x === 0 && tile.y === 0
         && tile.sourceWidth === info.width && tile.sourceHeight === info.height);
+      const showCoarse = zoomingOut && wholeOverview && opaque(wholeOverview);
+      const fallbackLimit = Math.floor(24 / panes.size);
+      const fallback = candidates.filter(entry => entry !== wholeOverview
+        && (!showCoarse || entry.tile.level > level)).slice(-(fallbackLimit - Number(!!wholeOverview)));
+      if (wholeOverview) fallback.unshift(wholeOverview);
       const targetReady = target.length > 0 && target.length === visible.length;
-      const coverage = (targetReady && complete) || (wholeOverview && opaque(wholeOverview)) ? 'opaque'
-        : targetReady || wholeOverview ? 'fading' : 'pending';
       const tiles = [...fallback, ...target];
       for (const tile of tiles) {
         pins.add(tile.key);
         this.scheduler.touch(tile);
       }
       for (const request of [...visible, ...requests.filter(req => req.priority >= 1)]) {
-        if (pane.source.display === 'binary' || reducedMotion
+        if (pane.source.display === 'binary' || reducedMotion || zoomingOut
           || (direction && now - direction.at < 120 && direction.speed >= 1000)) request.fade = 0;
         else if (now - levelChanged < 220) request.fade = 200;
         wanted.push(request);
       }
-      if (info.displayProfiles && !pane.hasOverview && !complete && visible.length) {
+      if (info.displayProfiles && !hasBase && !complete && visible.length) {
         const whole = bootstrapTileLevel(info);
         const key = `${pane.source.key}/${whole}/0/0`;
         if (!requests.some(request => request.key === key)) {
@@ -108,7 +111,7 @@ export class TileRenderer {
         }
       }
       this.layers.set(id, { pane, tiles, level, ready: target.length, total: visible.length,
-        opaque: complete && targetReady, coverage, drawn: 0, transform: s });
+        opaque: complete && targetReady, drawn: 0, transform: s });
     }
     for (const id of this.cameras.keys()) {
       if (!panes.has(id)) {
@@ -127,14 +130,6 @@ export class TileRenderer {
 
   covers(id: string) {
     return this.layers.get(id)?.opaque === true;
-  }
-
-  coverage(id: string): TileCoverage {
-    return this.layers.get(id)?.coverage ?? 'pending';
-  }
-
-  cameraMoved(id: string): boolean {
-    return this.cameras.get(id)?.moved === true;
   }
 
   presentation(id: string) {

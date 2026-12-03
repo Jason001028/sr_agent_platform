@@ -226,6 +226,7 @@ def test_fine_tune_eligibility_requires_the_exact_published_revision(tmp_path, m
 
     app = FastAPI(lifespan=lifespan)
     app.state.store = Store()
+    app.state.image_open = SimpleNamespace(asset=lambda path: {"id": path.name, "sourceRev": source_revision(path)})
     sources = {"body": body, "sibling": sibling}
     app.include_router(fine_tune.fine_tune_router(sources.__getitem__))
 
@@ -245,6 +246,32 @@ def test_fine_tune_eligibility_requires_the_exact_published_revision(tmp_path, m
         assert eligible(client, "body", source_revision(body))
         assert not eligible(client, "body", "stale")
         assert not eligible(client, "sibling")
+        compare = "/api/fine-tune/compare"
+        request = {"scene_id": "body", "revision": source_revision(body)}
+        assert client.post(compare, json={**request, "probe": True}).json() == {"available": False}
+        version = "a" * 32
+        repository = tune.repository(body)
+        repository.mkdir()
+        backup = repository / f"{version}.before.tif"
+        backup.write_bytes(b"previous PAN")
+        ledger = {"schema": 1, "current": {"identity": repair_sr.pan_identity(body)}, "pending": None,
+                  "active": version, "events": [{"action": "apply", "id": version,
+                  "backup": backup.name, "backup_identity": repair_sr.pan_identity(backup)}]}
+        (repository / "versions.json").write_text(json.dumps(ledger))
+        assert client.post(compare, json={**request, "probe": True}).json() == {"available": True}
+        with monkeypatch.context() as raster:
+            raster.setattr(tune, "raster", nullcontext)
+            raster.setattr(tune, "properties", lambda _: {"grid": "same"})
+            response = client.post(compare, json=request)
+            assert response.status_code == 200
+            pair = response.json()
+            assert pair["before"]["id"] == backup.name and pair["before"]["serverPath"] is None
+            assert pair["before"]["sourceRev"] != pair["after"]["sourceRev"] == request["revision"]
+            raster.setattr(tune, "properties", lambda path: {"grid": path.name})
+            assert client.post(compare, json=request).status_code == 409
+        backup.write_bytes(b"changed backup")
+        assert client.post(compare, json={**request, "probe": True}).json() == {"available": False}
+        (repository / "versions.json").unlink()
         with monkeypatch.context() as pending:
             calls = []
 
@@ -265,5 +292,33 @@ def test_fine_tune_eligibility_requires_the_exact_published_revision(tmp_path, m
             assert response.status_code == 200
             assert response.headers["content-type"] == "application/octet-stream"
             assert len(calls) == 1 and calls[0].startswith("raster")
+            length = int.from_bytes(response.content[:4], 'little')
+            token = json.loads(response.content[4:4+length])['token']
+            params = {"token": token, "brightness": 1, "sharpness": 2, "contrast": 3}
+            endpoint = "/api/fine-tune/auto-tune"
+            assert client.post(endpoint, json={**params, "token": "stale"}).status_code == 409
+            assert client.post(endpoint, json={**params, "sharpness": 101}).status_code == 422
+            reference = client.post(endpoint + '/availability', json={'token': token})
+            assert reference.status_code == 409
+            assert 'NOSR' in reference.json()['detail']
+            assert client.post(endpoint, json=params).status_code == 409  # Legacy receipt lacks NOSR identity.
+
+            def samples(binding, center, polygon, checkpoint):
+                assert (binding.body, binding.mask, center, polygon) == (body, mask, (0, 0), None)
+                checkpoint()
+                assert threading.current_thread().name.startswith('raster_')
+                return ([], {}, body, repair_sr.pan_identity(body), 0)
+
+            def score(sample, current, checkpoint):
+                assert current == (1, 2, 3)
+                checkpoint()
+                assert threading.current_thread().name.startswith('raster-score')
+                return {"recommended": {"brightness": 20, "sharpness": 0, "contrast": 0}}
+
+            pending.setattr(fine_tune.repair_auto_tune, 'load_samples', samples)
+            pending.setattr(fine_tune.repair_auto_tune, 'score_samples', score)
+            pending.setattr(Store, 'list_sr_tasks', lambda *_args, **_kwargs: pytest.fail('AutoTune queried SQLite'))
+            assert client.post(endpoint, json=params).json()['recommended']['brightness'] == 20
+            assert body.read_bytes() == b'fixture'
         mask.write_bytes(b"changed mask")
         assert not eligible(client, "body")

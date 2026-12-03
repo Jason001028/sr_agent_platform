@@ -297,6 +297,7 @@ import os
 import sqlite3
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
@@ -390,25 +391,33 @@ def stale_review(conn, goal_id, status, phase, created, config):
 db = Path(sys.argv[2])
 candidates = []
 if db.exists():
-    with sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True, timeout=5) as conn:
-        conn.execute('BEGIN')
-        for goal_id, status, phase, created, checkpoint in conn.execute("""
-            SELECT goal_id, status, phase, created_at, checkpoint FROM agent_goals WHERE kind='batch'
-            AND status IN ('QUEUED','RUNNING','RETRY_WAIT','WAITING_EXTERNAL','VERIFYING')
-        """):
-            config = json.loads(checkpoint)
-            if config.get('mode') == 'demo' or config.get('pipeline') == 'inspection':
-                continue
-            if stale_review(conn, goal_id, status, phase, created, config):
-                print('[INFO] Stale SR review batch (>24h): ' + goal_id, flush=True)
-                if action in ('plan', 'apply'):
-                    candidates.append((goal_id, config.get('control_revision') or 0))
+    db_uri = db.resolve().as_uri() + '?mode=ro'
+    db_timeout = 15
+    try:
+        with closing(sqlite3.connect(db_uri, uri=True, timeout=db_timeout)) as conn:
+            conn.execute('BEGIN')
+            for goal_id, status, phase, created, checkpoint in conn.execute("""
+                SELECT goal_id, status, phase, created_at, checkpoint FROM agent_goals WHERE kind='batch'
+                AND status IN ('QUEUED','RUNNING','RETRY_WAIT','WAITING_EXTERNAL','VERIFYING')
+            """):
+                config = json.loads(checkpoint)
+                if config.get('mode') == 'demo' or config.get('pipeline') == 'inspection':
                     continue
-                suffix = ' Run with CLEAN_STALE_SR_BATCHES=1 to pause it before deploy.'
-            else:
                 suffix = ''
-            raise SystemExit('Production batch can still submit or verify SR: '
-                             '%s (status=%s, phase=%s).%s' % (goal_id, status, phase, suffix))
+                if stale_review(conn, goal_id, status, phase, created, config):
+                    print('[INFO] Stale SR review batch (>24h): ' + goal_id, flush=True)
+                    if action in ('plan', 'apply'):
+                        candidates.append((goal_id, config.get('control_revision') or 0))
+                        continue
+                    suffix = ' Run with CLEAN_STALE_SR_BATCHES=1 to pause it before deploy.'
+                raise SystemExit('Production batch can still submit or verify SR: '
+                                 '%s (status=%s, phase=%s).%s' % (goal_id, status, phase, suffix))
+    except sqlite3.OperationalError as exc:
+        # Python 3.9 does not expose sqlite_errorcode.
+        if 'locked' not in str(exc).lower() and 'busy' not in str(exc).lower():
+            raise
+        raise SystemExit('[ERROR] Cannot verify SR is idle: SQLite database is locked or busy: %s. '
+                         'Check the database users and rerun --check once the lock clears.' % db.resolve()) from exc
 
 if candidates:
     health = urlsplit(sys.argv[5])

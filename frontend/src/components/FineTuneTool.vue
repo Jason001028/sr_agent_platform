@@ -1,16 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
 import { useViewerStore } from '../stores/viewer';
-import { fineTuneEligible, openFineTune, writeFineTune, type FineTuneMeta, type FineTuneParams, type FineTuneRevision } from '../lib/fineTune';
+import { checkFineTuneReference, fineTuneEligible, openFineTune, suggestFineTune, type FineTuneMeta, type FineTuneParams } from '../lib/fineTune';
 import FineTuneComparison from './FineTuneComparison.vue';
 
 const viewer = useViewerStore();
 const dialog = ref<HTMLDialogElement>();
 const meta = shallowRef<FineTuneMeta>();
 const active = ref(false);
-const busy = ref(false);
+const busy = computed(() => viewer.fineTunePublication.busy);
 const opening = ref(false);
-const refreshing = ref(false);
+const refreshing = computed(() => viewer.fineTunePublication.refreshing);
 const error = ref('');
 const before = shallowRef<Uint8ClampedArray | null>(null);
 const after = shallowRef<Uint8ClampedArray | null>(null);
@@ -20,9 +20,13 @@ const boundaryAfter = ref<number | null>(null);
 const invalid = ref(false);
 const changed = ref(0);
 const rendering = ref(false);
+const tuning = ref(false);
+const tuneAvailable = ref(false);
+const tuneStatus = ref('');
 const params = reactive<FineTuneParams>({ brightness: 0, sharpness: 0, contrast: 0 });
+const sliderMotion = shallowRef<FineTuneParams>();
 const brightnessRange = ref(128);
-const latest = shallowRef<{ id: number; revision: FineTuneRevision }>();
+const latest = computed(() => viewer.lastFineTunePublication);
 const eligible = ref(false);
 const checking = ref(false);
 const canOpen = computed(() => eligible.value && !!viewer.activeRec?.thumb && !viewer.drawMode);
@@ -50,6 +54,9 @@ let worker: Worker | undefined;
 let targetSequence = 0;
 let running = false;
 let ready = false;
+let tuneRequest: AbortController | undefined;
+let referenceRequest: AbortController | undefined;
+let sliderFrame = 0;
 const fields = [
   { key: 'brightness', label: '亮度', unit: 'DN' },
   { key: 'sharpness', label: '锐化', unit: '%' },
@@ -61,9 +68,22 @@ function stopWorker() {
   running = false; ready = false;
 }
 function reset() { Object.assign(params, { brightness: 0, sharpness: 0, contrast: 0 }); }
+function stopAutoTune() {
+  referenceRequest?.abort();
+  referenceRequest = undefined;
+  tuneRequest?.abort();
+  tuneRequest = undefined;
+  if (sliderFrame) cancelAnimationFrame(sliderFrame);
+  sliderFrame = 0;
+  sliderMotion.value = undefined;
+  tuning.value = false;
+  tuneAvailable.value = false;
+  tuneStatus.value = '';
+}
 function close() {
   if (busy.value) return;
   generation++;
+  stopAutoTune();
   stopWorker();
   before.value = after.value = null;
   meta.value = undefined;
@@ -71,6 +91,9 @@ function close() {
   opening.value = false;
   dialog.value?.close();
 }
+watch([() => viewer.activeRec?.id, () => viewer.activeRec?.sceneId, () => viewer.activeRec?.srcRev], () => {
+  if (active.value && !busy.value) close();
+});
 function signed(value: number) { return value > 0 ? '+' + value : String(value); }
 function bound(key: keyof FineTuneParams): [number, number] {
   if (key === 'brightness') return [-brightnessRange.value, brightnessRange.value];
@@ -84,6 +107,80 @@ function setExact(event: Event) {
   brightnessRange.value = Math.min(meta.value.upper, Math.max(meta.value.brightness_step, Math.abs(value)));
   params.brightness = value;
   input.value = String(value);
+}
+function showSuggestion(next: FineTuneParams) {
+  if (!meta.value) return;
+  brightnessRange.value = Math.min(meta.value.upper, Math.max(brightnessRange.value, Math.abs(next.brightness)));
+  if (typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    Object.assign(params, next);
+    tuning.value = false;
+    return;
+  }
+  const start = { ...params };
+  const began = performance.now();
+  const frame = (now: number) => {
+    const elapsed = Math.min(1, Math.max(0, (now - began) / 180));
+    if (elapsed === 1) {
+      Object.assign(params, next);
+      sliderMotion.value = undefined;
+      sliderFrame = 0;
+      tuning.value = false;
+      return;
+    }
+    const progress = 1 - (1 - elapsed) ** 3;
+    sliderMotion.value = {
+      brightness: Math.round(start.brightness + (next.brightness - start.brightness) * progress),
+      sharpness: Math.round(start.sharpness + (next.sharpness - start.sharpness) * progress),
+      contrast: Math.round(start.contrast + (next.contrast - start.contrast) * progress),
+    };
+    sliderFrame = requestAnimationFrame(frame);
+  };
+  sliderFrame = requestAnimationFrame(frame);
+}
+
+async function checkReference(token: string) {
+  if (!token) return;
+  const request = new AbortController();
+  referenceRequest = request;
+  tuneStatus.value = '正在核对 NOSR 参考影像…';
+  try {
+    await checkFineTuneReference(token, request.signal);
+    if (request.signal.aborted) return;
+    tuneAvailable.value = true;
+    tuneStatus.value = '';
+  } catch (err) {
+    if (request.signal.aborted) return;
+    tuneStatus.value = err instanceof Error ? err.message : '无法核对 NOSR 参考影像';
+  } finally {
+    if (referenceRequest === request) referenceRequest = undefined;
+  }
+}
+
+async function autoTune() {
+  if (!meta.value?.token || !tuneAvailable.value || busy.value || tuning.value) return;
+  const request = new AbortController();
+  tuneRequest = request;
+  tuning.value = true;
+  error.value = '';
+  tuneStatus.value = '正在分析当前修复区域…';
+  try {
+    const result = await suggestFineTune(meta.value.token, { ...params }, request.signal);
+    if (request.signal.aborted) return;
+    if (result.improved) {
+      tuneStatus.value = `已填入建议 · ${result.windows} 个样窗，可继续调整`;
+      showSuggestion(result.recommended);
+    } else {
+      tuneStatus.value = '未找到稳定改善的参数，保留当前值。';
+      tuning.value = false;
+    }
+  } catch (err) {
+    if (request.signal.aborted) return;
+    error.value = err instanceof Error ? err.message : String(err);
+    tuning.value = false;
+    tuneStatus.value = '';
+  } finally {
+    if (tuneRequest === request) tuneRequest = undefined;
+  }
 }
 function sendLatest() {
   if (!worker || !ready || running) return;
@@ -123,6 +220,7 @@ async function open() {
     const sample = await openFineTune(target);
     if (ticket !== generation) return;
     meta.value = sample.meta;
+    void checkReference(sample.meta.token);
     brightnessRange.value = Math.min(sample.meta.upper, sample.meta.brightness_step);
     rendering.value = true;
     worker = new Worker(new URL('../lib/fineTune.worker.ts', import.meta.url), { type: 'module' });
@@ -163,34 +261,25 @@ async function open() {
 
 async function publish(undo = false) {
   const revision = active.value ? meta.value : latest.value?.revision;
-  if (!revision?.token || busy.value || (!undo && (invalid.value || rendering.value || !changed.value))) return;
+  if (!revision?.token || busy.value || tuning.value || (!undo && (invalid.value || rendering.value || !changed.value))) return;
   const id = active.value ? sourceId : latest.value!.id;
-  busy.value = true;
+  const ticket = generation;
   error.value = '';
-  try {
-    const result = await writeFineTune(revision.token, undo ? undefined : { ...params });
-    latest.value = { id, revision: result };
-    refreshing.value = true;
-    let displayed = false;
-    try { displayed = await viewer.refreshFineTunedPan(id, result); }
-    catch { /* The committed revision can be refreshed from the Viewer later. */ }
-    viewer.showToast(displayed ? (undo ? '已撤销微调' : '微调已应用')
-      : (undo ? '已撤销微调，请刷新 Viewer 影像' : '微调已应用，请刷新 Viewer 影像'));
-    busy.value = false;
-    close();
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
+  const applied = await viewer.publishFineTune(id, revision.token, undo ? undefined : { ...params });
+  if (ticket !== generation) return;
+  if (applied) close();
+  else {
+    error.value = viewer.fineTunePublication.error;
     if (!active.value) viewer.showErr(error.value);
-  } finally {
-    busy.value = refreshing.value = false;
   }
 }
-onBeforeUnmount(() => { generation++; stopWorker(); });
+onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
 </script>
 
 <template>
   <div class="fine-entry">
     <button v-if="canUndo" type="button" class="outbtn" :disabled="busy" @click="publish(true)">撤销微调</button>
+    <span v-if="!active && viewer.fineTunePublication.error" role="alert">{{ viewer.fineTunePublication.error }}</span>
     <button type="button" class="outbtn" :disabled="!canOpen || busy" data-e2e="fine-tune"
       :title="canOpen ? '选中局部 ROI，或将修复区域置于视野中央' : checking ? '正在核对超分结果' : viewer.drawMode ? '请先退出掩码绘制' : '仅已核验的局部超分产物可微调'"
       @click="open">超分结果微调</button>
@@ -205,17 +294,18 @@ onBeforeUnmount(() => { generation++; stopWorker(); });
       <div v-if="opening" class="fine-wait" role="status">正在读取原生 DN 和修复掩码…</div>
       <template v-if="meta && !opening">
         <FineTuneComparison :width="meta.box[2]" :height="meta.box[3]" :before="before" :after="after" :contour="outline" />
-        <fieldset class="fine-parameters" :disabled="busy" aria-label="微调参数">
+        <fieldset class="fine-parameters" :disabled="busy || tuning" aria-label="微调参数">
           <div v-for="field in fields" :key="field.key" class="fine-param">
             <label :for="'fine-' + field.key">{{ field.label }}</label>
-            <input :id="'fine-' + field.key" v-model.number="params[field.key]" type="range"
+            <input :id="'fine-' + field.key" :value="(sliderMotion ?? params)[field.key]" type="range"
               :min="bound(field.key)[0]" :max="bound(field.key)[1]"
-              :style="{ '--filled': 100 * (params[field.key] - bound(field.key)[0]) / (bound(field.key)[1] - bound(field.key)[0]) + '%' }">
+              :style="{ '--filled': 100 * ((sliderMotion ?? params)[field.key] - bound(field.key)[0]) / (bound(field.key)[1] - bound(field.key)[0]) + '%' }"
+              @input="params[field.key] = ($event.target as HTMLInputElement).valueAsNumber">
             <label v-if="field.key === 'brightness'" class="fine-value">
               <input type="number" aria-label="亮度精确 DN" step="1" :min="-meta.upper" :max="meta.upper"
-                :value="params.brightness" @change="setExact"><span>DN</span>
+                :value="(sliderMotion ?? params).brightness" @change="setExact"><span>DN</span>
             </label>
-            <output v-else class="fine-value" :for="'fine-' + field.key">{{ field.key === 'contrast' ? signed(params[field.key]) : params[field.key] }} %</output>
+            <output v-else class="fine-value" :for="'fine-' + field.key">{{ field.key === 'contrast' ? signed((sliderMotion ?? params)[field.key]) : (sliderMotion ?? params)[field.key] }} %</output>
           </div>
           <div class="fine-reset">
             <button v-if="meta.undo_available" type="button" @click="publish(true)">撤销微调</button>
@@ -228,8 +318,11 @@ onBeforeUnmount(() => { generation++; stopWorker(); });
         <span v-if="boundaryBefore !== null && boundaryAfter !== null" class="fine-delta">
           边界 DN 差 <strong>{{ signed(Math.round(boundaryBefore)) }} → {{ signed(Math.round(boundaryAfter)) }}</strong>
         </span>
+        <span v-if="meta && !opening" class="fine-auto-status" role="status">{{ tuneStatus }}</span>
+        <button v-if="meta && !opening" type="button" class="fine-auto" :disabled="busy || tuning || !tuneAvailable" :aria-busy="tuning"
+          data-e2e="fine-auto-tune" @click="autoTune">一键智能调参</button>
         <button type="button" :disabled="busy" @click="close">取消</button>
-        <button type="button" class="fine-apply" :disabled="!meta || busy || rendering || invalid || !changed" @click="publish()">
+        <button type="button" class="fine-apply" :disabled="!meta || busy || tuning || rendering || invalid || !changed" @click="publish()">
           {{ refreshing ? '正在刷新影像…' : busy ? '正在校验并写入…' : '应用本次微调' }}
         </button>
       </footer>
@@ -248,6 +341,10 @@ onBeforeUnmount(() => { generation++; stopWorker(); });
 .fine-head>span{color:#576c63;font-size:13px}
 .fine-head button{margin-left:auto;background:transparent;border:0;color:#183f39;cursor:pointer;font-size:25px;line-height:1;padding:3px 7px}
 .fine-wait{display:grid;place-items:center;min-height:240px;background:#edf3ef;border-radius:10px;color:#526961}
+.fine-footer .fine-auto{background:var(--repair-blue);border-color:var(--repair-blue);color:#fff;box-shadow:0 5px 13px #58758f29,0 2px 0 #3c536a,inset 0 1px 0 #ffffff27;transition:box-shadow var(--motion-hover,160ms) var(--ease-sr,ease-out),transform var(--motion-hover,160ms) var(--ease-sr,ease-out)}
+.fine-footer .fine-auto:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 7px 15px #58758f39,0 3px 0 #3c536a,inset 0 1px 0 #ffffff35}
+.fine-footer .fine-auto:active:not(:disabled){transform:translateY(1px) scale(.975);box-shadow:0 2px 5px #58758f29,0 1px 0 #3c536a,inset 0 2px 4px #2f455a70;transition-duration:var(--motion-sr-press,100ms)}
+.fine-auto-status{color:#526961;font-size:12px}
 .fine-parameters{min-width:0;margin:0;padding:0 8px;border:0;display:grid;gap:6px}
 .fine-param{display:grid;grid-template-columns:78px minmax(0,1fr) 91px;gap:13px;align-items:center;min-height:30px;font-size:14px;font-weight:650}
 .fine-param input[type=range]{appearance:none;margin:0;width:100%;height:6px;border-radius:9px;border:0;background:linear-gradient(to right,#168273 0 var(--filled),#dce7e1 var(--filled) 100%);cursor:pointer}
@@ -267,5 +364,5 @@ onBeforeUnmount(() => { generation++; stopWorker(); });
 .fine-delta strong{color:#168273;font-variant-numeric:tabular-nums;margin-left:5px}
 @keyframes fine-open{from{opacity:0;transform:scale(.985)}to{opacity:1;transform:scale(1)}}
 @media(max-width:600px){.fine-dialog{padding:14px}.fine-param{grid-template-columns:45px minmax(0,1fr) 75px;gap:7px}.fine-footer{flex-wrap:wrap}}
-@media(prefers-reduced-motion:reduce){.fine-dialog{animation:none}.fine-footer .fine-apply,.fine-param input[type=range]::-webkit-slider-thumb{transition:none}}
+@media(prefers-reduced-motion:reduce){.fine-dialog{animation:none}.fine-footer .fine-auto,.fine-footer .fine-auto:hover:not(:disabled),.fine-footer .fine-auto:active:not(:disabled){transform:none;transition:none}.fine-footer .fine-apply,.fine-param input[type=range]::-webkit-slider-thumb{transition:none}}
 </style>

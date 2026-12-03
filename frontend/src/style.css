@@ -49,6 +49,7 @@
   --tb-active-fg: #155C57;            /* 模式激活文字与图标 */
   --tb-active-border: #9FCBC3;        /* 模式激活描边 */
   --tb-primary: #166C67;              /* 主要业务动作（提交 SR）实心底 */
+  --repair-blue: #58758F;
   --tb-primary-hover: #135954;
   --tb-primary-fg: #FFFFFF;
   --tb-disabled-bg: #EFF3F1;

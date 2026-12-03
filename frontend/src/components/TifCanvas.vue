@@ -25,7 +25,7 @@ import { drawDiffSource } from '../lib/diffRender';
 import { useDiffStore } from '../stores/diff';
 import type { Pane } from '../stores/viewer';
 import { useQcListStore } from '../stores/qclist';
-import { easeOutCubic, mouseToThumb, thumbToScreen, thumbToDisplaySource, clampSourcePixel, paneAtX } from '../lib/viewMath';
+import { easeOutCubic, mouseToThumb, thumbToScreen, thumbToDisplaySource, clampSourcePixel, paneAtX, sourceScale } from '../lib/viewMath';
 import { TileRenderer } from '../lib/tileRenderer';
 import { withTileDisplay } from '../lib/tileSource';
 import type { TilePane } from '../lib/tileScheduler';
@@ -50,9 +50,20 @@ let pointerEvent: MouseEvent | null = null;
 let frame = 0;
 let presentationPending = true;
 let dpr = 1;
-const tileRenderer = new TileRenderer(() => scheduleRender());
+const tileRenderer = new TileRenderer(() => scheduleRender(), source => {
+  const pair = store.fineTuneCompareSources;
+  if (pair && (source.key === pair.before.key || source.key === pair.after.key)) {
+    store.fineTuneCompareAvailable = false;
+    store.closeFineTuneCompare('微调对比版本已失效，已恢复正式成品');
+  }
+});
 const overviewStarts = new WeakMap<object, number>();
 const lastReady = new Map<Pane['side'], Pane>();
+const TILE_START_LATEST = 0.30;
+const PREVIEW_DETAIL_SCALE = 1.25;
+const PREVIEW_OVERVIEW_SCALE = 1;
+const FULL_IMAGE_EDGE_TOLERANCE = 1; // CSS pixels
+let detailSources = new Map<string, string>();
 const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
 const tileDebug = new URLSearchParams(location.search).has('tileDebug');
 
@@ -251,8 +262,11 @@ function tilePane(p: Pane): TilePane | null {
     || (r.paintedMode && r.paintedMode !== 'equal'))) return null;
   if (diff.display === 'heat' && diff.layerFor(r)) return null;
   const source = withTileDisplay(r.tileSource, r.tileDisplay ?? 'equal');
+  const hasJpegFallback = !r.tileOverviewKey && r.route === 'jpg' && r.previewPlan?.mode !== 'tiles'
+    && !r.stretchPreview && !r.progressivePreview && !r.displayStretch && r.paintedMode === 'equal'
+    && (r.tileDisplay ?? 'equal') === 'equal';
   return { source, rect: p.rect, view: p.view, tw: r.thumb.width, th: r.thumb.height,
-    hasOverview: source.key === r.tileOverviewKey };
+    hasOverview: source.key === r.tileOverviewKey, hasJpegFallback };
 }
 
 function render(now: number) {
@@ -261,20 +275,62 @@ function render(now: number) {
   const dc = drawCanvasRef.value;
   if (!vc || !dc) return;
   const ctx = vc.getContext('2d')!;
-  ctx.resetTransform();
-  ctx.clearRect(0, 0, vc.width, vc.height);
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   const ps = store.panes;
+  const pair = store.fineTuneCompareSources;
   const tilePanes = new Map<string, TilePane>();
+  const nextDetailSources = new Map<string, string>();
   const paneKey = (p: Pane) => `${p.side}:${p.rec?.id}`;
   for (const p of [...ps, ...store.hiddenFlickerPanes()]) {
     const tiled = tilePane(p);
-    if (tiled) tilePanes.set(paneKey(p), tiled);
+    if (!tiled) continue;
+    const key = paneKey(p);
+    const { scale, ox, oy } = tiled.view;
+    const tolerance = FULL_IMAGE_EDGE_TOLERANCE;
+    if (tiled.hasJpegFallback && ox >= -tolerance && oy >= -tolerance
+      && ox + tiled.tw * scale <= tiled.rect.w + tolerance
+      && oy + tiled.th * scale <= tiled.rect.h + tolerance) continue;
+    if (tiled.hasJpegFallback || tiled.hasOverview) {
+      const { source, tw, th } = tiled;
+      const originalScale = sourceScale(p.view, tw, th, source.info.width, source.info.height).x;
+      // view.scale is the size of one preview pixel in CSS pixels.
+      const wasDetailed = detailSources.get(key) === source.key;
+      const needsDetail = wasDetailed ? p.view.scale > PREVIEW_OVERVIEW_SCALE : p.view.scale >= PREVIEW_DETAIL_SCALE;
+      if (originalScale < TILE_START_LATEST && !needsDetail) continue;
+      nextDetailSources.set(key, source.key);
+    }
+    tilePanes.set(key, tiled);
   }
-  const immediate = !!reducedMotion?.matches || store.compareMode === 'flicker';
-  tileRenderer.update(tilePanes, store.recs.flatMap(rec => rec.tileSource
-    ? [withTileDisplay(rec.tileSource, rec.tileDisplay ?? 'equal')] : []),
-    now, dpr, immediate);
+  detailSources = nextDetailSources;
+  const sources = store.recs.flatMap(rec => rec.tileSource ? [withTileDisplay(rec.tileSource, rec.tileDisplay ?? 'equal')] : []);
+  const comparePane = pair && ps[0]?.rec?.thumb ? ps[0] : null;
+  const compareKey = (version: 'before' | 'after') => `fine-tune:${version}`;
+  if (comparePane && pair) {
+    const { thumb } = comparePane.rec!;
+    tilePanes.delete(paneKey(comparePane));
+    for (const version of ['before', 'after'] as const) {
+      const source = pair[version];
+      sources.push(source);
+      tilePanes.set(compareKey(version), { source, rect: comparePane.rect, view: comparePane.view,
+        tw: thumb!.width, th: thumb!.height, hasOverview: true });
+    }
+  }
+  const immediate = !!comparePane || !!reducedMotion?.matches || store.compareMode === 'flicker';
+  tileRenderer.update(tilePanes, sources, now, dpr, immediate);
+  let compareLayer: string | undefined;
+  if (comparePane) {
+    const before = tileRenderer.status(compareKey('before'));
+    const after = tileRenderer.status(compareKey('after'));
+    if (before && after && before.level === after.level
+        && tileRenderer.covers(compareKey('before')) && tileRenderer.covers(compareKey('after'))) {
+      store.fineTuneCompareVersion = store.fineTuneCompareWanted;
+    }
+    const key = compareKey(store.fineTuneCompareVersion);
+    if (tileRenderer.covers(key)) compareLayer = key;
+    else if (store.fineTuneCompareVersion === 'before') return; // Keep the last complete frame during navigation.
+  }
+  ctx.resetTransform();
+  ctx.clearRect(0, 0, vc.width, vc.height);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   let animate = false;
   for (const current of ps) {
     const previous = lastReady.get(current.side);
@@ -285,35 +341,27 @@ function render(now: number) {
     const rec = p.rec;
     const image = rec?.stretchPreview ?? rec?.progressivePreview ?? rec?.thumb;
     if (!rec || !image) continue;
-    const key = paneKey(p);
-    const tiled = tilePanes.has(key);
+    const key = current === comparePane && compareLayer ? compareLayer : paneKey(p);
+    const tileBase = tilePanes.get(key);
+    const tiled = tileBase !== undefined;
     const basis = rec.thumb ?? rec.progressivePreview ?? image;
     const source = (rec.thumb && image === rec.thumb && !rec.tileSource
       ? store.gestureSourceFor(rec) ?? image : image) as unknown as CanvasImageSource;
     const layer = diff.layerFor(rec);
-    const tileBase = tilePanes.get(key);
-    const matchingBase = !tileBase?.source.info.displayProfiles || tileBase.hasOverview;
-    // Switch the initial fit from JPEG to native-DN tiles as a whole. During
-    // navigation, keep the JPEG under any gaps while sharper tiles arrive.
-    const jpegFallback = !matchingBase && !rec.tileOverviewKey && rec.route === 'jpg'
-      && image === rec.thumb && !rec.displayStretch && rec.paintedMode === 'equal'
-      && (rec.tileDisplay ?? 'equal') === 'equal';
-    const coverage = jpegFallback ? tileRenderer.coverage(key) : 'pending';
-    const showJpeg = jpegFallback && coverage !== 'opaque';
-    const waitForCoverage = showJpeg && !tileRenderer.cameraMoved(key);
-    animate ||= waitForCoverage && coverage === 'fading';
-    if (showJpeg || (matchingBase && (!tiled || !tileRenderer.covers(key)))) {
+    const hasBase = !tileBase?.source.info.displayProfiles || tileBase.hasOverview || tileBase.hasJpegFallback;
+    if (hasBase && !tileRenderer.covers(key)) {
       ctx.save();
       ctx.beginPath();
       ctx.rect(p.rect.x, p.rect.y, p.rect.w, p.rect.h);
       ctx.clip();
       ctx.translate(p.rect.x + p.view.ox, p.rect.y + p.view.oy);
       ctx.scale(p.view.scale, p.view.scale);
-      ctx.imageSmoothingEnabled = rec.tileDisplay !== 'binary' && p.view.scale < 4;
+      ctx.imageSmoothingEnabled = rec.tileDisplay !== 'binary' && (tileBase?.hasJpegFallback || p.view.scale < 4);
       if (tiled) {
         const start = overviewStarts.get(rec) ?? (previous && previous.rec !== rec ? now - 160 : now);
         overviewStarts.set(rec, start);
-        ctx.globalAlpha = immediate || showJpeg || rec.tileDisplay === 'binary' ? 1 : easeOutCubic((now - start) / 160);
+        ctx.globalAlpha = immediate || tileBase.hasJpegFallback || rec.tileDisplay === 'binary'
+          ? 1 : easeOutCubic((now - start) / 160);
         animate ||= ctx.globalAlpha < 1;
         const x = Math.max(0, -p.view.ox / p.view.scale);
         const y = Math.max(0, -p.view.oy / p.view.scale);
@@ -325,7 +373,7 @@ function render(now: number) {
       ctx.restore();
     }
     if (tiled) {
-      if (!waitForCoverage) animate = tileRenderer.draw(ctx, key, now, dpr, immediate) || animate;
+      animate = tileRenderer.draw(ctx, key, now, dpr, immediate) || animate;
       if (layer && diff.display !== 'regions') {
         ctx.save();
         ctx.beginPath();
@@ -781,6 +829,7 @@ watch(
 // Removing an idle card can leave the camera unchanged. Reconcile its cached
 // image resources on the next frame even when the store has no paint tick.
 watch(() => store.recs.map(rec => rec.tileSource?.key ?? '').join('\n'), () => scheduleRender());
+watch(() => [store.fineTuneCompareSources, store.fineTuneCompareWanted], () => scheduleRender());
 
 // 切图 / 切活动侧 / 进出分屏：上一条图的像素坐标不能留在新图上（鼠标恰好没动时
 // 不会有 mousemove 来覆盖它，状态栏就会报一个不属于这张图的点）。
@@ -871,6 +920,15 @@ function onMotionChange() { scheduleRender(); }
       @mousedown="onMouseDown"
     ></canvas>
     <canvas ref="drawCanvasRef" class="draw-canvas"></canvas>
+    <div v-if="store.fineTuneCompareSources" class="fine-tune-switch" role="group" aria-label="对比微调效果"
+      :class="{ 'is-after': store.fineTuneCompareVersion === 'after' }"
+      :aria-busy="store.fineTuneCompareVersion !== store.fineTuneCompareWanted"
+      @pointerdown.stop @mousedown.stop @dblclick.stop @wheel.stop>
+      <button type="button" :aria-pressed="store.fineTuneCompareVersion === 'before'"
+        @click="store.selectFineTuneCompare('before')">微调前</button>
+      <button type="button" :aria-pressed="store.fineTuneCompareVersion === 'after'"
+        @click="store.selectFineTuneCompare('after')">微调后</button>
+    </div>
     <button v-if="copyCoordinateMenu" ref="copyCoordinateButton" class="copy-coordinate-menu"
       type="button" :style="{ left: copyCoordinateMenu.left + 'px', top: copyCoordinateMenu.top + 'px' }"
       @click="copyCoordinate" @dblclick.stop @contextmenu.stop.prevent>复制坐标</button>
@@ -892,6 +950,47 @@ function onMotionChange() { scheduleRender(); }
 </template>
 
 <style scoped>
+.fine-tune-switch {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 5;
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  width: 160px;
+  height: 36px;
+  padding: 3px;
+  box-sizing: border-box;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-1, #f5f8f6);
+}
+.fine-tune-switch::before {
+  content: '';
+  position: absolute;
+  inset: 3px 50% 3px 3px;
+  border-radius: inherit;
+  background: #1d5146;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.fine-tune-switch.is-after::before { transform: translateX(100%); }
+.fine-tune-switch button {
+  position: relative;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-sub);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.fine-tune-switch button[aria-pressed='true'] { color: #fff; }
+.fine-tune-switch button:focus-visible { outline: 2px solid var(--tb-focus, #67a999); outline-offset: 1px; }
+@media (prefers-reduced-motion: reduce) {
+  .fine-tune-switch::before, .fine-tune-switch button { transition: none; }
+}
 .polygon-close-hint { position:absolute; z-index:7; pointer-events:none; padding:4px 7px; border:1px solid #D94752; border-radius:5px; color:#9d2530; background:rgba(255,255,255,.96); font-size:12px; white-space:nowrap; }
 .polygon-hint-enter-active { transition:opacity var(--motion-hover) var(--ease-standard); }
 .polygon-hint-enter-from { opacity:0; }

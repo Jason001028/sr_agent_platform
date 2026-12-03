@@ -1,17 +1,15 @@
 <script setup lang="ts">
 import { ref, onBeforeUnmount } from 'vue';
-import { createPickerSession, pickerState, waitPicker } from '../lib/imageOpen';
-import type { PickerState, PreviewAsset } from '../lib/imageOpen';
-import { LoadControl, isLoadAbort } from '../lib/loadControl';
+import { createPickerSession, pickerState } from '../lib/imageOpen';
 import { useViewerStore } from '../stores/viewer';
 const emit=defineEmits<{browse:[]}>();
 const store=useViewerStore(), dialog=ref<HTMLDialogElement|null>(null);
 const session=ref<Awaited<ReturnType<typeof createPickerSession>>|null>(null);
-const pending=ref(false), paused=ref(false), error=ref(''), label=ref('等待选择影像…');
-let control:LoadControl|null=null, generation=0;
+const error=ref('');
+let generation=0;
 const installer=`${import.meta.env.BASE_URL}client-explorer/SrExplorer-Setup.zip`;
 async function open(){
-  if(pending.value)return;
+  if(store.nativePicker.pending)return;
   error.value='';dialog.value?.showModal();
   const current=++generation;
   try{const value=await createPickerSession();if(current===generation)session.value=value;else void pickerState(value.token,'cancelled').catch(()=>{});}
@@ -19,24 +17,12 @@ async function open(){
 }
 function dismiss(){generation++;dialog.value?.close();if(session.value)void pickerState(session.value.token,'cancelled').catch(()=>{});session.value=null;}
 function browse(){dismiss();emit('browse');}
-function stop(){control?.stop();store.stopImageLoad();}
-function toggle(){if(!control)return;if(control.paused)control.resume();else control.pause();paused.value=control.paused;}
-async function launch(event:MouseEvent){
-  if(!session.value||pending.value){event.preventDefault();return;}
-  const selected=session.value;session.value=null;dialog.value?.close();pending.value=true;error.value='';
-  control=new LoadControl();paused.value=false;
-  const assets: PreviewAsset[] = [];
-  try{
-    await waitPicker(selected.token,control,(state:PickerState)=>{
-      label.value=state.files.length?state.files.map(file=>`${file.name}：${file.state==='error'?'失败':file.state==='ready'?'已就绪':Math.floor(file.received/file.size*100)+'% 已上传'}`).join('；'):'等待 Windows 文件选择框；未弹出时请停止并升级组件';
-    },async asset=>{ assets.push(asset); });
-  }catch(e){if(!isLoadAbort(e))error.value=e instanceof Error?e.message:String(e);}
-  finally{
-    if (!control.signal.aborted && assets.length) void store.importPickerAssets(assets);
-    pending.value=false;control=null;
-  }
+function launch(event:MouseEvent){
+  if(!session.value||store.nativePicker.pending){event.preventDefault();return;}
+  const selected=session.value;session.value=null;dialog.value?.close();error.value='';
+  void store.completeNativePicker(selected.token);
 }
-onBeforeUnmount(()=>{generation++;control?.stop();if(session.value)void pickerState(session.value.token,'cancelled').catch(()=>{});});
+onBeforeUnmount(()=>{generation++;if(session.value)void pickerState(session.value.token,'cancelled').catch(()=>{});});
 defineExpose({open});
 </script>
 <template>
@@ -55,10 +41,12 @@ defineExpose({open});
       <p v-if="error" role="alert">{{ error }}</p>
       <p class="picker-note">普通选择器不会提供真实路径。临时 JPG 不代表已关联盘阵，不会因此获得提交 SR 权限。</p>
     </dialog>
-    <aside v-if="pending && !store.imageLoad.active" class="picker-progress" aria-live="polite">
-      <span>{{ label }}</span><button @click="toggle">{{ paused?'继续':'暂停' }}</button><button @click="stop">停止打开</button>
+    <aside v-if="store.nativePicker.pending && !store.imageLoad.active" class="picker-progress" aria-live="polite">
+      <span>{{ store.nativePicker.label }}</span><button @click="store.toggleNativePickerPause">{{ store.nativePicker.paused?'继续':'暂停' }}</button><button @click="store.stopNativePicker">停止打开</button>
     </aside>
-    <aside v-if="error && !dialog?.open" class="picker-progress" role="alert"><span>{{ error }}</span><button @click="error=''">关闭</button></aside>
+    <aside v-if="(error || store.nativePicker.error) && !dialog?.open" class="picker-progress" role="alert">
+      <span>{{ error || store.nativePicker.error }}</span><button @click="error = store.nativePicker.error = ''">关闭</button>
+    </aside>
   </Teleport>
 </template>
 <style scoped>

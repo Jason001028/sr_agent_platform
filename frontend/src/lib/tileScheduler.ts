@@ -17,6 +17,7 @@ export interface TilePane {
   tw: number;
   th: number;
   hasOverview?: boolean;
+  hasJpegFallback?: boolean;
 }
 
 interface TileRequest {
@@ -115,7 +116,7 @@ export class TileScheduler {
   private retries = new Map<string, number>();
 
   constructor(private frame: () => void, private budget = 128 * 1024 ** 2,
-    private concurrency = 6, private read = loadTile) {}
+    private concurrency = 6, private read = loadTile, private onFailure?: (source: TileSource) => void) {}
 
   update(requests: TileRequest[], sources: TileSource[], protectedKeys: Set<string>, viewportChanged = false) {
     const next = new Map<string, TileRequest>();
@@ -268,7 +269,11 @@ export class TileScheduler {
     }).catch(error => {
       if (controller.signal.aborted) return;
       this.failed.add(key);
-      if ((this.demand.get(key)?.priority ?? Infinity) < VISIBLE) this.retryVisible(key, error);
+      if ((this.demand.get(key)?.priority ?? Infinity) >= VISIBLE) return;
+      if (this.onFailure && error instanceof ImageOpenError && [403, 404, 409, 410].includes(error.status)) {
+        this.onFailure(source);
+      }
+      this.retryVisible(key, error);
     }).finally(() => {
       this.pending.delete(key);
       this.pump();

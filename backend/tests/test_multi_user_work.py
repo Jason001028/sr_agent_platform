@@ -16,11 +16,64 @@ from PIL import Image
 from backend.api.app import create_app
 from backend.api.paths import scene_id_abs, preview_jpg_for
 from backend.services import preview_jpg as pj
-from backend.services.heavy_work import HeavyWork
+from backend.services.heavy_work import HeavyWork, until_disconnect
 from backend.tests import allowed_roots_env
 
 
 class WorkQueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_auto_tune_score_leaves_the_raster_worker_free(self):
+        work = HeavyWork()
+        entered, release = threading.Event(), threading.Event()
+
+        def score():
+            entered.set()
+            assert release.wait(5)
+
+        task = asyncio.create_task(work.score(score))
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+            self.assertEqual(await asyncio.wait_for(work.run(lambda: 'preview ready'), 1), 'preview ready')
+            self.assertFalse(task.done())
+        finally:
+            release.set()
+            await task
+            await work.close()
+
+    async def test_disconnect_removes_queued_background_samples(self):
+        from types import SimpleNamespace
+
+        work = HeavyWork()
+        entered, release = threading.Event(), threading.Event()
+        message = asyncio.Queue()
+        request = SimpleNamespace(receive=message.get)
+        samples = mock.Mock()
+        cancelled = threading.Event()
+        key = ('auto-tune-samples', 'preview-session')
+
+        def slow_preview():
+            entered.set()
+            assert release.wait(5)
+
+        running = asyncio.create_task(work.run(slow_preview))
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+            tune = asyncio.create_task(until_disconnect(request, work.run(
+                samples, key=key, background=True, cancel_unobserved=True), cancelled.set))
+            for _ in range(10):
+                if key in work.inflight:
+                    break
+                await asyncio.sleep(0)
+            self.assertIn(key, work.inflight)
+            await message.put({'type': 'http.disconnect'})
+            self.assertEqual((await asyncio.wait_for(tune, 1)).status_code, 499)
+            self.assertTrue(cancelled.is_set())
+            self.assertEqual(work.snapshot()['queued'], 0)
+        finally:
+            release.set()
+            await running
+            await work.close()
+        samples.assert_not_called()
+
     async def test_background_product_and_nosr_yield_to_interactive_work(self):
         from types import SimpleNamespace
         from backend.api import app as app_module

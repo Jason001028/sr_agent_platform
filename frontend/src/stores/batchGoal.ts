@@ -359,7 +359,7 @@ export const useBatchGoalStore = defineStore('batchGoal', () => {
   async function selectGoal(id: string, options?: { autoPreview?: boolean }): Promise<boolean> {
     const attached = await attach(id);
     if (attached && goalId.value === id && options?.autoPreview) pendingAutoPreview.value = id;
-    if (attached && goalId.value === id && typeof window !== 'undefined') {
+    if (attached && goalId.value === id && typeof window !== 'undefined' && window.location.pathname === '/viewer') {
       const url = new URL(window.location.href);
       url.searchParams.set('batch_goal', id);
       url.searchParams.delete('batch_item');

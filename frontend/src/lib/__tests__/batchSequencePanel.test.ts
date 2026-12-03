@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp, nextTick, reactive } from 'vue';
+import { createPinia } from 'pinia';
 import type { App } from 'vue';
 import type { ViewerRec } from '../../stores/viewer';
 const state = vi.hoisted(() => ({ viewer: {} as any, batch: {} as any, chat: {} as any }));
@@ -37,7 +38,7 @@ const plan = (n = 2, over: Partial<RepairPlan> = {}): RepairPlan => ({
 const rec = (id: number, dir: string | null, stageKind = 'nosr') => ({ id, sceneDir: dir, stageKind, name: 'display.jpg' } as ViewerRec);
 let app: App | undefined, root: HTMLDivElement;
 async function flush() { for (let i = 0; i < 12; i++) { await Promise.resolve(); await nextTick(); } }
-async function mount() { root = document.createElement('div'); document.body.append(root); app = createApp(BatchRepairDraft); app.mount(root); await flush(); }
+async function mount(pinia = createPinia()) { root = document.createElement('div'); document.body.append(root); app = createApp(BatchRepairDraft).use(pinia); app.mount(root); await flush(); }
 function buttons() { return [...root.querySelectorAll('button')]; }
 const start = () => root.querySelector<HTMLButtonElement>('.primary')!;
 beforeEach(() => {
@@ -134,6 +135,19 @@ describe('compact sequence selection', () => {
     expect(apiPrepareRepair).toHaveBeenCalledTimes(1);
     expect(apiConfirmRepair).toHaveBeenCalledTimes(1);
     expect(apiStartRepair).toHaveBeenCalledTimes(1);
+  });
+  it('retains a prepared plan across a panel remount and still requires confirmation', async () => {
+    const pinia = createPinia();
+    let resolve!: (value: RepairPlan) => void;
+    vi.mocked(apiPrepareRepair).mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    await mount(pinia);
+    start().click(); await flush();
+    app?.unmount(); app = undefined; root.remove();
+    resolve(plan()); await flush();
+    await mount(pinia);
+    expect(start().textContent).toContain('确认并启动');
+    expect(apiPrepareRepair).toHaveBeenCalledOnce();
+    expect(apiStartRepair).not.toHaveBeenCalled();
   });
   it('re-prepares after a 409 stale-plan response', async () => {
     await mount();

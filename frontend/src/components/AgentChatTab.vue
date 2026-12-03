@@ -725,8 +725,8 @@ const { hasNewActivity, followActivity, onScroll, scrollBottom } = useChatScroll
   font-weight: 500; font-family: inherit;
   transition: filter var(--motion-hover) var(--ease-standard);
 }
-.task-primary { margin-inline-start:auto; display:grid; place-items:center; min-inline-size:48px; }
-.task-primary-icon { width:18px; height:18px; background:currentColor; mask-repeat:no-repeat; mask-position:center; mask-size:contain; }
+.task-primary { margin-inline-start:auto; display:grid; place-items:center; width:36px; height:28px; padding:0; }
+.task-primary-icon { width:14px; height:14px; background:currentColor; mask-repeat:no-repeat; mask-position:center; mask-size:contain; }
 .cbtn:hover { filter: brightness(1.05); }
 .cbtn:disabled { opacity: .55; cursor: not-allowed; }
 .at-row:empty { display:none; }
