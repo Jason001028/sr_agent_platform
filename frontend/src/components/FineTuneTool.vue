@@ -47,7 +47,6 @@ watch([
     .catch(() => { /* Keep the entry disabled while the product cannot be verified. */ })
     .finally(() => { if (!request.signal.aborted) checking.value = false; });
 }, { immediate: true });
-const roiLabel = ref('');
 let sourceId = 0;
 let generation = 0;
 let worker: Worker | undefined;
@@ -203,9 +202,6 @@ async function open() {
   close();
   error.value = '';
   sourceId = target.id;
-  const roi = viewer.roiSelIndex();
-  const total = viewer.activeRec?.maskRois?.length ?? 0;
-  roiLabel.value = roi >= 0 ? `局部修复 · ${String(roi + 1).padStart(2, '0')}/${String(total).padStart(2, '0')}` : '局部修复';
   reset();
   boundaryBefore.value = boundaryAfter.value = null;
   changed.value = 0;
@@ -281,18 +277,21 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
     <button v-if="canUndo" type="button" class="outbtn" :disabled="busy" @click="publish(true)">撤销微调</button>
     <span v-if="!active && viewer.fineTunePublication.error" role="alert">{{ viewer.fineTunePublication.error }}</span>
     <button type="button" class="outbtn" :disabled="!canOpen || busy" data-e2e="fine-tune"
-      :title="canOpen ? '选中局部 ROI，或将修复区域置于视野中央' : checking ? '正在核对超分结果' : viewer.drawMode ? '请先退出掩码绘制' : '仅已核验的局部超分产物可微调'"
+      :title="canOpen ? '打开原超分掩码范围进行微调' : checking ? '正在核对超分结果' : viewer.drawMode ? '请先退出掩码绘制' : '仅已核验的局部超分产物可微调'"
       @click="open">超分结果微调</button>
   </div>
   <Teleport to="body">
     <dialog v-if="active" ref="dialog" class="fine-dialog" aria-labelledby="fine-title"
       @cancel.prevent="close" @keydown.stop>
       <header class="fine-head">
-        <h2 id="fine-title">超分结果微调</h2><span>{{ roiLabel }}</span>
+        <h2 id="fine-title">超分结果微调</h2>
         <button type="button" aria-label="关闭" :disabled="busy" @click="close">×</button>
       </header>
       <div v-if="opening" class="fine-wait" role="status">正在读取原生 DN 和修复掩码…</div>
       <template v-if="meta && !opening">
+        <p v-if="meta.mask_complete === false" class="fine-scope" role="status">
+          原超分掩码超出单次微调范围，本次仅应用于轮廓内的掩码区域。
+        </p>
         <FineTuneComparison :width="meta.box[2]" :height="meta.box[3]" :before="before" :after="after" :contour="outline" />
         <fieldset class="fine-parameters" :disabled="busy || tuning" aria-label="微调参数">
           <div v-for="field in fields" :key="field.key" class="fine-param">
@@ -338,7 +337,7 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
 .fine-dialog::backdrop{background:#102a2357}
 .fine-head{display:flex;align-items:center;gap:16px;margin:0 0 15px}
 .fine-head h2{margin:0;font-size:clamp(18px,2vw,26px);letter-spacing:.035em}
-.fine-head>span{color:#576c63;font-size:13px}
+.fine-scope{color:#576c63;font-size:13px;margin:0 0 10px}
 .fine-head button{margin-left:auto;background:transparent;border:0;color:#183f39;cursor:pointer;font-size:25px;line-height:1;padding:3px 7px}
 .fine-wait{display:grid;place-items:center;min-height:240px;background:#edf3ef;border-radius:10px;color:#526961}
 .fine-footer .fine-auto{background:var(--repair-blue);border-color:var(--repair-blue);color:#fff;box-shadow:0 5px 13px #58758f29,0 2px 0 #3c536a,inset 0 1px 0 #ffffff27;transition:box-shadow var(--motion-hover,160ms) var(--ease-sr,ease-out),transform var(--motion-hover,160ms) var(--ease-sr,ease-out)}

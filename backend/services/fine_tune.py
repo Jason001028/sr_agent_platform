@@ -22,6 +22,8 @@ from backend.services.preview_jpg import source_revision
 from backend.services.raster_window import _gdal, _raster_io
 
 MAX_REGION_EDGE = 1280
+MAX_REGION_PIXELS = MAX_REGION_EDGE ** 2
+MAX_MASK_WINDOW_EDGE = 4096
 CONTEXT = 96
 BLOCK = 1024
 VALID, MASK, SELECTED = 1, 2, 4
@@ -199,24 +201,74 @@ def crop_box(size, region, padding=0):
     return left, top, right - left, bottom - top
 
 
-def selection(size, center, polygon):
-    if polygon:
-        if len(polygon) < 3 or len(polygon) > 512 or any(
-                len(point) != 2 or any(type(v) is not int for v in point)
-                or not (0 <= point[0] < size[0] and 0 <= point[1] < size[1]) for point in polygon):
-            raise ValueError('ROI 顶点超出 PAN 范围')
-        xs, ys = zip(*polygon)
-        x, y = min(xs), min(ys)
-        w, h = max(xs) - x + 1, max(ys) - y + 1
-    else:
-        x, y = center
-        if not (0 <= x < size[0] and 0 <= y < size[1]):
-            raise ValueError('视野中心超出 PAN 范围')
-        w, h = min(1024, size[0]), min(768, size[1])
-        x, y = min(max(0, x - w // 2), size[0] - w), min(max(0, y - h // 2), size[1] - h)
+def polygon_region(size, polygon):
+    if len(polygon) < 3 or len(polygon) > 512 or any(
+            len(point) != 2 or any(type(v) is not int for v in point)
+            or not (0 <= point[0] < size[0] and 0 <= point[1] < size[1]) for point in polygon):
+        raise ValueError('ROI 顶点超出 PAN 范围')
+    xs, ys = zip(*polygon)
+    x, y = min(xs), min(ys)
+    w, h = max(xs) - x + 1, max(ys) - y + 1
     if not 1 <= w <= MAX_REGION_EDGE or not 1 <= h <= MAX_REGION_EDGE:
         raise ValueError(f'请选择边长不超过 {MAX_REGION_EDGE} 像素的局部 ROI')
     return x, y, w, h
+
+
+def mask_region(mask, size, center):
+    if mask.RasterCount != 1:
+        raise FineTuneConflict('原修复掩码不是单波段')
+    mw, mh = mask.RasterXSize, mask.RasterYSize
+    if mw > size[0] or mh > size[1]:
+        raise FineTuneConflict('原修复掩码与 PAN 网格不匹配')
+    cx, cy = center
+    if not (0 <= cx < size[0] and 0 <= cy < size[1]):
+        raise ValueError('视野中心超出 PAN 范围')
+
+    def edges(indices, mask_size, pan_size):
+        # First PAN pixel mapped to each mask column/row by native_mask.
+        return (2 * indices * pan_size + mask_size - 1) // (2 * mask_size)
+
+    x_edges = edges(np.arange(mw + 1, dtype=np.int64), mw, size[0])
+    y_edges = edges(np.arange(mh + 1, dtype=np.int64), mh, size[1])
+    x_near = np.clip(cx, x_edges[:-1], x_edges[1:] - 1)
+    y_near = np.clip(cy, y_edges[:-1], y_edges[1:] - 1)
+    x_distance, y_distance = (x_near - cx) ** 2, (y_near - cy) ** 2
+    band = mask.GetRasterBand(1)
+    left, top, right, bottom = size[0], size[1], 0, 0
+    nearest = None
+    best_distance = float('inf')
+    for y in range(0, mh, BLOCK):
+        for x in range(0, mw, BLOCK):
+            w, h = min(BLOCK, mw - x), min(BLOCK, mh - y)
+            active = array(band, (x, y, w, h)) != 0
+            rows = np.flatnonzero(active.any(axis=1))
+            if not rows.size:
+                continue
+            cols = np.flatnonzero(active.any(axis=0))
+            left = min(left, int(x_edges[x + cols[0]]))
+            right = max(right, int(x_edges[x + cols[-1] + 1]))
+            top = min(top, int(y_edges[y + rows[0]]))
+            bottom = max(bottom, int(y_edges[y + rows[-1] + 1]))
+            dx, dy = x_distance[x:x + w], y_distance[y:y + h]
+            if dx.min() + dy.min() < best_distance:
+                distances = np.where(active, dy[:, None] + dx, np.iinfo(np.int64).max)
+                row, col = np.unravel_index(distances.argmin(), active.shape)
+                if distances[row, col] < best_distance:
+                    best_distance = distances[row, col]
+                    nearest = int(x_near[x + col]), int(y_near[y + row])
+    if nearest is None:
+        raise FineTuneConflict('原修复掩码中没有可微调的像元')
+
+    width, height = right - left, bottom - top
+    if max(width, height) <= MAX_MASK_WINDOW_EDGE and width * height <= MAX_REGION_PIXELS:
+        return (left, top, width, height), True
+
+    w, h = min(width, MAX_MASK_WINDOW_EDGE), min(height, MAX_MASK_WINDOW_EDGE)
+    w = min(w, max(MAX_REGION_EDGE, MAX_REGION_PIXELS // h))
+    h = min(h, MAX_REGION_PIXELS // w)
+    x = min(max(left, nearest[0] - w // 2), right - w)
+    y = min(max(top, nearest[1] - h // 2), bottom - h)
+    return (x, y, w, h), False
 
 
 def frozen_window(binding, center, polygon):
@@ -224,7 +276,10 @@ def frozen_window(binding, center, polygon):
     with raster(binding.body) as pan, raster(binding.mask) as mask:
         spec = properties(pan)
         size = spec['size']
-        region = selection(size, center, polygon)
+        if polygon:
+            region, complete = polygon_region(size, polygon), False
+        else:
+            region, complete = mask_region(mask, size, center)
         box = crop_box(size, region, CONTEXT)
         x, y, w, h = box
         rx, ry, rw, rh = region
@@ -252,6 +307,7 @@ def frozen_window(binding, center, polygon):
     return pixels, flags, {
         'box': box, 'region': region, 'pivot': pivot, 'black': float(black), 'white': float(white),
         'nodata': spec['nodata'], 'upper': upper, 'count': int(included.sum()),
+        'mask_complete': complete,
         'brightness_step': max(16, min(512, int((white - black) * .18))),
     }
 

@@ -3809,10 +3809,15 @@ export const useViewerStore = defineStore('viewer', () => {
     const area = currentViewRect();
     const middle: Pt = area ? [(area.x0 + area.x1) / 2, (area.y0 + area.y1) / 2]
       : [rec.thumb.width / 2, rec.thumb.height / 2];
-    const center = clampSourcePixel(thumbToDisplaySource(...middle, rec.thumb.width, rec.thumb.height, rec.W, rec.H), rec.W, rec.H);
     const selected = rec.maskRois?.[roiSelIndex()];
-    return { id: rec.id, scene_id: rec.sceneId, revision: rec.srcRev, center,
-      polygon: selected ? maskExportPoints(rec, selected) : undefined };
+    let anchor = thumbToDisplaySource(...middle, rec.thumb.width, rec.thumb.height, rec.W, rec.H);
+    if (selected?.length) {
+      const points = maskExportPoints(rec, selected);
+      const [xs, ys] = [points.map(p => p[0]), points.map(p => p[1])];
+      anchor = [(Math.min(...xs) + Math.max(...xs)) / 2, (Math.min(...ys) + Math.max(...ys)) / 2];
+    }
+    const center = clampSourcePixel(anchor, rec.W, rec.H);
+    return { id: rec.id, scene_id: rec.sceneId, revision: rec.srcRev, center };
   }
 
   const fineTunePublication = ref({ busy: false, refreshing: false, error: '' });
