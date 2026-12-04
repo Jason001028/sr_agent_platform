@@ -314,8 +314,16 @@ function render(now: number) {
         tw: thumb!.width, th: thumb!.height, hasOverview: true });
     }
   }
-  const immediate = !!comparePane || !!reducedMotion?.matches || store.compareMode === 'flicker';
+  const immediate = !!comparePane || !!reducedMotion?.matches || store.compareMode === 'flicker' || store.compareMode === 'click';
   tileRenderer.update(tilePanes, sources, now, dpr, immediate);
+  if (store.compareMode === 'click' && ps[0]) {
+    const pane = ps[0], previous = lastReady.get(pane.side);
+    const key = paneKey(pane), target = tilePanes.get(key);
+    // 没有匹配的概览时，等到同一显示层的整幅粗瓦片或当前视口瓦片就绪再硬切。
+    if (previous?.rec && previous.rec !== pane.rec && previous.rect.w === pane.rect.w && previous.rect.h === pane.rect.h
+      && target?.source.info.displayProfiles && !target.hasOverview && !target.hasJpegFallback
+      && !tileRenderer.covers(key, true) && tileRenderer.scheduler.hasVisibleWork(target.source.key)) return;
+  }
   let compareLayer: string | undefined;
   if (comparePane) {
     const before = tileRenderer.status(compareKey('before'));

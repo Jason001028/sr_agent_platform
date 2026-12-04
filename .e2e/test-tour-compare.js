@@ -67,7 +67,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
  // PAN/ori uses the same path, then evidence loss is visibly refused.
  await page.click('.tour-button');await page.waitForFunction(()=>document.querySelector('[aria-label="影像配对"]').options.length===4);await choose(1);await page.click('.tour-start');await sleep(1800);assert((await page.$eval('.tour-capsule',e=>e.textContent)).includes('PAN_ori.tif')|| (await page.evaluate(()=>window.__viewer.flicker().pairName)).includes('ori'));
  await page.click('.tour-capsule button:last-child');await page.click('.tour-button');await page.waitForFunction(()=>!document.querySelector('[aria-label="影像配对"]').disabled);await choose(2);await page.click('.tour-start');await sleep(1800);assert((await page.$eval('.tour-capsule',e=>e.textContent)).includes('old'));await page.screenshot({path:path.join(out,'old.png')});
- await page.click('.tour-capsule button:last-child');await page.evaluate(()=>window.__viewer.setCmpStripOpen(true));await page.waitForSelector('[data-e2e="cmp-sib-old"]');
+ await page.click('.tour-capsule button:last-child');await page.evaluate(()=>window.__viewer.setCmpStripOpen(true));await page.click('[data-e2e="cmp-scene-options"]');await page.waitForSelector('[data-e2e="cmp-sib-old"]',{visible:true});
  assert.equal(await page.$eval('[data-e2e="cmp-sib-old"]',e=>e.className),await page.$eval('[data-e2e="cmp-sib-nosr"]',e=>e.className));
  const cachedFetches=fetches;await page.click('[data-e2e="cmp-sib-old"]');await page.waitForFunction(()=>window.__viewer.activeRec().name.includes('old'));assert(oldQueries>0);assert.equal(fetches,cachedFetches);
  await page.screenshot({path:path.join(out,'old-button.png')});

@@ -263,6 +263,22 @@ it('uses a matching native overview and falls back to a whole tile when its disp
   expect(await render(150)).toEqual([whole]);
 });
 
+it('keeps the current click-compare frame until the selected profile has coverage', async () => {
+  const tiles = delayedTiles();
+  const { store, thumb, render } = mountCanvas(49_152);
+  const rec = store.recs[0];
+  rec.tileOverviewKey = rec.tileSource!.key;
+  store.recs.push({ ...rec, id: 2, tileDisplay: 'window:1:7',
+    tileSource: markRaw({ ...rec.tileSource!, key: 'other-scene' }) });
+  store.setCompareMode('click');
+  store.view = { scale: 0.02, ox: 0, oy: 0 };
+  expect(await render(100)).toEqual([thumb]);
+  await store.selectClickCompareImage(2);
+  expect(await render(120)).toEqual([]);
+  const whole = await tiles.release(7, 0);
+  expect(await render(140)).toEqual([whole]);
+});
+
 it('retains the default JPEG after repeated tile failures and excludes it for custom and binary displays', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const tiles = delayedTiles();
@@ -326,7 +342,8 @@ it('switches a fine-tune pair only when both viewports are complete and never ch
   expect(await render(140)).toEqual(afterTiles);
   expect(store.view).toEqual(view);
   expect(store.activeRec?.id).toBe(rec.id);
-  store.closeFineTuneCompare();
+  store.setCompareMode('click');
   expect(await render(150)).toEqual([thumb]);
   expect(root!.querySelector('.fine-tune-switch')).toBeNull();
+  expect(store.compareMode).toBe('click');
 });

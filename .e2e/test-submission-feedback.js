@@ -5,9 +5,17 @@ const { launchBrowser } = require('./launchBrowser');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 (async () => {
  const http = require('http');
+ const streams = new Set();
+ const publish = event => {
+  for (const stream of streams) stream.write('data: '+JSON.stringify({type:'job_update',...event})+'\n\n');
+ };
  const dist = path.resolve(__dirname, '../frontend/dist');
  const server = http.createServer((req,res)=>{
   const pathname = new URL(req.url,'http://localhost').pathname;
+  if (pathname === '/api/queue/events') {
+   res.writeHead(200, {'Content-Type':'text/event-stream'}); res.write(': connected\n\n');
+   streams.add(res); res.on('close',()=>streams.delete(res)); return;
+  }
   let file = path.join(dist,pathname);
   if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) file=path.join(dist,'index.html');
   const ext=path.extname(file);res.setHeader('Content-Type',({'.js':'text/javascript','.css':'text/css','.html':'text/html','.png':'image/png','.svg':'image/svg+xml'})[ext]||'application/octet-stream');
@@ -17,12 +25,13 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
  const base = `http://127.0.0.1:${server.address().port}`;
  const browser = await launchBrowser();
  const page = await browser.newPage();
- let mode = 'new', posts = 0, tasks = [], viewerCompletion = false;
+ let mode = 'new', posts = 0, tasks = [];
  const errors = []; page.on('pageerror', e => errors.push(e.message));
  await page.setRequestInterception(true);
  page.on('request', async r => {
-  if (!new URL(r.url()).pathname.startsWith('/api/')) return r.continue();
-  if (r.method() === 'POST') {
+  const pathname = new URL(r.url()).pathname;
+  if (!pathname.startsWith('/api/') || pathname === '/api/queue/events') return r.continue();
+  if (pathname === '/api/queue' && r.method() === 'POST') {
    posts++; await sleep(500);
    if (mode === 'unknown') return r.abort('connectionfailed');
    if (mode === 'error') return r.respond({status:422, contentType:'application/json', body:JSON.stringify({detail:'模拟掩码无效'})});
@@ -30,9 +39,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
    tasks = [{task_id:42,job_id:77,state:'PENDING',fingerprint:'mock-submission',params:body,created_at:1760000000}];
    return r.respond({status:201, contentType:'application/json', body:JSON.stringify({task_id:42,job_id:77,status:mode === 'existing' ? 'RESUMED_ACTIVE' : 'SUBMITTED',state:'PENDING',notice:'Backend write details. '.repeat(30)})});
   }
-  return r.respond({status:200,contentType:r.url().endsWith('/events')?'text/event-stream':'application/json',body:r.url().endsWith('/events') ? (viewerCompletion && tasks.length ? 'data: '+JSON.stringify({type:'job_update',task_id:42,job_id:77,state:'COMPLETED'})+'\n\n' : '') : r.url().endsWith('/queue')?JSON.stringify({tasks}):'{}'});
+  return r.respond({status:200,contentType:'application/json',body:r.url().endsWith('/queue')?JSON.stringify({tasks}):'{}'});
  });
- const out = path.resolve(__dirname,'artifacts/submission-feedback'); fs.mkdirSync(out,{recursive:true});
+ const out = process.env.SR_FEEDBACK_SHOTS || path.resolve(__dirname,'artifacts/submission-feedback'); fs.mkdirSync(out,{recursive:true});
  async function setup(width) {
   await page.setViewport({width,height:900}); await page.goto(base+'/queue');
   await page.waitForSelector('.qp-actions').catch(async e=>{console.error('PAGE',await page.content(),errors);throw e});
@@ -87,15 +96,35 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
  const metrics=()=>page.$eval('.toolbar .sr-submit',e=>{const s=getComputedStyle(e);return [s.width,s.height,s.borderRadius,s.fontWeight,s.backgroundColor,s.color];});
  const original=await metrics();
  assert(await page.$('.toolbar .sr-submit .app-icon'));
- const before=posts; viewerCompletion=true;
+ const before=posts;
+ await page.emulateMediaFeatures([]);
  await page.click('.toolbar .sr-submit'); await page.click('.toolbar .sr-submit');
  await page.waitForSelector('.sr-receipt');
  assert.equal(posts,before+1); assert.equal(new URL(page.url()).pathname,'/viewer');
+ assert.equal(await page.$('[data-e2e="job-notice-ok"]'),null);
+ await sleep(300);
+ await page.screenshot({path:path.join(out,'01-submitted.png')});
+ await page.click('.sr-close');
+ publish({task_id:42,job_id:77,state:'COMPLETED'});
  await page.waitForSelector('[data-e2e="job-notice-ok"]',{timeout:15000});
+ await sleep(300);
+ await page.screenshot({path:path.join(out,'02-completed.png')});
+ await page.hover('[data-e2e="job-notice-ok"]');
+ await sleep(8200);
+ assert.ok(await page.$('[data-e2e="job-notice-ok"]'));
+ publish({task_id:43,job_id:78,state:'FAILED',error:'输入影像不可读取'});
+ publish({task_id:43,job_id:78,state:'FAILED',error:'输入影像不可读取'});
+ await page.waitForSelector('[data-e2e="job-notice-fail"]');
+ await sleep(300);
+ assert.equal((await page.$$('[data-e2e="job-notice-fail"]')).length,1);
+ await page.screenshot({path:path.join(out,'04-stack.png')});
+ await page.click('[data-e2e="job-notice-close-ok"]');
+ await sleep(300);
+ await page.screenshot({path:path.join(out,'03-failed.png')});
  await sleep(1700);assert.deepEqual(await metrics(),original);
  assert(await page.$('.toolbar .sr-submit .app-icon'));
  await page.screenshot({path:path.join(out,'viewer-automatic.png')});
- await page.click('.sr-close'); await page.click('.set-btn');
+ await page.click('[data-e2e="job-notice-close-fail"]'); await page.click('.set-btn');
  await page.click('[data-e2e="set-auto-submission"]'); await page.keyboard.press('Escape');
  await page.reload(); await page.waitForFunction(()=>!!window.__viewer); await openMockScene();
  assert.deepEqual(await metrics(),original);

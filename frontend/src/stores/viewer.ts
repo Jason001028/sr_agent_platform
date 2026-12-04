@@ -638,7 +638,7 @@ export const useViewerStore = defineStore('viewer', () => {
      lib/viewMath.ts。这里只放状态与编排。 */
 
   const compareMode = ref<CompareMode>('off');
-  /** 工具栏下方那条区域的展开与否。**不持久化**：刷新即回关闭。 */
+  /** 顶部对比模式浮窗是否展开，刷新即回关闭。 */
   const cmpStripOpen = ref(false);
   const paneA = ref<number | null>(null);
   const paneB = ref<number | null>(null);
@@ -1545,7 +1545,7 @@ export const useViewerStore = defineStore('viewer', () => {
      2026-09-20：两块都改走 `fitAfterImageChange` —— 对比模式下换图不再把用户的
      缩放与位置抹掉（按相对视野搬过去）。关闭模式 `compareOn` 为假，仍然走 `fit()`。 */
   function afterPixels(rec: ViewerRec, previousSize?: { w: number; h: number }) {
-    stopViewAnim();
+    if (activeId.value === rec.id || (split.value && (paneA.value === rec.id || paneB.value === rec.id))) stopViewAnim();
     updateMaskGrid(rec);
     // 交替对比：只有**参考图**的视口由 flickerView 保管，另一张靠换算。
     // 不走下面分屏那套写 viewA/viewB 的路 —— 那会把「退出后恢复原视口」破坏掉。
@@ -2183,8 +2183,8 @@ export const useViewerStore = defineStore('viewer', () => {
    *  渲染中改状态，Vue 会警告递归更新；发号结果也不需要触发重渲（rec 列表本身
    *  变了才会有这次渲染）。只增不减 —— 移除一张再拖回来，还是原来的号。 */
   const sceneOrdinals = new Map<string, number>();
-  function sceneOrdinalOf(rec: ViewerRec): number {
-    const key = rec.sceneDir;
+  function sceneOrdinalOf(rec: ViewerRec, fallbackGroup = ''): number {
+    const key = rec.sceneDir || fallbackGroup;
     if (!key) return 0;
     let n = sceneOrdinals.get(key);
     if (n === undefined) {
@@ -2367,6 +2367,25 @@ export const useViewerStore = defineStore('viewer', () => {
       .filter((r): r is ViewerRec => !!r),
   );
 
+  async function selectClickCompareImage(id: number) {
+    const rec = cmpListRecs.value.find(item => item.id === id) ?? (activeRec.value?.id === id ? activeRec.value : null);
+    if (!rec || rec.pending || compareMode.value !== 'click') return;
+    noteUserIntent();
+    if (activeId.value === id) return;
+    if (!rec.thumb && rec.card) {
+      const intent = userIntentSeq.value;
+      try {
+        // 先把概览装入现有缓存，再交给 activate 映射当前视口。
+        await fetchCardPixels(rec, () => recs.value.includes(rec), true);
+      } catch (error) {
+        if (intent === userIntentSeq.value) showToast('取图失败：' + (error instanceof Error ? error.message : String(error)));
+        return;
+      }
+      if (intent !== userIntentSeq.value || compareMode.value !== 'click' || !rec.thumb || !compareList.value.includes(id)) return;
+    }
+    await activate(id, undefined, 'user', rec.detailDiv);
+  }
+
   function setCtxRailOpen(open: boolean) {
     ctxRailOpen.value = !!open;
     saveCtxRailOpen(ctxRailOpen.value);
@@ -2487,6 +2506,20 @@ export const useViewerStore = defineStore('viewer', () => {
   } | null>(null);
   const importSubmitting = ref(false);
   const importError = ref('');
+  const importPreference = shallowRef(readImportTypes());
+  const importSelection = computed<ImportSelection>(() => importPreference.value ?? {
+    types: IMPORT_TYPES.map(option => option.key), serials: IMPORT_SERIALS.map(option => option.key),
+  });
+
+  function saveImportPreference(selection: ImportSelection) {
+    const preference = {
+      types: IMPORT_TYPES.map(option => option.key).filter(key => selection.types.includes(key)),
+      serials: IMPORT_SERIALS.map(option => option.key).filter(key => selection.serials.includes(key)),
+    };
+    if (!preference.types.length || !preference.serials.length || !saveImportTypes(preference)) return false;
+    importPreference.value = preference;
+    return true;
+  }
   let reviewImport: {
     promise: Promise<boolean>; finish: (confirmed: boolean) => void;
     commit?: (selection: ImportSelection) => number;
@@ -2527,7 +2560,7 @@ export const useViewerStore = defineStore('viewer', () => {
     const preference = previous ? { ...selection, types: IMPORT_TYPES.map(option => option.key).filter(key =>
       selection.types.includes(key) || (previous.types.includes(key) && !panel.options.some(option => option.key === key))),
     } : selection;
-    if ((panel.mode === 'settings' || remember) && !saveImportTypes(preference)) {
+    if ((panel.mode === 'settings' || remember) && !saveImportPreference(preference)) {
       importError.value = panel.mode === 'settings' ? '未能保存本机导入偏好，请重试' : '未能保存本机偏好，可取消记住后重试';
       importSubmitting.value = false;
       return;
@@ -2553,7 +2586,7 @@ export const useViewerStore = defineStore('viewer', () => {
     sidebarCollapsed.value = false;
     if (importPanel.value) return;
     void showImportPanel({ mode: 'settings', subtitle: '',
-      selection: readImportTypes() ?? { types: IMPORT_TYPES.map(option => option.key), serials: IMPORT_SERIALS.map(option => option.key) },
+      selection: importSelection.value,
       options: [...IMPORT_TYPES],
     });
   }
@@ -3389,9 +3422,8 @@ export const useViewerStore = defineStore('viewer', () => {
     rec.tileOverviewKey = coarseTile && tiles?.info.displayProfiles ? tiles.key : undefined;
     if (rec.previewAsset && rec.previewAsset.sourceRev !== rec.srcRev) delete rec.previewAsset;
     validateDisplayDomain(rec);
-    // 这一景是「用户当前打开着的」——记下来，供下一次拖没有场景身份的 jpg 时当
-    // `anchor` 用（见 lastSceneDir）。中途产物那条路 lqPath 是空的，用 sceneDir。
-    noteSceneDir(rec);
+    // 候选图后台备好预览时，拖入本地影像仍应沿用当前活动景的锚点。
+    if (activeId.value === rec.id) noteSceneDir(rec);
     // 环节（本体 / 产物 / NOSR）：两处入口（拖拽升级、快捷芯片）都在 meta 里给，
     // 缺省按本体 —— 只有盘阵场景才有这一项，本地图片 stageKind 保持 undefined。
     // 标签在这一个漏斗里算出来，卡片直接渲染，不必各自再判一遍。
@@ -3584,7 +3616,7 @@ export const useViewerStore = defineStore('viewer', () => {
    *
    *  装回失败（`applySceneJpgToRec` 返回 false）= 「期间有更新的写者接手 / 这张卡已经
    *  被移除了」，**那是被取消，不是失败** —— 静默返回，绝不写成取图失败。 */
-  function fetchCardPixels(rec: ViewerRec, stillWanted:()=>boolean=()=>true): Promise<void> {
+  function fetchCardPixels(rec: ViewerRec, stillWanted:()=>boolean=()=>true, quiet = false): Promise<void> {
     const control = loadControlFor(rec);
     const card = rec.card;
     if (!card) return Promise.resolve();
@@ -3597,7 +3629,7 @@ export const useViewerStore = defineStore('viewer', () => {
     const phase=(text:string)=>{
       if(!recs.value.includes(rec)||rec.token!==intent.token||intent.control.signal.aborted)return;
       rec.status=text;
-      if(!imageLoadOwner||imageLoadOwner.rec===rec)showMask('正在加载候选影像：'+rec.name,text,true);
+      if(!quiet && (!imageLoadOwner||imageLoadOwner.rec===rec))showMask('正在加载候选影像：'+rec.name,text,true);
     };
     const tracked = (async () => {
       try {
@@ -6168,7 +6200,7 @@ export const useViewerStore = defineStore('viewer', () => {
     sidebarCollapsed, busy, srBusy,
     // 文件 / 解码
     addFiles, importPickerAssets, nativePicker, completeNativePicker, stopNativePicker, toggleNativePickerPause,
-    importPanel, importSubmitting, importError,
+    importPanel, importSubmitting, importError, importPreference, importSelection, saveImportPreference,
     openImportPreferences, confirmImportPanel, cancelImportPanel,
     removeRec, activate, openSceneJpg, fetchTiledSceneOverview, openLocalImage, openPreviewAsset, displayImageRefresh,
     fineTuneTarget, refreshFineTunedPan, fineTunePublication, lastFineTunePublication, publishFineTune,
@@ -6205,7 +6237,7 @@ export const useViewerStore = defineStore('viewer', () => {
     setPaneView, stopViewAnim,
     captureForChat,
     fitBoth, fitSide,
-    compareList, cmpListRecs, clearCompareEntry,
+    compareList, cmpListRecs, clearCompareEntry, selectClickCompareImage,
     // 交替对比（Flicker Comparison）：单画布、同视口、定时翻面
     flickerIntervalMs, setFlickerInterval, flickerIntervals: FLICKER_INTERVALS_MS,
     flickerPlaying, flickerStart: startFlicker, flickerPause: pauseFlicker,

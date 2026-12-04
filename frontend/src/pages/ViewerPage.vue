@@ -17,7 +17,7 @@ import { installButtonPress } from '../lib/buttonPress';
 import { mountE2EHooks } from '../viewer/e2eHooks';
 import EvidenceComparisonBridge from '../components/EvidenceComparisonBridge.vue';
 import Toolbar from '../components/Toolbar.vue';
-import CompareBar from '../components/CompareBar.vue';
+import ClickCompare from '../components/ClickCompare.vue';
 import FileList from '../components/FileList.vue';
 import TifCanvas from '../components/TifCanvas.vue';
 import ViewerEmptyState from '../components/ViewerEmptyState.vue';
@@ -42,6 +42,7 @@ import { useBatchMaskReviewStore } from '../stores/batchMaskReview';
 
 const viewer = useViewerStore();
 const pageRoot = ref<HTMLElement | null>(null);
+const contextPanel = ref<InstanceType<typeof ContextPanel> | null>(null);
 let disposePress: (() => void) | undefined;
 onMounted(() => { if (pageRoot.value) disposePress = installButtonPress(pageRoot.value); });
 onUnmounted(() => disposePress?.());
@@ -79,18 +80,14 @@ onUnmounted(() => {
 <template>
   <div ref="pageRoot" class="viewer-page">
     <EvidenceComparisonBridge />
-    <Toolbar />
-    <!-- 对比条在工具栏与路径栏之间：**刻意不放进 .toolbar** —— 那条有「1366 下不横向
-         溢出」的 e2e 守卫，三个模式 + 图例 + 场景芯片塞进去必然溢出。
-         代价记在 CompareBar 的文件头：多一行会改变舞台高度，而既有语义是尺寸一变就
-         重新适配，所以展开/收起它会重置当前缩放。 -->
-    <CompareBar />
+    <Toolbar @show-diff-candidates="contextPanel?.showDiffCandidates($event)" />
     <div class="viewer-body">
       <FileList />
       <TifCanvas>
         <ViewerEmptyState />
         <DrawPanel />
         <CompareOverlay />
+        <ClickCompare v-if="viewer.compareMode === 'click' && !viewer.fineTuneCompareSources" />
         <FlickerControls />
         <BatchDetectionOverlay v-if="!maskReview.active" />
         <RepairLandOverlay v-if="!maskReview.active && !diff.comparisonView && viewer.repairLandTarget" />
@@ -101,7 +98,7 @@ onUnmounted(() => {
         <DecodeOverlay />
         <DiffComparisonViews v-if="diff.comparisonView && diff.comparison" />
       </TifCanvas>
-      <ContextPanel />
+      <ContextPanel ref="contextPanel" />
     </div>
     <StatusBar />
     <!-- 挂在页面根（不在 TifCanvas 的 slot 里）：.stage 的 transform 祖先会困住 fixed -->

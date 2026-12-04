@@ -36,6 +36,14 @@ import { visibleThumbRect, sourceToMaskThumb, thumbToOrig } from '../lib/viewMat
 import type { OwnedPoly } from '../lib/maskHistory';
 import type { ViewerRec } from './viewer';
 
+export const AUTO_DRAW_GUIDANCE = {
+  analyze: '请先完成差异定位',
+  refine: '请先完成原图精检',
+  select: '请先勾选修复区域',
+  stale: '请重新执行差异分析',
+  mismatch: '当前影像与分析结果不匹配',
+} as const;
+
 /** 共同网格坐标里的矩形。 */
 interface GridRect { x: number; y: number; w: number; h: number }
 
@@ -714,30 +722,32 @@ export const useDiffStore = defineStore('diff', () => {
   function autoDrawRefusal(regionIds?: string[]) {
     const res = result.value, auto = res?.autoMask, target = autoTarget.value;
     if (busy.value || autoPreparing.value || autoDrawing.value || viewer.merging) return '正在处理，请稍候';
+    if (!res) return AUTO_DRAW_GUIDANCE.analyze;
+    if (stale.value) return AUTO_DRAW_GUIDANCE.stale;
+    if (target && viewer.activeId !== res.imageA.id && viewer.activeId !== res.imageB.id) return AUTO_DRAW_GUIDANCE.mismatch;
+    if (res.method === 'smart' && res.source !== 'source-roi') return AUTO_DRAW_GUIDANCE.refine;
     if (!auto) return '当前服务未提供自动绘制数据，请升级服务并重新分析';
-    if (stale.value) return '分析结果已过期，请重新分析';
-    if (res?.method === 'smart' && res.source !== 'source-roi') return 'LTD网格候选需先原图精检，再加入修复掩码';
     if (autoSourceError.value) return autoSourceError.value;
     if (!target) return '当前分析的 A/B 未包含已确认的 PAN 本体，请选择本体后重新分析';
     if (!target.thumb || (!target.src && !target.previewPixelsDeferred) || target.pending || !target.sceneId || !target.srcRev) return 'PAN 本体源文件或预览不可用';
-    const a = viewer.recs.find(r => r.id === res!.imageA.id);
-    const b = viewer.recs.find(r => r.id === res!.imageB.id);
-    const reason = res?.method === 'smart' ? smartPairReason.value : precisePairReason(a, b);
+    const a = viewer.recs.find(r => r.id === res.imageA.id);
+    const b = viewer.recs.find(r => r.id === res.imageB.id);
+    const reason = res.method === 'smart' ? smartPairReason.value : precisePairReason(a, b);
     if (reason) return '影像身份不一致：' + reason;
     const source = auto.sources?.find(s => s.image_id === target.id);
     if (!source?.transform || source.pixel_key !== pixelKey(target.id)
       || source.scene_id !== target.sceneId || source.source_revision !== target.srcRev
       || source.source_size[0] !== target.W || source.source_size[1] !== target.H
       || (target.tourIdentity && (target.tourIdentity.width !== target.W || target.tourIdentity.height !== target.H))) return '源影像身份或尺寸已改变，请重新分析';
-    if (auto.coordinate_space !== 'analysis_pixel' || auto.analysis_size[0] !== res!.analysisGrid.width
-      || auto.analysis_size[1] !== res!.analysisGrid.height) return '分析网格不一致，请重新分析';
+    if (auto.coordinate_space !== 'analysis_pixel' || auto.analysis_size[0] !== res.analysisGrid.width
+      || auto.analysis_size[1] !== res.analysisGrid.height) return '分析网格不一致，请重新分析';
     if (viewer.pendingPts?.length || viewer.pendingRect) return '请先完成或取消当前手绘草稿';
     const wanted = regionIds ?? selectedRegionIds.value;
-    if (res?.method === 'smart' && !wanted.length) return '请先勾选已完成原图精检的候选';
+    if (!auto.polygons.length) return '本次分析没有检测到可绘制的候选';
+    if (res.method === 'smart' && !wanted.length) return AUTO_DRAW_GUIDANCE.select;
     const candidates = autoCandidates(wanted);
     if (!candidates.length) {
-      if (res?.method === 'smart') return '所选候选没有可绘制的掩码，合并区域需勾选全部成员';
-      if (!auto.polygons.length) return '本次分析没有检测到可绘制的候选';
+      if (res.method === 'smart') return '所选候选没有可绘制的掩码，合并区域需勾选全部成员';
       if (auto.polygons.some(p => p.diagnostics.includes('source_export_budget'))) return '候选超出源像素栅格验证预算，请缩小分析范围';
       if (auto.polygons.some(p => p.diagnostics.includes('source_export_raster_conflict'))) return '候选在两种 TIFF 栅格化中存在像素差异，请手工绘制';
       return '没有通过覆盖和源坐标验证的候选';
@@ -872,7 +882,7 @@ export const useDiffStore = defineStore('diff', () => {
             ? `审批完成：通过 ${accepted.length} 个，驳回 ${polygons.length - accepted.length} 个`
             : `自动绘制完成：已加入 ${accepted.length} 个区域`;
           notice.value = `${summary}${skipped ? `；${skipped} 个因覆盖或坐标冲突未绘制` : ''}；通过区域已转为可编辑掩码，可整批撤销 / 重做。`;
-          viewer.showToast(notice.value);
+          viewer.showToast(accepted.length ? `已将 ${accepted.length} 个区域加入可编辑掩码` : summary);
         } else {
           notice.value = '';
           reportAutoDrawError(new Error('本批掩码未能写入，请重新开始自动绘制'));

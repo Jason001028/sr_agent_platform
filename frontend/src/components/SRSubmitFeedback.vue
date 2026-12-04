@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { ref, onBeforeUnmount, nextTick } from 'vue';
+import '../styles/task-feedback.css';
 import AppIcon from './AppIcon.vue';
 import type { QueueSubmitResult } from '../lib/api';
 import { receiptKind, submissionUnknown } from '../lib/submissionFeedback';
 const props = defineProps<{ submit: () => Promise<QueueSubmitResult | undefined>; disabled?: boolean; title?: string; compact?: boolean; navigateOnly?: boolean }>();
-const emit = defineEmits<{ accepted: [id: number, fresh: boolean]; query: []; view: [id: number] }>();
+const emit = defineEmits<{ accepted: [id: number, fresh: boolean]; query: [] }>();
 const state = ref('idle');
 const message = ref('');
 const receipt = ref<QueueSubmitResult>();
@@ -31,7 +32,7 @@ function positionCard() {
   const b = anchor.value?.getBoundingClientRect();
   if (!b || !b.width || !b.height) { close(); return; }
   const w = Math.min(300, window.innerWidth - 24);
-  const h = card.value?.offsetHeight || 165;
+  const h = card.value?.offsetHeight || 62;
   position.value = { left: `${Math.max(12, Math.min(b.right - w, window.innerWidth - w - 12))}px`,
     top: `${Math.max(12, Math.min(b.bottom + 8 + h <= window.innerHeight - 12 ? b.bottom + 8 : b.top - h - 8, window.innerHeight - h - 12))}px` };
 }
@@ -55,7 +56,7 @@ async function run() {
     receipt.value = r; existing.value = kind === 'existing'; state.value = 'accepted';
     message.value = existing.value ? '已关联现有任务' : '任务已加入队列';
     emit('accepted', r.task_id, kind === 'new');
-    later(async () => { positionCard(); visible.value = true; await nextTick(); positionCard(); scheduleClose(); }, 100);
+    later(async () => { positionCard(); visible.value = true; await nextTick(); positionCard(); scheduleClose(); }, 0);
     later(() => { state.value = 'idle'; }, 1400);
   } catch (e) {
     if (disposed) return;
@@ -91,13 +92,14 @@ window.addEventListener('scroll', positionCard, true);
       role="status" aria-live="polite">{{ message }}</span>
     <button v-if="state === 'unknown'" class="sr-link" @click="emit('query')">查询已有任务状态 →</button>
     <Teleport to="body">
-      <Transition name="sr-receipt">
-        <aside v-if="visible && receipt" ref="card" class="sr-receipt" :style="position" aria-label="任务回执" @mouseenter="hovered = true; scheduleClose()" @mouseleave="hovered = false; scheduleClose()" @focusin="focused = true; scheduleClose()" @focusout="focused = !!card?.contains($event.relatedTarget as Node); scheduleClose()">
-          <button class="sr-close" aria-label="关闭任务回执" @click="close">×</button>
-          <strong><span aria-hidden="true">✓</span> {{ existing ? '已关联现有任务' : '任务已加入队列' }}</strong>
-          <p>任务 ID：{{ receipt.task_id }}</p>
-          <details v-if="!existing && receipt.notice" class="sr-details"><summary>写入说明</summary><p>{{ receipt.notice }}</p></details>
-          <button class="sr-link" @click="emit('view', receipt.task_id); close()">查看任务 →</button>
+      <Transition name="task-feedback">
+        <aside v-if="visible && receipt" ref="card" class="sr-receipt task-feedback-card" :style="position" aria-label="任务回执" @mouseenter="hovered = true; scheduleClose()" @mouseleave="hovered = false; scheduleClose()" @focusin="focused = true; scheduleClose()" @focusout="focused = !!card?.contains($event.relatedTarget as Node); scheduleClose()">
+          <span class="task-feedback-symbol" aria-hidden="true">✓</span>
+          <div class="task-feedback-copy">
+            <strong>{{ message }}</strong>
+            <p :title="receipt.notice">任务 #{{ receipt.task_id }}{{ receipt.state === 'PENDING' ? ' · 等待执行' : receipt.state === 'RUNNING' ? ' · 正在执行' : '' }}</p>
+          </div>
+          <button type="button" class="sr-close task-feedback-close" aria-label="关闭任务回执" @click="close">×</button>
         </aside>
       </Transition>
     </Teleport>
@@ -105,7 +107,7 @@ window.addEventListener('scroll', positionCard, true);
 </template>
 
 <style>
-:root { --motion-sr-press: 90ms; --motion-sr-content: 150ms; --motion-sr-morph: 260ms; --motion-sr-enter: 280ms; --motion-sr-queue: 240ms; --motion-sr-highlight: 750ms; --motion-sr-leave: 220ms; --ease-sr: cubic-bezier(.22,1,.36,1); }
+:root { --motion-sr-press: 90ms; --motion-sr-content: 150ms; --motion-sr-morph: 260ms; --motion-sr-queue: 240ms; --motion-sr-highlight: 750ms; --ease-sr: cubic-bezier(.22,1,.36,1); }
 .sr-feedback { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .sr-compact { flex-wrap: nowrap; position: relative; }
 .sr-button-slot { display: inline-grid; place-items: center; }
@@ -128,20 +130,10 @@ window.addEventListener('scroll', positionCard, true);
 .sr-submit:disabled { cursor: default; }
 .sr-submit > span { display: inline-flex; align-items: center; gap: 6px; }
 .sr-icon { display: inline-flex; align-items: center; justify-content: center; width: 15px; height: 15px; flex: none; }
-.sr-details { margin: 8px 0; color: var(--ink-sub); }
-.sr-details summary { cursor: pointer; font-size: 11px; }
 .sr-spinner { width: 12px; height: 12px; border: 1.5px solid #ffffff60; border-top-color: white; border-radius: 50%; animation: sr-spin .7s linear infinite; }
 @keyframes sr-spin { to { transform: rotate(360deg); } }
 .sr-status { font-size: 12px; color: var(--ink-sub); }
-.sr-receipt { position: fixed; z-index: 2000; box-sizing: border-box; width: min(300px, calc(100vw - 24px)); padding: 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--surface, white); color: var(--ink); box-shadow: 0 2px 4px #173e3110, 0 8px 24px #173e3114; font-size: 12px; line-height: 1.5; }
-.sr-receipt strong { font-size: 13px; padding-right: 18px; display: block; }
-.sr-receipt strong span { color: var(--tb-primary); }
-.sr-receipt p { margin: 8px 0; overflow-wrap: anywhere; color: var(--ink-sub); }
-.sr-link, .sr-close { background: none; border: 0; cursor: pointer; color: var(--tb-primary); font-size: 12px; font-weight: 600; padding: 0; }
-.sr-close { position: absolute; right: 10px; top: 8px; padding: 3px; font-size: 18px; }
-.sr-receipt-enter-active { transition: opacity var(--motion-sr-enter), transform var(--motion-sr-enter) var(--ease-sr); }
-.sr-receipt-leave-active { transition: opacity var(--motion-sr-leave), transform var(--motion-sr-leave); }
-.sr-receipt-enter-from { opacity: 0; transform: translateY(8px) scale(.985); }
-.sr-receipt-leave-to { opacity: 0; transform: translateY(4px); pointer-events: none; }
+.sr-receipt { position: fixed; z-index: 2000; width: min(300px, calc(100vw - 24px)); transform-origin: top right; pointer-events: auto; }
+.sr-link { background: none; border: 0; cursor: pointer; color: var(--tb-primary); font-size: 12px; font-weight: 600; padding: 0; }
 @media (prefers-reduced-motion: reduce) { .sr-submit, .sr-receipt, .sr-submit > span { transform: none !important; transition: none !important; } .sr-spinner { animation: none; } }
 </style>

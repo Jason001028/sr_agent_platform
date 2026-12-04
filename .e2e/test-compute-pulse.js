@@ -35,6 +35,10 @@ async function run() {
   let batchEnabled = true;
   let queueTasks = [];
   let polls = 0;
+  let signalFirstRead;
+  const firstRead = new Promise(resolve => { signalFirstRead = resolve; });
+  let releaseFirstSample;
+  const firstSample = new Promise(resolve => { releaseFirstSample = resolve; });
   const streams = new Set();
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://test');
@@ -45,6 +49,10 @@ async function run() {
     }
     if (route === endpoint) {
       polls++;
+      if (polls === 1) {
+        signalFirstRead();
+        await firstSample;
+      }
       if (!live) return json(telemetry ?? {}, telemetry ? 200 : 503);
       try {
         const response = await fetch(liveApi + endpoint);
@@ -105,22 +113,44 @@ async function run() {
         const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
         return { x, y, width, height };
       };
-      return { rail: rect('.ctx-rail'), stage: rect('.stage'), body: rect('.ctx-body'), pulse: rect('.pulse') };
+      return { rail: rect('.ctx-rail'), stage: rect('.viewer-body > .stage'), body: rect('.ctx-body'),
+        tabs: rect('.ctx-tabs'), pulse: rect('.pulse') };
     });
+    const settled = () => page.waitForFunction(() => document.querySelector('.pulse-fold').getAnimations().length === 0);
     const initial = await layout();
     assert.equal(initial.rail.width, 400);
-    assert.equal(await page.$eval('.pulse-toggle', el => el.offsetHeight), 42);
-    const clip = { x: initial.rail.x, y: initial.rail.y, width: 400, height: 590 };
+    assert.equal(initial.pulse.y, initial.rail.y);
+    assert.equal(initial.pulse.width, await page.$eval('.ctx-rail', el => el.clientWidth));
+    assert.equal(initial.pulse.height, 38);
+    assert.equal(initial.tabs.y, initial.pulse.y + initial.pulse.height);
+    assert.equal(initial.body.y, initial.tabs.y + initial.tabs.height);
+    const clip = { x: initial.rail.x, y: initial.rail.y, width: 400, height: Math.floor(initial.rail.height) };
     await page.screenshot({ path: path.join(shots, 'collapsed.png'), clip });
     await page.click('.pulse-toggle');
+    await firstRead;
+    await page.click('.pulse-toggle');
+    await settled();
+    await page.click('.pulse-toggle');
+    await new Promise(resolve => setTimeout(resolve, 600));
+    assert.equal(polls, 1, 'reopening while sampling keeps the active request');
+    releaseFirstSample();
     await page.waitForFunction(() => document.querySelector('.pulse-tracks')?.textContent.includes('1 / 4'));
     await page.waitForFunction(() => document.querySelector('.pulse-headline strong')?.textContent === '41.6');
+    await settled();
     const expanded = await layout();
-    assert.deepEqual(expanded, initial);
+    assert.deepEqual(expanded.stage, initial.stage);
+    assert.deepEqual(expanded.rail, initial.rail);
+    assert.equal(expanded.tabs.y, expanded.pulse.y + expanded.pulse.height);
+    assert.equal(expanded.body.y, expanded.tabs.y + expanded.tabs.height);
+    assert.ok(expanded.pulse.height > initial.pulse.height);
+    assert.equal(expanded.body.y - initial.body.y, expanded.pulse.height - initial.pulse.height);
     assert.deepEqual(await page.$$eval('.pulse-count', spans => spans.map(span => span.textContent)), ['4 / 4', '3 / 4', '1 / 4']);
     assert.equal(await page.$eval('.pulse-headline strong', el => el.textContent), '41.6');
     const panelHeight = await page.$eval('.pulse-panel', el => el.offsetHeight);
-    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.ok(panelHeight <= 340);
+    assert.ok(await page.$eval('.pulse-panel', el => el.scrollHeight === el.clientHeight), 'four GPUs and both metrics fit at desktop height');
+    assert.deepEqual(await page.$$eval('.pulse-metric-value strong', spans => spans.map(span => span.textContent)), ['24.0', '8.6']);
+    await page.mouse.move(100, 100);
     await page.screenshot({ path: path.join(shots, 'expanded.png'), clip });
     await page.setViewport({ width: 1366, height: 480, deviceScaleFactor: 1 });
     await page.waitForFunction(() => {
@@ -130,10 +160,19 @@ async function run() {
         && panel.getBoundingClientRect().bottom < rail.getBoundingClientRect().bottom
         && rail.getBoundingClientRect().width === 400;
     });
+    assert.ok(await page.$eval('.pulse-panel', el => {
+      el.scrollTop = el.scrollHeight;
+      return el.scrollTop > 0 && el.clientHeight <= window.innerHeight * .38;
+    }));
     await page.setViewport({ width: 1440, height: 900, deviceScaleFactor: 1 });
     await page.waitForFunction(height => document.querySelector('.pulse-panel')?.offsetHeight === height, {}, panelHeight);
+    await page.$eval('.pulse-panel', el => { el.scrollTop = 0; });
     await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
     assert.equal(await page.$eval('.pulse-dot', el => getComputedStyle(el).animationName), 'none');
+    await page.click('.pulse-toggle');
+    assert.equal((await layout()).pulse.height, initial.pulse.height);
+    await page.click('.pulse-toggle');
+    assert.equal(await page.$eval('.pulse-panel', el => el.offsetHeight), panelHeight);
     await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'no-preference' }]);
     await page.hover('.pulse-gpu');
     await page.waitForSelector('.pulse-gpu .pulse-tooltip', { visible: true });
@@ -170,9 +209,48 @@ async function run() {
     telemetry = null;
     await page.waitForFunction(() => !document.querySelector('.pulse-node')
       && document.querySelector('.pulse-empty')?.textContent.includes('数据不可用'));
+    await page.evaluate(async () => {
+      const stores = document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s;
+      const canvas = document.createElement('canvas');
+      const jpg = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg'));
+      await stores.get('viewer').openSceneJpg({ name: 'PAN.tif', sceneId: 'pulse-fixture', W: 300, H: 150 }, jpg);
+      stores.get('chat').messages = Array.from({ length: 24 }, (_, i) => ({
+        seq: i + 1, role: 'assistant', content: `影像质检记录 ${i + 1}。请核对原图并保留当前复核结果。`,
+      }));
+    });
+    await page.waitForFunction(() => !document.querySelector('.at-input')?.disabled);
+    await page.type('.at-input', '待发送的复核备注');
+    const transcript = await page.$('.at-scroll');
+    await transcript.evaluate(el => { el.scrollTop = 80; });
+    await page.click('.ctx-tabs button:first-child');
+    await page.waitForSelector('.tools-pane', { visible: true });
+    assert.ok(await page.$eval('.pulse-toggle', el => el.getAttribute('aria-expanded') === 'true'));
     await page.click('.ctx-tabs button:nth-child(2)');
+    await page.waitForSelector('.at-scroll', { visible: true });
+    await page.click('.pulse-toggle');
+    await page.waitForFunction(() => {
+      const fold = document.querySelector('.pulse-fold');
+      const opacity = Number(getComputedStyle(fold).opacity);
+      return opacity > 0 && opacity < 1;
+    }, { polling: 'raf' });
+    await page.$eval('.pulse-toggle', el => el.click());
+    await settled();
+    assert.ok(await transcript.evaluate(el => el === document.querySelector('.at-scroll') && el.scrollTop === 80));
+    assert.equal(await page.$eval('.at-input', el => el.value), '待发送的复核备注');
+    assert.equal(await page.$$eval('.at-scroll .at-row', rows => rows.length), 24);
+    await transcript.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await page.click('.pulse-toggle');
+    await settled();
+    await page.click('.pulse-toggle');
+    await settled();
+    assert.ok(await transcript.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight < 2), 'latest messages stay in view');
+    await page.click('.pulse-toggle');
     await page.waitForSelector('.pulse-panel', { hidden: true });
-    assert.deepEqual(await layout(), initial);
+    await settled();
+    const collapsed = await layout();
+    assert.equal(collapsed.pulse.height, initial.pulse.height);
+    assert.equal(collapsed.tabs.y, collapsed.pulse.y + collapsed.pulse.height);
+    assert.equal(collapsed.body.y, collapsed.tabs.y + collapsed.tabs.height);
     await page.click('.ctx-toggle');
     assert.equal(await page.$eval('.ctx-rail', el => el.inert), true);
     assert.equal(await page.$eval('.pulse-toggle', el => el.disabled), true);
@@ -204,6 +282,7 @@ async function run() {
     assert.deepEqual(pageErrors, []);
     console.log(`Compute Pulse verified. Browser screenshots: ${shots}`);
   } finally {
+    releaseFirstSample();
     await browser.close();
     for (const stream of streams) stream.end();
     server.close();

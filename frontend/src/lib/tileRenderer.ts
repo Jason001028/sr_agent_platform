@@ -128,8 +128,12 @@ export class TileRenderer {
     return layer && { level: layer.level, ready: layer.ready, total: layer.total };
   }
 
-  covers(id: string) {
-    return this.layers.get(id)?.opaque === true;
+  covers(id: string, allowCoarse = false) {
+    const layer = this.layers.get(id);
+    if (!layer) return false;
+    const { width, height } = layer.pane.source.info;
+    return layer.opaque || (allowCoarse && layer.tiles.some(({ tile }) =>
+      tile.x === 0 && tile.y === 0 && tile.sourceWidth === width && tile.sourceHeight === height));
   }
 
   presentation(id: string) {

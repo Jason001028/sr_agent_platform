@@ -29,11 +29,34 @@ export const useNoticesStore = defineStore('notices', () => {
   /** 已经提醒过的业务键（见文件头「去重」）。 */
   const fired = ref<Set<string>>(new Set());
   const timers = new Map<number, ReturnType<typeof setTimeout>>();
+  const deadlines = new Map<number, number>();
+  const remaining = new Map<number, number>();
   let seq = 1;
 
   function clearTimer(id: number): void {
     const t = timers.get(id);
     if (t !== undefined) { clearTimeout(t); timers.delete(id); }
+    deadlines.delete(id);
+    remaining.delete(id);
+  }
+
+  function schedule(id: number, duration: number) {
+    deadlines.set(id, Date.now() + duration);
+    timers.set(id, setTimeout(() => dismiss(id), duration));
+  }
+
+  function pause(id: number) {
+    const deadline = deadlines.get(id);
+    if (deadline === undefined) return;
+    clearTimer(id);
+    remaining.set(id, Math.max(0, deadline - Date.now()));
+  }
+
+  function resume(id: number) {
+    const duration = remaining.get(id);
+    if (duration === undefined) return;
+    remaining.delete(id);
+    schedule(id, duration);
   }
 
   /** 收下一条草稿。重复键、空草稿一律忽略。 */
@@ -52,7 +75,7 @@ export const useNoticesStore = defineStore('notices', () => {
     }
     items.value = next;
     if (!item.persist) {
-      timers.set(item.id, setTimeout(() => { dismiss(item.id); }, NOTICE_OK_MS));
+      schedule(item.id, NOTICE_OK_MS);
     }
   }
 
@@ -63,7 +86,7 @@ export const useNoticesStore = defineStore('notices', () => {
 
   /** 清空（含计时器）。**去重键不清**：清空的是屏上的条，不是「这条已提醒过」。 */
   function clear(): void {
-    for (const id of [...timers.keys()]) clearTimer(id);
+    for (const item of items.value) clearTimer(item.id);
     items.value = [];
   }
 
@@ -73,5 +96,5 @@ export const useNoticesStore = defineStore('notices', () => {
     fired.value = new Set();
   }
 
-  return { items, push, dismiss, clear, reset };
+  return { items, push, pause, resume, dismiss, clear, reset };
 });

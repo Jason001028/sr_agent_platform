@@ -15,15 +15,16 @@ import AutoTourButton from './AutoTourButton.vue';
 import { useDiffStore } from '../stores/diff';
 import DiffLocateButton from './DiffLocateButton.vue';
 import DiffContinueButton from './DiffContinueButton.vue';
+import AutoDrawButton from './AutoDrawButton.vue';
+import CompareBar from './CompareBar.vue';
 import { isIntermediateStage } from '../lib/stage';
 import HistogramStretch from './HistogramStretch.vue';
 import AppIcon from './AppIcon.vue';
 import SRSubmitFeedback from './SRSubmitFeedback.vue';
 import FineTuneTool from './FineTuneTool.vue';
 import { useQueueStore } from '../stores/queue';
-import { useRouter } from 'vue-router';
 
-const router = useRouter();
+const emit = defineEmits<{ showDiffCandidates: [action: 'refine' | 'select'] }>();
 const queue = useQueueStore();
 let queuePulse: Animation | undefined;
 onBeforeUnmount(() => queuePulse?.cancel());
@@ -98,14 +99,6 @@ const roTitle = computed(() =>
 /** 下拉显示**当前这张图实际**的拉伸模式（store.activeStretch），不是全局那份：
     全局只决定新打开的本地图用什么起手，场景图另有起手值且各记各的。 */
 
-/** 对比模式的中文短名（按钮上那个后缀，与 CompareBar 的三选一同一套叫法）。 */
-const cmpModeLabel = computed(() => {
-  if (store.compareMode === 'split') return '分屏';
-  if (store.compareMode === 'flicker') return '交替';
-  return '点选';
-});
-
-
 function onPick(e: Event) {
   const el = e.target as HTMLInputElement;
   if (el.files) store.addFiles(el.files);
@@ -115,7 +108,7 @@ function onPick(e: Event) {
 </script>
 
 <template>
-  <div class="toolbar" :class="{ 'toolbar-popover-open': tourSettingsOpen || diff.open }">
+  <div class="toolbar" :class="{ 'toolbar-popover-open': tourSettingsOpen || diff.open || store.cmpStripOpen }">
     <button
       type="button"
       class="btn"
@@ -147,22 +140,7 @@ function onPick(e: Event) {
          但性质不同（对一张图动、对两张图动），用一条 1px 细线分开，不另加大面积容器。 -->
     <span class="tb-sep" aria-hidden="true"></span>
 
-    <!-- 图像对比：开启位置在定位与预览档位之间（都是「看图方式」的控件）。
-         点它展开/收起工具栏下方那条 CompareBar（三选一 + 场景芯片）。
-         注意本条只在**关闭态**才收起，正对比时再点它只是折叠那条区域、不改模式。 -->
-    <button
-      type="button"
-      class="cmp-btn"
-      :class="{ on: store.compareOn }"
-      data-e2e="cmp-open"
-      :title="store.compareOn
-        ? '图像对比已开启（' + cmpModeLabel + '）；点这里收起或展开对比条'
-        : '图像对比：点选对比（拖入即覆盖当前这张）、分屏对比（左右各一张、缩放平移同步）或交替对比（同视口按节拍切换）'"
-      @click="store.setCmpStripOpen(!store.cmpStripOpen)"
-    >
-      <AppIcon name="layers" :size="15" tint />
-      图像对比{{ store.compareOn ? ' · ' + cmpModeLabel : '' }}
-    </button>
+    <CompareBar />
 
     <PreviewScaleControl :model-value="store.previewDiv" @update:model-value="store.setPreviewDiv"
       :title="store.activeRec?.tileSource
@@ -173,20 +151,6 @@ function onPick(e: Event) {
       type="button" class="cmp-btn" data-e2e="native-zoom" title="一个原图像素对应一个 Canvas 背板像素"
       @click="store.zoomNative()">原生 1:1</button>
     <AutoTourButton v-model:open="tourSettingsOpen" />
-    <DiffLocateButton />
-    <DiffContinueButton />
-    <button v-if="diff.result?.autoMask" type="button" class="auto-mask-button auto-mask-draw" data-e2e="auto-mask-draw"
-      :disabled="!!diff.autoDrawReason" :title="diff.autoDrawReason || (diff.autoDrawApproval
-        ? '自动绘制：逐区审批后，将通过区域加入 PAN 本体掩码，可整批撤销（Esc 取消）'
-        : '自动绘制：将符合条件的区域直接加入 PAN 本体掩码，可整批撤销（Esc 取消）')"
-      aria-label="自动绘制" @click="diff.autoDraw()">
-      <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m3 16 9-9 3 3-9 9-3-3ZM11 8l3 3M14 2v4M12 4h4M5 3v4M3 5h4M16 14v4M14 16h4" /></svg>
-      <span>自动绘制</span>
-    </button>
-    <button v-if="diff.autoDrawing || diff.autoPreparing" type="button" class="auto-mask-button" aria-label="取消自动绘制"
-      title="取消自动绘制（Esc），保留原有 Mask" @click="diff.cancelAutoDraw()">×</button>
-
-
     <span class="spacer"></span>
 
     <!-- 对比模式下**也能画**（2026-09-22 改，原来置灰）：掩码只画到活动侧那张 rec 上
@@ -210,26 +174,30 @@ function onPick(e: Event) {
     <button type="button" class="btn" :disabled="store.busy" @click="store.genMask()">
       生成掩码
     </button>
-    <button
-      type="button"
-      class="outbtn"
-      :disabled="store.srBusy || !store.activeRec?.lqPath || intermediate"
-      :title="intermediate ? roTitle
-        : store.activeRec?.lqPath
-          ? '把当前掩码写到盘阵场景目录（<输入名>_mask.tif，与提交时去找的那份同源）'
-          : '这张图没有盘阵目录，掩码无处可写'"
-      @click="store.bakeMaskToServer()"
-    >
-      <AppIcon name="upload" :size="15" tint />
-      {{ store.srBusy ? '写入中…' : '保存掩码到盘阵' }}
-    </button>
+    <span class="tb-diff-actions">
+      <DiffLocateButton />
+      <AutoDrawButton @show-candidates="emit('showDiffCandidates', $event)" />
+      <button
+        type="button"
+        class="outbtn"
+        :disabled="store.srBusy || !store.activeRec?.lqPath || intermediate"
+        :title="intermediate ? roTitle
+          : store.activeRec?.lqPath
+            ? '把当前掩码写到盘阵场景目录（<输入名>_mask.tif，与提交时去找的那份同源）'
+            : '这张图没有盘阵目录，掩码无处可写'"
+        @click="store.bakeMaskToServer()"
+      >
+        <AppIcon name="upload" :size="15" tint />
+        {{ store.srBusy ? '写入中…' : '保存掩码到盘阵' }}
+      </button>
+    </span>
+    <DiffContinueButton />
     <span class="tb-sep" aria-hidden="true"></span>
     <!-- 提交 SR：工具栏里**唯一**的实心主按钮，且只在真正可提交时才呈现这个权重
          （`srReady` 是业务判据，不是 class 判出来的）；不可提交时落到禁用样式。 -->
     <SRSubmitFeedback compact :submit="store.submitSr" :navigate-only="!store.autoSubmission"
       :disabled="store.srBusy || !srReady" :title="intermediate ? roTitle : store.autoSubmission ? '使用默认参数提交 SR，任务回执将在此显示' : '带出该场景的目录，跳转队列页确认后提交 SR'"
-      @accepted="submissionAccepted" @query="queue.list()"
-      @view="id => router.push({ path: '/queue', hash: `#queue-task-${id}` })" />
+      @accepted="submissionAccepted" @query="queue.list()" />
 
     <!-- 设置（右上角浮层）：对比模式后台预取开关 + 本地预览缓存的行与清空。
          摆在最右端而不是挤进中间那串看图控件里 —— 它是**偏好**，不是一次性动作。
@@ -252,11 +220,6 @@ function onPick(e: Event) {
 <style scoped>
 .mask-draw-button{position:relative;overflow:hidden;isolation:isolate}
 .mask-draw-button :deep(.mask-ripple){position:absolute;border-radius:50%;background:currentColor;pointer-events:none}
-.auto-mask-button{display:inline-grid;place-items:center;flex:none;width:28px;height:28px;padding:4px;border:1px solid var(--tb-border);border-radius:7px;background:var(--tb-bg);color:var(--tb-primary);cursor:pointer;transition:background 150ms,color 150ms}
-.auto-mask-draw{display:inline-flex;align-items:center;gap:4px;width:auto;padding-inline:8px;font:inherit;font-size:12px;white-space:nowrap}
-.auto-mask-button:hover:enabled{background:var(--tb-hover);color:var(--tb-fg)}
-.auto-mask-button:disabled{opacity:.45;cursor:not-allowed}
-.auto-mask-button:focus-visible{outline:2px solid var(--tb-primary);outline-offset:2px}
 /* ==========================================================================
    影像操作工具栏：雾白浅底 + 白底细描边控件（2026-10-23，Deep Forest × Mist White）
    --------------------------------------------------------------------------
@@ -283,13 +246,14 @@ function onPick(e: Event) {
   border-bottom: 1px solid var(--tb-divider);
   z-index: 5;
 }
-.tb-mask-actions { display: inline-flex; flex: none; align-items: center; gap: 8px; }
+.tb-mask-actions, .tb-diff-actions { display: inline-flex; flex: none; align-items: center; gap: 8px; }
+.tb-diff-actions { flex-wrap: wrap; max-width: 100%; }
 
 /* ---- 控件共通骨架：高度 / 圆角 / 描边 / 字号 / 过渡只写这一处 ---- */
 .diff-visibility{display:inline-flex;align-items:center;gap:4px;flex:none;height:32px;padding:0 7px;border:1px solid var(--tb-border);border-radius:8px;background:var(--tb-surface);color:var(--tb-fg);font:inherit;font-size:12px;cursor:pointer}
 .diff-visibility[aria-pressed="true"]{color:var(--tb-primary);background:var(--tb-active-bg)}
 .diff-visibility:focus-visible{outline:2px solid var(--tb-focus);outline-offset:2px}
-.toolbar.toolbar-popover-open { z-index:7 }
+.toolbar.toolbar-popover-open { z-index:13 }
 .btn,
 .outbtn,
 :deep(.fine-entry .outbtn),

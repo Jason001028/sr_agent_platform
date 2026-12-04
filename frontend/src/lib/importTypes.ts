@@ -1,19 +1,19 @@
 import type { StageKind } from './stage';
 
 export const IMPORT_TYPES = [
-  { key: 'input', label: '原图（本体）' },
-  { key: 'product', label: 'SR 产物' },
-  { key: 'nosr', label: 'NOSR' },
-  { key: 'ori', label: 'ori' },
-  { key: 'cloud', label: 'cloud' },
-  { key: 'mask', label: '掩码' },
-  { key: 'old', label: 'old 旧版' },
+  { key: 'input', label: '原图（本体）', description: '场景的原始输入影像' },
+  { key: 'product', label: 'SR 产物', description: '当前超分结果' },
+  { key: 'nosr', label: 'NOSR', description: '未超分对照影像' },
+  { key: 'ori', label: 'ori', description: '匹配 ori 命名的伴随影像' },
+  { key: 'cloud', label: 'cloud', description: '匹配 cloud 命名的伴随影像' },
+  { key: 'mask', label: '掩码', description: '场景关联的掩码文件' },
+  { key: 'old', label: 'old 旧版', description: '旧版超分结果' },
 ] as const;
 export type ImportType = (typeof IMPORT_TYPES)[number]['key'];
 export type ImportFamily = 'GF' | 'KF';
 export const IMPORT_SERIALS = [
-  { key: 'production', label: '生产序列号' },
-  { key: 'nonProduction', label: '非生产序列号' },
+  { key: 'production', label: '生产序列号', description: '符合生产序列号格式' },
+  { key: 'nonProduction', label: '非生产序列号', description: '其他命名格式' },
 ] as const;
 export type ImportSerial = (typeof IMPORT_SERIALS)[number]['key'];
 export interface ImportSelection { types: ImportType[]; serials: ImportSerial[] }

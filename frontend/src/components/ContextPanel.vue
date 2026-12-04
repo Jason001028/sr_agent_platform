@@ -11,7 +11,7 @@
  * 再恢复用户此前的手动状态。localStorage 的 key 与默认值一字未改（见
  * stores/viewer.ts 的 readCtxRailOpen），老用户体验不变。
  */
-import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue';
+import { computed, nextTick, ref, watch, onMounted, onBeforeUnmount } from 'vue';
 import { useViewerStore } from '../stores/viewer';
 import AgentChatTab from './AgentChatTab.vue';
 import AgentBotIcon from './AgentBotIcon.vue';
@@ -52,6 +52,17 @@ const collapsed = computed({
 });
 const railToggle = ref<HTMLButtonElement>();
 const rail = ref<HTMLElement>();
+async function showDiffCandidates(action: 'refine' | 'select') {
+  tab.value = 'roi';
+  store.setCtxRailOpen(true);
+  await nextTick();
+  const candidates = rail.value?.querySelector<HTMLElement>('.diff-cand');
+  const control = candidates?.querySelector<HTMLElement>(action === 'refine'
+    ? '[data-diff-refine]:enabled' : '[data-diff-select]:enabled') ?? candidates;
+  control?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  control?.focus({ preventScroll: true });
+}
+defineExpose({ showDiffCandidates });
 watch(collapsed, value => {
   if (value && rail.value?.contains(document.activeElement)) railToggle.value?.focus();
 });
@@ -73,6 +84,7 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
   >{{ toggleGlyph() }}</button>
 
   <aside id="viewer-context-panel" ref="rail" class="ctx-rail" :class="{ collapsed }" :inert="collapsed">
+    <ComputePulse :visible="!collapsed" />
     <div class="ctx-tabs">
       <button
         type="button"
@@ -87,7 +99,6 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
         @click="tab = 'agent'"
         ><AgentBotIcon :status="chat.agentStatus" :size="16" />Agent</button>
     </div>
-    <ComputePulse :visible="!collapsed" />
     <div class="ctx-body">
       <!-- 各块都常驻（v-show），切换不打断队列 SSE / Agent 会话 / 批次事件流；淡入只做
            新进来那块，旧的立即让位。pane 绝对定位叠在同一块区域 —— 否则 v-show 离场
@@ -155,20 +166,19 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
 .ctx-tabs {
   flex: none;
   display: flex;
-  gap: 2px;
-  padding: 6px 6px 0;
-  background: var(--chrome);
+  padding: 0 8px;
+  border-block: 1px solid var(--line);
+  background: var(--surface);
 }
 .ctx-tab {
   flex: 1;
-  height: 30px;
+  height: 34px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  border: 1px solid transparent;
-  border-bottom: none;
-  border-radius: var(--r-ctrl) var(--r-ctrl) 0 0;
+  border: 0;
+  border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--ink-sub);
   font-size: 12px;
@@ -177,12 +187,11 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
   cursor: pointer;
   transition: background var(--motion-hover) var(--ease-standard), color var(--motion-hover) var(--ease-standard);
 }
-.ctx-tab:hover { color: var(--accent-deep); }
+.ctx-tab:hover { color: var(--accent-deep); background: var(--tb-hover); }
+.ctx-tab:focus-visible { outline: 2px solid var(--tb-focus); outline-offset: -2px; }
 .ctx-tab.on {
-  background: var(--surface);
   color: var(--accent-deep);
-  border-color: var(--line);
-  box-shadow: 0 -2px 6px rgba(46, 90, 78, 0.05);
+  border-bottom-color: var(--accent-deep);
 }
 
 .ctx-body {
@@ -191,8 +200,6 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
   min-height: 0;
   overflow: hidden;
   background: var(--surface);
-  border: 1px solid var(--line);
-  border-bottom: none;
 }
 .task-dot { color: var(--accent-deep); font-size: 14px; }
 .tools-pane { display: flex; flex-direction: column; min-height: 0; }

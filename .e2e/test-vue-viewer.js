@@ -586,7 +586,7 @@ async function main() {
       assert(await page.evaluate(() => window.__viewer.cmpMode()) === 'off'
         && await page.evaluate(() => window.__viewer.cmpStripOpen()) === false,
         '初始是「关闭」且对比条收起');
-      assert(await page.evaluate(() => !document.querySelector('[data-e2e="cmp-bar"]')
+      assert(await page.evaluate(() => !document.querySelector('#compare-mode-popover')?.getClientRects().length
         && !document.querySelector('[data-e2e="cmp-overlay"]')
         && !document.querySelector('[data-e2e="cmp-list"]')),
         '关闭态：无对比条 / 无叠加层 / 无点选清单');
@@ -604,18 +604,20 @@ async function main() {
           checked: modes.map((b) => b.getAttribute('aria-checked')),
         };
       });
-      assert(bar.n === 4 && bar.on === '关闭' && bar.checked.join(',') === 'true,false,false,false',
-        `对比条四选一、默认「关闭」(${bar.labels.join(' / ')})`);
+      assert(bar.n === 4 && bar.on === '退出对比' && bar.checked.join(',') === 'false,false,false,true',
+        `模式浮窗四选一、默认关闭 (${bar.labels.join(' / ')})`);
 
       // 第一张走选文件那条路（落活动侧）
       const rec1 = await uploadAndWait(page, F('gray16_grad.tif'), 30000);
+      await page.evaluate(() => window.__viewer.setCmpStripOpen(true));
+      await page.click('[data-e2e="cmp-scene-options"]');
       // 本地文件没有 sceneId → 三枚场景芯片整排禁用（廉价通道要先有盘阵关联）
       const chips = await page.evaluate(() => {
         const btns = [...document.querySelectorAll('.cmp-scene')];
         const note = document.querySelector('[data-e2e="cmp-sib-note"]');
         return { n: btns.length, disabled: btns.filter((b) => b.disabled).length, note: note ? note.textContent.trim() : null };
       });
-      assert(chips.n === 3 && chips.disabled === 3 && !!chips.note,
+      assert(chips.n === 4 && chips.disabled === 4 && !!chips.note,
         `本地文件时三枚场景芯片禁用并说明原因（${chips.note}）`);
 
       // 右栏先展开：进分屏要「自动收起」，退出要「恢复成展开」
@@ -911,11 +913,12 @@ async function main() {
         `过阈值后按位移增量改比例 (期望 ${byDelta.toFixed(4)}，实际 ${ratioDrag.toFixed(4)}）`);
       assert(Math.abs(ratioDrag - byPointer) > 1e-4,
         `线不再被吸到指针上（按绝对位置会得 ${byPointer.toFixed(4)}）`);
+      await page.evaluate(() => window.__viewer.setCmpStripOpen(true));
       await page.click('[data-e2e="cmp-reset"]');    // 回正，别把改过的比例留给后面的用例
       await sleep(200);
 
       // 点选对比：整块画布一个落位区，拖入即覆盖当前这张
-      await page.click('[data-e2e="cmp-mode-click"]');
+      await page.click('[data-e2e="cmp-primary"]');
       await sleep(300);
       const pClick = await panes();
       assert(await page.evaluate(() => window.__viewer.cmpMode()) === 'click'
@@ -999,20 +1002,21 @@ async function main() {
         '「清除」不动文件列表条目、不动像素、不动屏幕上那张');
 
       // 回「关闭」：单格、叠加层撤掉、清单清空，右栏保持展开
+      await page.evaluate(() => window.__viewer.setCmpStripOpen(true));
       await page.click('[data-e2e="cmp-mode-off"]');
       await sleep(300);
       const off = await page.evaluate(() => ({
         mode: window.__viewer.cmpMode(),
         panes: window.__viewer.cmpPanes().length,
         list: window.__viewer.cmpList(),
-        bar: !!document.querySelector('[data-e2e="cmp-bar"]'),
+        bar: !!document.querySelector('#compare-mode-popover')?.getClientRects().length,
         overlay: !!document.querySelector('[data-e2e="cmp-overlay"]'),
         listDom: !!document.querySelector('[data-e2e="cmp-list"]'),
       }));
       assert(off.mode === 'off' && off.panes === 1, '回「关闭」→ 单格');
       assert(off.overlay === false, '回「关闭」→ 叠加层撤掉（画布上不再有分隔线/提示）');
       assert(off.list.length === 0 && off.listDom === false, '回「关闭」→ 点选清单清空并撤掉');
-      assert(off.bar === true, '对比条仍展开（模式回关闭，条不收）');
+      assert(off.bar === false, '退出对比后模式浮窗收起');
 
       // 关闭模式下全窗口拖放行为一字未改：拖到侧栏（画布之外）照样打开
       const before6 = await page.evaluate(() => window.__viewer.recs().length);

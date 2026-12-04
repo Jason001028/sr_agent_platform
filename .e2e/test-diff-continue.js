@@ -126,9 +126,9 @@ let heldRequestReady;
     assert.equal(await page.evaluate(() => testStores.diff.analyze()), true);
     await page.waitForSelector('[data-e2e=diff-continue]');
 
-    // 位置紧挨「差异定位」；外观沿用鹰眼工具键（28px、8 圆角、半透明）。
+    // 紧跟差异定位到保存掩码的工具组，保持原有按钮形态。
     assert.equal(await page.evaluate(() =>
-      document.querySelector('[data-e2e=diff-open]').closest('.diff-entry').nextElementSibling
+      document.querySelector('[data-e2e=diff-open]').closest('.tb-diff-actions').nextElementSibling
         ?.getAttribute('data-e2e') === 'diff-continue'), true);
     const style = await page.$eval('[data-e2e=diff-continue]', (e) => {
       const s = getComputedStyle(e);

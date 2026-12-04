@@ -118,6 +118,11 @@ export class TileScheduler {
   constructor(private frame: () => void, private budget = 128 * 1024 ** 2,
     private concurrency = 6, private read = loadTile, private onFailure?: (source: TileSource) => void) {}
 
+  hasVisibleWork(sourceKey: string) {
+    return [...this.demand.values()].some(({ key, source, priority }) => source.key === sourceKey && priority < VISIBLE
+      && !this.cache.has(key) && (!this.failed.has(key) || this.retryTimers.has(key)));
+  }
+
   update(requests: TileRequest[], sources: TileSource[], protectedKeys: Set<string>, viewportChanged = false) {
     const next = new Map<string, TileRequest>();
     for (const request of requests) {
@@ -274,6 +279,7 @@ export class TileScheduler {
         this.onFailure(source);
       }
       this.retryVisible(key, error);
+      this.frame();
     }).finally(() => {
       this.pending.delete(key);
       this.pump();
