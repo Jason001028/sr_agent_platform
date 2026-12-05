@@ -21,9 +21,27 @@ const imagePanel = '#click-compare-images';
     page.on('pageerror', error => errors.push(error.message));
     await page.setViewport({ width: 1440, height: 930 });
     await page.evaluateOnNewDocument(() => {
+      localStorage.setItem('sr.previewDiv', '16');
       const fetchReal = window.fetch;
       window.fetch = (source, init) => {
-        const route = new URL(source, location.href).pathname;
+        const url = new URL(source, location.href);
+        const route = url.pathname;
+        if (/\/api\/scenes\/[^/]+\/siblings$/.test(route)) {
+          const item = (id, kind, name) => ({ id, kind, name, exists: true, hasPreview: false, W: 1024, H: 1024 });
+          const old = url.searchParams.get('suffix') === 'old';
+          const items = old ? [item('old', 'product', 'PAN_old.tif')] : [
+            item('pan', 'input', 'PAN.tif'), item('sr', 'product', 'PAN_SR.tif'), item('nosr', 'nosr', 'PAN_NOSR.tif'),
+          ];
+          if (!old && window.extraCompareOption) {
+            items.push(item('remote-extra', 'product', 'PAN_extra.tif'));
+            for (let i = 1; i <= 7; i++) items.push(item(`remote-version-${i}`, 'product', `PAN_version_${i}.tif`));
+          }
+          return Promise.resolve(Response.json({ sceneId: 'pan', lqPath: '/fixture/same-scene',
+            suffix: old ? 'old' : 'SR', suffixFrom: 'query', items }));
+        }
+        if (route === '/api/scenes/remote-extra/preview') {
+          return Promise.resolve(new Response(window.comparePreview, { headers: { 'Content-Type': 'image/jpeg' } }));
+        }
         if (route === '/pending-compare-preview.jpg') {
           window.lazyRequests = (window.lazyRequests ?? 0) + 1;
           return new Promise(resolve => {
@@ -43,6 +61,8 @@ const imagePanel = '#click-compare-images';
     });
     await page.goto(server.url + '/viewer', { waitUntil: 'domcontentloaded' });
     await page.waitForSelector(main);
+    assert.ok(await page.$(main + ' svg'), '点选对比保留堆叠图标');
+    assert.equal(await page.$('[data-e2e="preview-div"]'), null);
     const { pan, nosr, old, lazy } = await page.evaluate(async () => {
       const v = document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('viewer');
       window.compareFixture = v;
@@ -96,7 +116,9 @@ const imagePanel = '#click-compare-images';
       return true;
     }, {}, selector);
     await settled('.ctx-rail');
+    assert.equal(await page.evaluate(() => window.compareFixture.previewDiv), 1);
     const initial = await geometry();
+    const initialView = await snapshot();
     const shots = process.env.SR_CLICK_COMPARE_SHOTS;
     async function shot(name) {
       if (!shots) return;
@@ -111,7 +133,8 @@ const imagePanel = '#click-compare-images';
     await settled(modePanel);
     await page.waitForFunction(selector => document.querySelector(selector)?.contains(document.activeElement), {}, modePanel);
     assert.deepEqual(await geometry(), initial);
-    assert.equal(await page.$eval(modePanel, el => Math.round(el.getBoundingClientRect().width)), 210);
+    assert.deepEqual(await snapshot(), initialView);
+    assert.equal(await page.$eval(modePanel, el => Math.round(el.getBoundingClientRect().width)), 306);
     assert.deepEqual(await page.$$eval(modePanel + ' .cmp-mode', items => items.map(el => el.textContent.trim())),
       ['点选对比', '分屏对比', '交替对比', '退出对比']);
     await shot('02-modes');
@@ -140,6 +163,37 @@ const imagePanel = '#click-compare-images';
     await page.waitForFunction(id => window.compareFixture.activeId === id, {}, nosr);
     const moved = await snapshot();
     assert.ok(moved.every((value, index) => Math.abs(value - view[index]) < 1e-6));
+    await page.click(arrow);
+    await settled(modePanel);
+    await page.waitForSelector(`${modePanel} [data-scene-key="nosr"][aria-pressed="true"]`);
+    assert.deepEqual(await page.$$eval(modePanel + ' .cmp-scene', items => items.map(el => el.textContent.trim())),
+      ['输入影像', '本轮超分产物', 'NOSR', 'old']);
+    const layout = await page.$eval(modePanel, el => {
+      const box = el.getBoundingClientRect();
+      const rows = [...el.querySelectorAll('.cmp-mode')].map(row => row.getBoundingClientRect().height);
+      const cards = [...el.querySelectorAll('.cmp-scene')].map(card => card.getBoundingClientRect());
+      const grid = el.querySelector('.compare-scene-grid');
+      return { width: box.width, radius: getComputedStyle(el).borderRadius, rows,
+        twoColumns: cards[0].top === cards[1].top && cards[2].top === cards[3].top && cards[0].left === cards[2].left,
+        cardHeight: cards[0].height, gap: getComputedStyle(grid).gap };
+    });
+    assert.deepEqual(layout, { width: 306, radius: '11px', rows: [32, 32, 32, 32], twoColumns: true, cardHeight: 36, gap: '5px' });
+    assert.equal(await page.$eval('[data-e2e="cmp-current-image"]', el => el.textContent.trim()), '当前影像 · NOSR');
+    assert.deepEqual(await snapshot(), moved);
+    await shot('p1-compare-popover');
+    if (shots) {
+      const bounds = await page.$eval(modePanel, el => {
+        const { x, y, width, height } = el.getBoundingClientRect();
+        const trigger = document.querySelector('.compare-split-button').getBoundingClientRect();
+        return { x: x - 16, y: Math.max(0, trigger.top - 12), width: width + 32,
+          height: y + height + 18 - Math.max(0, trigger.top - 12) };
+      });
+      await page.screenshot({ path: path.join(shots, 'p1-compare-detail.png'), clip: bounds });
+    }
+    await page.click(`${modePanel} [data-scene-key="pan"]`);
+    await page.waitForFunction(id => window.compareFixture.activeId === id, {}, pan);
+    await page.click(quick(nosr));
+    await page.waitForFunction(id => window.compareFixture.activeId === id, {}, nosr);
     await page.click(more);
     await settled(imagePanel);
     assert.deepEqual(await geometry(), initial);
@@ -214,6 +268,13 @@ const imagePanel = '#click-compare-images';
       const pixels = el.getContext('2d').getImageData(el.width / 2, el.height / 2, 8, 8).data;
       return pixels[3] === 255 && pixels.some((byte, index) => byte !== sample[index]);
     }, {}, sample);
+    await page.evaluate(() => { window.extraCompareOption = true; });
+    await page.click(arrow);
+    await page.waitForSelector(`${modePanel} [data-scene-key="remote-extra"]`);
+    assert.equal(await page.$$eval(modePanel + ' .cmp-scene', items => items.length), 12);
+    assert.ok(await page.$eval(modePanel, el => el.clientHeight <= 410 && el.scrollHeight > el.clientHeight));
+    await page.click(`${modePanel} [data-scene-key="remote-extra"]`);
+    await page.waitForFunction(() => window.compareFixture.activeRec?.sceneId === 'remote-extra');
     await page.click(main);
     await page.waitForSelector(capsule);
     await page.click(main);

@@ -82,7 +82,10 @@ function run() {
       :aria-busy="drawing"
       :title="drawing ? '自动绘制进行中' : diff.autoDrawReason || '将符合条件的区域加入可编辑掩码'"
       @click="run"
-    >{{ diff.autoDrawing?.reviewing ? '待审批' : drawing ? '绘制中…' : '自动绘制' }}</button>
+    >
+      <span class="auto-draw-icon" aria-hidden="true"></span>
+      {{ diff.autoDrawing?.reviewing ? '待审批' : drawing ? '绘制中…' : '自动绘制' }}
+    </button>
     <button
       v-if="drawing"
       type="button"
@@ -104,14 +107,17 @@ function run() {
 .auto-draw-entry { position: relative; display: inline-flex; flex: none; }
 .auto-mask-draw {
   position: relative;
-  width: 90px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: 106px;
   height: 32px;
   box-sizing: border-box;
   padding: 0 24px 0 9px;
-  border: 1px solid var(--tb-border);
+  border: 1px solid #147a71;
   border-radius: 8px;
-  background: var(--tb-bg);
-  color: var(--tb-fg);
+  background: #147a71;
+  color: #fff;
   font: inherit;
   font-size: 12px;
   font-weight: 500;
@@ -121,9 +127,15 @@ function run() {
   transition: background-color var(--motion-live) var(--ease-enter),
     color var(--motion-live) var(--ease-enter), border-color var(--motion-live) var(--ease-enter);
 }
-.auto-mask-draw:hover { background: var(--tb-hover); }
-.auto-mask-draw.ready { background: var(--tb-active-bg); border-color: var(--tb-active-border); color: var(--tb-active-fg); }
-.auto-mask-draw.ready:hover { border-color: var(--tb-focus); }
+.auto-mask-draw:hover { background: #10695f; border-color: #10695f; }
+.auto-draw-icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  background: currentColor;
+  -webkit-mask: url('../../icon/vector-polygon.svg') center / contain no-repeat;
+  mask: url('../../icon/vector-polygon.svg') center / contain no-repeat;
+}
 .auto-mask-draw::after {
   content: '';
   position: absolute;
@@ -132,12 +144,13 @@ function run() {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--tb-primary);
+  background: currentColor;
   opacity: 0;
   transition: opacity var(--motion-live) var(--ease-enter);
 }
 .auto-mask-draw.ready::after { opacity: 1; }
-.auto-mask-draw[aria-disabled="true"] { background: var(--tb-bg); cursor: default; }
+.auto-mask-draw[aria-disabled="true"] { background: #166c67; border-color: #166c67; cursor: default; }
+.auto-mask-draw[aria-disabled="true"]::after { opacity: 0; }
 .auto-draw-cancel, .auto-draw-hint button {
   display: grid;
   place-items: center;
@@ -153,8 +166,9 @@ function run() {
   line-height: 1;
   cursor: pointer;
 }
-.auto-draw-cancel { position: absolute; top: 5px; right: 4px; }
-.auto-draw-cancel:hover, .auto-draw-hint button:hover { background: var(--tb-hover); color: var(--tb-fg); }
+.auto-draw-cancel { position: absolute; top: 5px; right: 4px; color: #fff; }
+.auto-draw-cancel:hover { background: #ffffff26; }
+.auto-draw-hint button:hover { background: var(--tb-hover); color: var(--tb-fg); }
 button:focus-visible { outline: 2px solid var(--tb-focus); outline-offset: 2px; }
 .auto-draw-hint {
   position: absolute;

@@ -14,8 +14,8 @@ BOUND_NAMES = {'prepare_sr_fine_tune', 'auto_tune_sr_result'}
 PARAMS = {
     'brightness': {'type': 'integer', 'minimum': -65535, 'maximum': 65535, 'default': 0,
                    'description': '本次亮度偏移，单位 DN。'},
-    'sharpness': {'type': 'integer', 'minimum': 0, 'maximum': 100, 'default': 0,
-                  'description': '本次锐化程度，单位百分比。'},
+    'sharpness': {'type': 'integer', 'minimum': -100, 'maximum': 100, 'default': 0,
+                  'description': '细节调整百分比。负值柔化，正值锐化，0 保持原样。'},
     'contrast': {'type': 'integer', 'minimum': -100, 'maximum': 100, 'default': 0,
                  'description': '本次对比度调整，单位百分比。'},
 }

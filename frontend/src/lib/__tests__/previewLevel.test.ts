@@ -1,9 +1,18 @@
 import { afterEach, it,expect } from 'vitest';
 import {
-  applyPreviewTrueMaxEdge, getPreviewTrueMaxEdge, imagePreviewDiv, isTruePreviewEdge,
+  applyPreviewTrueMaxEdge, automaticPreviewDiv, getPreviewTrueMaxEdge, imagePreviewDiv, isTruePreviewEdge,
   previewResolutionNote, previewTrueMaxPixels, PREVIEW_TRUE_MAX_EDGE,
   PREVIEW_TRUE_MAX_EDGE_OPTIONS,
 } from '../previewLevel';
+
+it('requests native size for small previews and budgets large overviews by both edge and area', () => {
+  expect(automaticPreviewDiv({ W: 1024, H: 512 })).toBe(1);
+  expect(automaticPreviewDiv({ W: 5000, H: 5000 })).toBe(1);
+  expect(automaticPreviewDiv({ W: 8000, H: 8000 })).toBe(2);
+  expect(automaticPreviewDiv({ W: 20000, H: 512 })).toBe(4);
+  expect(automaticPreviewDiv({ W: 49475, H: 49454 })).toBe(16);
+  expect(automaticPreviewDiv({ W: 1024, H: 512, rasterPreview: { rasterW: 20000, rasterH: 512 } })).toBe(4);
+});
 afterEach(() => { applyPreviewTrueMaxEdge(PREVIEW_TRUE_MAX_EDGE); });
 it('treats long edge 32768 as the default true-resolution boundary',()=>{
   expect(PREVIEW_TRUE_MAX_EDGE).toBe(32768);

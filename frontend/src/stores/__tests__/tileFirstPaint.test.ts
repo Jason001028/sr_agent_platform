@@ -277,6 +277,29 @@ it('uses a matching native overview and falls back to a whole tile when its disp
   expect(await render(150)).toEqual([whole]);
 });
 
+it('keeps an enlarged coarse PNG as the sole base at fit and starts tiles after local zoom', async () => {
+  const tiles = delayedTiles();
+  const { store, thumb, render } = mountCanvas(49_152, 512);
+  const rec = store.recs[0];
+  rec.tileOverviewKey = rec.tileSource!.key;
+  const fitted = { scale: 1024 / thumb.width, ox: 0, oy: 250 };
+  store.view = fitted;
+  expect(await render(100)).toEqual([thumb]);
+  expect(loadTile).not.toHaveBeenCalled();
+
+  store.view = { scale: fitted.scale * 4, ox: -256, oy: 240 };
+  store.renderTick++;
+  expect(await render(120)).toEqual([thumb]);
+  const requests = [...tiles.requests.values()];
+  expect(requests.length).toBeGreaterThan(0);
+
+  store.view = fitted;
+  store.renderTick++;
+  expect(await render(140)).toEqual([thumb]);
+  expect(requests.every(request => request.signal.aborted)).toBe(true);
+  expect(loadTile).toHaveBeenCalledTimes(requests.length);
+});
+
 it('keeps the current click-compare frame until the selected profile has coverage', async () => {
   const tiles = delayedTiles();
   const { store, thumb, render } = mountCanvas(49_152);

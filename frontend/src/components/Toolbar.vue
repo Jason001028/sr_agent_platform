@@ -10,7 +10,6 @@ import { computed, ref, watch, onBeforeUnmount } from 'vue';
 import { useViewerStore } from '../stores/viewer';
 import { useQcListStore } from '../stores/qclist';
 import CoordinateInput from './CoordinateInput.vue';
-import PreviewScaleControl from './PreviewScaleControl.vue';
 import AutoTourButton from './AutoTourButton.vue';
 import { useDiffStore } from '../stores/diff';
 import DiffLocateButton from './DiffLocateButton.vue';
@@ -140,80 +139,81 @@ function onPick(e: Event) {
          但性质不同（对一张图动、对两张图动），用一条 1px 细线分开，不另加大面积容器。 -->
     <span class="tb-sep" aria-hidden="true"></span>
 
-    <CompareBar />
-
-    <PreviewScaleControl :model-value="store.previewDiv" @update:model-value="store.setPreviewDiv"
-      :title="store.activeRec?.tileSource
-        ? '设置整图概览精度，超大图会自动降低概览档位；查看原始像素请点「原生 1:1」'
-        : 'PAN／通用预览档位；同景较小的 NOSR 默认使用 1/2，PAN 为 1/2 或 1:1 时 NOSR 使用 1:1'" />
-    <button v-if="store.fineTuneCompareSources || (store.activeRec?.tileSource && (store.activeRec.tileSource.info.displayProfiles
-      || (!store.activeRec.displayStretch && store.activeRec.paintedMode === 'equal')))"
-      type="button" class="cmp-btn" data-e2e="native-zoom" title="一个原图像素对应一个 Canvas 背板像素"
-      @click="store.zoomNative()">原生 1:1</button>
-    <AutoTourButton v-model:open="tourSettingsOpen" />
-    <span class="spacer"></span>
-
-    <!-- 对比模式下**也能画**（2026-09-22 改，原来置灰）：掩码只画到活动侧那张 rec 上
-         （分屏点哪半哪半就是活动侧，与掩码/云量/统计跟随活动侧同一条规则），所以不再是
-         「画到哪一格不明确」。仍置灰的只有一件事：活动侧是本轮超分产物 / NOSR
-         （掩码建在本体影像网格上，在产物上画，坐标写进掩码文件整片都是错的）。 -->
-    <div class="tb-mask-actions">
-      <FineTuneTool />
-      <button
-        type="button"
-        class="outbtn mask-draw-button"
-        :class="{ on: store.drawMode }"
-        :aria-pressed="store.drawMode"
-        :disabled="intermediate"
-        :title="intermediate ? roTitle : ''"
-        @click="toggleMask"
-      >
-        绘制掩码
-      </button>
+    <div class="tb-view-actions">
+      <CompareBar />
+      <button v-if="store.fineTuneCompareSources || (store.activeRec?.tileSource && (store.activeRec.tileSource.info.displayProfiles
+        || (!store.activeRec.displayStretch && store.activeRec.paintedMode === 'equal')))"
+        type="button" class="cmp-btn" data-e2e="native-zoom" title="一个原图像素对应一个 Canvas 背板像素"
+        @click="store.zoomNative()">原生 1:1</button>
     </div>
-    <button type="button" class="btn" :disabled="store.busy" @click="store.genMask()">
-      生成掩码
-    </button>
-    <span class="tb-diff-actions">
-      <DiffLocateButton />
-      <AutoDrawButton @show-candidates="emit('showDiffCandidates', $event)" />
-      <button
-        type="button"
-        class="outbtn"
-        :disabled="store.srBusy || !store.activeRec?.lqPath || intermediate"
-        :title="intermediate ? roTitle
-          : store.activeRec?.lqPath
-            ? '把当前掩码写到盘阵场景目录（<输入名>_mask.tif，与提交时去找的那份同源）'
-            : '这张图没有盘阵目录，掩码无处可写'"
-        @click="store.bakeMaskToServer()"
-      >
-        <AppIcon name="upload" :size="15" tint />
-        {{ store.srBusy ? '写入中…' : '保存掩码到盘阵' }}
-      </button>
-    </span>
-    <DiffContinueButton />
+    <AutoTourButton v-model:open="tourSettingsOpen" />
     <span class="tb-sep" aria-hidden="true"></span>
-    <!-- 提交 SR：工具栏里**唯一**的实心主按钮，且只在真正可提交时才呈现这个权重
-         （`srReady` 是业务判据，不是 class 判出来的）；不可提交时落到禁用样式。 -->
-    <SRSubmitFeedback compact :submit="store.submitSr" :navigate-only="!store.autoSubmission"
-      :disabled="store.srBusy || !srReady" :title="intermediate ? roTitle : store.autoSubmission ? '使用默认参数提交 SR，任务回执将在此显示' : '带出该场景的目录，跳转队列页确认后提交 SR'"
-      @accepted="submissionAccepted" @query="queue.list()" />
 
-    <!-- 设置（右上角浮层）：对比模式后台预取开关 + 本地预览缓存的行与清空。
-         摆在最右端而不是挤进中间那串看图控件里 —— 它是**偏好**，不是一次性动作。
-         类名不用 `.btn`：qa-theme.js 用 `document.querySelector('.toolbar .btn')`
-         取第一颗主按钮，别去动它。 -->
-    <button
-      type="button"
-      class="set-btn"
-      :class="{ on: store.settingsOpen }"
-      data-e2e="set-open"
-      title="设置：对比模式的后台预取、本地预览缓存"
-      @click="store.setSettingsOpen(!store.settingsOpen)"
-    >
-      <AppIcon name="settings" :size="15" tint />
-      设置
-    </button>
+    <div class="tb-work-actions">
+      <!-- 对比模式下**也能画**（2026-09-22 改，原来置灰）：掩码只画到活动侧那张 rec 上
+           （分屏点哪半哪半就是活动侧，与掩码/云量/统计跟随活动侧同一条规则），所以不再是
+           「画到哪一格不明确」。仍置灰的只有一件事：活动侧是本轮超分产物 / NOSR
+           （掩码建在本体影像网格上，在产物上画，坐标写进掩码文件整片都是错的）。 -->
+      <div class="tb-mask-actions">
+        <FineTuneTool />
+        <button
+          type="button"
+          class="outbtn mask-draw-button"
+          :class="{ on: store.drawMode }"
+          :aria-pressed="store.drawMode"
+          :disabled="intermediate"
+          :title="intermediate ? roTitle : ''"
+          @click="toggleMask"
+        >
+          绘制掩码
+        </button>
+      </div>
+      <button type="button" class="btn" :disabled="store.busy" @click="store.genMask()">
+        生成掩码
+      </button>
+      <span class="tb-diff-actions">
+        <DiffLocateButton />
+        <AutoDrawButton @show-candidates="emit('showDiffCandidates', $event)" />
+        <button
+          type="button"
+          class="outbtn"
+          :disabled="store.srBusy || !store.activeRec?.lqPath || intermediate"
+          :title="intermediate ? roTitle
+            : store.activeRec?.lqPath
+              ? '把当前掩码写到盘阵场景目录（<输入名>_mask.tif，与提交时去找的那份同源）'
+              : '这张图没有盘阵目录，掩码无处可写'"
+          @click="store.bakeMaskToServer()"
+        >
+          <AppIcon name="upload" :size="15" tint />
+          {{ store.srBusy ? '写入中…' : '保存掩码到盘阵' }}
+        </button>
+      </span>
+      <DiffContinueButton />
+      <span class="tb-sep" aria-hidden="true"></span>
+      <div class="tb-end-actions">
+        <!-- 提交 SR：工具栏里**唯一**的实心主按钮，且只在真正可提交时才呈现这个权重
+             （`srReady` 是业务判据，不是 class 判出来的）；不可提交时落到禁用样式。 -->
+        <SRSubmitFeedback compact :submit="store.submitSr" :navigate-only="!store.autoSubmission"
+          :disabled="store.srBusy || !srReady" :title="intermediate ? roTitle : store.autoSubmission ? '使用默认参数提交 SR，任务回执将在此显示' : '带出该场景的目录，跳转队列页确认后提交 SR'"
+          @accepted="submissionAccepted" @query="queue.list()" />
+
+        <!-- 设置（右上角浮层）：对比模式后台预取开关 + 本地预览缓存的行与清空。
+             摆在最右端而不是挤进中间那串看图控件里 —— 它是**偏好**，不是一次性动作。
+             类名不用 `.btn`：qa-theme.js 用 `document.querySelector('.toolbar .btn')`
+             取第一颗主按钮，别去动它。 -->
+        <button
+          type="button"
+          class="set-btn"
+          :class="{ on: store.settingsOpen }"
+          data-e2e="set-open"
+          title="设置：对比模式的后台预取、本地预览缓存"
+          @click="store.setSettingsOpen(!store.settingsOpen)"
+        >
+          <AppIcon name="settings" :size="15" tint />
+          设置
+        </button>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -246,8 +246,22 @@ function onPick(e: Event) {
   border-bottom: 1px solid var(--tb-divider);
   z-index: 5;
 }
-.tb-mask-actions, .tb-diff-actions { display: inline-flex; flex: none; align-items: center; gap: 8px; }
-.tb-diff-actions { flex-wrap: wrap; max-width: 100%; }
+.tb-view-actions, .tb-mask-actions, .tb-diff-actions, .tb-end-actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+.tb-work-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px 8px;
+  max-width: 100%;
+  margin-inline-start: auto;
+}
+.tb-diff-actions { flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
 
 /* ---- 控件共通骨架：高度 / 圆角 / 描边 / 字号 / 过渡只写这一处 ---- */
 .diff-visibility{display:inline-flex;align-items:center;gap:4px;flex:none;height:32px;padding:0 7px;border:1px solid var(--tb-border);border-radius:8px;background:var(--tb-surface);color:var(--tb-fg);font:inherit;font-size:12px;cursor:pointer}
@@ -317,8 +331,6 @@ function onPick(e: Event) {
   background: var(--tb-divider);
 }
 
-.spacer { flex: 1; }
-
 /* ---- 拉伸下拉 ---- */
 .stretch-sel {
   flex: none;
@@ -339,7 +351,6 @@ function onPick(e: Event) {
 
 
 
-/* ---- 预览档位：不再是一颗白 pill，直接坐在雾白底上（组内已用间距分开） ---- */
 .outbtn.on,
 .cmp-btn.on {
   background: var(--tb-active-bg);

@@ -81,7 +81,7 @@ SCHEMAS = {
     'get_current_image_info': ({}, None),
     'prepare_sr_fine_tune': ({
         'brightness': {'type': 'integer', 'minimum': -65535, 'maximum': 65535, 'default': 0},
-        'sharpness': {'type': 'integer', 'minimum': 0, 'maximum': 100, 'default': 0},
+        'sharpness': {'type': 'integer', 'minimum': -100, 'maximum': 100, 'default': 0},
         'contrast': {'type': 'integer', 'minimum': -100, 'maximum': 100, 'default': 0},
     }, None),
     'auto_tune_sr_result': ({}, None),

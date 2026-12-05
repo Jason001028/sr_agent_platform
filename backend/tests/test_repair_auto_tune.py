@@ -18,13 +18,14 @@ def window(pixels, reference, scale=2):
 
 
 @pytest.mark.parametrize('scale', [2, 4])
-def test_candidate_matches_local_publish_at_native_dn(scale):
+@pytest.mark.parametrize('sharpness', [-24, 24])
+def test_candidate_matches_local_publish_at_native_dn(scale, sharpness):
     rng = np.random.default_rng(42)
     raw = rng.integers(500, 2400, size=(34, 34), dtype=np.uint16)
     block = 32 // scale
     _, flags = window(raw, np.ones((block, block)), scale)
     meta = dict(pivot=1400, upper=4095, nodata=None)
-    params = dict(brightness=132, sharpness=24, contrast=-15)
+    params = dict(brightness=132, sharpness=sharpness, contrast=-15)
     changed = fine_tune.adjust(raw, flags, meta, params)
     reference = changed[1:-1, 1:-1].reshape(block, scale, block, scale).mean(axis=(1, 3))
     candidate, flags = window(raw, reference, scale)
@@ -33,7 +34,10 @@ def test_candidate_matches_local_publish_at_native_dn(scale):
     assert np.array_equal(raw[(flags & fine_tune.SELECTED) == 0], changed[(flags & fine_tune.SELECTED) == 0])
 
 
-@pytest.mark.parametrize('terrain,expected', [('water', (80, 0, 0)), ('building', (40, 0, 16)), ('field', (-65, 0, -12))])
+@pytest.mark.parametrize('terrain,expected', [
+    ('water', (80, 0, 0)), ('building', (40, 0, 16)), ('field', (-65, 0, -12)),
+    ('oversharpened', (0, -24, 0)),
+])
 def test_recommendation_improves_held_out_synthetic_windows(terrain, expected):
     rng = np.random.default_rng(63)
     y, x = np.indices((98, 98))
@@ -41,7 +45,7 @@ def test_recommendation_improves_held_out_synthetic_windows(terrain, expected):
     for i in range(8):
         if terrain == 'water':
             raw = np.full(x.shape, 1100 + i % 2)
-        elif terrain == 'building':
+        elif terrain in ('building', 'oversharpened'):
             raw = 1800 + (x // 9 % 2) * 375 + (y // 14 % 2) * 460 + rng.integers(-4, 5, x.shape)
         else:
             raw = 1800 + x * 4 + y * 7 + (x // 21 % 2) * 150 + i * 8
@@ -57,7 +61,11 @@ def test_recommendation_improves_held_out_synthetic_windows(terrain, expected):
     assert improved
     assert abs(result[0] - expected[0]) <= 2
     assert abs(result[2] - expected[2]) <= 1
-    assert result[1] == 0
+    if terrain == 'oversharpened':
+        assert auto.MIN_AUTO_SHARPNESS <= result[1] < 0
+        assert quality['holdout']['recommended']['overshoot_proxy_dn'] < quality['holdout']['neutral']['overshoot_proxy_dn']
+    else:
+        assert result[1] == 0
     assert quality['holdout']['recommended']['residual_dn'] < quality['holdout']['current_manual']['residual_dn']
 
 

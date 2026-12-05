@@ -249,13 +249,16 @@ def test_viewport_probe_checks_visible_mask_polygon_and_pan_validity(monkeypatch
     assert tune.region_eligible(binding, (8, 8), [(6, 6), (12, 6), (6, 12)], (7, 7, 10, 10))
 
 
-def test_worker_compensation_golden_vector():
+@pytest.mark.parametrize('params,expected_row', [
+    (dict(brightness=7, sharpness=50, contrast=10), [50, 27, 79, 80]),
+    (dict(brightness=0, sharpness=-50, contrast=0), [50, 38, 60, 80]),
+])
+def test_worker_compensation_golden_vector(params, expected_row):
     pixels = np.array([[10, 20, 30, 40], [50, 30, 65, 80], [90, 100, 110, 120]], dtype=np.uint16)
     flags = np.array([[1, 3, 1, 1], [3, 7, 7, 3], [1, 1, 1, 1]], dtype=np.uint8)
     meta = {'pivot': 47.5, 'nodata': 0, 'upper': 255}
-    np.testing.assert_array_equal(tune.adjust(pixels, flags, meta,
-                                               dict(brightness=7, sharpness=50, contrast=10)),
-                                  [[10, 20, 30, 40], [50, 27, 79, 80], [90, 100, 110, 120]])
+    np.testing.assert_array_equal(tune.adjust(pixels, flags, meta, params),
+                                  [[10, 20, 30, 40], expected_row, [90, 100, 110, 120]])
 
 
 def test_fine_tune_eligibility_requires_the_exact_published_revision(tmp_path, monkeypatch):
@@ -370,7 +373,7 @@ def test_fine_tune_eligibility_requires_the_exact_published_revision(tmp_path, m
             assert len(calls) == 1 and calls[0].startswith("raster")
             length = int.from_bytes(response.content[:4], 'little')
             token = json.loads(response.content[4:4+length])['token']
-            params = {"token": token, "brightness": 1, "sharpness": 2, "contrast": 3}
+            params = {"token": token, "brightness": 1, "sharpness": -2, "contrast": 3}
             endpoint = "/api/fine-tune/auto-tune"
             assert client.post(endpoint, json={**params, "token": "stale"}).status_code == 409
             assert client.post(endpoint, json={**params, "sharpness": 101}).status_code == 422
@@ -395,7 +398,7 @@ def test_fine_tune_eligibility_requires_the_exact_published_revision(tmp_path, m
             score_samples = fine_tune.repair_auto_tune.score_samples
 
             def score(sample, current, checkpoint):
-                assert current == (1, 2, 3)
+                assert current == (1, -2, 3)
                 assert threading.current_thread().name.startswith('raster-score')
                 return score_samples(sample, current, checkpoint)
 

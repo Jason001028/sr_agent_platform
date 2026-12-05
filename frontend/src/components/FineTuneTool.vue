@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
 import { useViewerStore } from '../stores/viewer';
-import { checkFineTuneReference, fineTuneEligible, fineTuneRegionEligible, openFineTune, suggestFineTune, type FineTuneDraft, type FineTuneMeta, type FineTuneParams } from '../lib/fineTune';
+import { checkFineTuneReference, fineTuneEligible, openFineTune, suggestFineTune, type FineTuneDraft, type FineTuneMeta, type FineTuneParams } from '../lib/fineTune';
 import FineTuneComparison from './FineTuneComparison.vue';
 
 const viewer = useViewerStore();
@@ -29,11 +29,8 @@ const brightnessRange = ref(128);
 const latest = computed(() => viewer.lastFineTunePublication);
 const eligible = ref(false);
 const checking = ref(false);
-const checkingRegion = ref(false);
-const verifiedRegion = ref('');
-const target = computed(() => eligible.value && !viewer.drawMode ? viewer.fineTuneTarget() : null);
-const regionKey = computed(() => target.value?.polygon ? JSON.stringify(target.value) : '');
-const canOpen = computed(() => !!target.value && (!regionKey.value || verifiedRegion.value === regionKey.value));
+const target = computed(() => eligible.value ? viewer.fineTuneMaskTarget() : null);
+const canOpen = computed(() => !!target.value);
 const canUndo = computed(() => eligible.value && !!viewer.activeRec?.thumb && !viewer.drawMode
   && latest.value?.id === viewer.activeRec?.id && latest.value?.revision.undo_available);
 watch([
@@ -52,20 +49,6 @@ watch([
     .catch(() => { /* Keep the entry disabled while the product cannot be verified. */ })
     .finally(() => { if (!request.signal.aborted) checking.value = false; });
 }, { immediate: true });
-watch(regionKey, (key, _, cleanup) => {
-  verifiedRegion.value = '';
-  const current = target.value;
-  checkingRegion.value = !!key;
-  if (!key || !current) return;
-  const request = new AbortController();
-  const timer = setTimeout(() => {
-    void fineTuneRegionEligible(current, request.signal).then(result => {
-      if (!request.signal.aborted && regionKey.value === key && result) verifiedRegion.value = key;
-    }).catch(() => { /* Keep the entry disabled until the region is verified. */ })
-      .finally(() => { if (!request.signal.aborted) checkingRegion.value = false; });
-  }, 200);
-  cleanup(() => { clearTimeout(timer); request.abort(); });
-}, { immediate: true });
 const scopedToRoi = ref(false);
 let sourceId = 0;
 let generation = 0;
@@ -78,7 +61,7 @@ let referenceRequest: AbortController | undefined;
 let sliderFrame = 0;
 const fields = [
   { key: 'brightness', label: '亮度', unit: 'DN' },
-  { key: 'sharpness', label: '锐化', unit: '%' },
+  { key: 'sharpness', label: '柔化 / 锐化', unit: '%' },
   { key: 'contrast', label: '对比度', unit: '%' },
 ] as const;
 
@@ -116,7 +99,7 @@ watch([() => viewer.activeRec?.id, () => viewer.activeRec?.sceneId, () => viewer
 function signed(value: number) { return value > 0 ? '+' + value : String(value); }
 function bound(key: keyof FineTuneParams): [number, number] {
   if (key === 'brightness') return [-brightnessRange.value, brightnessRange.value];
-  return [key === 'sharpness' ? 0 : -100, 100];
+  return [-100, 100];
 }
 function setExact(event: Event) {
   if (!meta.value) return;
@@ -314,7 +297,7 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
     <button v-if="canUndo" type="button" class="outbtn" :disabled="busy" @click="publish(true)">撤销微调</button>
     <span v-if="!active && viewer.fineTunePublication.error" role="alert">{{ viewer.fineTunePublication.error }}</span>
     <button type="button" class="outbtn" :disabled="!canOpen || busy" data-e2e="fine-tune"
-      :title="viewer.drawMode ? '请先退出掩码绘制' : checking || checkingRegion ? '正在核对修复区域' : canOpen ? (regionKey ? '打开选中的修复 ROI' : '打开原超分掩码范围进行微调') : eligible ? '请选择视野内的有效修复 ROI，或取消选区' : '仅已核验的局部超分产物可微调'"
+      :title="viewer.drawMode ? '请先退出掩码绘制' : checking ? '正在核对超分结果' : canOpen ? '打开原超分掩码范围进行微调' : '仅已核验的局部超分产物可微调'"
       @click="open()">超分结果微调</button>
   </div>
   <Teleport to="body">
@@ -344,7 +327,7 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
               <input type="number" aria-label="亮度精确 DN" step="1" :min="-meta.upper" :max="meta.upper"
                 :value="(sliderMotion ?? params).brightness" @change="setExact"><span>DN</span>
             </label>
-            <output v-else class="fine-value" :for="'fine-' + field.key">{{ field.key === 'contrast' ? signed((sliderMotion ?? params)[field.key]) : (sliderMotion ?? params)[field.key] }} %</output>
+            <output v-else class="fine-value" :for="'fine-' + field.key">{{ signed((sliderMotion ?? params)[field.key]) }} %</output>
           </div>
           <div class="fine-reset">
             <button v-if="meta.undo_available" type="button" @click="publish(true)">撤销微调</button>
@@ -402,6 +385,6 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
 .fine-delta{margin-right:auto;background:#e0f0e8;border-radius:8px;padding:7px 9px;font-size:13px;white-space:nowrap}
 .fine-delta strong{color:#168273;font-variant-numeric:tabular-nums;margin-left:5px}
 @keyframes fine-open{from{opacity:0;transform:scale(.985)}to{opacity:1;transform:scale(1)}}
-@media(max-width:600px){.fine-dialog{padding:14px}.fine-param{grid-template-columns:45px minmax(0,1fr) 75px;gap:7px}.fine-footer{flex-wrap:wrap}}
+@media(max-width:600px){.fine-dialog{padding:14px}.fine-param{grid-template-columns:78px minmax(0,1fr) 75px;gap:7px}.fine-footer{flex-wrap:wrap}}
 @media(prefers-reduced-motion:reduce){.fine-dialog{animation:none}.fine-footer .fine-auto,.fine-footer .fine-auto:hover:not(:disabled),.fine-footer .fine-auto:active:not(:disabled){transform:none;transition:none}.fine-footer .fine-apply,.fine-param input[type=range]::-webkit-slider-thumb{transition:none}}
 </style>

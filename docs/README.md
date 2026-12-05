@@ -543,6 +543,7 @@ sr_agent_platform/
 | [sr-local-execution.md](status/sr-local-execution.md) | 本机执行 SR 的链路与运行期规则：单槽串行、重启、UNKNOWN、判定文件 |
 | [real-machine-acceptance.md](status/real-machine-acceptance.md) | 真机验收判据与勾选 |
 | [real-machine-bringup.md](status/real-machine-bringup.md) | node81-135 的部署与启动运行手册 |
+| [agent_gpu_telemetry_probes.md](status/agent_gpu_telemetry_probes.md) | Agent 模型节点、GPU 进程归属、采样接口与算力面板的真机探针 |
 | [real-machine-bringup-adhd.md](status/real-machine-bringup-adhd.md) | 上文的逐步操作版 |
 | [timeline-archive.md](status/timeline-archive.md) | 历史时间线，仅在追溯决定或事故时按日期检索。不是现状 |
 | [handoff-prompt.md](status/handoff-prompt.md) | 新窗口梳理框架用的开工提示词 |

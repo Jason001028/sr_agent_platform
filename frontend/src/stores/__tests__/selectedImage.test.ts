@@ -6,7 +6,6 @@ import { createPinia, setActivePinia } from 'pinia';
 vi.mock('../../router/index.js', () => ({ default: {} }));
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }) }));
 vi.mock('../../components/CoordinateInput.vue', () => ({ default: { render: () => null } }));
-vi.mock('../../components/PreviewScaleControl.vue', () => ({ default: { render: () => null } }));
 vi.mock('../../components/AutoTourButton.vue', () => ({ default: { render: () => null } }));
 vi.mock('../../components/DiffLocateButton.vue', () => ({ default: { render: () => null } }));
 vi.mock('../../components/DiffContinueButton.vue', () => ({ default: { render: () => null } }));
@@ -137,7 +136,7 @@ it('keeps a slow large-image bootstrap on bounded tile and cache-only paths', as
   vi.mocked(fetchSceneJpg).mockClear();
   expect(await store.openSceneSibling('nosr')).toBe(true);
   expect(fetcher.mock.calls.map(([url]) => url).filter(url => /\/tiles\/\d+\//.test(url) || url.includes('/preview?')))
-    .toEqual([expect.stringContaining('/tiles/9/'), expect.stringContaining('cache_only=true'), expect.stringContaining('/tiles/10/')]);
+    .toEqual([expect.stringContaining('cache_only=true'), expect.stringContaining('/tiles/9/'), expect.stringContaining('/tiles/10/')]);
   expect(fetchSceneJpg).not.toHaveBeenCalled();
 });
 

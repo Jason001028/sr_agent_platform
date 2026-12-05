@@ -17,7 +17,8 @@ import type { BandStats, StretchMode } from './tifDecode.js';
 import { thumbToOrig } from './viewMath.js';
 import type { Poly } from './maskgen.js';
 import type { StageKind } from './stage.js';
-import { PREVIEW_TRUE_MAX_EDGE, getPreviewTrueMaxEdge } from './previewLevel.js';
+import { DEFAULT_PREVIEW_DIV, PREVIEW_TRUE_MAX_EDGE, getPreviewTrueMaxEdge } from './previewLevel.js';
+export { DEFAULT_PREVIEW_DIV };
 
 /* ---------------- 运行期配置（前后端 / e2e 注入） ---------------- */
 export interface SrConfig {
@@ -276,40 +277,12 @@ export function isDiskArrayUrl(url: string): boolean {
  */
 
 /** 界面可选档位：预览长宽各为源图的 1/N，均为后端支持的值。 */
-export const SCENE_PREVIEW_DIVS = [1, 2, 4, 8, 16] as const;
+export const SCENE_PREVIEW_DIVS = [1, 2, 4, 8, 16, 32] as const;
 
 /** 产品默认档位。**只活在前端** —— 后端缺参数时是 2（旧行为，逐字节不变），
  *  那是给「旧 dist 配新 backend」留的兼容口子，不是 UI 默认值。 */
-export const DEFAULT_PREVIEW_DIV = 4;
 
-const PREVIEW_DIV_KEY = 'sr.previewDiv';
-
-/** 读当前档位（localStorage）。读不出 / 存的值不合法 → 默认档。
- *
- * **刻意写成不依赖 Pinia 的纯函数**：调用点（如 stores/scenes.ts 的取图）
- * 会在 `useViewerStore()` 还没建过的时候用到它，放在 store 里就得先建实例。
- * `localStorage` 本身也可能不可用（隐私模式、opaque origin），一律兜住。 */
-export function loadPreviewDiv(): number {
-  try {
-    const raw = localStorage.getItem(PREVIEW_DIV_KEY);
-    const n = Number(raw);
-    return (SCENE_PREVIEW_DIVS as readonly number[]).includes(n)
-      ? n : DEFAULT_PREVIEW_DIV;
-  } catch {
-    return DEFAULT_PREVIEW_DIV;
-  }
-}
-
-/** 写当前档位。写不进去（不可用）就算了 —— 只是下次回到默认档，不该抛。 */
-export function savePreviewDiv(div: number): void {
-  try {
-    localStorage.setItem(PREVIEW_DIV_KEY, String(div));
-  } catch {
-    /* 忽略：档位是偏好，存不下不影响本次会话 */
-  }
-}
-
-/** 档位的显示文案（工具栏读数、遮罩提示共用一处，免得两处各写各的）。 */
+/** 显示预览请求比例。 */
 export function previewDivLabel(div: number): string {
   return `1/${div}`;
 }

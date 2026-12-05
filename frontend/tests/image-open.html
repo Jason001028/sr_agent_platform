@@ -5,6 +5,7 @@ import {createApp,h,watch} from 'vue';import {createPinia,setActivePinia} from '
 import Toolbar from '/src/components/Toolbar.vue';import FileList from '/src/components/FileList.vue';
 import SettingsPanel from '/src/components/SettingsPanel.vue';
 import TifCanvas from '/src/components/TifCanvas.vue';import DecodeOverlay from '/src/components/DecodeOverlay.vue';
+import StatusBar from '/src/components/StatusBar.vue';
 import {useViewerStore} from '/src/stores/viewer.ts';import {sourceFingerprint} from '/src/lib/local_preview.ts';
 import {useScenesStore} from '/src/stores/scenes.ts';
 import {useAutoTourStore} from '/src/stores/autoTour.ts';
@@ -33,7 +34,7 @@ window.imageOpenTest={store,tour:useAutoTourStore(),requests,pauseAt:'',pausedOn
 }};
 watch(()=>store.imageLoad.stage,stage=>{const f=window.imageOpenTest;if(f.pauseAt&&stage.includes(f.pauseAt)&&!f.pausedOnce){f.pausedOnce=true;store.pauseImageLoad();}},{flush:'sync'});
 createApp({render:()=>h('main',{style:'display:flex;flex-direction:column;height:100vh'},[
-  h(Toolbar),h(SettingsPanel),h('section',{style:'display:flex;min-height:0;flex:1'},[h(FileList),h(TifCanvas,{},()=>h(DecodeOverlay))])
+  h(Toolbar),h(SettingsPanel),h('section',{style:'display:flex;min-height:0;flex:1'},[h(FileList),h(TifCanvas,{},()=>h(DecodeOverlay))]),h(StatusBar)
 ])}).use(pinia).mount('#root');
 installButtonPress(document.querySelector('main'));
 </script></body></html>

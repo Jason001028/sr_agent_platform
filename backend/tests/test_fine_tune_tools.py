@@ -70,9 +70,9 @@ def test_manual_draft_checks_bit_depth_and_sends_bound_region(bound):
     registry, _ = bound
     assert not registry('old').invoke('prepare_sr_fine_tune', {'brightness': 20})['ok']
     assert not registry().invoke('prepare_sr_fine_tune', {'brightness': 4096})['ok']
-    result = registry().invoke('prepare_sr_fine_tune', {'brightness': 17})
+    result = registry().invoke('prepare_sr_fine_tune', {'brightness': 17, 'sharpness': -20})
     assert result['ok']
-    assert result['data']['params'] == {'brightness': 17, 'contrast': 0, 'sharpness': 0}
+    assert result['data']['params'] == {'brightness': 17, 'contrast': 0, 'sharpness': -20}
     assert result['data']['region']['center'] == (32, 33)
     assert 'token' not in result['data']
 

@@ -23,7 +23,7 @@ export class TileRenderer {
   readonly scheduler: TileScheduler;
   private cameras = new Map<string, Camera>();
   private layers = new Map<string, { pane: TilePane; tiles: CachedTile[]; level: number; ready: number;
-    total: number; opaque: boolean; drawn: number; transform: ReturnType<typeof rasterTransform> }>();
+    total: number; opaque: boolean; drawn: number; paintedLOD?: number; transform: ReturnType<typeof rasterTransform> }>();
   private recent = new Map<string, { at: number; x: number; y: number; speed: number }>();
   private geometry = new WeakMap<CachedTile, { x: ReturnType<typeof tileAxis>; y: ReturnType<typeof tileAxis> }>();
 
@@ -148,6 +148,10 @@ export class TileRenderer {
     };
   }
 
+  paintedLOD(id: string) {
+    return this.layers.get(id)?.paintedLOD;
+  }
+
   draw(ctx: CanvasRenderingContext2D, id: string, now: number, dpr: number, immediate: boolean) {
     const layer = this.layers.get(id);
     if (!layer) return false;
@@ -186,7 +190,10 @@ export class TileRenderer {
         }
       }
       // P2 encodes opaque grayscale PNGs, including black NoData samples.
-      if (painted && ctx.globalAlpha === 1 && t.level === layer.level) layer.drawn++;
+      if (painted) {
+        layer.paintedLOD = Math.min(layer.paintedLOD ?? t.level, t.level);
+        if (ctx.globalAlpha === 1 && t.level === layer.level) layer.drawn++;
+      }
     }
     ctx.restore();
     return active;

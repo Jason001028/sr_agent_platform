@@ -602,6 +602,8 @@ ls -l code_0817_prod.py                                          # ✓= 生产�
 
 #### 服务器算力面板
 
+模型节点、进程 cgroup、采样接口和平台汇总的单行探针见 [Agent 模型算力归属与 GPU 探针](../docs/status/agent_gpu_telemetry_probes.md)。
+
 平台 API 通过 `nvidia-ml-py` 直接读取本机 NVIDIA 驱动的 NVML 数据。更新 API 后按本目录的依赖清单安装新增依赖。使用实际 Slurm 节点名配置 `SR_GPU_NODE_NAME`，尤其是操作系统主机名与 Slurm 节点名不一致时。无 NVIDIA 驱动或设备的节点会返回不可用状态。
 
 - **远端采样**。在每台 SR 计算节点或 Agent 模型节点启动只读采样服务。单行启动命令为 `python -m uvicorn backend.api.gpu_telemetry:create_node_app --factory --host 0.0.0.0 --port 8792`。通过服务环境设置该节点的 `SR_GPU_NODE_NAME` 和与平台 API 一致的 `SR_GPU_NODE_TOKEN`。端口应仅在管理网络对平台 API 开放，跨不可信网络使用 HTTPS。

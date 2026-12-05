@@ -144,6 +144,22 @@ it('shows a ready SR product in click comparison before reloading its selected p
   expect(fetchPreviewAsset).toHaveBeenCalledWith(product, 4, expect.any(AbortSignal));
 });
 
+it('uses the selected ROI to anchor original-mask tuning without limiting it to that ROI', async () => {
+  const store = useViewerStore();
+  store.setCanvasSize(640, 480);
+  await store.openSceneJpg({ name: 'PAN', W: 64, H: 32, sceneId: 'pan', srcRev: 'rev', lqPath: null }, new Blob(['jpeg']));
+  store.activeRec!.maskRois = [[[0, 0], [2, 0], [0, 1]]];
+  store.selectRoi(0);
+  expect(store.fineTuneTarget()?.polygon).toEqual([[0, 0], [42, 0], [0, 31]]);
+  expect(store.fineTuneMaskTarget()).toEqual({
+    id: store.activeId, scene_id: 'pan', revision: 'rev', center: [21, 16],
+  });
+  store.clearRoiSel();
+  store.view = { scale: 1, ox: -1000, oy: -1000 };
+  expect(store.fineTuneTarget()).toBeNull();
+  expect(store.fineTuneMaskTarget()?.center).toEqual([32, 16]);
+});
+
 it('opens a verified new PAN without JPEG and keeps the matching native tile source', async () => {
   const store = useViewerStore();
   store.setCanvasAttached(true);
@@ -221,11 +237,12 @@ it.each([false, true])('opens a newer binary mask after a source conflict (disco
   store.setStretch('log');
   expect(store.activeRec?.tileDisplay).toBe('binary');
 });
-it('uses the selected bounded JPEG overview for a large TIFF even when a coarse tile is available', async () => {
-  const source = { ...asset(), W: 49481, H: 32 };
-  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ width: source.W, height: source.H,
+it.each(['strip', undefined])('uses the selected bounded JPEG overview for a large TIFF (layout: %s)', async layout => {
+  const source = { ...asset(), name: 'PAN.tif', W: 49481, H: 32 };
+  const fetcher = vi.fn((_url: string) => Promise.resolve(Response.json({ width: source.W, height: source.H, layout,
     tileSize: 512, band_count: 1, band: 1, sourceVersion: 'rev', rasterVersion: 'raster',
     displayProfiles: true, cacheOnlyPreview: true })));
+  vi.stubGlobal('fetch', fetcher);
   vi.mocked(fetchPreviewAsset).mockResolvedValue({ blob: new Blob(['jpeg'], { type: 'image/jpeg' }), width: 3093, height: 2 });
   vi.mocked(createImageBitmap).mockResolvedValue({ width: 3093, height: 2, close() {} });
   const store = useViewerStore();
@@ -233,7 +250,13 @@ it('uses the selected bounded JPEG overview for a large TIFF even when a coarse 
   await store.openPreviewAsset(source);
   expect(store.previewDiv).toBe(1);
   expect(store.activeRec?.tileSource).toBeTruthy();
-  expect(fetchPreviewAsset).toHaveBeenCalledWith(source, 16, expect.any(AbortSignal));
+  expect(fetchPreviewAsset).toHaveBeenCalledTimes(1);
+  if (layout === 'strip') {
+    expect(fetchPreviewAsset).toHaveBeenCalledWith(source, 16, expect.any(AbortSignal), undefined, true);
+    expect(fetcher.mock.calls.some(([url]) => /\/tiles\/\d+\//.test(url))).toBe(false);
+  } else {
+    expect(fetchPreviewAsset).toHaveBeenCalledWith(source, 16, expect.any(AbortSignal));
+  }
   expect(store.activeRec?.thumb?.width).toBe(3093);
   expect(store.activeRec?.detailDiv).toBe(16);
   expect(store.activeRec?.layout).toContain('整图概览档位 1/16');

@@ -179,7 +179,7 @@ onMounted(() => { scenes.ensureSearched(); });
                     title="试过打开这一行，盘阵静态链上撞了 404：这一景的文件取不到了（多半是生产数据已被自动清除）。列表是「上次检索」的快照，按「检索」刷新即知它还在不在">已清除</span>
               <span v-else-if="row.fake" class="tag fake">fake</span>
               <span v-else-if="isImageSource(row)" class="tag ok">JPG 源</span>
-              <span v-else-if="!previewNeedsBake(row, viewer.previewDiv)"
+              <span v-else-if="!previewNeedsBake(row, viewer.previewRequestDiv(row))"
                     class="tag ok">已生成</span>
               <span v-else class="tag">未生成</span>
             </td>

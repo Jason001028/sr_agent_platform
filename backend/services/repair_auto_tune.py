@@ -14,6 +14,7 @@ from backend.services import fine_tune, scene_search
 KEYS = ('brightness', 'sharpness', 'contrast')
 NEUTRAL = (0, 0, 0)
 MAX_SAMPLE_WINDOWS = 24
+MIN_AUTO_SHARPNESS = -24
 
 
 @dataclass
@@ -138,26 +139,29 @@ def evaluate(windows, params, pivot, upper, nodata, normalizer):
         residual = float(np.mean(np.minimum(np.abs(error), 4 * normalizer)))
         local = abs(float(np.median(error)))
         seam = float(np.median(np.abs(values[w.seam] - w.exterior[w.seam]))) if w.seam.any() else None
-        amplification = max(0., (1 + params[2] / 100) * (1 + params[1] / 100) - 1)
-        flat = float(np.mean(np.abs(w.detail[w.flat]))) * amplification if w.flat.any() else 0.
-        # Escalating high-frequency extremes penalizes overshoot and ringing;
-        # a small positive sharpness fraction can win only with measured gain.
-        overshoot = float(np.mean(np.maximum(0, np.abs(w.detail) * (1 + amplification) - w.limit)))
-        measured.append((residual, local, seam, flat, overshoot, (low + high) / w.raw.size))
-    residual, local, noise, overshoot, clipping = (
-        float(np.mean([row[i] for row in measured])) for i in (0, 1, 3, 4, 5))
+        texture = np.abs(w.detail)
+        gain = (1 + params[2] / 100) * (1 + params[1] / 100)
+        flat = float(np.mean(texture[w.flat])) * max(0., gain - 1) if w.flat.any() else 0.
+        overshoot = float(np.mean(np.maximum(0, texture * gain - w.limit)))
+        # Penalize attenuation of ordinary detail while allowing extreme peaks to soften.
+        texture_loss = float(np.mean(np.minimum(texture, w.limit))) * max(0., -params[1] / 100)
+        measured.append((residual, local, seam, flat, overshoot, texture_loss, (low + high) / w.raw.size))
+    residual, local, noise, overshoot, texture_loss, clipping = (
+        float(np.mean([row[i] for row in measured])) for i in (0, 1, 3, 4, 5, 6))
     seams = [row[2] for row in measured if row[2] is not None]
     seam = float(np.mean(seams)) if seams else None
-    score = (residual + .35 * local + .20 * (seam or 0.) + .65 * noise + .30 * overshoot) / normalizer + 8 * clipping
+    score = (residual + .35 * local + .20 * (seam or 0.) + .65 * noise
+             + .30 * overshoot + .25 * texture_loss) / normalizer + 8 * clipping
     return dict(score=score, residual_dn=residual, local_bias_dn=local, seam_dn=seam,
-                noise_growth_proxy_dn=noise, overshoot_proxy_dn=overshoot, clipped_fraction=clipping)
+                noise_growth_proxy_dn=noise, overshoot_proxy_dn=overshoot,
+                texture_loss_proxy_dn=texture_loss, clipped_fraction=clipping)
 
 
 def optimize(train, holdout, current, pivot, upper, nodata=(), checkpoint=lambda: None):
     reference = np.concatenate([w.reference for w in train])
     normalizer = max(8., float(np.subtract(*np.percentile(reference, [75, 25]))) / 4)
     initial = fit(train, pivot)
-    bounds = ((-upper, upper), (0, 100), (-100, 100))
+    bounds = ((-upper, upper), (-100, 100), (-100, 100))
     cache = {}
 
     def candidate(params):
@@ -168,16 +172,18 @@ def optimize(train, holdout, current, pivot, upper, nodata=(), checkpoint=lambda
         return params
 
     def score(params):
-        return cache[params]['score'] if cache[params] else float('inf')
+        quality = cache[params]
+        return (quality['score'] if quality else float('inf'), abs(params[1]))
 
     candidate(NEUTRAL)
     candidate(current)
-    for sharpness in (0, 8, 16, 32, 50):
+    for sharpness in (MIN_AUTO_SHARPNESS, -16, -8, 0, 8, 16, 32, 50):
         candidate((initial[0], sharpness, initial[2]))
     for step in (max(2, round(normalizer / 8)), 1):
         center = min(cache, key=score)
-        for offset in product((-step, 0, step), (-4, 0, 4), (-2, 0, 2)):
-            candidate(tuple(a + b for a, b in zip(center, offset)))
+        for brightness, sharpness, contrast in product((-step, 0, step), (-4, 0, 4), (-2, 0, 2)):
+            candidate((center[0] + brightness, max(MIN_AUTO_SHARPNESS, center[1] + sharpness),
+                       center[2] + contrast))
     best = min(cache, key=score)
     validation = {key: evaluate(holdout, params, pivot, upper, nodata, normalizer)
                   for key, params in (('neutral', NEUTRAL), ('current_manual', current), ('recommended', best))}

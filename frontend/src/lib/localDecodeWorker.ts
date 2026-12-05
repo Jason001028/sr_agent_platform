@@ -8,12 +8,13 @@ export type LocalSourceInfo = { bits: number; sampleFormat: number; bandCount?: 
 
 export type LocalPixels = Omit<DecodedRec, 'thumb'> & {
   rgba: Uint8ClampedArray; paintedMode: StretchMode; layout: string;
+  previewDiv?: number;
   dnDomain?: LocalSourceInfo;
 };
 export type LocalDecoded = LocalPixels & { jpeg?: Blob; exportError?: string };
 
 /** A dedicated worker is terminated on Stop; late messages cannot publish. */
-export function decodeLocalFile(file: File, div: number, mode: StretchMode | undefined,
+export function decodeLocalFile(file: File, div: number | undefined, mode: StretchMode | undefined,
   control: LoadControl, progress: (fraction: number) => void,
   display?: { preview: (frame: PreviewFrame) => void; pixels: (result: LocalPixels) => void },
   maxEdge = getPreviewTrueMaxEdge()): Promise<LocalDecoded> {

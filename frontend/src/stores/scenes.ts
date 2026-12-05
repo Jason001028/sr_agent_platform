@@ -354,13 +354,12 @@ export const useScenesStore = defineStore('scenes', () => {
     try {
       // 首次要服务端生成预览（读一遍大图，几十秒）。遮罩（viewer.showMask）只挂在
       // /viewer 上，本页调了也看不见，所以这里走自己的 phase 文案行。
-      // 档位取 viewer store 里的那份（工具栏拖动条写的就是它）—— 这样用户拖完
-      // 滑块不必刷新页面就生效；loadPreviewDiv() 只负责冷启动时的初值。
       const progress = (text: string) => { if (!quiet) phase.value = text; };
+      const div = viewer.previewRequestDiv(row);
       const tiled = Math.max(row.W, row.H) > TILE_OVERVIEW_EDGE
-        ? await viewer.fetchTiledSceneOverview(row, viewer.previewDiv, progress, stillWanted) : null;
+        ? await viewer.fetchTiledSceneOverview(row, div, progress, stillWanted) : null;
       if (stillWanted && !stillWanted()) return '';
-      const blob = tiled?.blob ?? await fetchSceneJpg(cfg, row, viewer.previewDiv, progress);
+      const blob = tiled?.blob ?? await fetchSceneJpg(cfg, row, div, progress);
       // The byte fetch may have taken long enough for the caller's reason to
       // open this image to expire.  Check before mutating the viewer.
       if (stillWanted && !stillWanted()) return '';
@@ -389,7 +388,7 @@ export const useScenesStore = defineStore('scenes', () => {
         && r.lq_path === row.lq_path);
       if (listed && !tiled) {
         listed.hasPreview = true;
-        listed.previewDiv = viewer.previewDiv;
+        listed.previewDiv = row.previewDiv ?? div;
         listed.purged = false;
       }
     } catch (e) {
@@ -428,7 +427,7 @@ export const useScenesStore = defineStore('scenes', () => {
   // Preloading uses the shared, revision-keyed preview cache. Its existing
   // eviction and clear/forget actions remain authoritative for every open.
   const preparing = new Map<string, Promise<void>>();
-  function previewKey(path: string) { return `${loadSrConfig().apiBase}:${useViewerStore().previewDiv}:${path.trim()}`; }
+  function previewKey(path: string) { return `${loadSrConfig().apiBase}:${path.trim()}`; }
   async function preloadQuiet(path: string): Promise<void> {
     if (!path) return;
     const key = previewKey(path);
@@ -437,7 +436,7 @@ export const useScenesStore = defineStore('scenes', () => {
       try {
         const cfg = loadSrConfig();
         const result = await apiResolveScene(cfg, { path });
-        await fetchSceneJpg(cfg, result.row, useViewerStore().previewDiv);
+        await fetchSceneJpg(cfg, result.row, useViewerStore().previewRequestDiv(result.row));
       } catch { /* Opening remains the authority for reporting failure. */ }
       finally { preparing.delete(key); }
     })();

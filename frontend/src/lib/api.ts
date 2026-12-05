@@ -11,7 +11,7 @@ import { withRequestDeadline } from './signals';
 import {
   loadSrConfig, joinBase, sceneResolveUrl, scenePreviewUrl, sceneImageUrl,
   dropPreviewUrl, isBakedPreviewUrl, previewDivLabel, previewNeedsBake,
-  loadPreviewDiv, rasterPreviewWins, sceneClearPreviewUrl, sceneSiblingsUrl,
+  rasterPreviewWins, sceneClearPreviewUrl, sceneSiblingsUrl,
   sceneHideUrl, sceneRestoreHiddenUrl,
   previewCacheKey, isDiskArrayUrl,
 } from './scene.js';
@@ -19,7 +19,7 @@ import type { SceneRow, SrConfig, RasterPreview } from './scene.js';
 import { createBlobCache } from './blobCache.js';
 import type { BlobCacheStats } from './blobCache.js';
 import {
-  getPreviewTrueMaxEdge, isPreviewMaxEdgeSynced,
+  automaticPreviewDiv, DEFAULT_PREVIEW_DIV, getPreviewTrueMaxEdge, isPreviewMaxEdgeSynced,
 } from './previewLevel.js';
 import type { ClearResponse } from './scene.js';
 import type { ViewerContextSnapshot } from './agentContext.js';
@@ -1308,7 +1308,7 @@ async function blobMatchesPreview(
 
 /** Result thumbnails reuse ready JPEGs only; never trigger TIFF preview baking. */
 export async function fetchExistingSceneJpg(cfg: SrConfig, row: SceneRow): Promise<Blob | null> {
-  const div = row.previewDiv ?? loadPreviewDiv();
+  const div = row.previewDiv ?? DEFAULT_PREVIEW_DIV;
   const key = previewCacheKey(row, div);
   const cached = previewBlobs.get(key);
   if (cached) return cached;
@@ -1416,7 +1416,7 @@ export async function requestPreview(
 export async function fetchSceneJpg(
   cfg: SrConfig,
   row: SceneRow,
-  div: number = loadPreviewDiv(),
+  div: number = automaticPreviewDiv(row),
   onPhase?: (text: string) => void,
   signal?: AbortSignal,
 ): Promise<Blob> {
@@ -1549,7 +1549,7 @@ async function fetchRasterPreview(
 export async function fetchDropSceneJpg(
   cfg: SrConfig,
   id: string,
-  div: number = loadPreviewDiv(),
+  div: number = DEFAULT_PREVIEW_DIV,
   onPhase?: (text: string) => void,
   signal?: AbortSignal,
 ): Promise<Blob> {

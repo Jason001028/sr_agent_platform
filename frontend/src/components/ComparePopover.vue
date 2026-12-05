@@ -37,13 +37,13 @@ function place() {
   const flip = below < 148 && above > below;
   position.value = {
     width: width + 'px',
-    maxHeight: Math.max(0, flip ? above : below) + 'px',
+    maxHeight: `min(${Math.max(0, flip ? above : below)}px, var(--compare-popover-max-height, 100vh))`,
     left: Math.max(left, Math.min(rect.right, right) - width) - rect.left + 'px',
     right: 'auto',
     top: flip ? 'auto' : 'calc(100% + 6px)',
     bottom: flip ? 'calc(100% + 6px)' : 'auto',
     '--compare-popover-origin': flip ? 'bottom right' : 'top right',
-    '--compare-popover-offset': flip ? '5px' : '-5px',
+    '--compare-popover-offset': flip ? 'var(--compare-popover-travel, 5px)' : 'calc(-1 * var(--compare-popover-travel, 5px))',
   };
 }
 

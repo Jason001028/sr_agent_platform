@@ -4,7 +4,7 @@ import { useScenesStore } from '../scenes';
 import { clearPreviewCache, forgetScenePreviewBlobs, resetPreviewCache } from '../../lib/api';
 
 const state = vi.hoisted(() => ({ revision: 'v1', resolve: vi.fn(),
-  viewer: { previewDiv: 4, openSceneJpg: vi.fn() } }));
+  viewer: { previewRequestDiv: () => 4, openSceneJpg: vi.fn() } }));
 vi.mock('../viewer.js', () => ({ useViewerStore: () => state.viewer }));
 vi.mock('../../lib/api.js', async original => ({
   ...await original<typeof import('../../lib/api')>(),

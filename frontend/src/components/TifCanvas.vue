@@ -286,12 +286,14 @@ function render(now: number) {
     const key = paneKey(p);
     const { scale, ox, oy } = tiled.view;
     const tolerance = FULL_IMAGE_EDGE_TOLERANCE;
-    if (tiled.hasJpegFallback && ox >= -tolerance && oy >= -tolerance
-      && ox + tiled.tw * scale <= tiled.rect.w + tolerance
-      && oy + tiled.th * scale <= tiled.rect.h + tolerance) continue;
     if (tiled.hasJpegFallback || tiled.hasOverview) {
       const { source, tw, th } = tiled;
       const originalScale = sourceScale(p.view, tw, th, source.info.width, source.info.height).x;
+      // A complete overview is stable at fit. Keep native detail available even
+      // for a small raster that fits while showing one source pixel per device pixel.
+      if ((tiled.hasJpegFallback || originalScale * dpr < 1) && ox >= -tolerance && oy >= -tolerance
+        && ox + tw * scale <= tiled.rect.w + tolerance
+        && oy + th * scale <= tiled.rect.h + tolerance) continue;
       // view.scale is the size of one preview pixel in CSS pixels.
       const wasDetailed = detailSources.get(key) === source.key;
       const needsDetail = wasDetailed ? p.view.scale > PREVIEW_OVERVIEW_SCALE : p.view.scale >= PREVIEW_DETAIL_SCALE;
@@ -340,6 +342,7 @@ function render(now: number) {
   ctx.clearRect(0, 0, vc.width, vc.height);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   let animate = false;
+  let renderedLod = '';
   for (const current of ps) {
     const previous = lastReady.get(current.side);
     const ready = current.rec?.thumb || current.rec?.progressivePreview;
@@ -353,11 +356,13 @@ function render(now: number) {
     const tileBase = tilePanes.get(key);
     const tiled = tileBase !== undefined;
     const basis = rec.thumb ?? rec.progressivePreview ?? image;
-    const source = (rec.thumb && image === rec.thumb && !rec.tileSource
-      ? store.gestureSourceFor(rec, p.view.scale * dpr) ?? image : image) as unknown as CanvasImageSource;
+    const displaySource = rec.thumb && image === rec.thumb && !rec.tileSource
+      ? store.gestureSourceFor(rec, p.view.scale * dpr) ?? image : image;
+    const source = displaySource as unknown as CanvasImageSource;
     const layer = diff.layerFor(rec);
     const hasBase = !tileBase?.source.info.displayProfiles || tileBase.hasOverview || tileBase.hasJpegFallback;
-    if (hasBase && !tileRenderer.covers(key)) {
+    const showBase = hasBase && !tileRenderer.covers(key);
+    if (showBase) {
       ctx.save();
       ctx.beginPath();
       ctx.rect(p.rect.x, p.rect.y, p.rect.w, p.rect.h);
@@ -393,7 +398,16 @@ function render(now: number) {
         ctx.restore();
       }
     } else if (!overviewStarts.has(rec)) overviewStarts.set(rec, now - 160);
+    if (rec === store.displayRec && (!store.split || current.side === store.activeSide)) {
+      const level = tiled ? tileRenderer.paintedLOD(key) : undefined;
+      const ratio = Math.max(rec.W / displaySource.width, rec.H / displaySource.height);
+      const base = showBase && Number.isFinite(ratio) && ratio > 0
+        ? ratio === 1 ? '原尺寸预览' : `概览约 1/${Number(ratio.toFixed(2))}` : '';
+      const tiles = level === undefined ? '' : `瓦片 L${level}`;
+      renderedLod = [base, tiles].filter(Boolean).join(' + ');
+    }
   }
+  store.renderedLod = renderedLod;
   if (tileDebug) {
     vc.dataset.tiles = JSON.stringify(ps.map(p => tileRenderer.status(paneKey(p)) ?? null));
     vc.dataset.tilePresentation = JSON.stringify(ps.map(p => tileRenderer.presentation(paneKey(p)) ?? null));
@@ -886,6 +900,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (frame) cancelAnimationFrame(frame);
   tileRenderer.scheduler.close();
+  store.renderedLod = '';
   lastReady.clear();
   window.removeEventListener('resize', applyResize);
   reducedMotion?.removeEventListener('change', onMotionChange);

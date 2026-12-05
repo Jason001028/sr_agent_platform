@@ -581,22 +581,15 @@ async function main() {
 
     await page.evaluateOnNewDocument((cfg) => { window.__SR_CFG__ = cfg; },
       { apiBase, staticBase: '' });
-    // 档位钉到 ÷2：本脚本测的是「拖入 / 关联 / 掩码 / 提交」这条链，不是档位
-    // 本身 —— 尺寸断言（1600×800 → 800×400）都是按 1/2 写的，跟随产品默认的
-    // ÷4 会让每一处都变成 400×200，把「链通了没有」淹在一堆数字改动里。
-    // 必须 try/catch：这个回调在 about:blank 上也会跑，opaque origin 下
-    // localStorage 抛 SecurityError，而本脚本末尾有一条 appErrors 必须为 0 的断言。
-    await page.evaluateOnNewDocument(() => {
-      try {
-        localStorage.setItem('sr.previewDiv', '2');
-      } catch (e) { /* opaque origin（about:blank）：真实页面加载时会再跑一次 */ }
-    });
-
     try {
       /* ---------- A. 场景库页：当天前缀 + 手工打开盘阵场景 ---------- */
       console.log('\n[A] 场景库页：粘 Windows 形态路径 → 打开（不扫盘）');
       await page.goto(base + '/scenes', { waitUntil: 'networkidle2', timeout: 30000 });
       await waitFor(page, () => !!document.querySelector('.spb-in'), 15000, '盘阵场景栏');
+      // Pin this workflow fixture to the scale used by its pixel assertions.
+      await page.evaluate(() => {
+        document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('viewer').setPreviewDiv(2);
+      });
 
       const prefilled = await readPathBar(page);
       assert(prefilled === WIN_PREFIX,
@@ -669,16 +662,7 @@ async function main() {
         `1366 视口下工具栏不横向溢出（scrollW=${tb && tb.scrollW} / clientW=${tb && tb.clientW}）`);
       assert(tb && tb.over.length === 0,
         `没有控件被挤出工具栏右缘（${tb && tb.over.join(',')}）`);
-      const divsel = await page.evaluate(() => {
-        const el = document.querySelector('[data-e2e="preview-div"]');
-        const r = el ? el.querySelector('input[type=range]') : null;
-        return el ? { text: el.textContent.trim(), value: r ? r.value : null,
-          max: r ? r.max : null } : null;
-      });
-      assert(divsel && divsel.max === '4',
-        `档位拖动条在定位组件右侧、5 档（${divsel && JSON.stringify(divsel)}）`);
-      assert(divsel && divsel.value === '0' && divsel.text.includes('1/2'),
-        `拖动条停在 localStorage 里那个档位（本脚本钉的是 ÷2）(${divsel && divsel.text})`);
+      assert(!await page.$('[data-e2e="preview-div"]'), '工具栏不显示预览档位滑块');
       await page.setViewport({ width: 800, height: 600 });
 
       /* ---------- B. 画掩码 → 写进盘阵 ---------- */
@@ -1540,15 +1524,13 @@ async function main() {
         `盘上那份预览带 ÷2 的档位戳（hasPreview=${prod2.hasPreview} / `
         + `previewDiv=${prod2.previewDiv}）`);
 
-      // ---- K1. 芯片：第一次点取像素，第二次点只问 id ----
-      // 芯片条默认收起（工具条上那颗按钮开的），这里先展开 —— 这一段点的是真按钮。
+      // ---- K1. 浮窗：展开时读取列表，选择时复用条目与已加载像素 ----
       await page.evaluate(() => window.__viewer.setCmpStripOpen(true));
       const chipReady = async (label) => {
         await page.evaluate(() => window.__viewer.setCmpStripOpen(true));
-        if (!await page.$eval('.compare-scenes', details => details.open)) await page.click('[data-e2e="cmp-scene-options"]');
         await waitFor(page, () => {
           const b = document.querySelector('[data-e2e="cmp-sib-product"]');
-          return !!b && !b.disabled;
+          return !!b && !b.disabled && b.closest('[data-e2e="cmp-scene-options"]').getAttribute('aria-busy') === 'false';
         }, 15000, label);
       };
       await chipReady('「本轮超分产物」芯片可用');
@@ -1558,7 +1540,7 @@ async function main() {
       await page.click('[data-e2e="cmp-sib-product"]');
       await waitFor(page, (sid) => window.__viewer.recs().some((r) => r.sceneId === sid),
         20000, '「本轮超分产物」开出来了', prod2.id);
-      await waitNode(() => countUrl(sibRe) === k1Sib + 1, 15000, '芯片那一跳的 /siblings');
+      assert(countUrl(sibRe) === k1Sib, '选择时复用打开浮窗时读取的同场景影像');
       const k1RecsAfter = await page.evaluate(() => window.__viewer.recs().length);
       assert(k1RecsAfter === k1Recs + 1,
         `芯片开出恰好一条 rec（${k1Recs} → ${k1RecsAfter}）`);
@@ -1580,8 +1562,8 @@ async function main() {
         return r ? r.id : null;
       });
       await page.click('[data-e2e="cmp-sib-product"]');
-      await waitNode(() => countUrl(sibRe) === k2Sib + 1, 15000, '第二次点芯片的 /siblings');
       await sleep(500);            // 真要发 /preview，这半秒足够它冒出来
+      assert(countUrl(sibRe) === k2Sib, '选择当前影像时复用现有列表');
       assert(countUrl(previewRe) === k2Prev,
         `第二次点同一枚芯片：/preview 一个都没发（实际 +${countUrl(previewRe) - k2Prev}）`);
       const k2State = await page.evaluate(() => {

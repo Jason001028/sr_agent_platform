@@ -12,7 +12,7 @@ type PressProfile = {
   scale: number; pressMs: number; releaseMs: number; overshoot?: number;
 };
 export const IMPORT_PRESS: PressProfile = { scale: .985, pressMs: 65, releaseMs: 200, overshoot: 1.005 };
-const softTarget = '[data-press="import"], [data-press="auto-draw"]';
+const softTarget = '[data-press="import"], [data-press="auto-draw"], [data-press="compare-option"]';
 const targets = '.toolbar button.btn, .toolbar button.cmp-btn, .toolbar button.set-btn, .toolbar button.sr-submit, .toolbar button.tour-button, .toolbar button.diff-button, .file-tools button.ft-btn, ' + softTarget;
 
 function disabled(button: HTMLElement) {

@@ -20,7 +20,7 @@ async function preview() {
 <template>
   <div v-if="draft" class="receipt">
     <strong>{{ draft.mode === 'auto' ? '智能调参建议' : '超分结果微调草稿' }}</strong>
-    <span>亮度 {{ draft.params.brightness }} DN · 锐化 {{ draft.params.sharpness }}% · 对比度 {{ draft.params.contrast }}%</span>
+    <span>亮度 {{ draft.params.brightness }} DN · {{ draft.params.sharpness < 0 ? '柔化' : '锐化' }} {{ Math.abs(draft.params.sharpness) }}% · 对比度 {{ draft.params.contrast }}%</span>
     <span v-if="draft.mode === 'auto' && draft.improved === false">未找到稳定改善，可预览后手动调整。</span>
     <span v-if="!available">请在工作台打开草稿对应版本的 PAN。</span>
     <button type="button" :disabled="!available" @click="preview">查看并确认微调</button>

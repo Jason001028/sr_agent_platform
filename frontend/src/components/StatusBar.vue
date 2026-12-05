@@ -76,7 +76,7 @@ const pixel = computed(() => {
     </span>
     <span class="sb-zoom" data-e2e="sb-zoom">缩放 {{ zoom }}</span>
     <span class="sb-px" data-e2e="sb-px">像素 {{ pixel }}</span>
-    <span>{{ store.displayRec.W }}×{{ store.displayRec.H }} · 预览 {{ store.view.scale.toFixed(2) }}× · {{ gray }}</span>
+    <span>{{ store.displayRec.W }}×{{ store.displayRec.H }}<template v-if="store.renderedLod"> · <span data-e2e="sb-lod">{{ store.renderedLod }}</span></template> · {{ gray }}</span>
   </div>
 </template>
 

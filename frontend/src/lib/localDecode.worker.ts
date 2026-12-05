@@ -4,6 +4,7 @@ import { probeImage, isSparseCandidate, parseStrips } from './tifDecode';
 import type { CanvasKit, StretchMode } from './tifDecode';
 import { decodeOne } from './decode';
 import { localPreviewSize } from './local_preview';
+import { automaticPreviewDiv } from './previewLevel';
 import { stretchIncrementally, progressReporter } from './progressivePreview';
 import type { PreviewFrame } from './progressivePreview';
 import { decodeSparseProgressively } from './sparseProgressive';
@@ -23,7 +24,7 @@ scope.onmessage = e => {
     scope.postMessage({ type: 'error', message: error instanceof Error ? error.message : String(error) });
   });
 };
-async function run(input: { file: File; div: number; maxEdge?: number;
+async function run(input: { file: File; div?: number; maxEdge?: number;
                             mode?: StretchMode; paused: boolean }) {
   const started = Date.now();
   const gate = control = new LoadControl();
@@ -48,6 +49,7 @@ async function run(input: { file: File; div: number; maxEdge?: number;
   };
   await checkpoint('读取 TIFF 属性');
   const probe = await probeImage(input.file);
+  const div = input.div ?? automaticPreviewDiv(probe);
   await checkpoint('读取影像');
   const kit = {
     createCanvas: (width: number, height: number) => new OffscreenCanvas(width, height),
@@ -65,15 +67,15 @@ async function run(input: { file: File; div: number; maxEdge?: number;
     });
     await checkpoint();
   };
-  const target = localPreviewSize(probe.W, probe.H, probe.spp >= 3 ? 3 : 1, input.div,
+  const target = localPreviewSize(probe.W, probe.H, probe.spp >= 3 ? 3 : 1, div,
                                   input.maxEdge);
   const progress = progressReporter(value => scope.postMessage({ type: 'progress', value }));
   const layout = isSparseCandidate(probe) && Math.max(target.w,target.h) > 1024 ? await parseStrips(source) : null;
   const decoded = layout?.ok
-    ? await decodeSparseProgressively(source, layout, probe, kit, input.div, mode, checkpoint,
+    ? await decodeSparseProgressively(source, layout, probe, kit, div, mode, checkpoint,
       progress, publish, input.maxEdge)
     : await decodeOne(source, probe, input.file, kit, {
-    previewDiv: input.div, previewMaxEdge: input.maxEdge, checkpoint,
+    previewDiv: div, previewMaxEdge: input.maxEdge, checkpoint,
     onOverlay: title => scope.postMessage({ type: 'phase', stage: title }),
     onProgress: progress,
   });
@@ -88,7 +90,7 @@ async function run(input: { file: File; div: number; maxEdge?: number;
   await new Promise<void>(resolve => {
     acknowledgements.set(displaySequence, resolve);
     scope.postMessage({ type: 'pixels', sequence: displaySequence, result: { ...data, ms: Math.max(0, Date.now() - started - gate.pausedMilliseconds),
-      rgba, paintedMode: mode, layout: probe.layout,
+      rgba, paintedMode: mode, layout: probe.layout, previewDiv: div,
       dnDomain: { bits: probe.bits, sampleFormat: probe.sampleFormat, bandCount: probe.spp, noData: probe.noData } } },
   [decoded.src.buffer as ArrayBuffer, rgba.buffer as ArrayBuffer]);
   });

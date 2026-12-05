@@ -12,8 +12,8 @@ import {
   sceneImageUrl, graySrcFromRgba, sceneDecodePixels, sceneDecodeCanvas, thumbPolysToOrig,
   todayScenePrefix, sceneResolveUrl,
   isImageSource, startStretch, SCENE_START_STRETCH,
-  isBakedPreviewUrl, previewNeedsBake, previewDivLabel, loadPreviewDiv,
-  savePreviewDiv, SCENE_PREVIEW_DIVS, DEFAULT_PREVIEW_DIV,
+  isBakedPreviewUrl, previewNeedsBake, previewDivLabel,
+  SCENE_PREVIEW_DIVS, DEFAULT_PREVIEW_DIV,
   rasterPreviewWins, previewCacheKey, sceneAnchors, ANCHOR_MAX,
   isDiskArrayUrl,
   sceneClearPreviewUrl, sceneHideUrl, sceneRestoreHiddenUrl,
@@ -121,39 +121,12 @@ describe('预览档位（全局下采样）', () => {
       previewDiv: null }), 4)).toBe(false);
   });
 
-  it('界面提供原档至 ÷16，默认 ÷4', () => {
-    expect([...SCENE_PREVIEW_DIVS]).toEqual([1, 2, 4, 8, 16]);
+  it('服务端支持原档至 ÷32，未知尺寸时用 ÷4', () => {
+    expect([...SCENE_PREVIEW_DIVS]).toEqual([1, 2, 4, 8, 16, 32]);
     expect(DEFAULT_PREVIEW_DIV).toBe(4);
     expect(previewDivLabel(16)).toBe('1/16');
   });
 
-  it('loadPreviewDiv / savePreviewDiv：读回存的值，脏值退回默认', () => {
-    const store = new Map<string, string>();
-    vi.stubGlobal('localStorage', {
-      getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
-      setItem: (k: string, v: string) => { store.set(k, v); },
-    });
-    expect(loadPreviewDiv()).toBe(DEFAULT_PREVIEW_DIV);   // 没存过
-    savePreviewDiv(16);
-    expect(loadPreviewDiv()).toBe(16);
-    store.set('sr.previewDiv', '32');                     // 已移除档位
-    expect(loadPreviewDiv()).toBe(DEFAULT_PREVIEW_DIV);
-    store.set('sr.previewDiv', '3');                      // 不是合法档位
-    expect(loadPreviewDiv()).toBe(DEFAULT_PREVIEW_DIV);
-    store.set('sr.previewDiv', 'abc');
-    expect(loadPreviewDiv()).toBe(DEFAULT_PREVIEW_DIV);
-    vi.unstubAllGlobals();
-  });
-
-  it('localStorage 不可用（opaque origin / 隐私模式）不抛，一律回默认档', () => {
-    vi.stubGlobal('localStorage', {
-      getItem: () => { throw new Error('SecurityError'); },
-      setItem: () => { throw new Error('SecurityError'); },
-    });
-    expect(loadPreviewDiv()).toBe(DEFAULT_PREVIEW_DIV);
-    expect(() => savePreviewDiv(8)).not.toThrow();
-    vi.unstubAllGlobals();
-  });
 });
 
 describe('显示源比较规则：谁清晰用谁（rasterPreviewWins）', () => {

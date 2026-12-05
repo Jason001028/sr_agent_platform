@@ -18,6 +18,11 @@ it('matches native compensation with a fixed pivot and a masked halo', () => {
   expect(sample.boundaryBefore).toBeCloseTo(-80 / 3);
   expect(edited.boundaryAfter).toBeCloseTo(-55 / 3);
   expect(sample.contour).toContain('M1 1h2');
+
+  const softened = sample.render({ brightness: 0, sharpness: -50, contrast: 0 });
+  expect(Array.from(softened.after.filter((_, i) => i % 4 === 0))).toEqual(
+    [10, 20, 30, 40, 50, 38, 60, 80, 90, 100, 110, 120],
+  );
 });
 
 it('uses ties-to-even rounding and flags NoData produced by clipping', () => {

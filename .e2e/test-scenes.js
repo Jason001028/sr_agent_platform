@@ -557,20 +557,17 @@ async function main() {
 
     await page.evaluateOnNewDocument((cfg) => { window.__SR_CFG__ = cfg; },
       { apiBase, staticBase: base });
-    // 档位钉到 ÷2：本脚本测的是「列表 → 懒生成 → 静态直读」这条链，不是档位本身。
-    // 夹具的 .hdr 与尺寸断言都是按 1/2 配的，跟随产品默认的 ÷4 只会把「链通了没有」
-    // 淹在一堆数字改动里。try/catch 是必须的：回调在 about:blank 上也跑，opaque
-    // origin 下 localStorage 抛 SecurityError。
-    await page.evaluateOnNewDocument(() => {
-      try {
-        localStorage.setItem('sr.previewDiv', '2');
-      } catch (e) { /* about:blank：真实页面加载时会再跑一次 */ }
-    });
+    async function openFixtureScenes() {
+      await page.goto(base + '/scenes', { waitUntil: 'networkidle2', timeout: 30000 });
+      await page.evaluate(() => {
+        document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('viewer').setPreviewDiv(2);
+      });
+    }
 
     try {
       /* ---------- A. 列表 ---------- */
       console.log('\n[A] 盘阵场景列表');
-      await page.goto(base + '/scenes', { waitUntil: 'networkidle2', timeout: 30000 });
+      await openFixtureScenes();
       await waitRows(page, 3);
       const srcText = await page.evaluate(() => document.querySelector('.sp-src').textContent.trim());
       assert(srcText.includes('盘阵') && !srcText.includes('fake 回退'), `来源 chip = 盘阵（${srcText}）`);
@@ -875,7 +872,7 @@ async function main() {
       const rowTif = path.join(jpgRowDir, JPG_ROW + '.tif');
       assert(!fs.existsSync(rowTif), '补之前该目录里没有同名栅格（B 段「JPG 源」的前提）');
       makeTif(rowTif, 1600, 800);
-      await page.goto(base + '/scenes', { waitUntil: 'networkidle2', timeout: 30000 });
+      await openFixtureScenes();
       await waitRows(page, 4);
       rs = await rows(page);
       // 两行同名，只有尺寸列分得开：一个还是那份 jpg 的 400×200，一个是栅格的 1600×800。
@@ -961,7 +958,7 @@ async function main() {
       // → scenes.error → .sp-err。用 setCacheEnabled(false) 绕开 §B 已缓存的旧字节。
       console.log('\n[I] 打开失败 → .sp-err（不写 viewer 的错误条）');
       await page.setCacheEnabled(false);
-      await page.goto(base + '/scenes', { waitUntil: 'networkidle2', timeout: 30000 });
+      await openFixtureScenes();
       await waitRows(page, 3);
       const jpgFile = path.join(scenesRoot, JPG_ROW, JPG_ROW + '.jpg');
       const jpgKeep = fs.readFileSync(jpgFile);
@@ -986,7 +983,7 @@ async function main() {
       //   留下的必须是**生产数据**（场景源 .tif/.jpg 与 `<编号>_mask.tif`）——
       //   所以逐个数着断，不是「没报错就算过」。
       console.log('\n[J] 清除预览缓存：勾选 → 长按清除选定 → 长按全部清除');
-      await page.goto(base + '/scenes', { waitUntil: 'networkidle2', timeout: 30000 });
+      await openFixtureScenes();
       await waitRows(page, 3);
       const subDir = path.join(scenesRoot, 'sub', SUB_ROW);   // 嵌套目录那一景
       const srcFiles = [

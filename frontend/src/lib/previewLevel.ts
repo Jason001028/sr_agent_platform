@@ -16,6 +16,24 @@ export const PREVIEW_CANVAS_AREA_MAX = 16384 * 16384;
 /** 设置面板提供的四档。顺序从省内存到最清晰；默认 32768。32768 只对整幅面积
  *  不超过画布上限的长图有实际意义。 */
 export const PREVIEW_TRUE_MAX_EDGE_OPTIONS = [4096, 8192, 16384, 32768] as const;
+export const DEFAULT_PREVIEW_DIV = 4;
+const AUTO_PREVIEW_EDGE = 8192;
+const AUTO_PREVIEW_PIXELS = 32 * 1024 * 1024;
+
+type PreviewImageSize = {
+  W: number | null | undefined;
+  H: number | null | undefined;
+  rasterPreview?: { rasterW: number; rasterH: number } | null;
+};
+
+/** Request the finest whole-image preview within the automatic overview budget. */
+export function automaticPreviewDiv(image: PreviewImageSize): number {
+  const W = image.rasterPreview?.rasterW || image.W;
+  const H = image.rasterPreview?.rasterH || image.H;
+  if (!W || !H) return DEFAULT_PREVIEW_DIV;
+  const required = Math.max(1, Math.max(W, H) / AUTO_PREVIEW_EDGE, Math.sqrt(W * H / AUTO_PREVIEW_PIXELS));
+  return Math.min(32, 2 ** Math.ceil(Math.log2(required)));
+}
 
 let currentPreviewTrueMaxEdge = PREVIEW_TRUE_MAX_EDGE;
 /** 是否成功读过服务端设置。没同步过时缓存签名复核不按上限判 —— 宁可多显示

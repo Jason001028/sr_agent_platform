@@ -17,12 +17,14 @@ export interface FineTunePair {
   before: PreviewAsset;
   after: PreviewAsset;
 }
-export interface FineTuneTarget {
+export interface FineTuneOpenTarget {
   id: number;
   scene_id: string;
   revision?: string | null;
   center: [number, number];
   polygon?: [number, number][];
+}
+export interface FineTuneTarget extends FineTuneOpenTarget {
   viewport: [number, number, number, number];
 }
 export interface FineTuneDraft {
@@ -50,7 +52,7 @@ export function fineTuneDraftData(value: unknown): FineTuneDraft | null {
         || region.polygon.length > 512 || !region.polygon.every(point => points(point, 2))))) return null;
   const { brightness, sharpness, contrast } = params;
   if (![brightness, sharpness, contrast].every(Number.isInteger) || Math.abs(brightness) > 65535
-      || sharpness < 0 || sharpness > 100 || Math.abs(contrast) > 100) return null;
+      || Math.abs(sharpness) > 100 || Math.abs(contrast) > 100) return null;
   return draft as FineTuneDraft;
 }
 export interface FineTuneRevision {
@@ -133,14 +135,6 @@ export async function fineTuneEligible(scene_id: string, revision: string | null
   return (await response.json()).eligible === true;
 }
 
-export async function fineTuneRegionEligible(target: FineTuneTarget, signal: AbortSignal) {
-  const { id: _id, ...selection } = target;
-  return withRequestDeadline(6000, async request => {
-    const response = await send('region-eligibility', selection, request);
-    return (await response.json()).eligible === true;
-  }, signal);
-}
-
 export async function fineTuneCompare(scene_id: string, revision: string, signal: AbortSignal): Promise<FineTunePair | { available: false }>;
 export async function fineTuneCompare(scene_id: string, revision: string, signal: AbortSignal, probe: true): Promise<{ available: boolean }>;
 export async function fineTuneCompare(scene_id: string, revision: string, signal: AbortSignal, probe = false) {
@@ -173,8 +167,8 @@ export function fineTuneCompareDisplay(mode: string, stats: AssetTileStats): str
   return 'window:' + [low, high, ...points].map(value => (value || 0).toExponential(11)).join(':');
 }
 
-export async function openFineTune(target: FineTuneTarget) {
-  const { id: _id, viewport: _viewport, ...selection } = target;
+export async function openFineTune({ scene_id, revision, center, polygon }: FineTuneOpenTarget) {
+  const selection = { scene_id, revision, center, polygon };
   const bytes = await (await send('open', selection)).arrayBuffer();
   const metadataLength = new DataView(bytes).getUint32(0, true);
   const meta: FineTuneMeta = JSON.parse(new TextDecoder().decode(new Uint8Array(bytes, 4, metadataLength)));

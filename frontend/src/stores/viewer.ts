@@ -59,12 +59,11 @@ import { browserKit } from '../lib/browserKit.js';
 import { decodeOne } from '../lib/decode.js';
 import type { DecodedRec } from '../lib/decode.js';
 import {
-  sceneDecodeCanvas, loadSrConfig, startStretch, loadPreviewDiv,
-  savePreviewDiv, SCENE_PREVIEW_DIVS, previewDivLabel, rasterPreviewWins,
+  sceneDecodeCanvas, loadSrConfig, startStretch, SCENE_PREVIEW_DIVS, previewDivLabel, rasterPreviewWins,
   sceneAnchors,
 } from '../lib/scene.js';
 import {
-  applyPreviewTrueMaxEdge, getPreviewTrueMaxEdge, imagePreviewDiv,
+  applyPreviewTrueMaxEdge, automaticPreviewDiv, getPreviewTrueMaxEdge, imagePreviewDiv,
   PREVIEW_TRUE_MAX_EDGE_OPTIONS, previewResolutionNote,
 } from '../lib/previewLevel.js';
 import {
@@ -73,7 +72,7 @@ import {
   apiGetSettings, apiSaveSettings,
   forgetScenePreviewBlobs,
 } from '../lib/api.js';
-import type { FineTuneDraft, FineTuneParams, FineTuneRevision, FineTuneTarget } from '../lib/fineTune';
+import type { FineTuneDraft, FineTuneOpenTarget, FineTuneParams, FineTuneRevision, FineTuneTarget } from '../lib/fineTune';
 import { fineTuneCompare as fetchFineTunePair, fineTuneCompareDisplay, FineTuneRequestError, writeFineTune, type FineTuneCompareVersion } from '../lib/fineTune';
 import type { RepairCompensationBounds, RepairCompensationKey, RepairCompensationSettings, SceneResolveResult, SceneSibling, SceneSiblings } from '../lib/api.js';
 import { classifyImages, imageKindOf, isZeroLengthImageFile,
@@ -531,6 +530,7 @@ export const useViewerStore = defineStore('viewer', () => {
    *  点截图」误判成「还开着查看器」，于是拿上一个视口去裁。截图路径只看这个。 */
   const canvasAttached = ref(false);
   const renderTick = ref(0);
+  const renderedLod = ref('');
   const marker = ref<{ tx: number; ty: number; until: number } | null>(null);
   /** 指针在**原图全分辨率**下的像素坐标（底部状态栏右段）。
    *  由 TifCanvas 的 window mousemove 写；指针不在活动格影像上时为 null（显示「—」）。
@@ -546,7 +546,8 @@ export const useViewerStore = defineStore('viewer', () => {
   const stretchMode = ref<StretchMode>('linear');
   /** 预览缩放档位（各边 ÷N），平台级设置，初值从 localStorage 来。
    *  工具栏那条拖动条读写它；取图的两处调用点也读它。 */
-  const previewDiv = ref(loadPreviewDiv());
+  // Browser regression hooks can pin a tier for fixtures; normal opens are automatic.
+  const previewDivOverride = ref<number>();
   const drawMode = ref(false);
   const drawTool = ref<DrawTool>('polygon');
   const pendingRect = ref<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
@@ -944,7 +945,7 @@ export const useViewerStore = defineStore('viewer', () => {
     void (async () => {
       for (const rec of rows) {
         if (rec.route === 'jpg' && (rec.sceneId || rec.previewAsset)) {
-          await reloadPreviewLevel(rec, previewDiv.value);
+          await reloadPreviewLevel(rec);
         } else if (rec.route === 'sparse' || rec.route === 'chunked'
                    || rec.route === 'utif' || rec.route === 'img') {
           // 'img'（本地 JPG）也按新上限从原文件重缩放：不重载就会继续占着旧尺寸。
@@ -2051,8 +2052,8 @@ export const useViewerStore = defineStore('viewer', () => {
     if (!compareOn.value || !cmpPrefetchOn.value) return;
     const sid = activeSceneId();
     if (!sid) return;
-    const div = previewDiv.value;
-    const key = sid + '|' + div;
+    const override = previewDivOverride.value;
+    const key = sid + '|' + (override ?? 'auto');
     if (prefetched.has(key)) return;
     prefetched.add(key);                    // 先记上：免得连着几次 activate 各起一轮
     const my = prefetchGen;
@@ -2064,11 +2065,12 @@ export const useViewerStore = defineStore('viewer', () => {
       prefetchNote.value = '预取没问成：同场景三类图没查到';
       return;                               // 预取失败不打扰用户，点的时候照旧会去取
     }
-    if (my !== prefetchGen) return;
+    if (my !== prefetchGen || override !== previewDivOverride.value) return;
+    const pan = siblingPanSize(res);
     // 只挑「服务端已有一份现成预览、且档位对得上」的那几类，且**没开着的**。
     const todo = res.items.filter((it) => it.exists && it.id && it.name
       && it.W != null && it.H != null
-      && it.hasPreview && it.previewDiv === imagePreviewDiv(div,it.kind,{W:it.W!,H:it.H!},siblingPanSize(res))
+      && it.hasPreview && it.previewDiv === previewRequestDiv(it, it.kind, pan)
       && !recs.value.some((r) => r.sceneId === it.id));
     if (!todo.length) {
       prefetchNote.value = '这次没有可预取的：另两类在盘上还没有现成预览'
@@ -2077,12 +2079,12 @@ export const useViewerStore = defineStore('viewer', () => {
     }
     let done = 0;
     for (const it of todo) {
-      if (my !== prefetchGen) return;
+      if (my !== prefetchGen || override !== previewDivOverride.value) return;
       prefetchNote.value = `正在预取 ${done + 1}/${todo.length}…`;
       try {
         // 顺序取（并发 1）：真机上别同时读几份盘阵预览。
         // **不传 onPhase**：预取不该占用遮罩，用户此刻在看别的。
-        await fetchSceneJpg(cfg, siblingRow(res, it), imagePreviewDiv(div,it.kind,{W:it.W!,H:it.H!},siblingPanSize(res)));
+        await fetchSceneJpg(cfg, siblingRow(res, it), previewRequestDiv(it, it.kind, pan));
         done++;
       } catch {
         /* 单张失败就跳过，接着取下一张 */
@@ -2411,23 +2413,29 @@ export const useViewerStore = defineStore('viewer', () => {
   }
 
   /** 打开活动侧场景里的某一类图（input / product / nosr），落在活动侧。 */
-  function effectivePreviewDiv(rec:Pick<ViewerRec,'W'|'H'|'stageKind'|'sceneDir'|'previewPanSize'|'tileSource'>,selected=previewDiv.value) {
+  function previewRequestDiv(image: Parameters<typeof automaticPreviewDiv>[0], kind?: string, pan?: { W: number; H: number }) {
+    const override = previewDivOverride.value;
+    if (override == null) return automaticPreviewDiv(image);
+    return imagePreviewDiv(override, kind, { W: image.W ?? 0, H: image.H ?? 0 }, pan);
+  }
+  function effectivePreviewDiv(rec:Pick<ViewerRec,'W'|'H'|'stageKind'|'sceneDir'|'previewPanSize'|'tileSource'>) {
     const pan=rec.sceneDir?recs.value.find(r=>r.sceneDir===rec.sceneDir&&r.stageKind==='input'&&r.W>0&&r.H>0):undefined;
-    const div = imagePreviewDiv(selected,rec.stageKind,rec,pan??rec.previewPanSize);
+    const div = previewRequestDiv(rec,rec.stageKind,pan??rec.previewPanSize);
     return rec.tileSource ? overviewDiv(rec.W, rec.H, div) : div;
   }
   function siblingPanSize(res:SceneSiblings) {
     const pan=res.items.find(item=>item.kind==='input'&&item.exists&&item.W&&item.H);
     return pan?{W:pan.W!,H:pan.H!}:undefined;
   }
-  async function openSceneSibling(kind: SceneSibling['kind'] | 'old'): Promise<boolean> {
+  async function openSceneSibling(kind: SceneSibling['kind'] | 'old',
+    resolved?: { scene: SceneSiblings; item: SceneSibling }): Promise<boolean> {
     const sid = activeSceneId();
     if (!sid) { showToast('先打开一张带盘阵关联的图，才能取同场景的其它图'); return false; }
     busy.value = true;
     showMask('正在查找同场景的图…', '输入 / 本轮超分产物 / NOSR / old', false);
     try {
-      const res = await apiSceneSiblings(loadSrConfig(), sid, kind === 'old' ? 'old' : undefined);
-      const item = res.items.find((it) => it.kind === (kind === 'old' ? 'product' : kind));
+      const res = resolved?.scene ?? await apiSceneSiblings(loadSrConfig(), sid, kind === 'old' ? 'old' : undefined);
+      const item = resolved?.item ?? res.items.find((it) => it.kind === (kind === 'old' ? 'product' : kind));
       if (!item || !item.id || !item.exists) {
         // 「找不到」如实交代：把试过哪些名字一并说出来，别只说一句「没有」。
         const kindName = kind === 'input' ? '输入影像'
@@ -2463,7 +2471,7 @@ export const useViewerStore = defineStore('viewer', () => {
       }
       const row = siblingRow(res, item);
       const previewPanSize=siblingPanSize(res);
-      const div=imagePreviewDiv(previewDiv.value,item.kind,{W:item.W,H:item.H},previewPanSize);
+      const div=previewRequestDiv(item,item.kind,previewPanSize);
       const phase = (text: string) => {
         showMask('正在加载同场景的图…', text, false);
       };
@@ -2836,7 +2844,7 @@ export const useViewerStore = defineStore('viewer', () => {
       await loadPreviewAsset(rec,rec.previewAsset,loadControlFor(rec)!);return;
     }
     if (rec.thumb && rec.route === 'jpg' && rec.sceneId && rec.detailDiv !== undefined && !previewReady) {
-      await reloadPreviewLevel(rec,previewDiv.value);return;
+      await reloadPreviewLevel(rec);return;
     }
     if (rec.thumb && ['sparse', 'chunked', 'utif'].includes(rec.route ?? '') && !previewReady) {
       await decodeRec(rec, true);
@@ -2921,7 +2929,7 @@ export const useViewerStore = defineStore('viewer', () => {
     if (!loadControlFor(rec) || loadControlFor(rec)!.signal.aborted) return withImageLoad(rec, () => decodeRec(rec, preserveView), undefined);
     const control = loadControlFor(rec)!;
     const my = ++rec.token;                     // 领号：本地解码要接管像素了
-    const div = effectivePreviewDiv(rec);
+    const div = previewDivOverride.value == null ? undefined : effectivePreviewDiv(rec);
     const previousSize = preserveView && rec.thumb ? { w: rec.thumb.width, h: rec.thumb.height } : undefined;
     busy.value = true;
     try {
@@ -2943,7 +2951,7 @@ export const useViewerStore = defineStore('viewer', () => {
         applyDecoded(rec, { ...pixels, thumb: cv }, my, prior, { rgba, mode: paintedMode });
         readyStatus = rec.status;
         delete rec.localPreviewJpeg;
-        rec.layout = result.layout; rec.detailDiv = div; committed = true;
+        rec.layout = result.layout; rec.detailDiv = result.previewDiv ?? div ?? automaticPreviewDiv(result); committed = true;
       };
       const result = await decodeLocalFile(rec.file, div, rec.paintedMode ?? startStretch('sparse', stretchMode.value), control, f => {
         if (imageLoadOwner?.control === control) updateProgressUI(f);
@@ -3014,8 +3022,9 @@ export const useViewerStore = defineStore('viewer', () => {
     }
     const source = new FileSource(rec.file, rec.name, control);
     try {
+      const localDiv = div ?? automaticPreviewDiv(probe);
       const d = await decodeOne(source, probe, rec.file, browserKit, {
-        previewDiv: div, previewMaxEdge: localTiffPreviewEdge(rec.file),
+        previewDiv: localDiv, previewMaxEdge: localTiffPreviewEdge(rec.file),
         checkpoint: stage => control.checkpoint(stage),
         onOverlay: (title, sub, bar) => { if (imageLoadOwner?.control === control) showMask(title, sub, bar); },
         onProgress: (f) => {
@@ -3024,7 +3033,7 @@ export const useViewerStore = defineStore('viewer', () => {
         },
       });
       if (rec.token !== my || !recs.value.includes(rec)) return;
-      rec.detailDiv = div;
+      rec.detailDiv = localDiv;
       applyDecoded(rec, d, my, previousSize);
       // 遮罩还盖着（finally 里才收）：把首次缩放那笔一次性重采样在这里付掉
       await warmZoom(rec);
@@ -3079,21 +3088,23 @@ export const useViewerStore = defineStore('viewer', () => {
     return { blob, width: tile.width, height: tile.height };
   }
 
-  async function coarseAssetOverview(source: TileSource, div: number, signal?: AbortSignal) {
+  async function coarseAssetOverview(source: TileSource, div: number, signal?: AbortSignal, phase?: (text: string) => void) {
+    if (source.info.cacheOnlyPreview && source.display !== 'binary') {
+      phase?.('正在核对服务端 JPG 缓存…');
+      try {
+        return await withRequestDeadline(2500, requestSignal =>
+          fetchPreviewAsset(source.asset, div, requestSignal, undefined, true), signal);
+      } catch (error) {
+        if (signal?.aborted || (!retryableTileRead(error)
+          && !(error instanceof ImageOpenError && error.status === 404))) throw error;
+      }
+    }
+    phase?.('正在读取整图瓦片概览…');
     const level = bootstrapTileLevel(source.info);
     try {
       return await coarseAssetTile(source, level, signal);
     } catch (error) {
       if (signal?.aborted || !retryableTileRead(error)) throw error;
-      if (source.info.cacheOnlyPreview && source.display !== 'binary') {
-        try {
-          return await withRequestDeadline(2500, requestSignal =>
-            fetchPreviewAsset(source.asset, div, requestSignal, undefined, true), signal);
-        } catch (cacheError) {
-          if (signal?.aborted || (!retryableTileRead(cacheError)
-            && !(cacheError instanceof ImageOpenError && cacheError.status === 404))) throw cacheError;
-        }
-      }
       return withRequestDeadline(3000, requestSignal =>
         coarseAssetTile(source, Math.min(level + 1, source.info.maxLevel), requestSignal), signal);
     }
@@ -3102,9 +3113,15 @@ export const useViewerStore = defineStore('viewer', () => {
   async function readAssetOverview(asset: PreviewAsset, source: TileSource | null, div: number,
     signal?: AbortSignal, phase?: (text: string) => void) {
     const edge = Math.max(asset.W, asset.H);
-    if (source && (source.display === 'binary' || edge / div > TILE_OVERVIEW_EDGE)) {
-      phase?.('正在读取整图瓦片概览…');
-      return coarseAssetOverview(source, div, signal);
+    // A coarse whole-image tile keeps the first read bounded for very large strip TIFFs,
+    // even when the JPEG fallback divisor already meets the display-size budget.
+    const largeStrip = source?.info.layout === 'strip' && edge > 4 * TILE_OVERVIEW_EDGE;
+    if (source && (source.display === 'binary' || largeStrip || edge / div > TILE_OVERVIEW_EDGE)) {
+      try {
+        return await coarseAssetOverview(source, div, signal, phase);
+      } catch (error) {
+        if (signal?.aborted || source.display === 'binary' || !unavailableTiles(error)) throw error;
+      }
     }
     try {
       return await (phase ? fetchPreviewAsset(asset, div, signal, phase) : fetchPreviewAsset(asset, div, signal));
@@ -3112,7 +3129,7 @@ export const useViewerStore = defineStore('viewer', () => {
       if (signal?.aborted || !source || !(error instanceof ImageOpenError) || error.status !== 422) throw error;
       // P0 guards its full-image decoder on large compressed TIFFs. A single
       // coarse P1 tile can still cover the complete raster in this case.
-      return coarseAssetOverview(source, div, signal);
+      return coarseAssetOverview(source, div, signal, phase);
     }
   }
 
@@ -3138,18 +3155,18 @@ export const useViewerStore = defineStore('viewer', () => {
 
   async function loadPreviewAsset(rec:ViewerRec,asset:PreviewAsset,control:LoadControl) {
     await control.checkpoint('获取服务端影像概览');
-    const selected = previewDiv.value;
+    const selected = previewDivOverride.value;
     let source = rec.tileSource?.asset.id === asset.id ? rec.tileSource
       : await control.request(signal => openTileSource(asset, signal), '检查影像窗口');
     if (rec.tileDisplay === 'binary') {
       if (!source?.info.displayProfiles) throw new Error('服务端黑白掩码预览不可用');
       source = withTileDisplay(source, 'binary');
     }
-    const requested = effectivePreviewDiv(rec);
+    const requested = effectivePreviewDiv({ ...rec, W: asset.W, H: asset.H, tileSource: source });
     const div = source ? overviewDiv(asset.W, asset.H, requested) : requested;
     const result=await control.request(signal=>readAssetOverview(asset,source,div,signal),'服务端影像概览');
     await control.checkpoint('装载服务端影像概览');
-    if(!recs.value.includes(rec)||previewDiv.value!==selected)return;
+    if(!recs.value.includes(rec)||previewDivOverride.value!==selected)return;
     const note=previewResolutionNote(asset.W,asset.H,result.width,result.height,jpegPlans.get(result.blob)?.limits);
     const format = result.blob.type === 'image/png' ? '服务端 PNG' : '服务端缓存 JPG';
     const layout=`${format} · ${source ? '整图概览档位' : '概览请求'} ${previewDivLabel(div)}${note?' · '+note:''} · 缓存定期清理`;
@@ -3351,7 +3368,7 @@ export const useViewerStore = defineStore('viewer', () => {
   }
 
   /* ---------------- 盘阵场景（阶段4：读服务端生成的预览 JPG，route='jpg'） ----------------
-     JPG 即显示产物（各边 ÷2…÷32、当前档位见 viewer.previewDiv 的稀疏采样 + 直方图均衡已由服务端生成好）：不再读原始
+     JPG 是按预览策略采样并均衡后的显示产物，不再读原始
      TIF 字节、不做二次拉伸、不本地导出 JPG（服务端生成的 JPG 即交付物）。掩码仍照旧 ——
      缩略图坐标按元数据 W/H 换算回全分辨率（thumbToOrig scale 来自 rec.W/H 而非
      probe，所以 JPG 尺寸变了也不影响掩码位置）。 */
@@ -3379,7 +3396,7 @@ export const useViewerStore = defineStore('viewer', () => {
     const control = ownedControl??loadControlFor(rec);
     await control?.checkpoint('解码服务端 JPG');
     const my = ++rec.token;                     // 领号：JPG 要接管像素了
-    const requestedDiv = previewDiv.value;
+    const override = previewDivOverride.value;
     const plan = jpegPlans.get(blob);
     const reuse = plan?.artifactId && plan.artifactId === rec.previewPlan?.artifactId
       && rec.route === 'jpg' && (rec.src || rec.previewPixelsDeferred)
@@ -3389,7 +3406,7 @@ export const useViewerStore = defineStore('viewer', () => {
       : control ? await control.wait(decodeJpgToCanvas(blob)) : await decodeJpgToCanvas(blob);
     const decodeMs = reuse ? 0 : performance.now() - decodeStarted;
     await control?.checkpoint('装载服务端预览');
-    if (previewDiv.value !== requestedDiv) return false;
+    if (previewDivOverride.value !== override) return false;
     if (!stillWanted() || rec.token !== my || !recs.value.includes(rec)) return false;
     const tw = cv.width, th = cv.height;
     const previousSize = preserveView && rec.thumb
@@ -3439,9 +3456,7 @@ export const useViewerStore = defineStore('viewer', () => {
       rec.sceneDir, rec.viewerRole);
     // 默认是服务端生成预览那份的口径；拖本地 jpg 升级进来的那条路自报来源
     // （它的像素是用户拖进来的原图，写成「服务端已生成」与事实不符）。
-    // 尺度报当前档位 —— 取图的两处调用点都按 `previewDiv.value` 生成，所以
-    // 「刚拿到手的这张是按哪一档生成的」就是它（用户若在取图途中又拖了滑块，
-    // 文案最多早一拍，下次打开即对齐）。
+    // 记录请求尺度供缓存判断，显示尺寸以解码结果为准。
     const sizeNote = previewResolutionNote(rec.W, rec.H, tw, th, plan ? rec.previewPlan?.limits : undefined);
     rec.layout = layout
       ?? (coarseTile ? `服务端 PNG 概览 · ${tw}×${th}`
@@ -3718,7 +3733,7 @@ export const useViewerStore = defineStore('viewer', () => {
     const card = rec.card;
     if (!card) return Promise.resolve();
     let div = effectivePreviewDiv(rec);
-    const selected = previewDiv.value;
+    const selected = previewDivOverride.value;
     const key = rec.id + '|' + div + '|' + (card.row.srcRev ?? '');
     const flying = cardFetchInflight.get(key);
     if (flying && (flying.token === rec.token || flying.token === rec.token+1) && !flying.control?.signal.aborted) return flying.promise;
@@ -3736,7 +3751,7 @@ export const useViewerStore = defineStore('viewer', () => {
         const owner=intent.control;
         const mutableMask = rec.stageKind === 'mask' && rec.tileDisplay === 'binary' && rec.previewOnly;
         const wanted = () => stillWanted() && rec.token === intent.token
-          && recs.value.includes(rec) && previewDiv.value === selected && !owner.signal.aborted;
+          && recs.value.includes(rec) && previewDivOverride.value === selected && !owner.signal.aborted;
         phase('正在准备服务端 JPG 缓存…');
         const loadOverview = async () => {
           let asset: PreviewAsset;
@@ -3816,7 +3831,7 @@ export const useViewerStore = defineStore('viewer', () => {
         const applied = await applySceneJpgToRec(rec, card.meta, blob, undefined, true, stillWanted);
         if (applied) rec.detailDiv = div;
       } catch (e) {
-        if (rec.token === intent.token && recs.value.includes(rec) && previewDiv.value === selected) throw e;
+        if (rec.token === intent.token && recs.value.includes(rec) && previewDivOverride.value === selected) throw e;
       }
     })().finally(() => {
       if (cardFetchInflight.get(key) === intent) cardFetchInflight.delete(key);
@@ -3956,7 +3971,8 @@ export const useViewerStore = defineStore('viewer', () => {
     }
     if (!wanted()) return false;
     if (rec.tileSource && !tiles) throw new Error('新版本的原生瓦片尚不可读，请稍后重试');
-    const div = tiles ? overviewDiv(meta.W, meta.H, previewDiv.value) : previewDiv.value;
+    const requested = previewRequestDiv(meta);
+    const div = tiles ? overviewDiv(meta.W, meta.H, requested) : requested;
     let blob: Blob | undefined;
     let loadedDiv = row.previewDiv ?? div;
     if (loadJpeg) {
@@ -3997,22 +4013,46 @@ export const useViewerStore = defineStore('viewer', () => {
       && panes.value.some(p => p.rec?.id === id);
   }
 
-  function fineTuneTarget(): FineTuneTarget | null {
+  function fineTuneImage() {
     const rec = activeRec.value;
     if (!rec?.thumb || !rec.sceneId || !rec.srcRev || rec.previewOnly
         || rec.stageKind === 'nosr' || rec.stageKind === 'mask' || drawMode.value) return null;
+    return { rec, thumb: rec.thumb, scene_id: rec.sceneId, revision: rec.srcRev };
+  }
+
+  function fineTuneMaskTarget(): FineTuneOpenTarget | null {
+    const image = fineTuneImage();
+    if (!image) return null;
+    const { rec, thumb, scene_id, revision } = image;
+    const area = currentViewRect();
+    const middle: Pt = area ? [(area.x0 + area.x1) / 2, (area.y0 + area.y1) / 2]
+      : [thumb.width / 2, thumb.height / 2];
+    let anchor = thumbToDisplaySource(...middle, thumb.width, thumb.height, rec.W, rec.H);
+    const selected = rec.maskRois?.[roiSelIndex()];
+    if (selected?.length) {
+      const points = maskExportPoints(rec, selected);
+      const xs = points.map(p => p[0]), ys = points.map(p => p[1]);
+      anchor = [(Math.min(...xs) + Math.max(...xs)) / 2, (Math.min(...ys) + Math.max(...ys)) / 2];
+    }
+    return { id: rec.id, scene_id, revision, center: clampSourcePixel(anchor, rec.W, rec.H) };
+  }
+
+  function fineTuneTarget(): FineTuneTarget | null {
+    const image = fineTuneImage();
+    if (!image) return null;
+    const { rec, thumb, scene_id, revision } = image;
     const { w, h } = activePaneRect();
     const { scale, ox, oy } = view.value;
-    if (!(scale > 0 && w > 0 && h > 0 && rec.thumb.width > 0 && rec.thumb.height > 0)) return null;
+    if (!(scale > 0 && w > 0 && h > 0 && thumb.width > 0 && thumb.height > 0)) return null;
     const toSource = (x: number, y: number) =>
-      thumbToDisplaySource((x - ox) / scale, (y - oy) / scale, rec.thumb!.width, rec.thumb!.height, rec.W, rec.H);
+      thumbToDisplaySource((x - ox) / scale, (y - oy) / scale, thumb.width, thumb.height, rec.W, rec.H);
     const [left, top] = toSource(0, 0);
     const [right, bottom] = toSource(w, h);
     const x0 = Math.max(0, left), y0 = Math.max(0, top), x1 = Math.min(rec.W, right), y1 = Math.min(rec.H, bottom);
     if (x0 >= x1 || y0 >= y1) return null;
     const center = clampSourcePixel([(x0 + x1) / 2, (y0 + y1) / 2], rec.W, rec.H);
     const selected = rec.maskRois?.[roiSelIndex()];
-    return { id: rec.id, scene_id: rec.sceneId, revision: rec.srcRev, center,
+    return { id: rec.id, scene_id, revision, center,
       viewport: [Math.floor(x0), Math.floor(y0), Math.ceil(x1), Math.ceil(y1)],
       polygon: selected?.length ? maskExportPoints(rec, selected) : undefined };
   }
@@ -4806,12 +4846,11 @@ export const useViewerStore = defineStore('viewer', () => {
     }
   }
 
-  /** Commit a preview level and refresh visible server images without refitting. */
+  /** Pin a preview tier for regression fixtures and refresh their visible images. */
   function setPreviewDiv(div: number) {
-    if (!(SCENE_PREVIEW_DIVS as readonly number[]).includes(div) || div === previewDiv.value) return;
-    previewDiv.value = div;
+    if (!(SCENE_PREVIEW_DIVS as readonly number[]).includes(div) || div === previewDivOverride.value) return;
+    previewDivOverride.value = div;
     stopImageLoad();
-    savePreviewDiv(div);
     // 交替对比的两张都在同一块画布上轮换，换档位时一起重取，不然翻到另一张还是旧档。
     const flickerIds = compareMode.value === 'flicker' && flickerPair.value
       ? [flickerPair.value.a, flickerPair.value.b] : [];
@@ -4819,16 +4858,16 @@ export const useViewerStore = defineStore('viewer', () => {
     const rows = recs.value.filter(rec => visible.has(rec.id));
     void (async () => {
       for (const rec of rows) {
-        if (previewDiv.value !== div) return;
-        if (rec.route === 'jpg' && (rec.sceneId || rec.previewAsset) && rec.detailDiv!==effectivePreviewDiv(rec,div)) await reloadPreviewLevel(rec, div);
+        if (previewDivOverride.value !== div) return;
+        if (rec.route === 'jpg' && (rec.sceneId || rec.previewAsset) && rec.detailDiv!==effectivePreviewDiv(rec)) await reloadPreviewLevel(rec);
         else if (rec.route === 'sparse' || rec.route === 'chunked' || rec.route === 'utif') await decodeRec(rec, true);
       }
     })().catch(error => { if (!isLoadAbort(error)) showErr(error instanceof Error ? error.message : String(error)); });
   }
 
-  async function reloadPreviewLevel(rec: ViewerRec, selectedDiv: number): Promise<void> {
-    if (!loadControlFor(rec) || loadControlFor(rec)!.signal.aborted) return withImageLoad(rec, () => reloadPreviewLevel(rec, selectedDiv), undefined);
-    const div=effectivePreviewDiv(rec,selectedDiv);
+  async function reloadPreviewLevel(rec: ViewerRec): Promise<void> {
+    if (!loadControlFor(rec) || loadControlFor(rec)!.signal.aborted) return withImageLoad(rec, () => reloadPreviewLevel(rec), undefined);
+    const div=effectivePreviewDiv(rec);
     const control = loadControlFor(rec)!;
     if(rec.previewAsset){await loadPreviewAsset(rec,rec.previewAsset,control);return;}
     await control.checkpoint('切换服务端预览');
@@ -5750,7 +5789,7 @@ export const useViewerStore = defineStore('viewer', () => {
    *  `<stem>_preview.jpg` —— 产物会落成 `<产物名>_preview.jpg`，正是这条路要的。 */
   function bakeDropPreview(rec: ViewerRec): void {
     if (!rec.sceneId) return;
-    void fetchDropSceneJpg(loadSrConfig(), rec.sceneId, previewDiv.value)
+    void fetchDropSceneJpg(loadSrConfig(), rec.sceneId, effectivePreviewDiv(rec))
       .catch(() => { /* 静默：见上 */ });
   }
 
@@ -5785,7 +5824,7 @@ export const useViewerStore = defineStore('viewer', () => {
       const res = await apiSceneSiblings(cfg, sid);
       const item = nosrItemOf(res);
       if (!item) return;                  // 盘上没有那份：什么都不做
-      const div=imagePreviewDiv(previewDiv.value,item.kind,{W:item.W??0,H:item.H??0},siblingPanSize(res));
+      const div=previewRequestDiv(item,item.kind,siblingPanSize(res));
       if(!wholeJpegFits(item.W??0,item.H??0,div))return; // Do not bake an oversized hidden JPG.
       await fetchSceneJpg(cfg, siblingRow(res, item), div);
     })().catch(() => {
@@ -5937,7 +5976,7 @@ export const useViewerStore = defineStore('viewer', () => {
     if (!loadControlFor(rec)) return withImageLoad(rec, () => linkServerPath(id, path), undefined);
     const control = loadControlFor(rec)!;
     const token = ++rec.token;
-    const div = previewDiv.value;
+    const override = previewDivOverride.value;
     const cfg = loadSrConfig();
     await control.checkpoint('核对源文件');
     const fingerprint = rec.previewAsset?.fingerprint ?? await control.wait(sourceFingerprint(rec.file));
@@ -5959,6 +5998,7 @@ export const useViewerStore = defineStore('viewer', () => {
       return;
     }
     await control.checkpoint('获取服务端预览');
+    const div = previewRequestDiv(res.row);
     let blob: Blob;
     try { blob = await control.request(signal => fetchSceneJpg(cfg, res.row, div, undefined, signal), '获取服务端预览'); }
     catch (error) {
@@ -5966,7 +6006,7 @@ export const useViewerStore = defineStore('viewer', () => {
       rec.linkNote = '源文件已核对；服务端预览不可用，正在使用本地预览。';
       await decodeRec(rec, true); return;
     }
-    if (rec.token !== token || !recs.value.includes(rec) || previewDiv.value !== div) throw new Error('影像或预览档位已变化，请重新关联');
+    if (rec.token !== token || !recs.value.includes(rec) || previewDivOverride.value !== override) throw new Error('影像已变化，请重新关联');
     try { await applySceneJpgToRec(rec, {
       name: rec.name, W: res.row.W, H: res.row.H, sceneId: res.row.id,
       lqPath: res.resolved.sr_capable ? res.resolved.dir : null,
@@ -6069,7 +6109,8 @@ export const useViewerStore = defineStore('viewer', () => {
     }
     if (!localJpg && res.resolved.read_only) return false;
     const rp = res.row.rasterPreview;
-    const useServer = localJpg && !!rp && rasterPreviewWins(rp, previewDiv.value);
+    const div = previewRequestDiv(res.row);
+    const useServer = localJpg && !!rp && rasterPreviewWins(rp, div);
     try {
       await control?.checkpoint('获取服务端预览');
       let blob: Blob;
@@ -6078,7 +6119,7 @@ export const useViewerStore = defineStore('viewer', () => {
       } else {
         // 未走服务端时那句 layout 自报来源；走服务端时传 undefined，让
         // openSceneJpg 用默认的「服务端已生成」——那才准确。
-        const pending = (signal?: AbortSignal) => fetchDropSceneJpg(loadSrConfig(), res.row.id, previewDiv.value,
+        const pending = (signal?: AbortSignal) => fetchDropSceneJpg(loadSrConfig(), res.row.id, div,
                                        (text) => {
           if (r === activeRec.value && (!control || imageLoadOwner?.control === control)) showMask('正在关联盘阵场景…', text, false);
         }, signal);
@@ -6365,7 +6406,8 @@ export const useViewerStore = defineStore('viewer', () => {
     stretchMode, activeStretch, drawMode, drawTool, pendingRect, pendingPts, hoverPt, hoverRoi, flashRoi,
     histogramScope,histogramTarget,histogramRec,stretchLink,sharedStretchReason,histogramSnapshot,setStretchBounds,setStretchCurve,setToneAdjustment,setStretchLink,resetHistogramStretch,finishStretchInteraction,
     repairToneShared: computed(() => !!repairTonePair.value && stretchLink.value === 'shared'),
-    previewDiv,
+    previewDiv: computed(() => previewRequestDiv(activeRec.value ?? { W: 0, H: 0 })),
+    previewRequestDiv, renderedLod,
     wandTol, merging, overlay, toast, error, modal,
     imageLoad, pauseImageLoad, resumeImageLoad, stopImageLoad, downloadLocalPreview,
     sidebarCollapsed, busy, srBusy,
@@ -6374,7 +6416,7 @@ export const useViewerStore = defineStore('viewer', () => {
     importPanel, importSubmitting, importError, importPreference, importSelection, saveImportPreference,
     openImportPreferences, confirmImportPanel, cancelImportPanel,
     removeRec, activate, openSceneJpg, fetchTiledSceneOverview, openLocalImage, openPreviewAsset, displayImageRefresh, restoreWorkspace,
-    fineTuneTarget, refreshFineTunedPan, fineTunePublication, lastFineTunePublication, publishFineTune,
+    fineTuneTarget, fineTuneMaskTarget, refreshFineTunedPan, fineTunePublication, lastFineTunePublication, publishFineTune,
     requestedFineTuneDraft, canPreviewFineTuneDraft,
     fineTuneCompare, fineTuneCompareSources, fineTuneCompareVersion,
     fineTuneCompareWanted, fineTuneCompareAvailable, fineTuneCompareOpening, toggleFineTuneCompare, closeFineTuneCompare, selectFineTuneCompare,

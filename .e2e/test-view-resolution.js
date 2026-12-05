@@ -16,6 +16,7 @@ async function main() {
       await page.setViewport({ width: 1440, height: 880, deviceScaleFactor: dpr });
       await page.goto('http://127.0.0.1:5179/tests/image-open.html?tileDebug=1');
       await page.waitForFunction(() => window.imageOpenTest);
+      assert.equal(await page.$('[data-e2e="preview-div"]'), null);
       await page.evaluate(async () => {
         const { store } = window.imageOpenTest;
         const image = document.createElement('canvas');
@@ -66,6 +67,7 @@ async function main() {
         JSON.parse(document.querySelector('.view-canvas').dataset.tilePresentation || '[]')[0]?.targetLOD === value, {}, level);
       const shot = name => dpr === 1 && page.screenshot({ path: path.join(out, tag + '-' + name + '.png') });
       assert.equal((await hiddenLabels()).length, 0);
+      await page.waitForFunction(() => document.querySelector('[data-e2e="sb-lod"]')?.textContent === '原尺寸预览');
       await shot('no-tile');
       await page.evaluate(() => {
         const { store } = window.imageOpenTest;
@@ -78,8 +80,28 @@ async function main() {
         store.fit();
       });
       await page.waitForFunction(() =>
-        JSON.parse(document.querySelector('.view-canvas').dataset.tilePresentation || '[]')[0]?.visible > 0);
+        document.querySelector('[data-e2e="sb-lod"]')?.textContent?.startsWith('概览约 1/'));
+      assert.equal(await page.evaluate(() => window.lodFixture.requested.length), 0);
       await shot('overview');
+      assert.ok(await page.$('.tb-view-actions [data-e2e="cmp-primary"] svg'));
+      assert.ok(await page.$('.tb-view-actions [data-e2e="native-zoom"]'));
+
+      await page.evaluate(() => {
+        const { store } = window.imageOpenTest;
+        const rec = store.activeRec;
+        const coarse = document.createElement('canvas');
+        coarse.width = Math.ceil(rec.W / 512);
+        coarse.height = Math.ceil(rec.H / 512);
+        coarse.getContext('2d').drawImage(rec.thumb, 0, 0, coarse.width, coarse.height);
+        rec.thumb = coarse;
+        rec.tileOverviewKey = rec.tileSource.key;
+        store.fit();
+        store.renderTick++;
+      });
+      await page.waitForFunction(() =>
+        document.querySelector('[data-e2e="sb-lod"]')?.textContent === '概览约 1/510.05');
+      assert.equal(await page.evaluate(() => window.lodFixture.requested.length), 0);
+
       await page.click('[data-e2e="native-zoom"]');
       await waitLevel(0);
       await page.waitForFunction(() => window.lodFixture.requested.includes(0));
@@ -92,7 +114,8 @@ async function main() {
       });
       await page.waitForFunction(() => {
         const state = JSON.parse(document.querySelector('.view-canvas').dataset.tilePresentation)[0];
-        return state.readyLOD === 0 && state.drawn === state.visible && state.visible > 0;
+        return state.readyLOD === 0 && state.drawn === state.visible && state.visible > 0
+          && document.querySelector('[data-e2e="sb-lod"]')?.textContent === '瓦片 L0';
       });
       assert.equal((await hiddenLabels()).length, 0);
       assert.equal(await page.evaluate(() => window.lodFixture.fail), false);
@@ -116,7 +139,7 @@ async function main() {
         await store.activate(jpeg, 'B');
         store.fit();
         await store.activate(tiled, 'A');
-        store.fit();
+        store.zoomNative();
       });
       await page.waitForFunction(() => {
         const panes = JSON.parse(document.querySelector('.view-canvas').dataset.tilePresentation || '[]');

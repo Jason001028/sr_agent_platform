@@ -169,7 +169,7 @@ def fine_tune_router(resolve):
             params = None
         else:
             if not (-upper <= req.brightness <= upper
-                    and 0 <= req.sharpness <= 100 and -100 <= req.contrast <= 100):
+                    and -100 <= req.sharpness <= 100 and -100 <= req.contrast <= 100):
                 raise ValueError('微调参数超出范围')
             params = {'brightness': req.brightness, 'sharpness': req.sharpness, 'contrast': req.contrast}
         result = tune.transact(binding, center, polygon, params, undo=undo)
@@ -221,7 +221,7 @@ def fine_tune_router(resolve):
     async def auto_tune_region(req: ApplyRequest, request: Request):
         _, binding, center, polygon, upper = handle(get_session, req.token)
         if not (-upper <= req.brightness <= upper
-                and 0 <= req.sharpness <= 100 and -100 <= req.contrast <= 100):
+                and -100 <= req.sharpness <= 100 and -100 <= req.contrast <= 100):
             raise HTTPException(422, '微调参数超出范围')
         if req.token in active_tunes or len(active_tunes) >= 2:
             raise WorkCapacityError('智能调参正在计算，请稍后重试')
