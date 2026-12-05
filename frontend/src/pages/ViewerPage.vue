@@ -64,6 +64,7 @@ function syncPlatformSettings() {
 onMounted(() => {
   mountE2EHooks();      // window.__viewer（浏览器回归 + 真机验收）
   void viewer.loadPlatformSettings();
+  void viewer.restoreWorkspace();
   document.addEventListener('visibilitychange', onVisibility);
   window.addEventListener('focus', syncPlatformSettings);
 });

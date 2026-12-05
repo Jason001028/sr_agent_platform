@@ -132,6 +132,7 @@ beforeEach(() => {
   setActivePinia(createPinia());
   vi.clearAllMocks();
   localStorage.clear();
+  sessionStorage.clear();
   window.history.replaceState(null, "", "/");
   streamCbs = null;
   vi.mocked(apiBatchSnapshot).mockResolvedValue(snapshot());
@@ -221,6 +222,20 @@ describe('attach / associate', () => {
     expect(await batch.associate(null)).toBe(false);
     expect(batch.goalId).toBeNull();
     expect(vi.mocked(apiBatchSnapshot)).not.toHaveBeenCalled();
+  });
+
+  it('restores the tab-selected paused task ahead of a newer running task', async () => {
+    const initial = useBatchGoalStore();
+    vi.mocked(apiBatchSnapshot).mockResolvedValue(snapshot({ goal_id: 'paused-goal', status: 'PAUSED' }));
+    await initial.attach('paused-goal');
+    initial.detach();
+    setActivePinia(createPinia());
+    const restored = useBatchGoalStore();
+    vi.mocked(apiBatchGoals).mockResolvedValue([goal('new', 's1'), goal('paused-goal', 's1', 'PAUSED')]);
+    expect(await restored.associate('s1')).toBe(true);
+    expect(restored.goalId).toBe('paused-goal');
+    expect(restored.paused).toBe(true);
+    expect(apiBatchControl).not.toHaveBeenCalled();
   });
 });
 

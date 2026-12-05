@@ -18,6 +18,8 @@ const tools: Record<string, [string, string]> = {
   read_skill: ['正在读取任务操作指引', '正在结合操作指引分析'],
   read_skill_resource: ['正在读取操作指引附件', '正在结合指引附件分析'],
   prepare_repair: ['正在准备修复计划', '正在核对修复计划'],
+  prepare_sr_fine_tune: ['正在核对微调范围', '正在准备微调草稿'],
+  auto_tune_sr_result: ['正在计算智能调参建议', '正在整理微调草稿'],
   start_repair: ['正在启动修复任务', '正在核对启动回执'],
   inspect_repair_workspace: ['正在质检工作区', '正在整理质检结果'],
   query_batch_repair: ['正在查询修复进度', '正在整理修复进度'],
@@ -30,6 +32,7 @@ const actions: Record<string, string> = {
   present_spatial_annotations:'生成空间批注', request_clarification:'请求用户确认', fix_bad_lines:'处理影像坏线',
   detect_repair_item:'检测差异', build_repair_mask:'生成掩码', submit_repair_item:'提交 SR',
   verify_repair_output:'验证 SR 产物', assess_repair_effect:'回检修复效果',
+  prepare_sr_fine_tune:'准备超分结果微调', auto_tune_sr_result:'一键智能调参',
 };
 export function toolActionLabel(name: string): string { return actions[name] ?? '执行工具操作'; }
 export function startActivity(hasImages = false, hasRegion = false): ChatActivity {

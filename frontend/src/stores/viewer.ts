@@ -8,6 +8,7 @@ import { tourImageFromEvidence, tourPairRefusal } from '../lib/tourCompare';
 import { precisePairReason } from '../lib/compareCapabilities';
 import { decodeJpegBitmap } from '../lib/jpegBitmap';
 import { registerViewerContext, snapshotViewer } from '../lib/viewerContext.js';
+import { readTabState, writeTabState } from '../lib/tabState';
 /**
  * stores/viewer.ts — 查看器状态 + 编排（tif-viewer.html 交互层 Vue 化）
  * ------------------------------------------------------------------
@@ -72,7 +73,7 @@ import {
   apiGetSettings, apiSaveSettings,
   forgetScenePreviewBlobs,
 } from '../lib/api.js';
-import type { FineTuneParams, FineTuneRevision, FineTuneTarget } from '../lib/fineTune';
+import type { FineTuneDraft, FineTuneParams, FineTuneRevision, FineTuneTarget } from '../lib/fineTune';
 import { fineTuneCompare as fetchFineTunePair, fineTuneCompareDisplay, FineTuneRequestError, writeFineTune, type FineTuneCompareVersion } from '../lib/fineTune';
 import type { RepairCompensationBounds, RepairCompensationKey, RepairCompensationSettings, SceneResolveResult, SceneSibling, SceneSiblings } from '../lib/api.js';
 import { classifyImages, imageKindOf, isZeroLengthImageFile,
@@ -1121,7 +1122,7 @@ export const useViewerStore = defineStore('viewer', () => {
   let fineTuneCompareRequest: AbortController | undefined;
   const fineTuneCompareIdentity = computed(() => {
     const rec = activeRec.value;
-    return compareMode.value === 'off' && rec?.thumb && rec.sceneId && rec.lqPath && rec.srcRev && !rec.previewOnly
+    return compareMode.value === 'off' && rec?.thumb && rec.sceneId && rec.srcRev && !rec.previewOnly
       ? JSON.stringify([rec.id, rec.sceneId, rec.srcRev]) : null;
   });
   const fineTuneCompareAvailable = ref(false);
@@ -2340,8 +2341,10 @@ export const useViewerStore = defineStore('viewer', () => {
   }
 
   /** 手势期间主画布该用的小源；不在手势中返回 null（保持全分辨率）。 */
-  function gestureSourceFor(rec: ViewerRec): KitCanvas | null {
-    return gestureActive.value ? screenPreviewFor(rec) : null;
+  function gestureSourceFor(rec: ViewerRec, deviceScale: number): KitCanvas | null {
+    if (!gestureActive.value || !rec.thumb) return null;
+    const edge = Math.max(rec.thumb.width, rec.thumb.height);
+    return edge * deviceScale <= SCREEN_PREVIEW_EDGE ? screenPreviewFor(rec) : null;
   }
 
   /* ---------------- 点选清单 ---------------- */
@@ -3477,6 +3480,100 @@ export const useViewerStore = defineStore('viewer', () => {
     return rec.id;
   }
 
+  const workspaceKey = 'sr.viewer.workspace.v1';
+  type SavedCard = {
+    id: number;
+    meta?: SceneOpenMeta;
+    size?: number;
+    asset?: PreviewAsset;
+    discovered?: boolean;
+    role?: ViewerRec['viewerRole'];
+    label?: string;
+    favAt?: number;
+  };
+  let workspaceRestored = false;
+
+  function savedCard(rec: ViewerRec): SavedCard | null {
+    if (rec.pending) return null;
+    const card: SavedCard = { id: rec.id, favAt: rec.fav ? (rec.favAt ?? 0) : undefined };
+    if (rec.sceneId && rec.W > 0 && rec.H > 0) {
+      // Business scenes may acquire a new revision while the tab is closed.
+      // Discovered comparison inputs retain their existing pinned revision.
+      const srcRev = rec.discoveredTiff ? rec.srcRev ?? rec.card?.row.srcRev ?? null : null;
+      card.meta = {
+        name: rec.name, W: rec.W, H: rec.H, sceneId: rec.sceneId,
+        lqPath: rec.lqPath, sceneDir: rec.sceneDir, stageKind: rec.stageKind,
+        stageSuffix: rec.resolvedSuffix ?? rec.card?.meta.stageSuffix, srcRev,
+        previewOnly: rec.previewOnly, previewPanSize: rec.previewPanSize,
+      };
+      card.size = rec.size;
+      card.discovered = rec.discoveredTiff;
+      card.role = rec.viewerRole;
+      card.label = rec.stageLabel;
+      return card;
+    }
+    if (!rec.previewAsset) return null;
+    card.asset = rec.previewAsset;
+    return card;
+  }
+
+  watch(() => ({ active: activeId.value, cards: recs.value.map(savedCard).filter(Boolean) }), value => {
+    if (workspaceRestored) writeTabState(workspaceKey, value);
+  });
+
+  async function restoreWorkspace(): Promise<void> {
+    if (workspaceRestored) return;
+    workspaceRestored = true;
+    const saved = readTabState<{ active: number | null; cards: SavedCard[] }>(workspaceKey);
+    if (!Array.isArray(saved?.cards)) return;
+    let active: number | undefined;
+    for (const card of saved.cards) {
+      if (!card) continue;
+      const { meta, asset } = card;
+      let rec: ViewerRec | undefined;
+      if (meta?.sceneId && meta.W > 0 && meta.H > 0) {
+        const existing = recs.value.find(item => item.sceneId === meta.sceneId);
+        if (existing) {
+          if (card.id === saved.active) active = existing.id;
+          continue;
+        }
+        const id = insertSceneCard(meta, {
+          id: meta.sceneId, name: meta.name, W: meta.W, H: meta.H, srcRev: meta.srcRev,
+          size_bytes: card.size ?? 0, lq_path: meta.lqPath, rel: null, jpgUrl: null, hasPreview: false,
+          fake: false, satellite: null, sensor: null, date: null,
+        }, undefined, true);
+        rec = recs.value.find(item => item.id === id);
+        if (rec) {
+          rec.discoveredTiff = card.discovered;
+          rec.viewerRole = card.role;
+          rec.stageLabel = card.label;
+          rec.srcRev = meta.srcRev;
+          if (card.discovered) rec.stageKind = meta.stageKind;
+        }
+      } else if (asset?.id && asset.W > 0 && asset.H > 0) {
+        const existing = recs.value.find(item => item.previewAsset?.id === asset.id);
+        if (existing) {
+          if (card.id === saved.active) active = existing.id;
+          continue;
+        }
+        void openPreviewAsset(asset, true);
+        rec = recs.value.at(-1);
+      }
+      if (!rec) continue;
+      if (card.favAt !== undefined) { rec.fav = true; rec.favAt = card.favAt; }
+      if (card.id === saved.active) active = rec.id;
+    }
+    if (active !== undefined && activeId.value === null && !busy.value) {
+      try { await activate(active, undefined, 'follow'); }
+      catch (error) {
+        if (!isLoadAbort(error)) {
+          const rec = recs.value.find(item => item.id === active);
+          if (rec) failRec(rec, error);
+        }
+      }
+    }
+  }
+
   /* ---------------- 一键解析：占位卡 ----------------
      先按清单行把「排队中」的卡片排满，再随着后端进度原地补齐身份与状态 —— 卡片
      一张张冒出来会拖成几十秒的慢镜头，先排满则是一眼看到全貌，之后只有状态在动。
@@ -3605,30 +3702,58 @@ export const useViewerStore = defineStore('viewer', () => {
         // Diff A/B preload owns independent controls. All candidate roles use
         // the same bounded cache; legacy fallback requires 404.
         const owner=intent.control;
+        const mutableMask = rec.stageKind === 'mask' && rec.tileDisplay === 'binary' && rec.previewOnly;
+        const wanted = () => stillWanted() && rec.token === intent.token
+          && recs.value.includes(rec) && previewDiv.value === selected && !owner.signal.aborted;
         phase('正在准备服务端 JPG 缓存…');
-        let resolvedAsset:PreviewAsset|undefined;
-        try {
-          resolvedAsset = rec.previewAsset ?? await owner.request(
-            signal => createPreviewAsset({
-              sceneId: rec.sceneId!,
-              ...(rec.discoveredTiff && card.row.srcRev ? { expectedSourceRev: card.row.srcRev } : {}),
-            }, signal), '准备服务端概览');
-        } catch(error) {
-          if(isLoadAbort(error)||owner.signal.aborted)throw error;
-          if(rec.discoveredTiff || rec.tileDisplay === 'binary' || !(error instanceof ImageOpenError&&error.status===404))throw error;
-        }
-        if(resolvedAsset) {
-          const asset=resolvedAsset;
-          if((!rec.discoveredTiff&&(asset.W!==rec.W||asset.H!==rec.H))||(card.row.srcRev&&asset.sourceRev!==card.row.srcRev))throw new Error('候选影像源版本或尺寸已变化，请刷新候选');
+        const loadOverview = async () => {
+          let asset: PreviewAsset;
+          try {
+            asset = (!mutableMask ? rec.previewAsset : undefined) ?? await owner.request(
+              signal => createPreviewAsset({
+                sceneId: rec.sceneId!,
+                ...(mutableMask ? { followMaskRevision: true }
+                  : rec.discoveredTiff && card.row.srcRev ? { expectedSourceRev: card.row.srcRev } : {}),
+              }, signal), '准备服务端概览');
+          } catch (error) {
+            if (owner.signal.aborted || rec.discoveredTiff || rec.tileDisplay === 'binary'
+                || !(error instanceof ImageOpenError && error.status === 404)) throw error;
+            return null;
+          }
+          if (!wanted()) return null;
+          const fixedSize = !rec.discoveredTiff || (mutableMask && rec.W > 0 && rec.H > 0);
+          if ((fixedSize && (asset.W !== rec.W || asset.H !== rec.H))
+              || (!mutableMask && card.row.srcRev && asset.sourceRev !== card.row.srcRev)) {
+            throw new Error('候选影像源版本或尺寸已变化，请刷新候选');
+          }
           let source = rec.tileSource?.asset.id === asset.id ? rec.tileSource
             : await owner.request(signal => openTileSource(asset, signal), '检查影像窗口');
           if (rec.tileDisplay === 'binary') {
             if (!source?.info.displayProfiles) throw new Error('服务端黑白掩码预览不可用');
             source = withTileDisplay(source, 'binary');
           }
-          if (source) div = overviewDiv(asset.W, asset.H, div);
-          const result=await owner.request(signal=>readAssetOverview(asset,source,div,signal,phase),'服务端影像概览');
-          if(!stillWanted()||rec.token!==intent.token||!recs.value.includes(rec)||previewDiv.value!==selected)return;
+          const overview = source ? overviewDiv(asset.W, asset.H, div) : div;
+          const result = await owner.request(signal => readAssetOverview(asset, source, overview, signal, phase), '服务端影像概览');
+          return { asset, source, result, overview };
+        };
+
+        let loaded: Awaited<ReturnType<typeof loadOverview>>;
+        for (let attempt = 0; ; attempt++) {
+          try {
+            loaded = await loadOverview();
+            break;
+          } catch (error) {
+            if (!wanted()) throw error;
+            if (!mutableMask || !(error instanceof ImageOpenError) || error.status !== 409
+                || !/(源文件.*变化|源 TIFF.*变化|Source changed)/i.test(error.message)) throw error;
+            if (attempt >= 1) throw new Error('掩码仍在更新，请稍后重新打开');
+            phase('掩码已更新，正在读取新版本…');
+          }
+        }
+        if (!wanted()) return;
+        if (loaded) {
+          const { asset, source, result, overview } = loaded;
+          div = overview;
           phase('正在解码并装载影像概览…');intent.token++;
           const note=previewResolutionNote(asset.W,asset.H,result.width,result.height,jpegPlans.get(result.blob)?.limits);
           const format = result.blob.type === 'image/png' ? '服务端 PNG' : '服务端缓存 JPG';
@@ -3641,6 +3766,9 @@ export const useViewerStore = defineStore('viewer', () => {
           }
           const applied = await applySceneJpgToRec(rec, meta, result.blob, layout, true, stillWanted, owner, source);
           if(applied){rec.previewAsset=markRaw(asset);
+            if (mutableMask) rec.card = markRaw({
+              row: { ...card.row, srcRev: asset.sourceRev, size_bytes: asset.size }, meta,
+            });
             rec.localPreviewJpeg=markRaw(result.blob);rec.detailDiv=div;renderTick.value++;
             if (rec.discoveredTiff) {
               rec.status = '已打开';
@@ -3775,22 +3903,57 @@ export const useViewerStore = defineStore('viewer', () => {
     }
   }
 
-  /** Atomic, user-requested refresh; keep old pixels/ROI/camera until JPEG decode succeeds. */
+  /** Keep the old image and its native tiles until the replacement is verified and decoded. */
   async function displayImageRefresh(id: number, meta: SceneOpenMeta, row: SceneRow,
-      blob: Blob, stillWanted: () => boolean): Promise<boolean> {
+      loadJpeg: (() => Promise<Blob>) | undefined, stillWanted: () => boolean): Promise<boolean> {
     const rec = recs.value.find(r => r.id === id);
-    if (!rec || !row.previewDiv || !row.srcRev || drawMode.value || !stillWanted()) return false;
+    if (!rec || !row.srcRev || drawMode.value || !stillWanted()) return false;
+    const expected = rec.token;
+    const wanted = () => rec.token === expected && recs.value.includes(rec) && stillWanted() && !drawMode.value;
+    let asset: PreviewAsset | undefined;
+    let tiles: TileSource | null = null;
+    try {
+      asset = await createPreviewAsset({ sceneId: row.id, expectedSourceRev: row.srcRev });
+      if (!wanted()) return false;
+      if (asset.sourceRev !== row.srcRev || asset.W !== meta.W || asset.H !== meta.H) {
+        throw new ImageOpenError('新成果的版本或尺寸已变化，请重新查看', 409);
+      }
+      tiles = await openTileSource(asset);
+    } catch (error) {
+      if (!unavailableTiles(error)) throw error;
+    }
+    if (!wanted()) return false;
+    if (rec.tileSource && !tiles) throw new Error('新版本的原生瓦片尚不可读，请稍后重试');
+    const div = tiles ? overviewDiv(meta.W, meta.H, previewDiv.value) : previewDiv.value;
+    let blob: Blob | undefined;
+    let loadedDiv = row.previewDiv ?? div;
+    if (loadJpeg) {
+      try { blob = await loadJpeg(); }
+      catch (error) { if (!tiles) throw error; }
+    }
+    if (!wanted()) return false;
+    if (!blob) {
+      loadedDiv = div;
+      if (tiles) blob = (await coarseAssetOverview(tiles, div)).blob;
+      else {
+        blob = await fetchDropSceneJpg(loadSrConfig(), row.id, div);
+        if (jpegPlans.get(blob)?.source.version !== row.srcRev) throw new Error('新成果版本已变化，请重新查看');
+      }
+    }
+    if (!wanted()) return false;
     const wasShown = panes.value.some(p => p.rec?.id === id);
     const old = activeRec.value;
     const priorSize = old?.thumb ? { w: old.thumb.width, h: old.thumb.height } : null;
     const priorView = { ...(activeSide.value === 'B' ? viewB.value : viewA.value) };
     const sameGroup = !!old?.sceneDir && old.sceneDir === meta.sceneDir;
-    const applied = await applySceneJpgToRec(rec, meta, blob, undefined, true, stillWanted);
+    const applied = await applySceneJpgToRec(rec, meta, blob, undefined, true, stillWanted, undefined, tiles);
     if (!applied || !stillWanted()) return false;
-    rec.detailDiv = row.previewDiv;
+    rec.detailDiv = loadedDiv;
+    if (asset) rec.previewAsset = markRaw(asset);
     rec.card = markRaw({ row: { ...row, thumbnail_url: null }, meta });
-    rec.file = markRaw(new File([blob], meta.name + '.jpg', { type: 'image/jpeg' }));
-    await activate(id, undefined, 'follow', row.previewDiv);
+    const png = blob.type === 'image/png';
+    rec.file = markRaw(new File([blob], meta.name + (png ? '.png' : '.jpg'), { type: png ? 'image/png' : 'image/jpeg' }));
+    await activate(id, undefined, 'follow', loadedDiv);
     if (!wasShown && sameGroup && priorSize && rec.thumb && compareMode.value !== 'flicker') {
       const side = activeSide.value, rect = rectForSide(side);
       setSideView(side, remapViewForImage(priorView, priorSize, { w: rec.thumb.width, h: rec.thumb.height }, rect.w, rect.h));
@@ -3804,18 +3967,31 @@ export const useViewerStore = defineStore('viewer', () => {
 
   function fineTuneTarget(): FineTuneTarget | null {
     const rec = activeRec.value;
-    if (!rec?.thumb || !rec.sceneId || !rec.lqPath || rec.previewOnly
+    if (!rec?.thumb || !rec.sceneId || !rec.srcRev || rec.previewOnly
         || rec.stageKind === 'nosr' || rec.stageKind === 'mask' || drawMode.value) return null;
-    const area = currentViewRect();
-    const middle: Pt = area ? [(area.x0 + area.x1) / 2, (area.y0 + area.y1) / 2]
-      : [rec.thumb.width / 2, rec.thumb.height / 2];
-    const center = clampSourcePixel(thumbToDisplaySource(...middle, rec.thumb.width, rec.thumb.height, rec.W, rec.H), rec.W, rec.H);
+    const { w, h } = activePaneRect();
+    const { scale, ox, oy } = view.value;
+    if (!(scale > 0 && w > 0 && h > 0 && rec.thumb.width > 0 && rec.thumb.height > 0)) return null;
+    const toSource = (x: number, y: number) =>
+      thumbToDisplaySource((x - ox) / scale, (y - oy) / scale, rec.thumb!.width, rec.thumb!.height, rec.W, rec.H);
+    const [left, top] = toSource(0, 0);
+    const [right, bottom] = toSource(w, h);
+    const x0 = Math.max(0, left), y0 = Math.max(0, top), x1 = Math.min(rec.W, right), y1 = Math.min(rec.H, bottom);
+    if (x0 >= x1 || y0 >= y1) return null;
+    const center = clampSourcePixel([(x0 + x1) / 2, (y0 + y1) / 2], rec.W, rec.H);
     const selected = rec.maskRois?.[roiSelIndex()];
     return { id: rec.id, scene_id: rec.sceneId, revision: rec.srcRev, center,
+      viewport: [Math.floor(x0), Math.floor(y0), Math.ceil(x1), Math.ceil(y1)],
       polygon: selected ? maskExportPoints(rec, selected) : undefined };
   }
 
   const fineTunePublication = ref({ busy: false, refreshing: false, error: '' });
+  const requestedFineTuneDraft = shallowRef<FineTuneDraft>();
+  function canPreviewFineTuneDraft(draft: FineTuneDraft): boolean {
+    const rec = activeRec.value;
+    return !!rec?.thumb && !rec.previewOnly && !drawMode.value && !busy.value && !fineTunePublication.value.busy
+      && rec.sceneId === draft.scene_id && rec.srcRev === draft.revision;
+  }
   const lastFineTunePublication = shallowRef<{ id: number; revision: FineTuneRevision }>();
   async function publishFineTune(id: number, token: string, params?: FineTuneParams): Promise<boolean> {
     if (fineTunePublication.value.busy) return false;
@@ -3840,7 +4016,7 @@ export const useViewerStore = defineStore('viewer', () => {
 
   async function refreshFineTunedPan(id: number, result: FineTuneRevision): Promise<boolean> {
     const rec = recs.value.find(row => row.id === id);
-    if (!rec?.sceneId || !rec.lqPath) return false;
+    if (!rec?.sceneId || rec.previewOnly) return false;
     if (activeId.value === id && rec.srcRev !== result.revision) {
       closeFineTuneCompare();
       fineTuneCompareAvailable.value = false;
@@ -6128,7 +6304,7 @@ export const useViewerStore = defineStore('viewer', () => {
 
   registerViewerContext(count => snapshotViewer({ activeRec: activeRec.value,
     selectedIds: selectedIds.value, panes: panes.value,
-    selRoi: roiSelIndex(), drawMode: drawMode.value, drawTool: drawTool.value,
+    selRoi: roiSelIndex(), drawMode: drawMode.value, drawTool: drawTool.value, fineTuneTarget: fineTuneTarget(),
     pendingPts: pendingPts.value, pendingRect: pendingRect.value,
     // 工作区候选集：左侧列表（视觉顺序）里有盘阵场景身份的那些影像，供
     // search_scenes 默认限定检索范围；本地拖入图单列 local_only。
@@ -6165,8 +6341,9 @@ export const useViewerStore = defineStore('viewer', () => {
     addFiles, importPickerAssets, nativePicker, completeNativePicker, stopNativePicker, toggleNativePickerPause,
     importPanel, importSubmitting, importError,
     openImportPreferences, confirmImportPanel, cancelImportPanel,
-    removeRec, activate, openSceneJpg, fetchTiledSceneOverview, openLocalImage, openPreviewAsset, displayImageRefresh,
+    removeRec, activate, openSceneJpg, fetchTiledSceneOverview, openLocalImage, openPreviewAsset, displayImageRefresh, restoreWorkspace,
     fineTuneTarget, refreshFineTunedPan, fineTunePublication, lastFineTunePublication, publishFineTune,
+    requestedFineTuneDraft, canPreviewFineTuneDraft,
     fineTuneCompare, fineTuneCompareSources, fineTuneCompareVersion,
     fineTuneCompareWanted, fineTuneCompareAvailable, fineTuneCompareOpening, toggleFineTuneCompare, closeFineTuneCompare, selectFineTuneCompare,
     // 左侧列表工具条：收藏（置顶）/ 多选 / 批量清理 / 撤回

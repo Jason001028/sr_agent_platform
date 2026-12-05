@@ -16,7 +16,8 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 from SR_code.variants import repair_sr
-from backend.pathguard import ensure_allowed
+from backend.pathguard import ensure_allowed, is_preview_only
+from backend.services import scene_search
 from backend.services.mask import rasterize_polygons
 from backend.services.preview_jpg import source_revision
 from backend.services.raster_window import _gdal, _raster_io
@@ -29,6 +30,17 @@ VALID, MASK, SELECTED = 1, 2, 4
 
 class FineTuneConflict(ValueError):
     pass
+
+
+def published_body(source):
+    source = ensure_allowed(source, kind='file')
+    if is_preview_only(source):
+        raise FineTuneConflict('当前影像仅供预览')
+    pinned = 'PAN.tif' if scene_search.gf07_pan_body(source.parent) == source else None
+    _, body = repair_sr.repair_body(source.parent, pinned)
+    if body != source:
+        raise FineTuneConflict('请打开已完成局部 SR 的正式 PAN')
+    return body
 
 
 @dataclass(frozen=True)
@@ -65,7 +77,7 @@ def bind(store, body, state):
     saved = state['current']
     if saved and identity != saved['identity']:
         saved = None
-    rows = [store.get_sr_task_by_id(saved['task_id'])] if saved else store.list_sr_tasks(limit=1000)
+    rows = [store.get_sr_task_by_id(saved['task_id'])] if saved else store.list_completed_sr_tasks_for_scene(body.parent)
     for task in rows:
         if not task or task['status'] != 'COMPLETED' or not task['config_xml']:
             continue
@@ -219,6 +231,48 @@ def selection(size, center, polygon):
     return x, y, w, h
 
 
+def polygon_pixels(region, polygon):
+    x, y, w, h = region
+    return rasterize_polygons(w, h, [[(px - x, py - y) for px, py in polygon]]) != 0
+
+
+def valid_pixels(band, box, gdal, pixels=None):
+    nodata = band.GetNoDataValue()
+    valid = np.ones((box[3], box[2]), dtype=bool)
+    if nodata is not None:
+        valid &= (pixels if pixels is not None else array(band, box)) != nodata
+    if not band.GetMaskFlags() & gdal.GMF_ALL_VALID:
+        valid &= array(band.GetMaskBand(), box) != 0
+    return valid
+
+
+def region_eligible(binding, center, polygon, viewport):
+    """Check the visible part of the same edit window that /open will use."""
+    assert_binding(binding)
+    gdal = _gdal()
+    with raster(binding.body) as pan, raster(binding.mask) as mask:
+        size = pan.RasterXSize, pan.RasterYSize
+        band = pan.GetRasterBand(1)
+        if pan.RasterCount != 1 or band.DataType != gdal.GDT_UInt16:
+            return False
+        x, y, w, h = selection(size, center, polygon)
+        left, top, right, bottom = viewport
+        if not (0 <= left < right <= size[0] and 0 <= top < bottom <= size[1]):
+            return False
+        x0, y0, x1, y1 = max(x, left), max(y, top), min(x + w, right), min(y + h, bottom)
+        if x1 <= x0 or y1 <= y0:
+            return False
+        visible = x0, y0, x1 - x0, y1 - y0
+        selected = native_mask(mask, visible, size)
+        if polygon:
+            selected &= polygon_pixels(visible, polygon)
+        if not selected.any():
+            return False
+        eligible = bool((selected & valid_pixels(band, visible, gdal)).any())
+    assert_binding(binding)
+    return eligible
+
+
 def frozen_window(binding, center, polygon):
     assert_binding(binding)
     with raster(binding.body) as pan, raster(binding.mask) as mask:
@@ -230,17 +284,13 @@ def frozen_window(binding, center, polygon):
         rx, ry, rw, rh = region
         band = pan.GetRasterBand(1)
         pixels = array(band, box)
-        valid = np.ones_like(pixels, dtype=bool)
-        if spec['nodata'] is not None:
-            valid &= pixels != spec['nodata']
-        if not band.GetMaskFlags() & _gdal().GMF_ALL_VALID:
-            valid &= array(band.GetMaskBand(), box) != 0
+        valid = valid_pixels(band, box, _gdal(), pixels)
         native = native_mask(mask, box, size)
         flags = valid.astype(np.uint8) * VALID | native.astype(np.uint8) * MASK
         core = np.s_[ry - y:ry - y + rh, rx - x:rx - x + rw]
         included = valid[core] & native[core]
         if polygon:
-            included &= rasterize_polygons(rw, rh, [[(px - rx, py - ry) for px, py in polygon]]) != 0
+            included &= polygon_pixels(region, polygon)
         flags[core] |= included.astype(np.uint8) * SELECTED
         if not included.any():
             raise FineTuneConflict('所选范围没有有效修复像元，请在 Viewer 选中原修复区域附近的 ROI')

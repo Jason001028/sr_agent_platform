@@ -31,6 +31,7 @@ import FavoriteStar from './FavoriteStar.vue';
 import ExplorerButton from './ExplorerButton.vue';
 import { useImageRefreshStore } from '../stores/imageRefresh';
 import { normDir } from '../stores/queue';
+import { readTabState, writeTabState } from '../lib/tabState';
 import '../styles/sr-holo-card.css';
 
 const store = useViewerStore();
@@ -41,7 +42,10 @@ const reduced = ref(false);
 const visibleCards = ref<number[]>([]);
 const arriving = ref<number[]>([]);
 const leaving = ref<number[]>([]);
-const closedGroups = ref<string[]>([]);
+const closedGroupsKey = 'sr.viewer.closedGroups';
+const savedClosedGroups = readTabState<string[]>(closedGroupsKey);
+const closedGroups = ref<string[]>(Array.isArray(savedClosedGroups) ? savedClosedGroups : []);
+watch(closedGroups, groups => writeTabState(closedGroupsKey, groups));
 const animationSeen = new Set<string>();
 const previousUnread = new Map<number, boolean>();
 const timers = new Set<ReturnType<typeof setTimeout>>();
@@ -455,7 +459,7 @@ function linkTitle(rec: ViewerRec): string {
                等于没写（用户只看得到「完成，解码耗时…」）。整句理由进 title。 -->
           <div class="tags">
             <template v-if="refresh.entries[rec.id]?.unread">
-              <span class="sr-refresh-card__subtitle">SR 已完成 · 新预览就绪</span>
+              <span class="sr-refresh-card__subtitle">SR 已完成 · 可查看新图</span>
               <button type="button" class="refresh-open" :disabled="refresh.opening !== null" @click.stop="refresh.open(rec.id)">{{ refresh.opening === rec.id ? '加载中…' : '查看新图' }}</button>
             </template>
             <span v-else-if="refresh.preparing[groupOf(rec)]" class="status muted">成果准备中</span>

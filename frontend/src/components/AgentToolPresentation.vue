@@ -8,6 +8,7 @@ import AgentRepairPlanCard from './AgentRepairPlanCard.vue';
 import SceneSearchResultCard from './SceneSearchResultCard.vue';
 import AgentBatchReceipt from './AgentBatchReceipt.vue';
 import AgentAnnotationReference from './AgentAnnotationReference.vue';
+import AgentFineTuneDraftCard from './AgentFineTuneDraftCard.vue';
 const props = defineProps<{ planCardRef?: (key: string, index: number, card: InstanceType<typeof AgentRepairPlanCard> | null) => void; projection: AgentActivityProjection; index: number; sessionKey?: string | null; developerMode?: boolean; resolvePlan?: (data: unknown) => unknown }>();
 const emit = defineEmits<{ openScene: [item: Record<string, unknown>]; planRevised: [source: unknown, replacement: unknown]; toolCallsUpdated: [] }>();
 function registerPlanCard(key: string, card: Element | ComponentPublicInstance | null) {
@@ -37,6 +38,7 @@ function focusResult(event: MouseEvent, key: string) {
       <SceneSearchResultCard v-else-if="step.business === 'scenes'" :data="toolPayload(step.result)" :args="(step.args ?? {}) as Record<string, unknown>" status="completed" @open="emit('openScene', $event)" />
       <AgentBatchReceipt v-else-if="step.business === 'receipt'" :data="step.result?.data" />
       <AgentAnnotationReference v-else-if="step.business === 'annotation'" :data="step.result?.data" />
+      <AgentFineTuneDraftCard v-else-if="step.business === 'fine-tune'" :data="toolPayload(step.result)" />
       <!-- request_clarification keeps the existing GoalClarifications action area. -->
     </div>
   </div>

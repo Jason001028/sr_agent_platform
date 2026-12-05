@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
 import { useViewerStore } from '../stores/viewer';
-import { checkFineTuneReference, fineTuneEligible, openFineTune, suggestFineTune, type FineTuneMeta, type FineTuneParams } from '../lib/fineTune';
+import { checkFineTuneReference, fineTuneEligible, fineTuneRegionEligible, openFineTune, suggestFineTune, type FineTuneDraft, type FineTuneMeta, type FineTuneParams } from '../lib/fineTune';
 import FineTuneComparison from './FineTuneComparison.vue';
 
 const viewer = useViewerStore();
@@ -29,16 +29,21 @@ const brightnessRange = ref(128);
 const latest = computed(() => viewer.lastFineTunePublication);
 const eligible = ref(false);
 const checking = ref(false);
-const canOpen = computed(() => eligible.value && !!viewer.activeRec?.thumb && !viewer.drawMode);
-const canUndo = computed(() => canOpen.value && latest.value?.id === viewer.activeRec?.id && latest.value?.revision.undo_available);
+const checkingRegion = ref(false);
+const verifiedRegion = ref('');
+const target = computed(() => eligible.value && !viewer.drawMode ? viewer.fineTuneTarget() : null);
+const regionKey = computed(() => target.value ? JSON.stringify(target.value) : '');
+const canOpen = computed(() => !!regionKey.value && verifiedRegion.value === regionKey.value);
+const canUndo = computed(() => eligible.value && !!viewer.activeRec?.thumb && !viewer.drawMode
+  && latest.value?.id === viewer.activeRec?.id && latest.value?.revision.undo_available);
 watch([
   () => viewer.activeRec?.id, () => viewer.activeRec?.sceneId, () => viewer.activeRec?.srcRev,
-  () => viewer.activeRec?.lqPath, () => viewer.activeRec?.previewOnly, () => viewer.activeRec?.stageKind,
+  () => viewer.activeRec?.previewOnly, () => viewer.activeRec?.stageKind,
 ], (_, __, cleanup) => {
   eligible.value = false;
   checking.value = false;
   const rec = viewer.activeRec;
-  if (!rec?.sceneId || !rec.lqPath || rec.previewOnly || rec.stageKind === 'nosr' || rec.stageKind === 'mask') return;
+  if (!rec?.sceneId || !rec.srcRev || rec.previewOnly || rec.stageKind === 'nosr' || rec.stageKind === 'mask') return;
   const request = new AbortController();
   cleanup(() => request.abort());
   checking.value = true;
@@ -46,6 +51,20 @@ watch([
     .then(result => { if (!request.signal.aborted) eligible.value = result; })
     .catch(() => { /* Keep the entry disabled while the product cannot be verified. */ })
     .finally(() => { if (!request.signal.aborted) checking.value = false; });
+}, { immediate: true });
+watch(regionKey, (key, _, cleanup) => {
+  verifiedRegion.value = '';
+  const current = target.value;
+  checkingRegion.value = !!current;
+  if (!key || !current) return;
+  const request = new AbortController();
+  const timer = setTimeout(() => {
+    void fineTuneRegionEligible(current, request.signal).then(result => {
+      if (!request.signal.aborted && regionKey.value === key && result) verifiedRegion.value = key;
+    }).catch(() => { /* Keep the entry disabled until the region is verified. */ })
+      .finally(() => { if (!request.signal.aborted) checkingRegion.value = false; });
+  }, 200);
+  cleanup(() => { clearTimeout(timer); request.abort(); });
 }, { immediate: true });
 const roiLabel = ref('');
 let sourceId = 0;
@@ -196,16 +215,19 @@ watch(params, () => {
   }
 });
 
-async function open() {
-  if (!canOpen.value) return;
-  const target = viewer.fineTuneTarget();
-  if (!target) return;
+async function open(draft?: FineTuneDraft) {
+  if (draft ? !viewer.canPreviewFineTuneDraft(draft) : !canOpen.value) return;
+  const selection = draft ? {
+    id: viewer.activeRec!.id, scene_id: draft.scene_id, revision: draft.revision, ...draft.region,
+  } : target.value;
+  if (!selection) return;
   close();
   error.value = '';
-  sourceId = target.id;
+  sourceId = selection.id;
   const roi = viewer.roiSelIndex();
   const total = viewer.activeRec?.maskRois?.length ?? 0;
-  roiLabel.value = roi >= 0 ? `局部修复 · ${String(roi + 1).padStart(2, '0')}/${String(total).padStart(2, '0')}` : '局部修复';
+  roiLabel.value = draft ? 'Agent 微调草稿'
+    : roi >= 0 ? `局部修复 · ${String(roi + 1).padStart(2, '0')}/${String(total).padStart(2, '0')}` : '局部修复';
   reset();
   boundaryBefore.value = boundaryAfter.value = null;
   changed.value = 0;
@@ -217,11 +239,19 @@ async function open() {
   if (ticket !== generation) return;
   dialog.value?.showModal();
   try {
-    const sample = await openFineTune(target);
+    const sample = await openFineTune(selection);
     if (ticket !== generation) return;
+    if (draft && (sample.meta.revision !== draft.revision
+        || Math.abs(draft.params.brightness) > sample.meta.upper)) {
+      throw new Error('微调草稿与当前 PAN 版本或 DN 范围不一致，请重新生成草稿');
+    }
     meta.value = sample.meta;
     void checkReference(sample.meta.token);
     brightnessRange.value = Math.min(sample.meta.upper, sample.meta.brightness_step);
+    if (draft) {
+      brightnessRange.value = Math.max(brightnessRange.value, Math.abs(draft.params.brightness));
+      Object.assign(params, draft.params);
+    }
     rendering.value = true;
     worker = new Worker(new URL('../lib/fineTune.worker.ts', import.meta.url), { type: 'module' });
     worker.onmessage = ({ data }) => {
@@ -259,6 +289,12 @@ async function open() {
   }
 }
 
+watch(() => viewer.requestedFineTuneDraft, draft => {
+  if (!draft) return;
+  viewer.requestedFineTuneDraft = undefined;
+  if (!active.value) void open(draft);
+}, { flush: 'post', immediate: true });
+
 async function publish(undo = false) {
   const revision = active.value ? meta.value : latest.value?.revision;
   if (!revision?.token || busy.value || tuning.value || (!undo && (invalid.value || rendering.value || !changed.value))) return;
@@ -281,8 +317,8 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
     <button v-if="canUndo" type="button" class="outbtn" :disabled="busy" @click="publish(true)">撤销微调</button>
     <span v-if="!active && viewer.fineTunePublication.error" role="alert">{{ viewer.fineTunePublication.error }}</span>
     <button type="button" class="outbtn" :disabled="!canOpen || busy" data-e2e="fine-tune"
-      :title="canOpen ? '选中局部 ROI，或将修复区域置于视野中央' : checking ? '正在核对超分结果' : viewer.drawMode ? '请先退出掩码绘制' : '仅已核验的局部超分产物可微调'"
-      @click="open">超分结果微调</button>
+      :title="viewer.drawMode ? '请先退出掩码绘制' : checking || checkingRegion ? '正在核对当前修复区域' : canOpen ? '当前视野可以微调' : eligible ? '请将修复区域移至视野中央，或选中视野内的修复 ROI' : '仅已核验的局部超分产物可微调'"
+      @click="open()">超分结果微调</button>
   </div>
   <Teleport to="body">
     <dialog v-if="active" ref="dialog" class="fine-dialog" aria-labelledby="fine-title"

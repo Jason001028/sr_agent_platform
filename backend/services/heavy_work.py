@@ -81,6 +81,8 @@ class HeavyWork:
         return await self._read(self.resolver, self.resolve_slots, "resolve_admitted", fn, args)
 
     async def score(self, fn, *args):
+        if self.score_admitted >= 2:
+            raise WorkCapacityError('智能调参正在计算，请稍后重试')
         return await self._read(self.scorer, self.score_slots, "score_admitted", fn, args)
 
     async def _read(self, executor, slots, counter, fn, args):

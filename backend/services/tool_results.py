@@ -12,9 +12,10 @@ from backend.services.trajectory import _redact
 from backend.tools.contract import Tool, ToolRegistry, err, ok
 
 
-REPAIR_HISTORY_TOOLS = frozenset({
+STRUCTURED_HISTORY_TOOLS = frozenset({
     "inspect_repair_workspace", "query_batch_repair", "get_repair_workspace",
     "list_repair_items", "get_repair_item",
+    "prepare_sr_fine_tune", "auto_tune_sr_result",
 })
 
 

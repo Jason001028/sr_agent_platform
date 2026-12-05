@@ -63,7 +63,7 @@ def _execute_tool(state, goal, tc, invoke):
         "search_scenes", "sr_job_status", "read_tool_result",
         "prepare_batch_repair", "query_batch_repair",
         "prepare_repair", "get_repair_workspace", "list_repair_items",
-        "get_repair_item", "inspect_repair_workspace",
+        "get_repair_item", "inspect_repair_workspace", "prepare_sr_fine_tune", "auto_tune_sr_result",
     } or (tc["name"] == "fix_bad_lines" and not args.get("output_path"))
     # Unknown extension tools are conservatively non-replayable.
     key = _intent_key(store, goal["session_id"], tc["id"])
@@ -252,6 +252,7 @@ def run_round(state, goal):
         resume=True,
         durable=True,
         registry=state.tool_registry,
+        context=getattr(state, "context", None),
         chat=getattr(state, "goal_chat", None),
         before_model=reserve_model,
         goal_status_provider=lambda: current_lease.get().check(store),

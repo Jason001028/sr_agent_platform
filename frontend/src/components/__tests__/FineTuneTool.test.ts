@@ -2,15 +2,20 @@
 import { expect, it, vi } from 'vitest';
 import { createApp, h, nextTick, reactive } from 'vue';
 
-const state = vi.hoisted(() => ({ viewer: {} as any, eligible: vi.fn(), open: vi.fn(), suggest: vi.fn(), reference: vi.fn() }));
+const state = vi.hoisted(() => ({ viewer: {} as any, eligible: vi.fn(), region: vi.fn(), open: vi.fn(), suggest: vi.fn(), reference: vi.fn() }));
 vi.mock('../../stores/viewer', () => ({ useViewerStore: () => state.viewer }));
 vi.mock('../../lib/fineTune', () => ({ fineTuneEligible: state.eligible, openFineTune: state.open,
-  suggestFineTune: state.suggest, checkFineTuneReference: state.reference }));
+  fineTuneRegionEligible: state.region, suggestFineTune: state.suggest, checkFineTuneReference: state.reference }));
 vi.mock('../FineTuneComparison.vue', () => ({ default: { render: () => null } }));
 import FineTuneTool from '../FineTuneTool.vue';
 
-it('keeps the toolbar button disabled until the current image revision is verified', async () => {
-  state.viewer = reactive({ activeRec: null, drawMode: false, fineTunePublication: { busy: false, refreshing: false, error: '' } } as any);
+it('only enables the toolbar button for the current verified image and viewport', async () => {
+  state.viewer = reactive({ activeRec: null, drawMode: false, center: [8, 8],
+    fineTunePublication: { busy: false, refreshing: false, error: '' },
+    fineTuneTarget: () => ({ id: state.viewer.activeRec.id, scene_id: state.viewer.activeRec.sceneId,
+      revision: state.viewer.activeRec.srcRev, center: state.viewer.center, viewport: [0, 0, 32, 32] }) } as any);
+  const regions = new Map<number, { resolve: (result: boolean) => void; signal: AbortSignal }>();
+  state.region.mockImplementation((target, signal) => new Promise<boolean>(resolve => regions.set(target.center[0], { resolve, signal })));
   const pending = new Map<string, { resolve: (result: boolean) => void; signal: AbortSignal }>();
   state.eligible.mockImplementation((id: string, _revision: string, signal: AbortSignal) =>
     new Promise<boolean>(resolve => pending.set(id, { resolve, signal })));
@@ -23,7 +28,7 @@ it('keeps the toolbar button disabled until the current image revision is verifi
     expect(button.classList.contains('outbtn')).toBe(true);
     expect(button.disabled).toBe(true);
 
-    const image = { id: 1, sceneId: 'old', lqPath: '/scene', thumb: {}, srcRev: 'v1', stageKind: 'input' };
+    const image = { id: 1, sceneId: 'old', lqPath: null, thumb: {}, srcRev: 'v1', stageKind: 'input' };
     state.viewer.activeRec = image;
     await nextTick();
     state.viewer.activeRec = { ...image, id: 2, sceneId: 'current', stageKind: 'product' };
@@ -35,9 +40,19 @@ it('keeps the toolbar button disabled until the current image revision is verifi
     expect(button.disabled).toBe(true);
 
     pending.get('current')!.resolve(true);
-    await Promise.resolve();
+    await vi.waitFor(() => expect(regions.has(8)).toBe(true));
+    expect(button.disabled).toBe(true);
+    state.viewer.center = [12, 8];
+    await vi.waitFor(() => expect(regions.has(12)).toBe(true));
+    expect(regions.get(8)?.signal.aborted).toBe(true);
+    regions.get(8)!.resolve(true);
+    regions.get(12)!.resolve(false);
     await nextTick();
-    expect(button.disabled).toBe(false);
+    expect(button.disabled).toBe(true);
+    state.viewer.center = [16, 8];
+    await vi.waitFor(() => expect(regions.has(16)).toBe(true));
+    regions.get(16)!.resolve(true);
+    await vi.waitFor(() => expect(button.disabled).toBe(false));
     state.viewer.drawMode = true;
     await nextTick();
     expect(button.disabled).toBe(true);
@@ -52,15 +67,17 @@ it('keeps the toolbar button disabled until the current image revision is verifi
 });
 
 it('fills only the open draft, rejects duplicate clicks, and clears the draft on reopen', async () => {
-  const target = { id: 1, scene_id: 'pan', revision: 'v1', center: [8, 8] };
-  const publishFineTune = vi.fn();
+  const target = { id: 1, scene_id: 'pan', revision: 'v1', center: [8, 8], viewport: [0, 0, 16, 16] };
+  const publishFineTune = vi.fn().mockResolvedValue(true);
   state.viewer = reactive({ activeRec: { id: 1, sceneId: 'pan', lqPath: '/scene', thumb: {}, srcRev: 'v1' },
     fineTunePublication: { busy: false, refreshing: false, error: '' }, fineTuneTarget: () => target,
-    roiSelIndex: () => -1, publishFineTune });
+    roiSelIndex: () => -1, publishFineTune, requestedFineTuneDraft: undefined,
+    canPreviewFineTuneDraft: (draft: { revision: string }) => draft.revision === state.viewer.activeRec.srcRev });
   state.eligible.mockResolvedValue(true);
+  state.region.mockResolvedValue(true);
   state.reference.mockResolvedValue(undefined);
   state.open.mockImplementation(async () => ({
-    meta: { token: 'session', box: [0, 0, 2, 2], upper: 4095, brightness_step: 16 },
+    meta: { token: 'session', revision: state.viewer.activeRec.srcRev, box: [0, 0, 2, 2], upper: 4095, brightness_step: 16 },
     pixels: new Uint16Array(4),
   }));
   let resolve!: (value: object) => void;
@@ -82,7 +99,9 @@ it('fills only the open draft, rejects duplicate clicks, and clears the draft on
   app.mount(host);
   const waitFrame = async () => { for (let i = 0; i < 5; i++) await nextTick(); };
   const open = async () => {
-    host.querySelector<HTMLButtonElement>('[data-e2e="fine-tune"]')!.click();
+    const entry = host.querySelector<HTMLButtonElement>('[data-e2e="fine-tune"]')!;
+    await vi.waitFor(() => expect(entry.disabled).toBe(false));
+    entry.click();
     await waitFrame();
   };
   const field = (key: string) => document.querySelector<HTMLInputElement>(`#fine-${key}`)!;
@@ -120,6 +139,17 @@ it('fills only the open draft, rejects duplicate clicks, and clears the draft on
     resolve({ recommended: { brightness: 99, sharpness: 0, contrast: 0 }, windows: 4, improved: true });
     await waitFrame();
     expect(document.querySelector('#fine-brightness')).toBeNull();
+    const draft = { kind: 'sr_fine_tune_draft.v1', scene_id: 'pan', revision: 'v1', mode: 'auto',
+      region: { center: [8, 8], viewport: [0, 0, 16, 16] }, params: { brightness: 20, sharpness: 2, contrast: -3 } };
+    state.viewer.requestedFineTuneDraft = draft;
+    await waitFrame();
+    expect(document.querySelector('#fine-brightness')).toBeNull();
+    state.viewer.requestedFineTuneDraft = { ...draft, revision: 'next' };
+    await waitFrame();
+    expect(['brightness', 'sharpness', 'contrast'].map(key => field(key).valueAsNumber)).toEqual([20, 2, -3]);
+    expect(publishFineTune).not.toHaveBeenCalled();
+    document.querySelector<HTMLButtonElement>('.fine-apply')!.click();
+    expect(publishFineTune).toHaveBeenCalledWith(2, 'session', draft.params);
   } finally {
     app.unmount();
     Object.assign(dialogPrototype, methods);

@@ -22,3 +22,4 @@ class AppContext:
     scenes_root: Optional[Path]
     poll_sec: float
     raster_runner: Optional[object] = None
+    score_runner: Optional[object] = None

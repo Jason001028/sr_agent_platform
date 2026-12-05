@@ -4,9 +4,11 @@ Fill convention (Pillow ImageDraw.polygon): vertices are pixel centers and the
 fill is inclusive of the boundary — a square [2,2]..[7,7] covers 6x6 = 36 px.
 """
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
@@ -93,6 +95,25 @@ class TestWriters(unittest.TestCase):
             write_mask_tif(mask, p)
             back = np.asarray(Image.open(p))
             np.testing.assert_array_equal(back, mask)
+
+    def test_new_tiff_is_complete_before_replacing_published_mask(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / 'PAN_mask.tif'
+            write_mask_tif(np.zeros((4, 6), dtype=np.uint8), target)
+            replace = os.replace
+
+            def checked_replace(temporary, destination):
+                self.assertEqual(destination, target)
+                with Image.open(destination) as previous, Image.open(temporary) as staged:
+                    self.assertEqual(previous.getpixel((0, 0)), 0)
+                    self.assertEqual(staged.getpixel((0, 0)), 255)
+                    staged.load()
+                replace(temporary, destination)
+
+            with patch('backend.services.mask.os.replace', side_effect=checked_replace) as publish:
+                write_mask_tif(np.ones((4, 6), dtype=np.uint8), target)
+                self.assertEqual(publish.call_count, 1)
+            self.assertEqual(list(Path(d).iterdir()), [target])
 
 
 class TestPolygonCentroid(unittest.TestCase):

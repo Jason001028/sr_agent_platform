@@ -182,6 +182,29 @@ def test_rejects_changed_publication_mask(pan_scene):
         tune.bind(store, pan, tune.read_state(pan))
 
 
+def test_viewport_probe_checks_visible_mask_polygon_and_pan_validity(monkeypatch):
+    pixels = np.full((16, 16), 100, dtype=np.uint16)
+    pixels[7, 7] = 0
+    mask = np.zeros((16, 16), dtype=np.uint8)
+    mask[7, 7] = mask[8, 8] = 255
+
+    def dataset(data):
+        band = SimpleNamespace(DataType=2, GetNoDataValue=lambda: 0, GetMaskFlags=lambda: 1,
+                               ReadAsArray=lambda x, y, w, h: data[y:y+h, x:x+w])
+        return SimpleNamespace(RasterCount=1, RasterXSize=16, RasterYSize=16,
+                               GetRasterBand=lambda _: band)
+
+    binding = SimpleNamespace(body='pan', mask='mask')
+    monkeypatch.setattr(tune, 'assert_binding', lambda _: None)
+    monkeypatch.setattr(tune, '_gdal', lambda: SimpleNamespace(GDT_UInt16=2, GMF_ALL_VALID=1))
+    monkeypatch.setattr(tune, 'raster', lambda key: nullcontext(dataset(pixels if key == 'pan' else mask)))
+    assert not tune.region_eligible(binding, (8, 8), None, (0, 0, 6, 6))
+    assert not tune.region_eligible(binding, (8, 8), None, (7, 7, 8, 8))
+    assert tune.region_eligible(binding, (8, 8), None, (8, 8, 9, 9))
+    assert not tune.region_eligible(binding, (8, 8), [(6, 6), (9, 6), (6, 9)], (7, 7, 10, 10))
+    assert tune.region_eligible(binding, (8, 8), [(6, 6), (12, 6), (6, 12)], (7, 7, 10, 10))
+
+
 def test_worker_compensation_golden_vector():
     pixels = np.array([[10, 20, 30, 40], [50, 30, 65, 80], [90, 100, 110, 120]], dtype=np.uint16)
     flags = np.array([[1, 3, 1, 1], [3, 7, 7, 3], [1, 1, 1, 1]], dtype=np.uint8)
@@ -212,7 +235,8 @@ def test_fine_tune_eligibility_requires_the_exact_published_revision(tmp_path, m
     receipt = debug / ("_SRREPAIR_" + hashlib.sha256(config.read_bytes()).hexdigest() + ".json")
 
     class Store:
-        def list_sr_tasks(self, limit):
+        def list_completed_sr_tasks_for_scene(self, directory):
+            assert directory == scene
             return [{"status": "COMPLETED", "config_xml": str(config), "task_id": 1,
                      "params": {"lq_path": str(scene)}}]
 
@@ -246,6 +270,14 @@ def test_fine_tune_eligibility_requires_the_exact_published_revision(tmp_path, m
         assert eligible(client, "body", source_revision(body))
         assert not eligible(client, "body", "stale")
         assert not eligible(client, "sibling")
+        probe = {"scene_id": "body", "revision": source_revision(body), "center": [1, 1], "viewport": [0, 0, 3, 3]}
+        endpoint = '/api/fine-tune/region-eligibility'
+        with patch.object(tune, 'region_eligible', return_value=False) as check:
+            assert client.post(endpoint, json=probe).json() == {'eligible': False}
+            assert check.call_args.args[1:] == ((1, 1), None, (0, 0, 3, 3))
+            check.reset_mock()
+            assert client.post(endpoint, json={**probe, 'revision': 'stale'}).json() == {'eligible': False}
+            check.assert_not_called()
         compare = "/api/fine-tune/compare"
         request = {"scene_id": "body", "revision": source_revision(body)}
         assert client.post(compare, json={**request, "probe": True}).json() == {"available": False}
@@ -284,7 +316,7 @@ def test_fine_tune_eligibility_requires_the_exact_published_revision(tmp_path, m
             pending.setattr(tune, "recover", recover)
             pending.setattr(repair_sr, "repair_run_directory", lambda *_: nullcontext())
             pending.setattr(tune, "frozen_window", lambda *_: (
-                np.zeros((1, 1), dtype=np.uint16), np.zeros((1, 1), dtype=np.uint8), {"upper": 255},
+                np.zeros((1, 1), dtype=np.uint16), np.zeros((1, 1), dtype=np.uint8), {"upper": 4095},
             ))
             assert eligible(client, "body")
             assert not calls
@@ -307,18 +339,33 @@ def test_fine_tune_eligibility_requires_the_exact_published_revision(tmp_path, m
                 assert (binding.body, binding.mask, center, polygon) == (body, mask, (0, 0), None)
                 checkpoint()
                 assert threading.current_thread().name.startswith('raster_')
-                return ([], {}, body, repair_sr.pan_identity(body), 0)
+                raw = np.tile(np.arange(34, dtype=np.uint16) * 34 + 550, (34, 1))
+                flags = np.full(raw.shape, tune.VALID, dtype=np.uint8)
+                flags[1:-1, 1:-1] |= tune.MASK | tune.SELECTED
+                reference = raw[1:-1, 1:-1].reshape(16, 2, 16, 2).mean(axis=(1, 3)) + 20
+                window = fine_tune.repair_auto_tune.make_window(
+                    raw, flags, np.zeros_like(raw), reference, (2, 2))
+                return ([window] * 4, {'pivot': 1100, 'upper': 4095, 'nodata': None},
+                        body, repair_sr.pan_identity(body), 0)
+
+            score_samples = fine_tune.repair_auto_tune.score_samples
 
             def score(sample, current, checkpoint):
                 assert current == (1, 2, 3)
-                checkpoint()
                 assert threading.current_thread().name.startswith('raster-score')
-                return {"recommended": {"brightness": 20, "sharpness": 0, "contrast": 0}}
+                return score_samples(sample, current, checkpoint)
 
             pending.setattr(fine_tune.repair_auto_tune, 'load_samples', samples)
             pending.setattr(fine_tune.repair_auto_tune, 'score_samples', score)
-            pending.setattr(Store, 'list_sr_tasks', lambda *_args, **_kwargs: pytest.fail('AutoTune queried SQLite'))
-            assert client.post(endpoint, json=params).json()['recommended']['brightness'] == 20
+            pending.setattr(Store, 'list_completed_sr_tasks_for_scene',
+                            lambda *_args, **_kwargs: pytest.fail('AutoTune queried SQLite'))
+            response = client.post(endpoint, json=params)
+            assert response.status_code == 200
+            result = response.json()
+            assert result['improved'] is True
+            assert result['recommended']['brightness'] == 20
+            holdout = result['quality']['holdout']
+            assert holdout['recommended']['score'] < holdout['current_manual']['score']
             assert body.read_bytes() == b'fixture'
         mask.write_bytes(b"changed mask")
         assert not eligible(client, "body")

@@ -1571,6 +1571,8 @@ def create_app() -> FastAPI:
         scenes_root=root,
         poll_sec=app.state.poll_sec,
         raster_runner=lambda fn: app.state.heavy_work.background_executor().submit(fn).result(),
+        score_runner=lambda fn: asyncio.run_coroutine_threadsafe(
+            app.state.heavy_work.score(fn), app.state.heavy_work.loop).result(),
     )
     app.include_router(platform_router)
     # Durable goals are opt-in for callers; mounting the read/write API is
@@ -1907,6 +1909,7 @@ def create_app() -> FastAPI:
         # 同景目录，且只在第一阶段全落空时展开（见下面两处 scan 调用）。在这里先置空
         # 是因为 path 分支不经过构造它的那段代码。
         late: list[tuple[str, str]] = []
+        candidate_info = None
         kf_stage_parents: list[str] = []
         # 404 的补充说明：反推按「成像日 + 次日」找了**两天**时，得让用户知道
         # 这件事，否则他看见两条只差一天的路径只会更懵（见 infer_scene_paths）。
@@ -2219,7 +2222,7 @@ def create_app() -> FastAPI:
         # 独立产物保留自己的环节与 TIFF 源，提交权限仍由本体判定。
         hit: Optional[tuple[Path, Path, str, str, Path]] = None
 
-        def scan(cands: list[tuple[str, str]]
+        def scan(cands: list[tuple[str, str]], *, require_unique: bool = False
                  ) -> Optional[tuple[Path, Path, str, str, Path]]:
             """按顺序挑第一条成立的候选；每条不成立的原因都记进 `reasons`。
 
@@ -2228,6 +2231,7 @@ def create_app() -> FastAPI:
             一起给（`<目录名>.jpg`），给裸 stem 会掉进「栅格」那一支去比字节数，
             于是每条候选都被判「字节数不符」—— 明明名字都对上了。
             """
+            found = None
             for cand, fp_name in cands:
                 try:
                     ensure_allowed(cand)
@@ -2300,12 +2304,25 @@ def create_app() -> FastAPI:
                             f"且同级要有同名栅格）")
                         continue
                     kind, suffix, raster = stage
-                return d, inp, kind, suffix, raster
-            return None
+                if not require_unique:
+                    return d, inp, kind, suffix, raster
+                if found is not None:
+                    raise HTTPException(409, "GF07 完整景名命中多个生产目录，请用实际景级目录打开")
+                found = d, inp, kind, suffix, raster
+            return found
 
         hit = scan(tried)
         if hit is None and late:
             hit = scan(late)
+        if hit is None and candidate_info is not None:
+            try:
+                discovered = scene_resolve.gf07_fallback_candidates(candidate_info, name)
+            except scene_resolve.SceneLookupError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            if discovered is not None:
+                hit = scan(discovered, require_unique=True)
+                if hit is None:
+                    day_note += "；" + scene_resolve.GF07_FALLBACK_MISS
         if hit is None:
             raise HTTPException(status_code=404,
                                 detail="没找到合法场景目录 —— "

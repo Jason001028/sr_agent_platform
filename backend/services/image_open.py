@@ -27,7 +27,7 @@ from starlette.concurrency import run_in_threadpool
 
 from backend.api import paths
 from backend.pathguard import ensure_preview_allowed, to_posix_array_path
-from backend.services import preview_cache, scene_resolve
+from backend.services import preview_cache, scene_resolve, scene_search
 from backend.services.preview_jpg import (build_preview_pixels, scene_dims, source_revision,
     cache_meta, preview_candidates, PREVIEW_RULE_VERSION, PREVIEW_JPG_QUALITY,
     preview_pixel_key, preview_plan, preview_source, rule_stamp)
@@ -254,6 +254,11 @@ class ImageOpen:
         path = Path(path)
         if path.suffix.lower() not in SUFFIXES:
             raise HTTPException(415, '支持 TIFF、JPG、JPEG、PNG')
+        def identity(st):
+            return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+        original = path.stat()
+        rev = source_revision(path)
         dims = scene_dims(path, prefer_tiff=True)
         if not dims:
             # scene_dims intentionally only accepts TIFF in some deployments.
@@ -261,19 +266,26 @@ class ImageOpen:
                 with Image.open(path) as im:
                     dims = dict(W=im.width, H=im.height)
             except Exception as exc:
+                if source_revision(path) != rev:
+                    raise HTTPException(409, '源文件在读取期间变化') from exc
                 raise HTTPException(422, f'无法读取影像尺寸：{exc}') from exc
-        rev = source_revision(path)
-        size = path.stat().st_size
-        with path.open('rb') as stream:
-            samples = []
-            for offset in (0,max(0,(size-4096)//2),max(0,size-4096)):
-                stream.seek(offset); samples.append(base64.b64encode(stream.read(4096)).decode())
-        if source_revision(path) != rev:
-            raise HTTPException(409, '源文件在读取期间变化')
+        size = original.st_size
+        try:
+            with path.open('rb') as stream:
+                if identity(os.fstat(stream.fileno())) != identity(original):
+                    raise HTTPException(409, '源文件在读取期间变化')
+                samples = []
+                for offset in (0,max(0,(size-4096)//2),max(0,size-4096)):
+                    stream.seek(offset); samples.append(base64.b64encode(stream.read(4096)).decode())
+            source = preview_source(path, dims['W'], dims['H'], rev, uploaded=uploaded)
+            if identity(path.stat()) != identity(original):
+                raise HTTPException(409, '源文件在读取期间变化')
+        except FileNotFoundError as exc:
+            raise HTTPException(409, '源文件在读取期间变化') from exc
         ident = ident or _mapped_id(path, rev)
         meta = dict(id=ident, name=name or path.name, path=str(path.resolve()), uploaded=uploaded,
                     W=dims['W'], H=dims['H'], sourceRev=rev, size=size,
-                    source=preview_source(path, dims['W'], dims['H'], rev, uploaded=uploaded),
+                    source=source,
                     fingerprint=dict(name=name or path.name,size=size,samples=samples), expires=time.time()+self.ttl)
         self.save(ident, meta)
         return self.public(meta)
@@ -285,14 +297,17 @@ class ImageOpen:
 
     def resolve(self, body):
         expected_revision = body.get('expectedSourceRev')
+        follow_mask = body.get('followMaskRevision') is True
         try:
             candidate = paths.scene_id_to_abs(body['sceneId'], paths.scenes_root(), allow_preview=True) if body.get('sceneId') else to_posix_array_path(body.get('path', ''))
             candidate = ensure_preview_allowed(candidate, kind='file')
-            if expected_revision is not None:
+            if expected_revision is not None or follow_mask:
                 directory = scene_resolve.validated_tiff_directory(candidate.parent)
                 candidate = scene_resolve.direct_tiff(directory, candidate.name)
-                if source_revision(candidate) != expected_revision:
-                    raise ValueError('源 TIFF 已变化，请重新发现同景影像')
+            if follow_mask and not scene_search.is_scene_mask_tiff(directory, candidate):
+                raise ValueError('影像不是该场景的正式掩码')
+            if expected_revision is not None and source_revision(candidate) != expected_revision:
+                raise ValueError('源 TIFF 已变化，请重新发现同景影像')
             if body.get('fingerprint'):
                 verify_source(candidate, body['fingerprint'])
         except Exception as exc:

@@ -7,9 +7,12 @@
  * 状态放在模块单例：QcListPanel 与 BatchTaskDock 分属两棵组件子树，共享同一个
  * ref 比来回派发事件简单，也不会漏掉任何入口。
  */
-import { ref } from 'vue';
+import { ref, watch } from 'vue';
+import { readTabState, writeTabState } from './tabState';
 
-export const batchDockOpen = ref(false);
+const dockKey = 'sr.viewer.batchDockOpen';
+export const batchDockOpen = ref(readTabState<boolean>(dockKey) === true);
+watch(batchDockOpen, value => writeTabState(dockKey, value));
 export const batchMaskRequest = ref<{ goalId: string; itemId?: string; token: number } | null>(null);
 export function requestMaskReview(goalId: string, itemId?: string): void {
   batchMaskRequest.value = { goalId, itemId, token: (batchMaskRequest.value?.token ?? 0) + 1 };

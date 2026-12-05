@@ -4,9 +4,10 @@ import type { InspectionProgress } from './api';
 import { itemStatusLabel } from './batchUi';
 import { toolActionLabel } from './chatActivity';
 import { repairPlanData, repairPlanId } from './repairPlan';
+import { fineTuneDraftData } from './fineTune';
 
 export type ActivityState = 'running' | 'success' | 'failed' | 'interrupted';
-export type BusinessKind = 'inspection' | 'plan' | 'scenes' | 'receipt' | 'annotation' | 'confirmation';
+export type BusinessKind = 'inspection' | 'plan' | 'scenes' | 'receipt' | 'annotation' | 'confirmation' | 'fine-tune';
 export interface ActivityStep {
   key: string; name: string; label: string; args: unknown; callId?: string;
   callIndex: number; resultIndex?: number; result?: ChatMsg;
@@ -172,6 +173,8 @@ function businessKind(step: ActivityStep): BusinessKind | null {
   const data = toolPayload(step.result);
   if (data?.kind === 'repair_inspection.v1') return 'inspection';
   if (repairPlanId(step.result?.data)) return 'plan';
+  if ((step.name === 'prepare_sr_fine_tune' || step.name === 'auto_tune_sr_result')
+      && fineTuneDraftData(data)) return 'fine-tune';
   if (step.name === 'search_scenes' && data && (Array.isArray(data.results) || typeof data.count === 'number')) return 'scenes';
   if (data?.kind === 'batch_repair_draft.v1' && Array.isArray(data.candidates) && data.candidates.length) return 'receipt';
   if (step.name === 'present_spatial_annotations') return 'annotation';
@@ -241,6 +244,7 @@ function stepSummary(step: ActivityStep): string {
     return [job, status || '已读取作业状态'].filter(Boolean).join(' · ');
   }
   if (step.name === 'present_spatial_annotations') return '已返回影像批注';
+  if (step.business === 'fine-tune') return '已准备微调草稿，等待预览确认';
   if (step.name === 'request_clarification') return '已发出确认请求';
   if (data?.kind === 'batch_repair_draft.v1' && Array.isArray(data.candidates)) return `草稿包含 ${data.candidates.length} 景`;
   // 质检分页：total 是整批景数，不是本页条数。每页只报“已到第几景”，
@@ -367,7 +371,7 @@ export function projectAgentActivity(messages: ChatMsg[], sending: boolean): Age
     step.state = outcome === false ? 'failed' : outcome === true ? 'success'
       : !step.result && sending && step.callIndex > latestUser && !endedAfterCall ? 'running' : 'interrupted';
     step.attention = resultAttention(step);
-    step.summary = stepSummary(step); step.business = businessKind(step);
+    step.business = businessKind(step); step.summary = stepSummary(step);
     step.target = callTarget(step);
     if (step.business === 'plan') {
       const plan = repairPlanData(step.result?.data)!;
@@ -379,7 +383,7 @@ export function projectAgentActivity(messages: ChatMsg[], sending: boolean): Age
       plans.set(plan.plan_id, { anchor: previous?.anchor ?? step, latest: step, autoStart });
     }
   }
-  const resultLabels = { plan: '查看计划', scenes: '查看场景', receipt: '查看修复清单' };
+  const resultLabels = { plan: '查看计划', scenes: '查看场景', receipt: '查看修复清单', 'fine-tune': '查看微调草稿' };
   for (const segment of segments) {
     collectInspectionReports(segment, sending && segment[0].callIndex > latestUser);
     let previousPlan: ActivityStep['resultLink'];
@@ -395,7 +399,7 @@ export function projectAgentActivity(messages: ChatMsg[], sending: boolean): Age
       pending.steps.push(step);
       if (step.business) {
         const plan = step.business === 'plan' ? plans.get(repairPlanId(step.result?.data)!) : undefined;
-        if (step.business === 'plan' || step.business === 'scenes' || step.business === 'receipt') {
+        if (step.business === 'plan' || step.business === 'scenes' || step.business === 'receipt' || step.business === 'fine-tune') {
           step.resultLink = { key: plan?.anchor.key ?? step.key, label: resultLabels[step.business] };
           if (plan) previousPlan = step.resultLink;
         }

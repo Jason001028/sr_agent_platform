@@ -35,10 +35,10 @@ def discover(task, root):
         return base
     from backend.api.paths import scene_id
     aliases = [row["id"]] + ([scene_id(row["rel"])] if row.get("rel") else [])
-    ready = bool(row.get("hasPreview") and row.get("previewDiv") and row.get("W") and row.get("H"))
+    ready = bool(row.get("W") and row.get("H"))
     kind = "input" if params.get("repair") else "product"
     return {**base, "state": "ready" if ready else "preparing",
-            "note": "新预览就绪" if ready else "成果准备中",
+            "note": "新成果就绪" if ready else "成果准备中",
             "version": row["id"] + "|" + revision, "row": row, "aliases": aliases,
             "group": source.parent.as_posix(), "kind": kind,
             "source": source.as_posix(), "finished_at": task.get("finished_at") or task.get("updated_at")}
@@ -50,6 +50,8 @@ def preview_bytes(task, root, version):
     result = discover(task, root)
     if result.get("state") != "ready" or result.get("version") != version:
         raise ValueError("成果版本或预览已变化，请刷新后重试")
+    if not result["row"].get("hasPreview") or not result["row"].get("previewDiv"):
+        raise ValueError("新成果的 JPEG 预览尚未就绪")
     source = Path(result["source"])
     preview = preview_jpg_for(source, root)
     if preview.stat().st_size > 128 * 1024 * 1024:

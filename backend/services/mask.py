@@ -37,7 +37,10 @@ i.e. one row per mask region: 序号,质心X(列),质心Y(行), centroids to 2dp
 from __future__ import annotations
 
 import json
+import os
+import stat
 import sys
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -91,7 +94,19 @@ def write_mask_tif(mask, path):
     arr = np.asarray(mask, dtype=np.uint8)
     if arr.max() <= 1:  # 0/1 → 0/255（与前端 maskgen.js buildTiff 一致）
         arr = arr * 255
-    Image.fromarray(arr).save(path, compression="tiff_deflate")
+    target = Path(path)
+    temporary = target.with_name(f'.mask-{uuid.uuid4().hex}.tmp')
+    try:
+        Image.fromarray(arr).save(temporary, format='TIFF', compression='tiff_deflate')
+        try:
+            mode = stat.S_IMODE(target.stat().st_mode)
+        except FileNotFoundError:
+            pass
+        else:
+            temporary.chmod(mode)
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def write_mask_centroid_txt(polygons, path):
@@ -132,8 +147,6 @@ def generate_mask(width, height, polygons, tif_path, txt_path):
 def save_geometry(tif_path, width, height, polygons):
     """Freeze final vectors beside the saved mask; never infer them from pixels."""
     import hashlib
-    import os
-    import uuid
     from backend.services.preview_jpg import source_revision
     path=Path(tif_path)
     sha=hashlib.sha256()

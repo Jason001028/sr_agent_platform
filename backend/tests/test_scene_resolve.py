@@ -343,6 +343,42 @@ class TestResolveOk(ResolveBase):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertIn("/2026/09/17/", r.json()["row"]["lq_path"])
 
+    def test_gf07_fallback_matches_exact_scene_on_later_production_day(self):
+        from backend.services.scene_resolve import resolve_scene_dir
+
+        os.environ["SR_SCENE_PATH_TEMPLATE"] = "W:/{d}/{sat}/{mid}/{name}"
+        prefix = "JXGF07B03_PMS_20261129102605_200556758_104_"
+        name = prefix + "0002_001_L1_PAN"
+        # Production date and segment suffix can differ from the inferred values.
+        parent = self.root / "01" / "JXGF07B03" / (prefix + "002_L1_PAN")
+        scene = make_scene(parent / name, name, w=8, h=8, tif=False)
+        tifffile.imwrite(scene / "PAN.tif", np.ones((8, 8), dtype=np.uint16))
+        neighbour = prefix + "0003_001_L1_PAN"
+        make_scene(parent / neighbour, neighbour, w=8, h=8)
+        client = self.client()
+        response = client.post("/api/scenes/resolve", json={"name": name})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["row"]["lq_path"], scene.as_posix())
+        self.assertEqual(resolve_scene_dir(name)["input"], scene / "PAN.tif")
+        missing = client.post("/api/scenes/resolve", json={"name": prefix + "0004_001_L1_PAN"})
+        self.assertEqual(missing.status_code, 404, missing.text)
+
+    def test_gf07_fallback_rejects_duplicate_exact_scenes(self):
+        from backend.services.scene_resolve import SceneLookupError, resolve_scene_dir
+
+        os.environ["SR_SCENE_PATH_TEMPLATE"] = "W:/{d}/{sat}/{mid}/{name}"
+        prefix = "JXGF07B03_PMS_20261129102605_200556758_104_"
+        name = prefix + "0002_001_L1_PAN"
+        for day in ("01", "02"):
+            scene = self.root / day / "JXGF07B03" / (prefix + "001_L1_PAN") / name
+            make_scene(scene, name, w=8, h=8, tif=False)
+            tifffile.imwrite(scene / "PAN.tif", np.ones((8, 8), dtype=np.uint16))
+        response = self.client().post("/api/scenes/resolve", json={"name": name})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertIn("命中多个生产目录", response.json()["detail"])
+        with self.assertRaisesRegex(SceneLookupError, "配对歧义"):
+            resolve_scene_dir(name)
+
     def test_row_inside_scenes_root_gets_static_preview_url(self):
         d = self.make_scene()
         os.environ["SR_SCENES_ROOT"] = str(self.root)

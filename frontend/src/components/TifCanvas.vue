@@ -346,7 +346,7 @@ function render(now: number) {
     const tiled = tileBase !== undefined;
     const basis = rec.thumb ?? rec.progressivePreview ?? image;
     const source = (rec.thumb && image === rec.thumb && !rec.tileSource
-      ? store.gestureSourceFor(rec) ?? image : image) as unknown as CanvasImageSource;
+      ? store.gestureSourceFor(rec, p.view.scale * dpr) ?? image : image) as unknown as CanvasImageSource;
     const layer = diff.layerFor(rec);
     const hasBase = !tileBase?.source.info.displayProfiles || tileBase.hasOverview || tileBase.hasJpegFallback;
     if (hasBase && !tileRenderer.covers(key)) {

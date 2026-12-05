@@ -32,9 +32,14 @@ import { feedbackEventKind, feedbackKey, isTerminalStatus } from '../lib/batchUi
 import type { BatchFeedback } from '../lib/batchUi.js';
 import { useImageRefreshStore } from './imageRefresh';
 import { useQueueStore } from './queue';
+import { readTabState, writeTabState } from '../lib/tabState';
 
 const LAST_GOAL_KEY = 'sr.batch.lastGoal';
 const FOLLOW_KEY = 'sr.batch.follow';
+
+function rememberedGoal(): string | null {
+  return readTabState<string>(LAST_GOAL_KEY) ?? (readStored(LAST_GOAL_KEY) || null);
+}
 
 function readStored(key: string): string {
   try { return localStorage.getItem(key) || ''; } catch { return ''; }
@@ -276,7 +281,7 @@ export const useBatchGoalStore = defineStore('batchGoal', () => {
     reset(!!initialItem);
     const myGen = gen ?? ++loadGen;
     goalId.value = id;
-    writeStored(LAST_GOAL_KEY, id);
+    writeTabState(LAST_GOAL_KEY, id);
     syncState.value = 'loading';
     loadError.value = '';
     try {
@@ -291,7 +296,10 @@ export const useBatchGoalStore = defineStore('batchGoal', () => {
     } catch (e) {
       if (!isCurrent(myGen, id)) return false;
       if (e instanceof HttpError && e.status === 404) {
-        if (readStored(LAST_GOAL_KEY) === id) writeStored(LAST_GOAL_KEY, null);
+        if (rememberedGoal() === id) {
+          writeTabState(LAST_GOAL_KEY, null);
+          if (readStored(LAST_GOAL_KEY) === id) writeStored(LAST_GOAL_KEY, null);
+        }
         goalId.value = null;
         loadError.value = '这个批次不存在或已不可访问，请重新选择批次。';
       } else {
@@ -329,7 +337,7 @@ export const useBatchGoalStore = defineStore('batchGoal', () => {
     }
     const urlGoal = typeof window === 'undefined' ? ''
       : new URLSearchParams(window.location.search).get('batch_goal');
-    let remembered = readStored(LAST_GOAL_KEY) || null;
+    let remembered = rememberedGoal();
     if (remembered && sessionId) {
       const known = availableGoals.value.find((goal) => goal.goal_id === remembered);
       if (!known || known.session_id !== sessionId) remembered = null;

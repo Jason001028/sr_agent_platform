@@ -298,6 +298,15 @@ class TestSrTasksQueueApi(unittest.TestCase):
         by_id = {t["task_id"]: t for t in self.store.list_sr_tasks()}
         self.assertEqual(by_id[ids[0]]["job_id"], 2)       # q2 submitted last
 
+    def test_fine_tune_lookup_is_independent_of_newer_tasks_from_other_scenes(self):
+        scene = Path.cwd() / 'a-scene'
+        self.store.put_sr_task('pan-repair', {'lq_path': scene.as_posix() + '/'},
+                               status='COMPLETED', config_xml='config.xml')
+        self.store.put_sr_task('pending', {'lq_path': str(scene)}, status='RUNNING', config_xml='pending.xml')
+        self.store.put_sr_task('other', {'lq_path': '/other'}, status='COMPLETED', config_xml='other.xml')
+        self.assertEqual([row['fingerprint'] for row in self.store.list_completed_sr_tasks_for_scene(scene)],
+                         ['pan-repair'])
+
     def test_get_sr_task_by_id(self):
         self.store.put_sr_task("q3", {"lq_path": "/c"}, status="new", job_id=None)
         self.store.update_sr_task_job("q3", job_id=3, status="submitted")

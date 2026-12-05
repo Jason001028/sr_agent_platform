@@ -9,7 +9,7 @@ import numpy as np
 
 from SR_code.variants import repair_sr
 from backend.pathguard import ensure_allowed
-from backend.services import fine_tune
+from backend.services import fine_tune, scene_search
 
 KEYS = ('brightness', 'sharpness', 'contrast')
 NEUTRAL = (0, 0, 0)
@@ -20,7 +20,10 @@ MAX_SAMPLE_WINDOWS = 24
 class Window:
     raw: np.ndarray
     detail: np.ndarray
+    pixels: np.ndarray
     cells: np.ndarray
+    weights: np.ndarray
+    areas: np.ndarray
     reference: np.ndarray
     seam: np.ndarray
     exterior: np.ndarray
@@ -28,7 +31,46 @@ class Window:
     limit: float
 
 
-def make_window(pixels, flags, detail, nosr, scale):
+@dataclass(frozen=True)
+class ReferenceGrid:
+    # NOSR cell edges expressed in PAN pixel-edge coordinates.
+    scale: tuple
+    origin: tuple
+    size: tuple
+
+    def window(self, x, y, w, h):
+        starts, ends = [], []
+        for first, length, origin, scale, count in zip((x, y), (w, h), self.origin, self.scale, self.size):
+            starts.append(max(0, int(np.ceil((first - origin) / scale - 1e-7))))
+            ends.append(min(count, int(np.floor((first + length - origin) / scale + 1e-7))))
+        nx, ny = starts
+        return nx, ny, max(0, ends[0] - nx), max(0, ends[1] - ny)
+
+
+def cell_footprints(shape, scale, origin, selected, valid_reference):
+    """Build sparse area weights once, discarding cells that touch unselected pixels."""
+    def overlap(count, step, offset, limit):
+        start = offset + step * np.arange(count)[:, None]
+        pixels = np.floor(start).astype(np.int32) + np.arange(int(np.ceil(step)) + 1)
+        weights = np.maximum(0., np.minimum(start + step, pixels + 1) - np.maximum(start, pixels))
+        return pixels.clip(0, limit - 1), weights
+
+    h, w = selected.shape
+    ny, nx = shape
+    sx, sy = scale
+    cols, wx = overlap(nx, sx, origin[0], w)
+    rows, wy = overlap(ny, sy, origin[1], h)
+    weights = wy[:, None, :, None] * wx[None, :, None, :]
+    indices = rows[:, None, :, None] * w + cols[None, :, None, :]
+    target = selected.ravel()
+    cells = valid_reference & (np.sum(weights * target[indices], axis=(2, 3)) >= sx * sy - 1e-6)
+    keep = (weights[cells] > 1e-8) & target[indices[cells]]
+    ids = np.broadcast_to(np.arange(np.count_nonzero(cells))[:, None, None], keep.shape)[keep]
+    pixel_ids = np.cumsum(target, dtype=np.int32) - 1
+    return cells, pixel_ids[indices[cells][keep]], ids, weights[cells][keep]
+
+
+def make_window(pixels, flags, detail, nosr, scale, origin=(0., 0.)):
     """Evaluate the exact local edit using one pixel of seam context."""
     selected = (flags & fine_tune.SELECTED) != 0
     valid = (flags & fine_tune.VALID) != 0
@@ -40,30 +82,23 @@ def make_window(pixels, flags, detail, nosr, scale):
         seam += np.where(border, pixels[side], 0)
         edges += border
     inside = selected[inner]
-    sx, sy = scale
-    h, w = inside.shape
-    shape = (h // sy, sy, w // sx, sx)
-    cell_valid = inside.reshape(shape).all(axis=(1, 3)) & np.isfinite(nosr)
+    cell_valid, indices, cells, weights = cell_footprints(nosr.shape, scale, origin, inside, np.isfinite(nosr))
     if cell_valid.sum() < 32:
         return None
     # Fully selected NOSR cells compare mean SR DN at the actual sensor scale.
     # Pixels lacking a trusted reference can still contribute to seam/noise checks.
-    ids = np.full(cell_valid.shape, -1, dtype=np.int32)
-    ids[cell_valid] = np.arange(cell_valid.sum())
-    cells = np.repeat(np.repeat(ids, sy, axis=0), sx, axis=1)[inside]
     reference = nosr[cell_valid]
     native_detail = detail[inner][inside]
     texture = np.abs(native_detail)
     limit = max(4., float(np.percentile(texture, 95)))
-    return Window(pixels[inner][inside], native_detail, cells, reference,
+    return Window(pixels[inner][inside], native_detail, indices, cells, weights,
+                  np.bincount(cells, weights=weights), reference,
                   edges[inside] > 0, (seam / np.maximum(edges, 1))[inside],
                   texture <= np.percentile(texture, 35), limit)
 
 
 def cell_means(values, window):
-    trusted = window.cells >= 0
-    ids = window.cells[trusted]
-    return np.bincount(ids, weights=values[trusted]) / np.bincount(ids)
+    return np.bincount(window.cells, weights=values[window.pixels] * window.weights) / window.areas
 
 
 def fit(windows, pivot):
@@ -120,7 +155,7 @@ def evaluate(windows, params, pivot, upper, nodata, normalizer):
 
 def optimize(train, holdout, current, pivot, upper, nodata=(), checkpoint=lambda: None):
     reference = np.concatenate([w.reference for w in train])
-    normalizer = max(8., np.subtract(*np.percentile(reference, [75, 25])) / 4)
+    normalizer = max(8., float(np.subtract(*np.percentile(reference, [75, 25]))) / 4)
     initial = fit(train, pivot)
     bounds = ((-upper, upper), (0, 100), (-100, 100))
     cache = {}
@@ -156,7 +191,8 @@ def optimize(train, holdout, current, pivot, upper, nodata=(), checkpoint=lambda
         for window in holdout:
             before = evaluate([window], comparison, pivot, upper, nodata, normalizer)
             after = evaluate([window], best, pivot, upper, nodata, normalizer)
-            wins += after is not None and (before is None or after['score'] < before['score'])
+            if after is not None and (before is None or after['score'] < before['score']):
+                wins += 1
         improved = wins * 2 >= len(holdout)
     if not improved:
         best = current if validation['current_manual'] else NEUTRAL
@@ -165,60 +201,106 @@ def optimize(train, holdout, current, pivot, upper, nodata=(), checkpoint=lambda
                                     'recommended': cache[best]}, 'holdout': validation}
 
 
-def reference_scale(pan, nosr):
-    """Only accept coextensive, integer-grid reference cells with known geometry."""
+def rpc_grid(pan, nosr):
+    """Derive the grid only when both RPCs describe the same sensor model."""
+    if not pan or not nosr:
+        return None
+    try:
+        for key in ('LONG', 'LAT', 'HEIGHT'):
+            for suffix in ('OFF', 'SCALE'):
+                name = key + '_' + suffix
+                if not np.isclose(float(pan[name]), float(nosr[name]), rtol=0, atol=1e-10):
+                    return None
+        for axis, term in product(('LINE', 'SAMP'), ('NUM', 'DEN')):
+            key = f'{axis}_{term}_COEFF'
+            a, b = ([float(v) for v in rpc[key].split()] for rpc in (pan, nosr))
+            if len(a) != 20 or len(b) != 20 or not np.allclose(a, b, rtol=0, atol=1e-12):
+                return None
+        scale, origin = [], []
+        for axis in ('SAMP', 'LINE'):
+            ratio = float(pan[axis + '_SCALE']) / float(nosr[axis + '_SCALE'])
+            scale.append(ratio)
+            # RPC offsets refer to pixel centres. The sampler uses pixel edges.
+            origin.append(float(pan[axis + '_OFF']) + .5 - ratio * (float(nosr[axis + '_OFF']) + .5))
+        return tuple(scale), tuple(origin)
+    except (KeyError, ValueError, ZeroDivisionError):
+        return None
+
+
+def reference_grid(pan, nosr, *, known_gf07_pair=False):
+    """Verify the spatial relationship separately from DN calibration."""
     from osgeo import gdal, osr
     if any(ds.RasterCount != 1 or ds.GetRasterBand(1).DataType != gdal.GDT_UInt16
            for ds in (pan, nosr)):
         raise fine_tune.FineTuneConflict('智能调参需要单波段 UInt16 PAN 和 NOSR')
     pw, ph = repair_sr._size(pan)
     nw, nh = repair_sr._size(nosr)
-    sx, rx = divmod(pw, nw)
-    sy, ry = divmod(ph, nh)
     p, n = pan.GetGeoTransform(can_return_null=True), nosr.GetGeoTransform(can_return_null=True)
     ps, ns = pan.GetProjection(), nosr.GetProjection()
-    if (rx or ry or not 1 <= sx <= 4 or not 1 <= sy <= 4 or (sx, sy) == (1, 1)
-            or not p or not n or not ps or not ns
-            or not osr.SpatialReference(wkt=ps).IsSame(osr.SpatialReference(wkt=ns))):
-        raise fine_tune.FineTuneConflict('NOSR 与 PAN 的低频参考网格无法核实')
-    expected = (p[0], p[1] * sx, p[2] * sy, p[3], p[4] * sx, p[5] * sy)
-    if not np.allclose(n, expected, rtol=0, atol=max(abs(p[1]), abs(p[5])) * .001):
-        raise fine_tune.FineTuneConflict('NOSR 像元边界与 PAN 未配准')
-    if any(pan.GetRasterBand(1).GetMetadataItem(k, 'IMAGE_STRUCTURE') !=
-           nosr.GetRasterBand(1).GetMetadataItem(k, 'IMAGE_STRUCTURE') for k in ('NBITS',)):
-        raise fine_tune.FineTuneConflict('NOSR 与 PAN 的 DN 位深不同')
+    pan_rpc, nosr_rpc = pan.GetMetadata('RPC'), nosr.GetMetadata('RPC')
+    if p and n and ps and ns:
+        if not osr.SpatialReference(wkt=ps).IsSame(osr.SpatialReference(wkt=ns)):
+            raise fine_tune.FineTuneConflict('NOSR 与 PAN 的坐标参考系不同')
+        basis = np.array(((p[1], p[2]), (p[4], p[5])))
+        try:
+            matrix = np.linalg.solve(basis, ((n[1], n[2]), (n[4], n[5])))
+            origin = tuple(np.linalg.solve(basis, (n[0] - p[0], n[3] - p[3])))
+        except np.linalg.LinAlgError as exc:
+            raise fine_tune.FineTuneConflict('PAN 的仿射变换无效') from exc
+        if not np.allclose(matrix, np.diag(matrix.diagonal()), rtol=0, atol=1e-8):
+            raise fine_tune.FineTuneConflict('NOSR 与 PAN 的像元轴向不同')
+        grid = tuple(matrix.diagonal()), origin
+    else:
+        grid = rpc_grid(pan_rpc, nosr_rpc)
+        # The verified GF07 PAN.tif / PAN_ori.tif pair in the same scene is
+        # from the pre-SC stage. The SR writer may omit spatial tags entirely.
+        has_geometry = [bool(geo or rpc or ds.GetGCPCount() or ds.GetMetadata('GEOLOCATION'))
+                        for ds, geo, rpc in ((pan, p, pan_rpc), (nosr, n, nosr_rpc))]
+        if grid is None and known_gf07_pair and (pw, ph) == (2 * nw, 2 * nh) and not all(has_geometry):
+            grid = (2., 2.), (0., 0.)
+        if grid is None:
+            raise fine_tune.FineTuneConflict(
+                f'NOSR 与 PAN 缺少可匹配的仿射坐标或同源 RPC（PAN {pw}×{ph}，NOSR {nw}×{nh}）')
+    scale, origin = grid
+    if not all(np.isfinite((*scale, *origin))) or not all(1 <= value <= 4 for value in scale) or scale == (1., 1.):
+        raise fine_tune.FineTuneConflict('NOSR 与 PAN 的有效像元倍率超出支持范围')
+    if any(abs(start) > 2 * step or abs(start + step * count - end) > 2 * step
+           for start, step, count, end in zip(origin, scale, (nw, nh), (pw, ph))):
+        raise fine_tune.FineTuneConflict('NOSR 与 PAN 的地面覆盖范围不一致')
     pband, nband = pan.GetRasterBand(1), nosr.GetRasterBand(1)
+    bits = tuple(int(b.GetMetadataItem('NBITS', 'IMAGE_STRUCTURE') or 16) for b in (pband, nband))
+    if any(not 1 <= value <= 16 for value in bits):
+        raise fine_tune.FineTuneConflict('NOSR 或 PAN 的 DN 位深无效')
+    if bits[0] != bits[1]:
+        raise fine_tune.FineTuneConflict('NOSR 与 PAN 的 DN 位深不同')
     if (pband.GetScale() or 1, pband.GetOffset() or 0, pband.GetUnitType()) != (
             nband.GetScale() or 1, nband.GetOffset() or 0, nband.GetUnitType()):
         raise fine_tune.FineTuneConflict('NOSR 与 PAN 的 DN 标定不同')
-    return sx, sy
+    return ReferenceGrid(scale, origin, (nw, nh))
 
 
-def read_windows(pixels, flags, meta, nosr, scale, gdal, checkpoint=lambda: None):
-    sx, sy = scale
+def read_windows(pixels, flags, meta, nosr, grid, gdal, checkpoint=lambda: None):
+    sx, sy = grid.scale
     bx, by, width, height = meta['box']
     target = (flags & fine_tune.SELECTED) != 0
     detail = np.zeros_like(pixels, dtype=np.float64)
     detail[target] = fine_tune.sharpen_detail(pixels, flags, target)
-    x0, y0 = ((bx + sx) // sx * sx - bx, (by + sy) // sy * sy - by)
-    x1 = (bx + width - 1) // sx * sx - bx
-    y1 = (by + height - 1) // sy * sy - by
     edge = 96 if target.sum() >= 32768 else 24
-    dx, dy = edge // sx * sx, edge // sy * sy
     candidates = []
-    for y in range(y0, y1, dy):
+    for y in range(1, height - 1, edge):
         checkpoint()
-        for x in range(x0, x1, dx):
-            w, h = min(dx, x1 - x), min(dy, y1 - y)
+        for x in range(1, width - 1, edge):
+            w, h = min(edge, width - 1 - x), min(edge, height - 1 - y)
             core = target[y:y+h, x:x+w]
-            if core.reshape(h // sy, sy, w // sx, sx).all(axis=(1, 3)).sum() < 32:
+            nx, ny, nw, nh = grid.window(bx + x, by + y, w, h)
+            if nw * nh < 32 or core.sum() < 32 * sx * sy - 1e-6:
                 continue
             texture = float(np.mean(np.abs(detail[y:y+h, x:x+w][core])))
             boundary = sum(np.count_nonzero(core & ~adjacent) for adjacent in (
                 target[y-1:y+h-1, x:x+w], target[y+1:y+h+1, x:x+w],
                 target[y:y+h, x-1:x+w-1], target[y:y+h, x+1:x+w+1],
             ))
-            candidates.append((x, y, w, h, texture, boundary))
+            candidates.append((x, y, w, h, texture, boundary, (nx, ny, nw, nh)))
     selected = range(len(candidates))
     if len(candidates) > MAX_SAMPLE_WINDOWS:
         spread = set(np.linspace(0, len(candidates) - 1, 16, dtype=int))
@@ -231,15 +313,16 @@ def read_windows(pixels, flags, meta, nosr, scale, gdal, checkpoint=lambda: None
     windows = []
     for index in selected:
         checkpoint()
-        x, y, w, h, _, _ = candidates[index]
+        x, y, w, h, _, _, lr = candidates[index]
         crop = np.s_[y-1:y+h+1, x-1:x+w+1]
-        lr = (bx + x) // sx, (by + y) // sy, w // sx, h // sy
+        origin = (grid.origin[0] + lr[0] * sx - (bx + x),
+                  grid.origin[1] + lr[1] * sy - (by + y))
         reference = fine_tune.array(band, lr).astype(np.float64)
         if nodata is not None:
             reference[reference == nodata] = np.nan
         if validity is not None:
             reference[fine_tune.array(validity, lr) == 0] = np.nan
-        window = make_window(pixels[crop], flags[crop], detail[crop], reference, scale)
+        window = make_window(pixels[crop], flags[crop], detail[crop], reference, grid.scale, origin)
         if window is not None:
             windows.append(window)
     if len(windows) < 2:
@@ -259,10 +342,14 @@ def reference_source(binding):
     return nosr_path, nosr_identity
 
 
+def known_gf07_pair(body, nosr):
+    return nosr == body.parent / 'PAN_ori.tif' and scene_search.gf07_pan_body(body.parent) == body
+
+
 def check_reference(binding):
     nosr_path, _ = reference_source(binding)
     with fine_tune.raster(binding.body) as pan, fine_tune.raster(nosr_path) as nosr:
-        reference_scale(pan, nosr)
+        reference_grid(pan, nosr, known_gf07_pair=known_gf07_pair(binding.body, nosr_path))
     return {'available': True}
 
 
@@ -275,8 +362,8 @@ def load_samples(binding, center, polygon, checkpoint):
     checkpoint()
     gdal = fine_tune._gdal()
     with fine_tune.raster(binding.body) as pan, fine_tune.raster(nosr_path) as nosr:
-        scale = reference_scale(pan, nosr)
-        windows = read_windows(pixels, flags, meta, nosr, scale, gdal, checkpoint)
+        grid = reference_grid(pan, nosr, known_gf07_pair=known_gf07_pair(binding.body, nosr_path))
+        windows = read_windows(pixels, flags, meta, nosr, grid, gdal, checkpoint)
     return windows, meta, nosr_path, nosr_identity, round((time.monotonic() - started) * 1000)
 
 

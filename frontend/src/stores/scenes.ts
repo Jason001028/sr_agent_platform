@@ -371,12 +371,14 @@ export const useScenesStore = defineStore('scenes', () => {
         lqPath: row.lq_path,
         // 场景目录（同上，与能不能提交无关）：卡片上那颗「同一景共用一个序号」
         // 的小标按它分组，场景库开出来的行同样该有号。
-        sceneDir: row.lq_path,
+        sceneDir: resolved?.dir ?? row.lq_path,
         // 手工场景（resolvePath 进来的）：把后端推导的掩码路径一并带上，
         // 否则这条入口的 rec 少一个 serverMaskPath，「保存掩码到盘阵」前后
         // 显示的掩码路径与查看器那条入口不一致（两边最终都以后端回的为准）。
         serverMaskPath: resolved ? resolved.mask_path : null,
-        previewOnly: resolved?.preview_only === true,
+        previewOnly: resolved?.preview_only === true || resolved?.read_only === true,
+        stageKind: resolved?.kind,
+        stageSuffix: resolved?.suffix,
         srcRev: row.srcRev ?? null,
       }, blob, undefined, origin, stillWanted, tiled);
       // 打开成功 = 这一景**确实还在盘上**的实证，而且这一趟之后盘上必有它当前档位的

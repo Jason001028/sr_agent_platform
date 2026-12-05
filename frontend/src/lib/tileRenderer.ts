@@ -53,6 +53,7 @@ export class TileRenderer {
         at: now, x: dx, y: dy, speed: Math.hypot(dx * s.x, dy * s.y) * 1000 / Math.max(8, now - old.time),
       });
       const direction = this.recent.get(id);
+      const settlingPan = !!direction && now - direction.at < 160;
       const { level, requests } = tileRequests(pane, dpr, old?.level, direction, Math.floor(96 / panes.size));
       const levelChanged = old && old.level !== level ? now : old?.levelChanged ?? -Infinity;
       const zoomingOut = !!old && (scale < old.scale || (sameScale && !panned && old.zoomingOut));
@@ -70,7 +71,7 @@ export class TileRenderer {
         const tile = this.scheduler.cache.get(req.key);
         return tile ? [tile] : [];
       });
-      if (zoomingOut || (panned && level === 0 && old?.level === level)) {
+      if (zoomingOut || (settlingPan && old?.level === level)) {
         for (const tile of target) tile.fade = 0;
       }
       const opaque = (entry: CachedTile) => reducedMotion || now - entry.ready >= entry.fade;
@@ -98,8 +99,7 @@ export class TileRenderer {
         this.scheduler.touch(tile);
       }
       for (const request of [...visible, ...requests.filter(req => req.priority >= 1)]) {
-        if (pane.source.display === 'binary' || reducedMotion || zoomingOut
-          || (direction && now - direction.at < 120 && direction.speed >= 1000)) request.fade = 0;
+        if (pane.source.display === 'binary' || reducedMotion || zoomingOut || settlingPan) request.fade = 0;
         else if (now - levelChanged < 220) request.fade = 200;
         wanted.push(request);
       }

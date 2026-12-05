@@ -23,10 +23,13 @@ def scene(tmp_path, monkeypatch):
         yield tmp_path, source, task
 
 
-def test_no_badge_before_preview_and_real_revision_changes(scene):
+def test_discovery_reports_verified_revisions_before_jpeg(scene):
     root, source, task = scene
     pending = image_refresh.discover(task, root)
-    assert pending['state'] == 'preparing'
+    assert pending['state'] == 'ready'
+    assert pending['row']['hasPreview'] is False
+    with pytest.raises(ValueError, match='JPEG'):
+        image_refresh.preview_bytes(task, root, pending['version'])
     jpg = paths.preview_jpg_for(source, root)
     preview_jpg.ensure_preview_jpg(source, jpg, div=4)
     ready = image_refresh.discover(task, root)
@@ -35,7 +38,8 @@ def test_no_badge_before_preview_and_real_revision_changes(scene):
     assert image_refresh.preview_bytes(task, root, ready['version']).startswith(b'\xff\xd8')
     Image.new('I;16', (16, 16), 200).save(source)
     updated = image_refresh.discover(task, root)
-    assert updated['state'] == 'preparing'
+    assert updated['state'] == 'ready'
+    assert updated['row']['hasPreview'] is False
     assert updated['version'] != ready['version']
     with pytest.raises(ValueError):
         image_refresh.preview_bytes(task, root, ready['version'])
@@ -51,4 +55,4 @@ def test_failed_and_skipped_contracts_never_become_new_images(scene):
 def test_discovery_never_bakes_or_decodes_tiff(scene):
     root, _, task = scene
     with mock.patch.object(preview_jpg, 'ensure_preview_jpg', side_effect=AssertionError('no baking')), mock.patch.object(preview_jpg, 'build_preview_pixels', side_effect=AssertionError('no pixel decode')):
-        assert image_refresh.discover(task, root)['state'] == 'preparing'
+        assert image_refresh.discover(task, root)['state'] == 'ready'

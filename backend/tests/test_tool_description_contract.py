@@ -79,6 +79,12 @@ SCHEMAS = {
         'window': {'type': 'integer', 'minimum': 1, 'default': 5},
         'threshold': {'type': 'number', 'minimum': 0, 'default': 3.0}}, ['input_path']),
     'get_current_image_info': ({}, None),
+    'prepare_sr_fine_tune': ({
+        'brightness': {'type': 'integer', 'minimum': -65535, 'maximum': 65535, 'default': 0},
+        'sharpness': {'type': 'integer', 'minimum': 0, 'maximum': 100, 'default': 0},
+        'contrast': {'type': 'integer', 'minimum': -100, 'maximum': 100, 'default': 0},
+    }, None),
+    'auto_tune_sr_result': ({}, None),
     'get_repair_workspace': ({}, []),
     'list_repair_items': ({'goal_id':{'type':'string','minLength':1,'maxLength':512},
         'status':{'type':'string','maxLength':200},'limit':{'type':'integer','minimum':1,'maximum':50},
@@ -104,6 +110,7 @@ def test_all_model_contracts_keep_schema_and_handlers(tmp_path):
             expected['required'] = required
         if tool.name in {'prepare_batch_repair', 'query_batch_repair',
                          'prepare_repair', 'start_repair',
+                         'prepare_sr_fine_tune', 'auto_tune_sr_result',
                          'get_repair_workspace', 'list_repair_items',
                          'get_repair_item', 'get_current_image_info',
                          'read_tool_result', 'read_skill',
@@ -129,6 +136,7 @@ def test_loop_sends_actual_descriptions_after_dynamic_binding_and_filtering(tmp_
     catalog = catalog_at(tmp_path) if skills else SkillCatalog([])
     expected = {'get_current_image_info', 'read_tool_result',
                 'prepare_batch_repair', 'query_batch_repair',
+                'prepare_sr_fine_tune', 'auto_tune_sr_result',
                 'prepare_repair', 'start_repair', 'get_repair_workspace',
                 'list_repair_items', 'get_repair_item'}
     expected |= {t.name for t in build_builtin_registry().list()} if allowed is None else allowed

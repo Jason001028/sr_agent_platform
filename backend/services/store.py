@@ -37,6 +37,7 @@ import uuid
 import threading
 from contextlib import contextmanager, nullcontext
 from functools import wraps
+from pathlib import Path
 from weakref import WeakSet
 
 from backend.services.goal_lease import current_lease, LeaseLost
@@ -1513,6 +1514,17 @@ class Store:
             "FROM sr_tasks ORDER BY created_at DESC LIMIT ?",
             (limit,)).fetchall()
         return [self._sr_task_row(r) for r in rows]
+
+    def list_completed_sr_tasks_for_scene(self, scene: Path) -> list[dict]:
+        """Find the scene's receipts without depending on the global queue cutoff."""
+        rows = self._db().execute(
+            f"SELECT {self._SR_TASK_COLS} FROM sr_tasks "
+            "WHERE status='COMPLETED' AND config_xml IS NOT NULL "
+            "AND (CASE WHEN json_valid(params) THEN rtrim(json_extract(params, '$.lq_path'), '/\\') END) IN (?, ?) "
+            "ORDER BY updated_at DESC, id DESC",
+            (scene.as_posix(), str(scene)),
+        ).fetchall()
+        return [self._sr_task_row(row) for row in rows]
 
     def active_sr_job_ids(self) -> frozenset[int]:
         rows = self._db().execute(

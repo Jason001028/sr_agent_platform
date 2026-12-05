@@ -62,7 +62,7 @@ from backend.services import plugins as plugin_svc
 from backend.services import run_sr as run_sr_svc
 from backend.services import scene_search
 from backend.services.skills import load_catalog
-from backend.services.tool_results import REPAIR_HISTORY_TOOLS
+from backend.services.tool_results import STRUCTURED_HISTORY_TOOLS
 from backend.services import slurm
 from backend.services import sr_timing
 from backend.services.async_work import run_sync
@@ -562,7 +562,7 @@ def _project_message(seq: int, wire: dict, name_of_call: dict) -> dict:
         except (TypeError, ValueError):
             payload = {"ok": False, "data": None, "error": str(wire["content"])}
         tool_name = name_of_call.get(wire.get("tool_call_id"))
-        structured = tool_name in REPAIR_HISTORY_TOOLS | {
+        structured = tool_name in STRUCTURED_HISTORY_TOOLS | {
             'prepare_repair', 'start_repair', 'read_tool_result',
         }
         data = payload.get("data")
@@ -651,7 +651,7 @@ def get_messages(session_id: str, request: Request, request_id: Optional[str] = 
     # Older runs may only have persisted a budgeted model view. Recover the
     # original display data from the current session's archive when available.
     for wire in wire_msgs:
-        if wire.get('role') != 'tool' or name_of_call.get(wire.get('tool_call_id')) not in REPAIR_HISTORY_TOOLS | {'prepare_repair'}:
+        if wire.get('role') != 'tool' or name_of_call.get(wire.get('tool_call_id')) not in STRUCTURED_HISTORY_TOOLS | {'prepare_repair'}:
             continue
         try:
             payload = json.loads(wire['content'])

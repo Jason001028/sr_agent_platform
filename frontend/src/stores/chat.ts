@@ -13,7 +13,8 @@ import { startActivity, advanceActivity } from '../lib/chatActivity';
 import { captureViewerContext } from '../lib/viewerContext.js';
 import { agentRepairSettings, type AgentRepairSettings } from '../lib/agentRepairSettings';
 import { defineStore } from 'pinia';
-import { computed, ref, onScopeDispose } from 'vue';
+import { computed, ref, onScopeDispose, watch } from 'vue';
+import { readTabState, writeTabState } from '../lib/tabState';
 import { loadSrConfig } from '../lib/scene.js';
 import {
   apiCreateSession, apiListSessions, apiSessionMessages, apiSessionUsage,
@@ -293,11 +294,14 @@ function summarizeData(name: string, data: unknown): string {
 /* ================= store ================= */
 
 export const useChatStore = defineStore('chat', () => {
+  const sessionKey = 'sr.chat.activeSession';
+  const turnKey = 'sr.chat.pendingTurn';
   const sessions = ref<ChatSession[]>([]);
   const sessionId = ref<string | null>(null);
   const messages = ref<ChatMsg[]>([]);
   const sending = ref(false);
-  const recoveries = ref(new Map<string, { requestId: string; checking: boolean; message: string; resolved: boolean }>());
+  const recoveries = ref(new Map<string, { requestId: string; checking: boolean; message: string;
+    resolved: boolean; waiting?: boolean; running?: boolean }>());
   const recovery = computed(() => sessionId.value ? recoveries.value.get(sessionId.value) : undefined);
   const activity = ref(startActivity());
   const thinkingStatus = ref('');
@@ -317,7 +321,33 @@ export const useChatStore = defineStore('chat', () => {
   let sessionTimer: ReturnType<typeof setInterval> | null = null;
   let sessionEpoch = 0;
   let refreshSerial = 0;
-  onScopeDispose(() => { if (sessionTimer) clearInterval(sessionTimer); });
+  let restoring: Promise<void> | undefined;
+  let historySerial = 0;
+  let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  watch(sessionId, sid => writeTabState(sessionKey, sid), { flush: 'sync' });
+  onScopeDispose(() => {
+    if (sessionTimer) clearInterval(sessionTimer);
+    clearTimeout(recoveryTimer);
+  });
+
+  function storedTurn(sid: string) { return readTabState<string>(`${turnKey}:${sid}`); }
+  function clearStoredTurn(sid: string, requestId: string) {
+    if (storedTurn(sid) === requestId) writeTabState(`${turnKey}:${sid}`, null);
+  }
+
+  function restorePendingTurn(sid: string) {
+    const requestId = storedTurn(sid);
+    if (typeof requestId !== 'string' || !/^[a-f0-9]{32}$/.test(requestId)) return;
+    const existing = recoveries.value.get(sid);
+    if (!existing) {
+      recoveries.value.set(sid, { requestId, checking: false, resolved: false,
+        waiting: true, message: '刷新前的回复待继续查看' });
+    } else if (existing.running && !existing.checking) {
+      existing.running = false;
+      existing.waiting = true;
+      existing.message = '上一轮回复待继续查看';
+    }
+  }
 
   async function renameSession(sid: string, title: string): Promise<void> {
     try {
@@ -367,19 +397,45 @@ export const useChatStore = defineStore('chat', () => {
 
   async function loadHistory(sid: string): Promise<void> {
     const cfg = loadSrConfig();
+    const serial = ++historySerial;
+    const selected = sessionId.value;
+    const current = () => sessionId.value === selected && (!selected || selected === sid)
+      && serial === historySerial && !sending.value;
     const body = await apiSessionMessages(cfg, sid);
+    if (!current()) return;
     messages.value = historyMessages(body, cfg);
-    usage.value = await apiSessionUsage(cfg, sid);
     lastRunId.value = null;
     feedbackRating.value = null;
     error.value = '';
+    const aggregate = await apiSessionUsage(cfg, sid).catch(() => null);
+    if (current()) usage.value = aggregate;
+  }
+
+  function restoreSession(): Promise<void> {
+    if (restoring) return restoring;
+    if (sessionId.value) return Promise.resolve();
+    const sid = readTabState<string>(sessionKey);
+    if (typeof sid !== 'string' || !sid) return Promise.resolve();
+    sessionId.value = sid;
+    restorePendingTurn(sid);
+    loading.value = true;
+    restoring = loadHistory(sid).catch(e => {
+      if (sessionId.value !== sid) return;
+      if (e instanceof HttpError && e.status === 404) {
+        sessionId.value = null;
+        writeTabState(`${turnKey}:${sid}`, null);
+      } else error.value = '恢复会话失败：' + errText(e);
+    }).finally(() => { loading.value = false; restoring = undefined; });
+    return restoring;
   }
 
   async function reconcileTurn(sid = sessionId.value, attempts = 1): Promise<void> {
     const entry = sid ? recoveries.value.get(sid) : undefined;
     if (!sid || !entry || entry.checking || entry.resolved) return;
+    const resumed = entry.waiting || entry.running;
+    entry.waiting = false;
     entry.checking = true;
-    const checking = '聊天连接已中断，正在核对服务端结果';
+    const checking = '正在同步本轮服务端结果';
     entry.message = checking;
     const cfg = loadSrConfig();
     try {
@@ -390,7 +446,9 @@ export const useChatStore = defineStore('chat', () => {
           const body = await apiSessionMessages(cfg, sid, entry.requestId, AbortSignal.timeout(3000));
           if (sessionId.value !== sid || recoveries.value.get(sid) !== entry) return;
           const run = body.run;
+          entry.running = run?.status === 'running';
           if (run && ['succeeded', 'failed', 'interrupted', 'yielded'].includes(run.status)) {
+            ++historySerial;
             const liveResults = new Map(messages.value.filter(m => m.role === 'tool' && m.toolCallId)
               .map(m => [m.toolCallId, m]));
             messages.value = historyMessages(body, cfg).map(m => {
@@ -398,6 +456,7 @@ export const useChatStore = defineStore('chat', () => {
               return live ? { ...m, data: m.data ?? live.data, durationMs: live.durationMs } : m;
             });
             entry.resolved = true;
+            clearStoredTurn(sid, entry.requestId);
             entry.message = run.status === 'succeeded' ? '已恢复本轮结果，请查看下方回执'
               : run.status === 'yielded' ? '已同步本轮结果，后续状态请查看关联任务'
               : `已同步本轮记录 · ${run.error || '本轮未完成'}`;
@@ -405,6 +464,7 @@ export const useChatStore = defineStore('chat', () => {
             feedbackRating.value = null;
             return;
           }
+          if (resumed && entry.running) messages.value = historyMessages(body, cfg);
           entry.message = run?.status === 'running' ? '服务端仍在处理本轮，可继续查询状态'
             : '暂未核对到本轮结果，可再次查询状态';
         } catch {
@@ -414,18 +474,26 @@ export const useChatStore = defineStore('chat', () => {
     } finally {
       entry.checking = false;
       if (entry.message === checking) entry.message = '尚未核对本轮结果，可继续查询状态';
+      if (resumed && entry.running && sessionId.value === sid && !entry.resolved) {
+        clearTimeout(recoveryTimer);
+        recoveryTimer = setTimeout(() => {
+          if (sid === sessionId.value) void reconcileTurn(sid);
+        }, 3000);
+      }
     }
   }
 
   /** 首挂载：取最近会话；无则新建一个。 */
   async function init(): Promise<void> {
     if (!sessionTimer) sessionTimer = setInterval(() => { void refreshSessions().catch(() => {}); }, 3000);
+    const resumeSession = !sessionId.value && Boolean(readTabState<string>(sessionKey));
+    if (resumeSession) await restoreSession();
     loading.value = true;
     error.value = '';
     try {
       await refreshSessions();
       if (sessionId.value) {
-        if (!sending.value && !recovery.value?.checking) await loadHistory(sessionId.value);
+        if (!resumeSession && !sending.value && !recovery.value?.checking) await loadHistory(sessionId.value);
         return;
       }
       const first = sessions.value[0];
@@ -468,6 +536,7 @@ export const useChatStore = defineStore('chat', () => {
     // 只有真的换了会话才清待发图：登录后首次进页 / init 复用同一会话时不能误清
     if (sid !== sessionId.value) clearPendingImages();
     sessionId.value = sid;
+    restorePendingTurn(sid);
     await loadHistory(sid);
   }
 
@@ -475,8 +544,11 @@ export const useChatStore = defineStore('chat', () => {
     const sid = sessionId.value;
     const text = content.trim();
     if (!sid || (!text && !pendingImages.value.length)) return;
-    if (sending.value || recovery.value?.checking) { error.value = '上一回合仍在处理，请稍候'; return; }
+    if (sending.value || recovery.value?.checking || recovery.value?.waiting || recovery.value?.running) {
+      error.value = '请先继续查看上一回合'; return;
+    }
     const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
+    writeTabState(`${turnKey}:${sid}`, requestId);
     recoveries.value.delete(sid);
     error.value = '';
     sending.value = true;
@@ -558,11 +630,13 @@ export const useChatStore = defineStore('chat', () => {
         await apiChatSend(cfg, sid, text, onEvent,
                           upload.length ? upload : undefined,
                            isStreamingEnabled() ? undefined : false, viewerContext, requestThinkingProfile, requestId);
+        clearStoredTurn(sid, requestId);
       } finally {
         flush();                          // 失败时也别丢掉已到的半截文本
       }
     } catch (e) {
       if (e instanceof HttpError && e.status < 500) {
+        clearStoredTurn(sid, requestId);
         error.value = '发送失败：' + e.message;
         messages.value = reduceChatSse(messages.value, { type: 'error', error: '请求未被接收' });
       } else {
@@ -603,12 +677,17 @@ export const useChatStore = defineStore('chat', () => {
 
   /** 删除后维持「总有当前会话」：优先切到列表第一个，列表空了就新建。 */
   async function afterDelete(removed: string[]): Promise<void> {
+    for (const sid of removed) {
+      recoveries.value.delete(sid);
+      writeTabState(`${turnKey}:${sid}`, null);
+    }
     sessions.value = sessions.value.filter((s) => !removed.includes(s.session_id));
     if (!sessionId.value || !removed.includes(sessionId.value)) return;
     clearPendingImages();                  // 当前会话没了，托盘里的图也没了归处
     const next = sessions.value[0];
     if (next) {
       sessionId.value = next.session_id;
+      restorePendingTurn(next.session_id);
       await loadHistory(next.session_id);
       return;
     }
@@ -690,7 +769,7 @@ export const useChatStore = defineStore('chat', () => {
     sessions, sessionId, messages, sending, agentStatus, streamTick, error, loading,
     activity, usage, lastRunId, feedbackRating, thinkingProfile, thinkingStatus, recovery, reconcileTurn,
     pendingImages, addPendingImage, removePendingImage, clearPendingImages,
-    hasSession, init, refreshSessions, loadHistory, newSession, selectSession, send,
+    hasSession, init, restoreSession, refreshSessions, loadHistory, newSession, selectSession, send,
     submitFeedback, deleteSession, deleteSessions, pinSession, pinSessions, renameSession,
   };
 });

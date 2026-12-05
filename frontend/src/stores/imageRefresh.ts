@@ -10,7 +10,7 @@ export interface RefreshEntry { result: ImageRefreshResult; unread: boolean; rec
 const READ_KEY = 'sr.imageRefresh.read.v1';
 const MAX_READ = 512;
 export function resultVersion(result: ImageRefreshResult): string | null {
-  return result.state === 'ready' && result.row?.hasPreview && result.row.previewDiv
+  return result.state === 'ready' && result.row?.W && result.row.H
     && result.row.id && result.row.srcRev && result.version === `${result.row.id}|${result.row.srcRev}` ? result.version : null;
 }
 export const useImageRefreshStore = defineStore('imageRefresh', () => {
@@ -74,7 +74,7 @@ export const useImageRefreshStore = defineStore('imageRefresh', () => {
         if (task && task.state !== 'COMPLETED') delete entries.value[Number(id)];
       }
       const tasks = useQueueStore().tasks.filter(t => t.state === 'COMPLETED' && groups.has(normDir(t.params.lq_path)))
-        .sort((a, b) => (a.finished_at || a.updated_at) - (b.finished_at || b.updated_at));
+        .sort((a, b) => (b.finished_at || b.updated_at) - (a.finished_at || a.updated_at));
       const taskIds = new Set(tasks.map(t => t.task_id));
       for (const id of pendingTasks.keys()) if (!taskIds.has(id)) pendingTasks.delete(id);
       for (const id of signatures.keys()) if (!taskIds.has(id)) signatures.delete(id);
@@ -129,7 +129,7 @@ export const useImageRefreshStore = defineStore('imageRefresh', () => {
       while (active && !document.hidden && opening.value === null) {
         const id = nearIds.value.find(id => {
           const e = entries.value[id], version = e && resultVersion(e.result);
-          return e?.unread && !!version && !warmDone.has(version);
+          return e?.unread && !!version && !!e.result.row?.hasPreview && !!e.result.row.previewDiv && !warmDone.has(version);
         });
         if (id == null) break;
         const entry = entries.value[id], version = entry && resultVersion(entry.result);
@@ -158,9 +158,8 @@ export const useImageRefreshStore = defineStore('imageRefresh', () => {
       const fresh = await apiImageRefresh(entry.result.task_id);
       if (!wanted()) return false;
       if (resultVersion(fresh) !== version) { if (fresh.state === 'ready') accept(fresh); throw new Error('成果版本已更新，请核对新版本后再打开'); }
-      const blob = await fetchImageRefreshPreview(fresh);
-      if (!wanted()) return false;
-      const shown = await viewer.displayImageRefresh(id, meta(fresh), fresh.row!, blob, wanted);
+      const jpeg = fresh.row?.hasPreview && fresh.row.previewDiv ? () => fetchImageRefreshPreview(fresh) : undefined;
+      const shown = await viewer.displayImageRefresh(id, meta(fresh), fresh.row!, jpeg, wanted);
       if (!shown || !wanted()) return false;
       entry.unread = false;
       read = [...read.filter(x => x !== version), version].slice(-MAX_READ);

@@ -482,7 +482,7 @@ def parse_scene_date(name: str) -> Optional[str]:
     return f"{y}-{mo}-{d}"
 
 
-def infer_scene_paths(name: str, iso_date: str) -> list[str]:
+def infer_scene_paths(name: str, iso_date: str, *, day_offsets=_DAY_OFFSETS) -> list[str]:
     """由「场景名 + 日期」反推候选场景目录（纯词法，不做任何 stat）。
 
     返回服务端 POSIX 绝对路径列表，交给调用方逐个 ``stat`` 试探。``name``
@@ -493,7 +493,7 @@ def infer_scene_paths(name: str, iso_date: str) -> list[str]:
     * 配了 ``SR_SCENE_PATH_TEMPLATE`` → **只按它一条**渲染；
     * 未配 → 生产树模板（``{sat}/{mid}`` 两层）。
 
-    每个模板**渲染两条**：成像日与次日（``_DAY_OFFSETS``）。名字里的 14 位是
+    默认每个模板**渲染两条**：成像日与次日（``_DAY_OFFSETS``）。名字里的 14 位是
     **成像**时刻，而盘阵按**生产日**建目录 —— 深夜成像的景落进第二天，
     `…_20260917124710_…` 常躺在 ``…/09/18/…``，只按名字里的日子拼必然找不到。
     模板若不含日期占位符，两天渲染出同一条，去重后仍只有一条。
@@ -528,8 +528,11 @@ def infer_scene_paths(name: str, iso_date: str) -> list[str]:
     for tpl in templates:
         if layers is None and ("{sat}" in tpl or "{mid}" in tpl):
             continue
-        for offset in _DAY_OFFSETS:
-            day = first + timedelta(days=offset)
+        for offset in day_offsets:
+            try:
+                day = first + timedelta(days=offset)
+            except OverflowError:
+                continue
             fields = {"y": f"{day.year:04d}", "m": f"{day.month:02d}",
                       "d": f"{day.day:02d}", "name": stem, "sat": sat, "mid": mid}
             try:

@@ -37,7 +37,7 @@ from backend.services import chat_images
 from backend.services import plugins as plugin_svc
 from backend.services.skills import load_catalog, prepare_agent
 from backend.services.trajectory import TrajectoryRecorder
-from backend.services.tool_results import REPAIR_HISTORY_TOOLS, ToolResults
+from backend.services.tool_results import STRUCTURED_HISTORY_TOOLS, ToolResults
 from backend.services.tool_result_formatter import encode as encode_tool_result
 from backend.tools.contract import ToolRegistry, default_registry
 from backend.tools.contract import list_tools
@@ -804,6 +804,7 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
     active_registry = result_manager.registry(bind_registry(
         registry or default_registry(), latest_user.get("viewer_snapshot"),
         store=store, session_id=session_id, raster_runner=getattr(context,'raster_runner',None),
+        score_runner=getattr(context, 'score_runner', None),
         on_inspection_progress=inspection_progress if on_step is not None else None))
     active_registry = ToolRegistry(t for t in active_registry.list() if t.name != CLARIFY)
     if durable:
@@ -813,7 +814,8 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
             "read_tool_result", "get_current_image_info",
             "present_spatial_annotations", "prepare_batch_repair",
             "query_batch_repair", "prepare_repair", "start_repair",
-            "get_repair_workspace", "list_repair_items", "get_repair_item", "inspect_repair_workspace"}
+            "get_repair_workspace", "list_repair_items", "get_repair_item", "inspect_repair_workspace",
+            "prepare_sr_fine_tune", "auto_tune_sr_result"}
         if durable:
             allowed_names.add(CLARIFY)
     messages = result_manager.project_history(messages, active_registry)
@@ -1176,7 +1178,8 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
                     "present_spatial_annotations", "prepare_batch_repair",
                     "query_batch_repair", "prepare_repair", "start_repair",
                     "get_repair_workspace", "list_repair_items",
-                    "get_repair_item", "sr_job_status", "inspect_repair_workspace"}:
+                    "get_repair_item", "sr_job_status", "inspect_repair_workspace",
+                    "prepare_sr_fine_tune", "auto_tune_sr_result"}:
                 # Preserve the two-argument seam used by existing callers/tests.
                 if allowed_names is None:
                     result = call_tool(tc["name"], tc["arguments"])
@@ -1217,7 +1220,7 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
             if tc["name"] != "present_spatial_annotations":
                 commit({"role": "tool", "tool_call_id": tc["id"],
                         "content": encode_tool_result(model_view)},
-                       stored_content=encode_tool_result(result) if tc["name"] in REPAIR_HISTORY_TOOLS else None)
+                       stored_content=encode_tool_result(result) if tc["name"] in STRUCTURED_HISTORY_TOOLS else None)
             transcript.append({"role": "tool", "name": tc["name"],
                                "tool_call_id": tc["id"], "content": result})
             if durable and tc["name"] == CLARIFY and result.get("ok"):

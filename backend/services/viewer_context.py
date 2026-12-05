@@ -20,6 +20,7 @@ prepare_repair 返回的 repair_plan.v1 由界面独立计划卡展示，包含�
 workspace 是发送时的左侧工作区候选集，只用于限定 search_scenes 的默认检索范围，
 不是路径授权，也不代表这些影像仍然可访问；工具会重新校验每个场景 id。
 查询本图信息使用 get_current_image_info，不用 search_scenes；后者零匹配不代表当前影像不存在。
+当前局部超分成果微调整理用 prepare_sr_fine_tune，智能调参用 auto_tune_sr_result。两工具只生成供用户预览和确认的本次草稿，不代表参数已应用，不得宣称已写入影像。
 元数据可在没有截图时查询；地物、质量、条带等视觉判断必须依据真实附件像素。pixels_loaded 不表示模型看到了像素。
 没有附件时请说明视觉证据不足；历史附件也不能自动归属于本轮影像。缺失属性如实报告未知，不猜测。
 空间坐标必须区分：经纬度/投影坐标需要地理参考；源图像素坐标与附件像素坐标不需要地理参考。
@@ -120,6 +121,11 @@ def validate_snapshot(value, attachment_count=0):
         raise ValueError('viewer_context 过大')
     result = {k: deepcopy(value[k]) for k in
               ('version', 'captured_at', 'current', 'selected_ids', 'displayed') if k in value}
+    if 'fine_tune_region' in value:
+        from backend.tools.fine_tune import normalize_region
+        region = normalize_region(value['fine_tune_region'])
+        if region is not None:
+            result['fine_tune_region'] = region
     if 'agent_repair_settings' in value:
         from backend.services.agent_repair_settings import normalize
         result['agent_repair_settings']=normalize(value['agent_repair_settings'])
@@ -177,7 +183,8 @@ def validate_snapshot(value, attachment_count=0):
     return result
 
 
-def bind_registry(registry, snapshot, *, store=None, session_id=None, raster_runner=None, on_inspection_progress=None):
+def bind_registry(registry, snapshot, *, store=None, session_id=None, raster_runner=None,
+                  score_runner=None, on_inspection_progress=None):
     """冻结本条消息的观察数据，并把工作区/隐藏集合绑进检索工具。
 
     `store` 用来读服务端持久化的隐藏集合（场景库「清除/隐藏」）。不传时工具会退到
@@ -208,10 +215,16 @@ def bind_registry(registry, snapshot, *, store=None, session_id=None, raster_run
 
     from backend.tools import search_scenes as search_tool
     from backend.tools import repair as repair_tools
+    from backend.tools import fine_tune as fine_tune_tools
 
     result = ToolRegistry()
     readonly_names = {'get_repair_workspace', 'list_repair_items', 'get_repair_item'}
     for item in registry.list():
+        if item.name in fine_tune_tools.BOUND_NAMES and item.run.__module__ == fine_tune_tools.__name__:
+            if not preferences.get('inspection_only'):
+                result.register(fine_tune_tools.bound_tool(item, snapshot=frozen, store=store,
+                                                          raster_runner=raster_runner, score_runner=score_runner))
+            continue
         if item.name in readonly_names and getattr(item.run, '__module__', None) == repair_tools.__name__:
             # Legacy registrations are placeholders; the paged, session-scoped
             # implementation below is the sole owner of these three names.

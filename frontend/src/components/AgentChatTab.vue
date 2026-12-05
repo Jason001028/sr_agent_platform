@@ -12,8 +12,8 @@ import { useAgentPlanRevisions } from '../lib/agentPlanRevisions';
  * AgentChatTab.vue — 上下文侧舱 [Agent] tab（阶段6 L2）
  * ------------------------------------------------------------------
  * - 支持已加载的本地、上传及服务器影像；未就绪时提示原因，批次移交也可启用对话。
- * - 与 /chat **同一** chat store / 会话 / 后端。这里**不 init**（进查看器不自动挑会话，
- *   首问才 apiCreateSession），但头部给了会话三件事（三个 16px 图标键，2026-10-23）：
+ * - 与 /chat **同一** chat store / 会话 / 后端。进查看器恢复当前标签页记住的会话，
+ *   无会话时首问才 apiCreateSession。头部提供三个会话操作：
  *   新建（circle-plus）/ 历史（clock，点开切换）/ 删除当前（circle-x）。历史列表
  *   **打开菜单时才拉**（`refreshSessions`），不用会话管理就一个请求都不多发。
  *   原先头部左侧那串「会话 xxxxxxxx」已去掉 —— 它对操作没有帮助，当前会话在历史列表里
@@ -59,6 +59,7 @@ import type { BatchAgentHandoff } from '../lib/batchHandoff';
 
 const viewer = useViewerStore();
 const chat = useChatStore();
+onMounted(() => { void chat.restoreSession(); });
 const toolPresentation = computed(() => projectAgentActivity(chat.messages, chat.sending && !chat.recovery));
 const { resolvePlan, revisePlan } = useAgentPlanRevisions(() => chat.sessionId);
 const inlinePlanCards = shallowReactive(new Map<string, {
@@ -77,10 +78,21 @@ const controlledTaskCard = computed(() => {
   return [...inlinePlanCards.values()].sort((a, b) => b.index - a.index)
     .find(entry => entry.card.taskControl)?.card ?? null;
 });
-const taskControl = computed(() => controlledTaskCard.value?.taskControl ?? null);
+const resumeConversation = computed(() => chat.recovery?.waiting === true);
+const taskControl = computed(() => {
+  if (resumeConversation.value) return { icon: 'play' as const, label: '继续查看本轮回复', busy: false };
+  if (chat.recovery?.checking || chat.recovery?.running) {
+    return { icon: 'square' as const, label: '正在同步本轮回复', busy: true };
+  }
+  return controlledTaskCard.value?.taskControl ?? null;
+});
 const taskControlIcons = { pause: pauseIcon, play: playIcon, square: squareIcon };
 
 function onPrimaryAction() {
+  if (resumeConversation.value) {
+    void chat.reconcileTurn(undefined, 3);
+    return;
+  }
   if (taskControl.value) {
     if (!taskControl.value.busy) void controlledTaskCard.value?.togglePause();
     return;
@@ -296,6 +308,7 @@ async function sendAgentRepair(handoff: BatchAgentHandoff): Promise<void> {
 /** 有截图时可以不写字：上下文快照照样附上（Agent 仍能引用 W×H / 拉伸）。 */
 function canSend(): boolean {
   return composerEnabled.value && (snap.value !== null || batchContext.value) && !chat.sending && !creating.value
+    && !chat.recovery?.waiting && !chat.recovery?.checking && !chat.recovery?.running
     && (Boolean(draft.value.trim()) || chat.pendingImages.length > 0);
 }
 
@@ -403,13 +416,13 @@ const { hasNewActivity, followActivity, onScroll, scrollBottom } = useChatScroll
     <p v-if="chat.error" class="at-err" role="alert">{{ chat.error }}</p>
     <div v-if="chat.recovery" class="at-err">
       <span role="status">{{ chat.recovery.message }}</span>
-      <button v-if="!chat.recovery.resolved && !chat.recovery.checking" type="button"
+      <button v-if="!chat.recovery.waiting && !chat.recovery.resolved && !chat.recovery.checking && !chat.recovery.running" type="button"
               class="btn" @click="chat.reconcileTurn()">查询本轮状态</button>
     </div>
 
     <!-- 会话区 -->
       <div ref="scrollEl" class="at-scroll" data-agent-transcript @scroll.passive="onScroll">
-        <p v-if="creating && !chat.messages.length" class="at-desc" role="status">正在创建 Agent 会话…</p>
+        <p v-if="(creating || chat.loading) && !chat.messages.length" class="at-desc" role="status">{{ creating ? '正在创建 Agent 会话…' : '正在恢复 Agent 会话…' }}</p>
         <div v-else-if="!chat.messages.length && !chat.sending" class="at-welcome">
           <AgentBotIcon :status="chat.agentStatus" :size="24" label="遥感影像助手" />
           <div class="bubble assistant">你好，我是遥感影像助手。你可以让我检索场景、打开影像或规划处理任务。</div>
@@ -489,8 +502,8 @@ const { hasNewActivity, followActivity, onScroll, scrollBottom } = useChatScroll
             :disabled="taskControl ? taskControl.busy : !canSend()"
             :aria-label="taskControl?.label ?? '发送'" :title="taskControl?.label"
             :aria-busy="taskControl?.busy" @click="onPrimaryAction">
-            <span v-if="taskControl" class="task-primary-icon" aria-hidden="true"
-              :style="{ maskImage: `url(${taskControlIcons[taskControl.icon]})` }" />
+            <span v-if="taskControl" class="task-primary-icon" :class="{ 'task-primary-square': taskControl.icon === 'square' }" aria-hidden="true"
+              :style='{ maskImage: `url("${taskControlIcons[taskControl.icon]}")` }' />
             <template v-else>{{ chat.sending || creating ? '…' : '发送' }}</template>
           </button>
         </div>
@@ -727,6 +740,7 @@ const { hasNewActivity, followActivity, onScroll, scrollBottom } = useChatScroll
 }
 .task-primary { margin-inline-start:auto; display:grid; place-items:center; width:36px; height:28px; padding:0; }
 .task-primary-icon { width:14px; height:14px; background:currentColor; mask-repeat:no-repeat; mask-position:center; mask-size:contain; }
+.task-primary-square { width:11px; height:11px; }
 .cbtn:hover { filter: brightness(1.05); }
 .cbtn:disabled { opacity: .55; cursor: not-allowed; }
 .at-row:empty { display:none; }

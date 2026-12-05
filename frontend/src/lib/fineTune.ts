@@ -23,6 +23,35 @@ export interface FineTuneTarget {
   revision?: string | null;
   center: [number, number];
   polygon?: [number, number][];
+  viewport: [number, number, number, number];
+}
+export interface FineTuneDraft {
+  kind: 'sr_fine_tune_draft.v1';
+  scene_id: string;
+  revision: string;
+  region: Pick<FineTuneTarget, 'center' | 'viewport' | 'polygon'>;
+  params: FineTuneParams;
+  mode: 'manual' | 'auto';
+  improved?: boolean;
+  windows?: number;
+}
+
+export function fineTuneDraftData(value: unknown): FineTuneDraft | null {
+  if (!value || typeof value !== 'object') return null;
+  const draft = value as Partial<FineTuneDraft>;
+  const { params, region } = draft;
+  const points = (coordinates: unknown, size: number) => Array.isArray(coordinates)
+    && coordinates.length === size && coordinates.every(value => Number.isInteger(value) && value >= 0);
+  if (draft.kind !== 'sr_fine_tune_draft.v1' || typeof draft.scene_id !== 'string' || !draft.scene_id
+      || typeof draft.revision !== 'string' || !draft.revision || !params || !region
+      || !points(region.center, 2) || !points(region.viewport, 4)
+      || (draft.mode !== 'manual' && draft.mode !== 'auto')
+      || (region.polygon !== undefined && (!Array.isArray(region.polygon) || region.polygon.length < 3
+        || region.polygon.length > 512 || !region.polygon.every(point => points(point, 2))))) return null;
+  const { brightness, sharpness, contrast } = params;
+  if (![brightness, sharpness, contrast].every(Number.isInteger) || Math.abs(brightness) > 65535
+      || sharpness < 0 || sharpness > 100 || Math.abs(contrast) > 100) return null;
+  return draft as FineTuneDraft;
 }
 export interface FineTuneRevision {
   token: string;
@@ -48,13 +77,30 @@ export class FineTuneRequestError extends Error {
 }
 
 async function send(action: string, body: object, signal?: AbortSignal) {
-  const response = await fetch(apiUrl(loadSrConfig(), `/api/fine-tune/${action}`), {
+  const path = `/api/fine-tune/${action}`;
+  const response = await fetch(apiUrl(loadSrConfig(), path), {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     cache: 'no-store', signal,
   });
+  const autoTune = action === 'auto-tune' || action === 'auto-tune/availability';
   if (!response.ok) {
     const failure = await response.json().catch(() => null);
-    throw new FineTuneRequestError(typeof failure?.detail === 'string' ? failure.detail : `微调请求失败（${response.status}）`, response.status);
+    const detail = typeof failure?.detail === 'string' ? failure.detail : '';
+    if (autoTune && (response.status === 405 || /method not allowed/i.test(detail || response.statusText))) {
+      const redirect = response.redirected ? '，请求经过重定向' : '';
+      throw new FineTuneRequestError(
+        `智能调参接口拒绝 POST（HTTP ${response.status}，${path}${redirect}）。请核对前后端发布版本和 API 反代。`,
+        response.status,
+      );
+    }
+    throw new FineTuneRequestError(detail || (autoTune
+      ? `智能调参接口请求失败（HTTP ${response.status}，POST ${path}）`
+      : `微调请求失败（${response.status}）`), response.status);
+  }
+  if (autoTune && !response.headers.get('content-type')?.includes('application/json')) {
+    throw new FineTuneRequestError(
+      `智能调参接口未返回 JSON（HTTP ${response.status}，POST ${path}）。请核对 API 反代。`, response.status,
+    );
   }
   return response;
 }
@@ -84,6 +130,14 @@ export async function checkFineTuneReference(token: string, signal: AbortSignal)
 export async function fineTuneEligible(scene_id: string, revision: string | null | undefined, signal: AbortSignal) {
   const response = await send('eligibility', { scene_id, revision }, signal);
   return (await response.json()).eligible === true;
+}
+
+export async function fineTuneRegionEligible(target: FineTuneTarget, signal: AbortSignal) {
+  const { id: _id, ...selection } = target;
+  return withRequestDeadline(6000, async request => {
+    const response = await send('region-eligibility', selection, request);
+    return (await response.json()).eligible === true;
+  }, signal);
 }
 
 export async function fineTuneCompare(scene_id: string, revision: string, signal: AbortSignal): Promise<FineTunePair | { available: false }>;
@@ -119,7 +173,7 @@ export function fineTuneCompareDisplay(mode: string, stats: AssetTileStats): str
 }
 
 export async function openFineTune(target: FineTuneTarget) {
-  const { id: _id, ...selection } = target;
+  const { id: _id, viewport: _viewport, ...selection } = target;
   const bytes = await (await send('open', selection)).arrayBuffer();
   const metadataLength = new DataView(bytes).getUint32(0, true);
   const meta: FineTuneMeta = JSON.parse(new TextDecoder().decode(new Uint8Array(bytes, 4, metadataLength)));

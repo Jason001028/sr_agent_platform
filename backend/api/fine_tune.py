@@ -13,8 +13,8 @@ from pydantic import BaseModel, StrictInt
 
 from SR_code.variants import repair_sr
 from backend.api.paths import scene_id_abs
-from backend.pathguard import PathDeniedError, ensure_allowed, is_preview_only
-from backend.services import fine_tune as tune, repair_auto_tune, scene_search
+from backend.pathguard import PathDeniedError
+from backend.services import fine_tune as tune, repair_auto_tune
 from backend.services.heavy_work import WorkCapacityError, until_disconnect
 from backend.services.preview_jpg import source_revision
 from backend.services.raster_window import RasterUnavailable
@@ -28,6 +28,10 @@ class SourceRequest(BaseModel):
 class OpenRequest(SourceRequest):
     center: tuple[StrictInt, StrictInt]
     polygon: list[tuple[StrictInt, StrictInt]] | None = None
+
+
+class RegionRequest(OpenRequest):
+    viewport: tuple[StrictInt, StrictInt, StrictInt, StrictInt]
 
 
 class CompareRequest(SourceRequest):
@@ -79,14 +83,7 @@ def fine_tune_router(resolve):
             raise HTTPException(422, str(exc)) from exc
 
     def source_body(req):
-        source = ensure_allowed(resolve(req.scene_id), kind='file')
-        if is_preview_only(source):
-            raise tune.FineTuneConflict('当前影像仅供预览')
-        pinned = 'PAN.tif' if scene_search.gf07_pan_body(source.parent) else None
-        _, body = repair_sr.repair_body(source.parent, pinned)
-        if body != source:
-            raise tune.FineTuneConflict('请打开已完成局部 SR 的正式 PAN')
-        return body
+        return tune.published_body(resolve(req.scene_id))
 
     def assert_revision(req, body):
         if req.revision and source_revision(body) != req.revision:
@@ -96,7 +93,9 @@ def fine_tune_router(resolve):
         try:
             body = source_body(req)
             assert_revision(req, body)
-            tune.bind(store, body, tune.read_state(body))
+            binding = tune.bind(store, body, tune.read_state(body))
+            if isinstance(req, RegionRequest):
+                return {'eligible': tune.region_eligible(binding, req.center, req.polygon, req.viewport)}
         except (OSError, PathDeniedError, RuntimeError, ValueError):
             return {'eligible': False}
         return {'eligible': True}
@@ -189,6 +188,11 @@ def fine_tune_router(resolve):
     async def eligibility(req: SourceRequest, request: Request):
         state = request.app.state
         return await state.heavy_work.read(eligible, state.store, req)
+
+    @router.post('/region-eligibility')
+    async def region_eligibility(req: RegionRequest, request: Request):
+        state = request.app.state
+        return await until_disconnect(request, state.heavy_work.read(eligible, state.store, req))
 
     @router.post('/open')
     async def open_region(req: OpenRequest, request: Request):

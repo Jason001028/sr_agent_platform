@@ -138,6 +138,20 @@ it('fills the JPEG with arriving target tiles and drops it once coverage is opaq
   expect(await render(270)).toEqual([left, right]);
 });
 
+it('keeps covered native pixels opaque while panning into a new tile', async () => {
+  const tiles = delayedTiles();
+  const { store, thumb, render } = mountCanvas(1536);
+  store.view = { scale: 1, ox: 0, oy: 0 };
+  await render(100);
+  const left = await tiles.release(0, 0);
+  const middle = await tiles.release(0, 1);
+  expect(await render(270)).toEqual([left, middle]);
+  store.onPan(-32, 0);
+  expect(await render(290)).toEqual([thumb, left, middle]);
+  const right = await tiles.release(0, 2);
+  expect(await render(300)).toEqual([left, middle, right]);
+});
+
 it('fills the JPEG with local detail after zoom without drawing old coarser tiles', async () => {
   const tiles = delayedTiles();
   const { store, thumb, render } = mountCanvas(2048);
@@ -298,6 +312,7 @@ it('switches a fine-tune pair only when both viewports are complete and never ch
   const before = { ...base, key: 'before', asset: { ...base.asset, id: 'before', sourceRev: 'old' } };
   const after = { ...base, key: 'after', asset: { ...base.asset, id: 'after' } };
   rec.srcRev = after.asset.sourceRev;
+  await nextTick(); // Let the identity watcher retire the previous comparison before installing the pair.
   store.fineTuneCompare = markRaw({ id: rec.id, version: 'version', before, after,
     stats: { rasterVersion: 'raster', state: 'sampled', total: 2, min: 0, max: 255, p2: 0, p98: 255,
       hist: [1, 1], bounds: [0, 255] as [number, number] } });

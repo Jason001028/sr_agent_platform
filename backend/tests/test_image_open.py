@@ -18,6 +18,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from backend.api.paths import scene_id_abs
 from backend.services.image_open import ImageOpen, MARKER, router_for, purge_loop
 from backend.services.heavy_work import HeavyWork
 from backend.services.preview_jpg import build_preview_pixels, ensure_preview_jpg
@@ -77,6 +78,41 @@ class ImageOpenTests(unittest.TestCase):
         self.assertEqual(plan['source']['dtype'], 'uint16')
         self.assertTrue(plan['source']['serverWindowRead'])
         self.assertEqual(list(self.data.iterdir()),[self.source])
+
+    def test_asset_rejects_mask_replaced_while_dimensions_are_read(self):
+        mask = self.data / 'PAN_mask.tif'
+        Image.new('L', (32, 16), 255).save(mask)
+        body = {'sceneId': scene_id_abs(mask)}
+
+        def replace_after_header(path, **_):
+            replacement = mask.with_name('replacement.tif')
+            Image.new('L', (64, 32), 0).save(replacement)
+            os.replace(replacement, path)
+            return {'W': 32, 'H': 16}
+
+        with patch('backend.services.image_open.scene_dims', side_effect=replace_after_header):
+            conflict = self.client.post('/api/image-open/assets', json=body)
+        self.assertEqual(conflict.status_code, 409, conflict.text)
+        self.assertIn('源文件在读取期间变化', conflict.json()['detail'])
+        latest = self.client.post('/api/image-open/assets', json=body)
+        self.assertEqual(latest.status_code, 200, latest.text)
+        self.assertEqual((latest.json()['W'], latest.json()['H']), (64, 32))
+
+    def test_follow_mask_revision_requires_a_valid_scene_mask(self):
+        (self.data / 'data_meta.xml').write_text('<SolarAzimuth/>', encoding='utf-8')
+        pan = self.data / 'PAN.tif'
+        mask = self.data / 'PAN_mask.tif'
+        Image.new('I;16', (32, 16)).save(pan)
+        Image.new('L', (32, 16), 255).save(mask)
+        url = '/api/image-open/assets'
+        body = {'sceneId': scene_id_abs(mask), 'followMaskRevision': True}
+        first = self.client.post(url, json=body)
+        self.assertEqual(first.status_code, 200, first.text)
+        Image.new('L', (32, 16), 0).save(mask)
+        second = self.client.post(url, json=body)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertNotEqual(second.json()['sourceRev'], first.json()['sourceRev'])
+        self.assertEqual(self.client.post(url, json={**body, 'sceneId': scene_id_abs(pan)}).status_code, 409)
 
     def test_status_reports_queue_state_without_starting_preview_or_reading_source_pixels(self):
         asset=self.manager.asset(self.source);ident=asset['id']

@@ -11,7 +11,7 @@ vi.mock('../../lib/imageOpen',async original=>({...await original<typeof import(
 vi.mock('../../lib/fineTune', async original => ({ ...await original<typeof import('../../lib/fineTune')>(), writeFineTune: vi.fn() }));
 vi.mock('../../lib/local_preview',async original=>({...await original<typeof import('../../lib/local_preview')>(),sourceFingerprint:vi.fn().mockResolvedValue({name:'a.tif',size:3,samples:['','','']})}));
 vi.mock('../../lib/localDecodeWorker',()=>({decodeLocalFile:vi.fn()}));
-import { createPreviewAsset, uploadPreviewFile, fetchPreviewAsset, waitPicker } from '../../lib/imageOpen';
+import { createPreviewAsset, uploadPreviewFile, fetchPreviewAsset, ImageOpenError, waitPicker } from '../../lib/imageOpen';
 import { writeFineTune } from '../../lib/fineTune';
 import type { PreviewAsset } from '../../lib/imageOpen';
 import { apiResolveScene,fetchSceneJpg,ensureScenePreviewReady } from '../../lib/api';
@@ -26,7 +26,7 @@ import { jpegPlans } from '../../lib/previewPlan';
 import type { TileSource } from '../../lib/tileSource';
 const asset=():PreviewAsset=>({id:'a'.repeat(64),name:'a.tif',W:64,H:32,size:3,uploaded:true,serverPath:null,sourceRev:'rev',fingerprint:{name:'a.tif',size:3,samples:['','','']}});
 beforeEach(()=>{
-  vi.clearAllMocks();localStorage.clear();setActivePinia(createPinia());
+  vi.clearAllMocks();localStorage.clear();sessionStorage.clear();setActivePinia(createPinia());
   vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 404 })));
   vi.mocked(sourceFingerprint).mockResolvedValue({name:'a.tif',size:3,samples:['','','']});
   vi.stubGlobal('createImageBitmap',vi.fn().mockResolvedValue({width:4,height:2,close(){}}));
@@ -37,6 +37,35 @@ beforeEach(()=>{
   vi.mocked(fetchPreviewAsset).mockResolvedValue({blob:new Blob(['jpeg']),width:4,height:2});
 });
 afterEach(()=>{useViewerStore().stopImageLoad();useViewerStore().clearRecs();vi.restoreAllMocks();vi.unstubAllGlobals();});
+it('restores grouped cards and favorites while loading only the previously active image', async () => {
+  const beforeReload = useViewerStore();
+  await beforeReload.restoreWorkspace();
+  const base = { W: 64, H: 32, sceneDir: '/scenes/gf', lqPath: '/scenes/gf' };
+  function insert(sceneId: string, name: string, stageKind: 'input' | 'nosr') {
+    return beforeReload.insertSceneCard({ ...base, sceneId, name, stageKind }, {
+      ...base, id: sceneId, name, size_bytes: 3, rel: null, lq_path: base.lqPath, jpgUrl: null, hasPreview: false,
+      fake: false, satellite: null, sensor: null, date: null,
+    });
+  }
+  const pan = insert('pan', 'PAN.tif', 'input');
+  insert('ori', 'PAN_ori.tif', 'nosr');
+  beforeReload.recs[0].fav = true;
+  await beforeReload.activate(pan);
+  await nextTick();
+  vi.clearAllMocks();
+
+  setActivePinia(createPinia());
+  const afterReload = useViewerStore();
+  await afterReload.restoreWorkspace();
+  expect(afterReload.recs.map(({ sceneId, sceneDir, fav }) => ({ sceneId, sceneDir, fav }))).toEqual([
+    { sceneId: 'pan', sceneDir: base.sceneDir, fav: true },
+    { sceneId: 'ori', sceneDir: base.sceneDir, fav: undefined },
+  ]);
+  expect(afterReload.activeRec?.sceneId).toBe('pan');
+  expect(afterReload.recs[1].thumb).toBeNull();
+  expect(createPreviewAsset).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(createPreviewAsset).mock.calls[0][0]).toEqual({ sceneId: 'pan' });
+});
 it('keeps a launched native picker alive after its dialog component unmounts', async () => {
   const store = useViewerStore();
   let finish!: () => Promise<void>;
@@ -105,7 +134,7 @@ it('shows a ready SR product in click comparison before reloading its selected p
   store.setCompareMode('click');
   vi.mocked(fetchPreviewAsset).mockClear();
 
-  expect(await store.displayImageRefresh(id, meta, row, new Blob(['ready jpg']), () => true)).toBe(true);
+  expect(await store.displayImageRefresh(id, meta, row, async () => new Blob(['ready jpg']), () => true)).toBe(true);
   expect(store.activeRec?.detailDiv).toBe(2);
   expect(fetchPreviewAsset).not.toHaveBeenCalled();
 
@@ -115,15 +144,54 @@ it('shows a ready SR product in click comparison before reloading its selected p
   expect(fetchPreviewAsset).toHaveBeenCalledWith(product, 4, expect.any(AbortSignal));
 });
 
-it('imports a mask without NOSR and opens it with the fixed binary tile profile', async () => {
+it('opens a verified new PAN without JPEG and keeps the matching native tile source', async () => {
+  const store = useViewerStore();
+  store.setCanvasAttached(true);
+  store.setCanvasSize(640, 480);
+  const before = { name: 'PAN', W: 64, H: 32, sceneId: 'pan', sceneDir: '/scene', lqPath: '/scene', srcRev: 'old' };
+  await store.openSceneJpg(before, new Blob(['old jpg']));
+  const id = store.activeId!;
+  const meta = { ...before, srcRev: 'new' };
+  const row = { id: 'pan', name: 'PAN', W: 64, H: 32, srcRev: 'new', previewDiv: null } as import('../../lib/scene').SceneRow;
+  const assetInfo = { ...asset(), sourceRev: 'new' };
+  vi.mocked(createPreviewAsset).mockResolvedValue(assetInfo);
+  vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+    if (input.includes('/tiles?')) return Response.json({ width: 64, height: 32, tileSize: 512, maxLevel: 2,
+      band: 1, band_count: 1, sourceVersion: 'new', rasterVersion: 'raster-new', stretchVersion: 'tone',
+      displayProfiles: true, layout: 'strip', overviews: [] });
+    if (input.includes('/tiles/0/0/0?')) return new Response('png', { headers: { 'Content-Type': 'image/png',
+      'X-SR-Tile': JSON.stringify({ rasterVersion: 'raster-new', sourceWidth: 64, sourceHeight: 32,
+        width: 64, height: 32, displayKey: 'equal', stretchVersion: 'tone' }) } });
+    return new Response(null, { status: 404 });
+  }));
+  expect(await store.displayImageRefresh(id, meta, row, undefined, () => true)).toBe(true);
+  expect(store.recs).toHaveLength(1);
+  expect(store.activeRec?.tileSource?.info.sourceVersion).toBe('new');
+  expect(store.activeRec?.tileOverviewKey).toBe(store.activeRec?.tileSource?.key);
+  expect(createPreviewAsset).toHaveBeenLastCalledWith({ sceneId: 'pan', expectedSourceRev: 'new' });
+  expect(fetchPreviewAsset).not.toHaveBeenCalled();
+  const pan = store.activeRec!;
+  pan.lqPath = null;
+  expect(store.fineTuneTarget()?.revision).toBe('new');
+  const next = { ...row, srcRev: 'next' };
+  vi.mocked(createPreviewAsset).mockResolvedValue({ ...assetInfo, sourceRev: 'next' });
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 404 })));
+  await expect(store.displayImageRefresh(id, { ...meta, srcRev: 'next' }, next,
+    async () => new Blob(['newer jpg']), () => true)).rejects.toThrow('原生瓦片尚不可读');
+  expect(pan.srcRev).toBe('new');
+  expect(pan.tileSource?.info.sourceVersion).toBe('new');
+});
+
+it.each([false, true])('opens a newer binary mask after a source conflict (discovered: %s)', async discovered => {
   const source = { ...asset(), name: 'PAN_mask.tif', W: 4, H: 2 };
   const name = 'JXGF07D03_PMS_20260622052600_200516571_101_0020_001_L1';
-  vi.mocked(createPreviewAsset).mockResolvedValue(source);
+  vi.mocked(createPreviewAsset).mockRejectedValueOnce(new ImageOpenError('源文件在读取期间变化', 409))
+    .mockResolvedValue(source);
   vi.spyOn(useScenesStore(), 'resolveByName').mockResolvedValue({ row: { id: 'scene', name, W: 4, H: 2, lq_path: '/scene' },
     resolved: { dir: '/scene', kind: 'input', suffix: '', mask_path: '/scene/PAN_mask.tif' } } as SceneResolveResult);
   const fetcher = vi.fn(async (url: string) => {
     if (url.includes('/siblings?includeMask=true')) return Response.json({ items: [], lqPath: '/scene',
-      mask: { id: 'scene-mask', name: source.name, exists: true, kind: 'product', W: 4, H: 2 } });
+      mask: { id: 'scene-mask', name: source.name, exists: true, kind: 'product', W: 4, H: 2, srcRev: 'previous' } });
     if (url.includes('/tiles?')) return Response.json({ width: 4, height: 2, tileSize: 512, maxLevel: 2,
       band: 1, band_count: 1, sourceVersion: 'rev', rasterVersion: 'raster', stretchVersion: 'tone', displayProfiles: true,
       layout: 'strip', overviews: [] });
@@ -140,8 +208,13 @@ it('imports a mask without NOSR and opens it with the fixed binary tile profile'
   expect(store.recs).toHaveLength(2);
   expect(store.recs[1]).toMatchObject({ name: source.name, stageLabel: '掩码', previewOnly: true, thumb: null });
   const id = store.recs[1].id;
+  store.recs[1].discoveredTiff = discovered;
   await store.activate(id);
   expect(store.activeRec).toMatchObject({ previewOnly: true, lqPath: null, tileDisplay: 'binary' });
+  expect(store.activeRec?.card?.row.srcRev).toBe('rev');
+  expect(store.activeRec?.card?.meta.srcRev).toBe('rev');
+  expect(createPreviewAsset).toHaveBeenCalledTimes(2);
+  expect(createPreviewAsset).toHaveBeenLastCalledWith({ sceneId: 'scene-mask', followMaskRevision: true }, expect.any(AbortSignal));
   expect(store.activeRec?.tileSource?.display).toBe('binary');
   expect(fetcher.mock.calls.some(([url]) => url.includes('display=binary'))).toBe(true);
   expect(fetchPreviewAsset).not.toHaveBeenCalled();

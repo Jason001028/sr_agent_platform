@@ -90,6 +90,19 @@ it('keeps a blocked plan on the original tool row and projects its card before t
   });
   expect(received.business.get(2)?.[0].business).toBe('plan');
 });
+it('projects only the registered fine-tune tools as actionable drafts', () => {
+  const data = {
+    kind: 'sr_fine_tune_draft.v1', mode: 'auto', scene_id: 'pan', revision: 'rev',
+    region: { center: [32, 33], viewport: [0, 0, 64, 64] },
+    params: { brightness: 18, sharpness: 3, contrast: -6 },
+  };
+  const ready: ChatMsg = { ...result('tune'), toolName: 'auto_tune_sr_result', data };
+  const messages = [user, ready, { ...result('other'), data }];
+  const projection = projectAgentActivity(messages, false);
+  expect(projection.business.get(1)?.[0].business).toBe('fine-tune');
+  expect(projection.steps[0].summary).toBe('已准备微调草稿，等待预览确认');
+  expect(projection.business.has(2)).toBe(false);
+});
 it('reports inspection progress by scene position instead of the batch total', () => {
   const page = (cursor: number, count: number, hasMore: boolean): ChatMsg => ({
     seq: null, role: 'tool', content: '', toolName: 'inspect_repair_workspace',

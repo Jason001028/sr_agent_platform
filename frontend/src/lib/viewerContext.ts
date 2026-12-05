@@ -1,6 +1,7 @@
 import { buildViewerContextSnapshot } from './agentContext.js';
 import type { ViewerRec } from '../stores/viewer.js';
 import { imageRef } from './spatial';
+import type { FineTuneTarget } from './fineTune';
 
 /** 工作区候选集的条数上限（后端同名上限见 services/viewer_context.py）。 */
 const WORKSPACE_MAX_ITEMS = 200;
@@ -76,6 +77,7 @@ export function snapshotViewer(viewer: {
   drawTool?: string;
   pendingPts?: number[][] | null;
   pendingRect?: {x0:number;y0:number;x1:number;y1:number} | null;
+  fineTuneTarget?: FineTuneTarget | null;
 }, attachmentCount: number) {
   const info = (r: ViewerRec | null) => r ? {
     // Reuse the existing metadata projection; pixel buffers stay in Viewer.
@@ -104,6 +106,7 @@ export function snapshotViewer(viewer: {
     points, vertex_count: polygon.length, truncated: polygon.length > points.length,
   } : null;
   const selected = (viewer.recs ?? []).filter(r=>viewer.selectedIds.includes(r.id));
+  const fineTune = viewer.fineTuneTarget;
   return {
     version: 1, captured_at: new Date().toISOString(),
     current: info(viewer.activeRec), selected_ids: [...viewer.selectedIds].slice(0, 100),
@@ -114,6 +117,7 @@ export function snapshotViewer(viewer: {
       image_key:r.spatialIdentity&&r.spatialIdentityToken===r.token?r.spatialIdentity:r.file?imageRef(r)?.image_key??null:null,source_revision:r.srcRev??null,asset_id:r.previewAsset?.id??null,width:r.W,height:r.H})),
     selected_total: viewer.selectedIds.length, selected_truncated: selected.length > 24,
     roi,
+    ...(fineTune ? { fine_tune_region: { center: fineTune.center, viewport: fineTune.viewport, polygon: fineTune.polygon } } : {}),
     masks: { image_id: active?.id ?? null, count: active?.maskRois?.length ?? 0,
       editing: Boolean(viewer.drawMode), tool: viewer.drawTool ?? null,
       draft_vertex_count: viewer.pendingPts?.length ?? 0, rectangle_in_progress: Boolean(viewer.pendingRect),

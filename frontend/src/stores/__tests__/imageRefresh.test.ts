@@ -19,22 +19,34 @@ beforeEach(() => {
   state.viewer = reactive({ recs: [{ id: 1, sceneId: 'input', sceneDir: '/scene' }], busy: false, drawMode: false, userIntentSeq: 0,
     noteUserIntent: vi.fn(() => { state.viewer.userIntentSeq++; }),
     insertSceneCard: vi.fn(meta => { const id = state.viewer.recs.length + 1; state.viewer.recs.push({ id, sceneId: meta.sceneId, sceneDir: meta.sceneDir }); return id; }),
-    displayImageRefresh: vi.fn().mockResolvedValue(true),
+    displayImageRefresh: vi.fn(async (_id, _meta, _row, loadJpeg) => { await loadJpeg?.(); return true; }),
   });
   state.queue = reactive({ tasks: [], list: vi.fn().mockResolvedValue(undefined) });
   vi.mocked(apiImageRefresh).mockResolvedValue(result());
   vi.mocked(fetchImageRefreshPreview).mockResolvedValue(new Blob(['jpg']));
 });
 afterEach(() => { useImageRefreshStore().stop(); vi.useRealTimers(); });
-it('does not decorate a completed job until its preview and source identity are ready', () => {
+it('decorates a verified result before its JPEG is ready', () => {
   const store = useImageRefreshStore();
   store.accept({ ...result(), state: 'preparing' });
   store.accept({ ...result(), state: 'unavailable' });
   store.accept({ ...result(), version: 'wrong-source' });
-  const missingPreview = result(); missingPreview.row!.hasPreview = false;
-  store.accept(missingPreview);
   expect(store.unreadCount).toBe(0);
   expect(state.viewer.insertSceneCard).not.toHaveBeenCalled();
+  const missingPreview = result(); missingPreview.row!.hasPreview = false; missingPreview.row!.previewDiv = null;
+  store.accept(missingPreview);
+  expect(store.unreadCount).toBe(1);
+  expect(fetchImageRefreshPreview).not.toHaveBeenCalled();
+});
+
+it('opens a verified result without waiting for the JPEG bake', async () => {
+  const store = useImageRefreshStore();
+  const fresh = result(); fresh.row!.hasPreview = false; fresh.row!.previewDiv = null;
+  vi.mocked(apiImageRefresh).mockResolvedValue(fresh);
+  store.accept(fresh);
+  expect(await store.open(2)).toBe(true);
+  expect(state.viewer.displayImageRefresh).toHaveBeenCalledWith(2, expect.anything(), fresh.row, undefined, expect.any(Function));
+  expect(fetchImageRefreshPreview).not.toHaveBeenCalled();
 });
 
 function task(id = 1) {
@@ -143,6 +155,7 @@ it('does not acknowledge failed or superseded preview loads', async () => {
   const store = useImageRefreshStore(); store.accept(result());
   vi.mocked(fetchImageRefreshPreview).mockRejectedValueOnce(new Error('offline'));
   expect(await store.open(2)).toBe(false); expect(store.unreadCount).toBe(1);
+  state.viewer.displayImageRefresh.mockClear();
   vi.mocked(apiImageRefresh).mockResolvedValue(result('path-100-2', 2));
   expect(await store.open(2)).toBe(false); expect(state.viewer.displayImageRefresh).not.toHaveBeenCalled();
   expect(store.entries[2]?.result.version).toContain('path-100-2');
