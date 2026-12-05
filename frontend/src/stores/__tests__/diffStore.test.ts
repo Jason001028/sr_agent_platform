@@ -22,6 +22,7 @@ vi.mock('../../lib/api.js', () => ({
 vi.mock('../../lib/scene.js', () => ({ loadSrConfig: () => ({}) }));
 
 import { useDiffStore } from '../diff';
+import { agentRepairSettings, DEFAULT_AGENT_REPAIR_SETTINGS } from '../../lib/agentRepairSettings';
 import type { DiffResult } from '../../lib/diffLocate';
 import { thumbToOrig } from '../../lib/viewMath';
 
@@ -336,6 +337,7 @@ beforeEach(() => {
     }
   });
   mocks.viewer = makeViewer();
+  agentRepairSettings.value = { ...DEFAULT_AGENT_REPAIR_SETTINGS };
   mocks.api.mockReset();
   mocks.siblings.mockReset();
   mocks.siblings.mockResolvedValue({ items: [], tourItems: [] });
@@ -358,6 +360,8 @@ async function readyAuto() {
   v.enterDraw = vi.fn(() => { v.drawMode = true; });
   v.showToast = vi.fn();
   v.addMaskPolygonBatch = vi.fn(() => true);
+  v.getRois = vi.fn(() => []);
+  v.mergeRois = vi.fn(async () => {});
   mocks.siblings.mockImplementation(async () => ({ items: v.recs.map((r: any) => ({
     id:r.sceneId, exists:true, srcRev:r.srcRev, W:r.W, H:r.H, kind:r.stageKind, tourIdentity:r.tourIdentity,
   })) }));
@@ -454,6 +458,36 @@ describe('automatic polygon staging and identity isolation', () => {
     expect(thumbToOrig(p[0][0], p[0][1], 32, 32, 16, 16)).toEqual([4, 4]);
     expect(p.autoDiff.source).toBe('auto_diff');
     expect(p.autoDiff).toMatchObject({ reviewed: true, needs_review: false });
+  });
+  it('applies the mask drawing strategy by rank and merges once in balanced mode', async () => {
+    const d = await readyAuto();
+    const v = mocks.viewer;
+    const base = (d.result as any).autoMask.polygons[0];
+    (d.result as any).autoMask.polygons = [5, 3, 1, 4, 2].map(rank => ({
+      ...base, region_id: `region${rank}`, rank,
+    }));
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
+    v.getRois = vi.fn(() => [[], [], []]);
+    v.mergeRois = vi.fn(async () => {});
+
+    agentRepairSettings.value.mask_draw_strategy = 'balanced';
+    expect(await d.autoDraw()).toBe(true);
+    expect((v.addMaskPolygonBatch.mock.calls[0][1] as any[]).map(p => p.autoDiff.region_id))
+      .toEqual(['region1', 'region2', 'region3']);
+    expect(v.mergeRois).toHaveBeenCalledTimes(1);
+
+    v.addMaskPolygonBatch.mockClear(); v.mergeRois.mockClear();
+    agentRepairSettings.value.mask_draw_strategy = 'efficient';
+    expect(await d.autoDraw()).toBe(true);
+    expect((v.addMaskPolygonBatch.mock.calls[0][1] as any[]).map(p => p.autoDiff.region_id))
+      .toEqual(['region1']);
+    expect(v.mergeRois).not.toHaveBeenCalled();
+
+    v.addMaskPolygonBatch.mockClear();
+    agentRepairSettings.value.mask_draw_strategy = 'fine';
+    expect(await d.autoDraw()).toBe(true);
+    expect((v.addMaskPolygonBatch.mock.calls[0][1] as any[])).toHaveLength(5);
+    expect(v.mergeRois).not.toHaveBeenCalled();
   });
   it('persists the approval preference for a new store instance', () => {
     const storage = new Map<string, string>();

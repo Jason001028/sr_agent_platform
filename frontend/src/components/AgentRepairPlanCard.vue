@@ -180,6 +180,7 @@ const stage = computed<'plan' | 'running' | 'done'>(() =>
 const modeLabel = computed(() => plan.value?.mode === 'production' ? '真实 SR' : '历史演示 / Fake SR');
 const confirmed = computed(() => plan.value?.status === 'CONFIRMED' || plan.value?.status === 'STARTED');
 const detectionLabel = computed(() => ({ absdiff: '绝对差异', ssim: '结构相似度', smart: 'LTD 纹理退化', existing: '人工掩码' }[plan.value?.strategy?.detection_method ?? ''] ?? '未指定'));
+const maskDrawLabel = computed(() => ({ fine: '精细', balanced: '均衡', efficient: '效率' }[plan.value?.strategy?.mask_draw ?? ''] ?? ''));
 const scopeLabel = computed(() => ({ current: '当前影像', selection: '选中影像', workspace: 'Viewer 工作区', draft: '修复草稿' }[(plan.value as RepairPlan & { workspace?: { scope?: string } })?.workspace?.scope ?? ''] ?? (plan.value?.scope === 'single' ? '当前影像' : '工作区清单')));
 const startLabel = computed(() => plan.value?.mode === 'production' ? '启动 SR' : '启动演示');
 const targetRows = computed(() => {
@@ -753,7 +754,7 @@ onBeforeUnmount(() => {
 
     <Transition name="repair-stage" mode="out-in">
     <section v-if="stage === 'plan'" :key="planId" class="plan-body">
-      <p class="plan-meta">{{ scopeLabel }} · {{ detectionLabel }} · {{ plan.strategy.mask === 'existing' ? '已有掩码' : '自动掩码' }}</p>
+      <p class="plan-meta">{{ scopeLabel }} · {{ detectionLabel }} · {{ plan.strategy.mask === 'existing' ? '已有掩码' : '自动掩码' }}{{ maskDrawLabel ? ' · ' + maskDrawLabel : '' }}</p>
       <p v-if="plan.skipped_completed?.length" class="plan-meta">已跳过 {{ plan.skipped_completed.length }} 景已有 PAN 备份的影像</p>
       <button v-if="historical" class="list-link" :aria-expanded="historyExpanded" @click="historyExpanded = !historyExpanded">{{ historyExpanded ? '收起历史计划' : '查看历史计划' }}</button>
       <template v-if="!historical || historyExpanded">

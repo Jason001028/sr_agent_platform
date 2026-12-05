@@ -70,6 +70,23 @@ def test_http_and_batch_share_core_and_batch_keeps_more_than_16(tmp_path):
         batch_mask.build_mask_result(detection,{**target,'image_key':'different-image'},{'path':str(tmp_path/'bad'/'mask.tif')})
 
 
+@pytest.mark.parametrize('strategy,expected', [('balanced', 3), ('efficient', 1)])
+def test_mask_draw_strategy_limits_candidates_by_rank(tmp_path, strategy, expected):
+    target, reference, _ = refs(tmp_path)
+    config = {'mode':'diff','min_area_px':1,'blur':False,'open_kernel':1,'close_kernel':1,
+              'mask_draw_strategy':strategy}
+    detection = batch_detector.detect(target, reference, config)
+    fine = batch_detector.detect(target, reference, {**config, 'mask_draw_strategy':'fine'})
+    assert detection['candidate_count'] == expected
+    assert [c['candidate_id'] for c in detection['candidates']] == \
+        [c['candidate_id'] for c in fine['candidates'][:expected]]
+    accounting = detection['candidate_accounting']
+    assert accounting['processed'] == expected
+    assert accounting['strategy_skipped'] == 25 - expected
+    assert accounting['processed'] + accounting['unprocessed'] + accounting['strategy_skipped'] \
+        == accounting['total'] == 25
+
+
 def test_batch_processes_more_than_the_old_512_candidate_budget(tmp_path):
     pan = tmp_path / 'PAN.tif'
     nosr = tmp_path / 'scene_NOSR.tif'

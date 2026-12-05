@@ -1885,7 +1885,7 @@ export interface RepairPlan {
     items: RepairPlanTargetItem[];
     unresolved?: { name: string; reason: string }[];
   };
-  strategy: { detection: string; detection_method: string; mask: string; execution: string };
+  strategy: { detection: string; detection_method: string; mask: string; mask_draw?: string; execution: string };
   mode: 'demo' | 'production' | string;
   execution: { allowed: boolean; mode: string; reason: string | null };
   manifest_ref: string;
@@ -1922,6 +1922,7 @@ export async function apiPrepareRepair(body: {
   mode: 'demo' | 'production';
   strategy?: 'automatic' | 'review';
   detection_method?: 'absdiff' | 'ssim' | 'smart';
+  mask_draw_strategy?: 'fine' | 'balanced' | 'efficient';
   smart_options?: unknown;
   mask_policy?: 'auto' | 'auto_diff' | 'existing';
   auto_approve_mask?: boolean;

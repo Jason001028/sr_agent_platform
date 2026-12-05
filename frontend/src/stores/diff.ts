@@ -34,6 +34,8 @@ import { analysisPairReason, analysisPairNote, precisePairReason } from '../lib/
 import { registerViewerObservation } from '../lib/viewerContext';
 import { visibleThumbRect, sourceToMaskThumb, thumbToOrig } from '../lib/viewMath';
 import type { OwnedPoly } from '../lib/maskHistory';
+import { agentRepairSettings, MASK_DRAW_LABELS, type MaskDrawStrategy } from '../lib/agentRepairSettings';
+import type { AutoMaskPolygon } from '../lib/diffLocate';
 import type { ViewerRec } from './viewer';
 
 export const AUTO_DRAW_GUIDANCE = {
@@ -793,6 +795,14 @@ export const useDiffStore = defineStore('diff', () => {
     return polygons;
   }
 
+  /** Rank candidates by the backend's combined area/difference score. */
+  function rankedAutoCandidates(polys: OwnedPoly[], polygons: AutoMaskPolygon[]): OwnedPoly[] {
+    const rank = new Map(polygons.map(p => [p.region_id, p.rank]));
+    return [...polys].sort((a, b) =>
+      (rank.get(a.autoDiff!.region_id) ?? Number.MAX_SAFE_INTEGER)
+      - (rank.get(b.autoDiff!.region_id) ?? Number.MAX_SAFE_INTEGER));
+  }
+
   async function autoDraw(regionIds?: string[]): Promise<boolean> {
     const refusal = autoDrawRefusal(regionIds);
     if (refusal) { error.value = refusal; return false; }
@@ -800,7 +810,14 @@ export const useDiffStore = defineStore('diff', () => {
     const res = result.value!, auto = res.autoMask!, target = autoTarget.value!;
     const key = currentKey(), pixels = pixelKey(target.id), epoch = ++autoEpoch;
     const groupId = `${auto.analysis_id}:${target.id}:${auto.parameter_version}`;
-    const polygons = autoCandidates(regionIds ?? selectedRegionIds.value);
+    const candidates = autoCandidates(regionIds ?? selectedRegionIds.value);
+    // Explicit region choices (quick add / smart candidate checkboxes) are
+    // never narrowed; the strategy governs the whole-image「自动绘制」action.
+    const explicit = !!regionIds || (res.method === 'smart' && selectedRegionIds.value.length > 0);
+    const strategy: MaskDrawStrategy = explicit ? 'fine' : agentRepairSettings.value.mask_draw_strategy;
+    const polygons = strategy === 'fine' ? candidates
+      : rankedAutoCandidates(candidates, auto.polygons).slice(0, strategy === 'efficient' ? 1 : 3);
+    const strategySkipped = candidates.length - polygons.length;
     autoPreparing.value = true;
     error.value = ''; notice.value = '';
     const inputs = [res.imageA.id, res.imageB.id].map(id => viewer.recs.find(r => r.id === id)!);
@@ -875,19 +892,26 @@ export const useDiffStore = defineStore('diff', () => {
           return copy;
         });
         const ok = !accepted.length || viewer.addMaskPolygonBatch(target.id, accepted, auto.analysis_id);
-        const skipped = res.method === 'smart' ? 0 : auto.polygons.length - polygons.length;
+        const skipped = res.method === 'smart' ? 0 : auto.polygons.length - candidates.length;
         if (ok) {
           resultVisible.value = false;
           const summary = requireReview
             ? `审批完成：通过 ${accepted.length} 个，驳回 ${polygons.length - accepted.length} 个`
             : `自动绘制完成：已加入 ${accepted.length} 个区域`;
-          notice.value = `${summary}${skipped ? `；${skipped} 个因覆盖或坐标冲突未绘制` : ''}；通过区域已转为可编辑掩码，可整批撤销 / 重做。`;
+          const strategyNote = strategySkipped
+            ? `；其余 ${strategySkipped} 个按${MASK_DRAW_LABELS[strategy]}策略未绘制` : '';
+          notice.value = `${summary}${skipped ? `；${skipped} 个因覆盖或坐标冲突未绘制` : ''}${strategyNote}；通过区域已转为可编辑掩码，可整批撤销 / 重做。`;
           viewer.showToast(accepted.length ? `已将 ${accepted.length} 个区域加入可编辑掩码` : summary);
         } else {
           notice.value = '';
           reportAutoDrawError(new Error('本批掩码未能写入，请重新开始自动绘制'));
         }
         autoDrawing.value = null; autoPreparing.value = false; autoTimer = null; finishReview = null;
+        // Balanced mode adds one overlap merge after the batch is committed.
+        if (ok && strategy === 'balanced' && !explicit
+            && accepted.length && viewer.activeId === target.id && (viewer.getRois?.().length ?? 0) >= 2) {
+          await viewer.mergeRois();
+        }
         return ok;
       };
       const beginReview = async () => {

@@ -473,6 +473,7 @@ def prepare_repair(
     mode: str = "demo",
     strategy: str = "automatic",
     detection_method: str = "ssim",
+    mask_draw_strategy: str = "fine",
     smart_options=None,
     mask_policy: str = "auto",
     mask_path: Optional[str] = None,
@@ -495,6 +496,9 @@ def prepare_repair(
     detection_method = str(detection_method or "ssim").strip().lower()
     if detection_method not in ("absdiff", "ssim", "smart"):
         raise RepairError("detection_method 只支持 absdiff、ssim、smart")
+    mask_draw_strategy = str(mask_draw_strategy or "fine").strip().lower()
+    if mask_draw_strategy not in ("fine", "balanced", "efficient"):
+        raise RepairError("mask_draw_strategy 只支持 fine、balanced、efficient")
     mask_policy = str(mask_policy or "auto").strip().lower()
     if mask_policy not in ("auto", "auto_diff", "existing"):
         raise RepairError("mask_policy 只支持 auto、auto_diff、existing")
@@ -553,6 +557,10 @@ def prepare_repair(
         frozen_config = manifest.get("config") or {}
         tone_weight=bool((frozen_config.get('detection') or {}).get('tone_weight',False))
         skip_completed=bool(frozen_config.get('skip_completed',False))
+        frozen_draw=str(frozen_config.get('mask_draw_strategy') or mask_draw_strategy).strip().lower()
+        if frozen_draw not in ("fine", "balanced", "efficient"):
+            frozen_draw="fine"
+        mask_draw_strategy=frozen_draw
         frozen_strategy = str(frozen_config.get("strategy") or strategy)
         if frozen_strategy not in ("automatic", "review"):
             frozen_strategy = "automatic"
@@ -591,7 +599,8 @@ def prepare_repair(
             imported = batch_manifest.import_manifest(
                 text="", mode=mode, sources=sources, strategy=strategy,
                 detection_method=import_detection,
-                smart_options=smart_options,tone_weight=tone_weight,skip_completed=skip_completed)
+                smart_options=smart_options,tone_weight=tone_weight,skip_completed=skip_completed,
+                mask_draw_strategy=mask_draw_strategy)
         except batch_manifest.ManifestError as exc:
             raise RepairError(str(exc)) from exc
         try:
@@ -678,6 +687,7 @@ def prepare_repair(
         "mode": mode,
         "strategy": strategy,
         "detection_method": plan_detection,
+        "mask_draw_strategy": mask_draw_strategy,
         "mask_policy": mask_policy,
         "exclusions": normalized_exclusions,
         "mask": mask,
@@ -716,6 +726,7 @@ def prepare_repair(
                                                "existing_diff_pipeline"),
             "detection_method": plan_detection,
             "mask": "auto_or_existing" if mask_policy == "auto" else mask_policy,
+            "mask_draw": mask_draw_strategy,
             "execution": "existing_batch_runtime",
         },
         "mode": mode,

@@ -93,6 +93,7 @@ def _prepare(ctx, scope, mode, strategy, detection_method, mask_policy, title,
         if ctx.preferences:
             detection_method=ctx.preferences['detection_method']
             kwargs.update(tone_weight=ctx.preferences['tone_weight'],skip_completed=ctx.preferences['skip_completed'])
+            kwargs['mask_draw_strategy'] = ctx.preferences.get('mask_draw_strategy', 'balanced')
             kwargs['auto_approve_mask'] = ctx.preferences.get('auto_approve_mask')
             if mask_policy == 'auto' and ctx.preferences.get('require_mss_land') is False:
                 mask_policy = 'auto_diff'

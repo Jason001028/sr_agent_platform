@@ -32,6 +32,7 @@ _MAX_TEXT = 4096
 _MODES = {"demo", "production"}
 _STRATEGIES = {"automatic", "review"}
 _DETECTIONS = {"absdiff", "ssim", "smart"}
+_MASK_DRAW_STRATEGIES = {"fine", "balanced", "efficient"}
 _MASK_POLICIES = {"auto", "auto_diff", "existing"}
 _SCOPES = {"current", "selection", "workspace", "draft"}
 
@@ -155,6 +156,8 @@ async def prepare(request: Request):
     strategy = _enum(body.get("strategy"), _STRATEGIES, "strategy", "automatic")
     detection = _enum(body.get("detection_method"), _DETECTIONS,
                       "detection_method", "ssim")
+    mask_draw = _enum(body.get("mask_draw_strategy"), _MASK_DRAW_STRATEGIES,
+                      "mask_draw_strategy", "fine")
     mask_policy = _enum(body.get("mask_policy"), _MASK_POLICIES,
                         "mask_policy", "auto")
     title = body.get("title")
@@ -189,6 +192,7 @@ async def prepare(request: Request):
             manifest_ref=manifest_ref,
             exclusions=_validate_exclusions(body.get("exclusions")),
             mode=mode, strategy=strategy, detection_method=detection,
+            mask_draw_strategy=mask_draw,
             smart_options=body.get("smart_options"),
             mask_policy=mask_policy, mask_path=mask_path,
             auto_approve_mask=auto_approve_mask,

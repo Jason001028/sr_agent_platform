@@ -418,7 +418,8 @@ def import_manifest(*, data: Optional[bytes] = None, text: Optional[str] = None,
                     product: Optional[str] = None, mode: str = "demo",
                     sources: Optional[list[dict]] = None, strategy: str = "automatic",
                     detection_method: str = "absdiff", smart_options: Optional[dict] = None,
-                    tone_weight: bool = False, skip_completed: bool = False) -> dict:
+                    tone_weight: bool = False, skip_completed: bool = False,
+                    mask_draw_strategy: str = "fine") -> dict:
     """Freeze a QC TXT import; no Goal is created here."""
     if data is not None:
         raw = bytes(data)
@@ -440,6 +441,9 @@ def import_manifest(*, data: Optional[bytes] = None, text: Optional[str] = None,
         raise ManifestError("strategy 只支持 automatic、review")
     if detection_method not in ("absdiff", "ssim", "smart"):
         raise ManifestError("detection_method 只支持 absdiff、ssim、smart")
+    mask_draw_strategy = str(mask_draw_strategy or "fine").strip().lower()
+    if mask_draw_strategy not in ("fine", "balanced", "efficient"):
+        raise ManifestError("mask_draw_strategy 只支持 fine、balanced、efficient")
     if detection_method == "smart":
         from backend.services.blur_detection import config_from_dict
         try:
@@ -520,6 +524,7 @@ def import_manifest(*, data: Optional[bytes] = None, text: Optional[str] = None,
             if detection_method != "absdiff":
                 item["config"]["detection"]["method"] = detection_method
             item['config']['detection']['tone_weight']=tone_weight
+            item['config']['detection']['mask_draw_strategy']=mask_draw_strategy
             if detection_method == "smart":
                 item["config"]["detection"]["smart_options"] = smart_options or {}
                 from backend.services.blur_detection import VERSION
@@ -533,7 +538,8 @@ def import_manifest(*, data: Optional[bytes] = None, text: Optional[str] = None,
         "config": {
             "strategy": strategy,
             "skip_completed": skip_completed,
-            "detection": {"method":detection_method,"tone_weight":tone_weight},
+            "mask_draw_strategy": mask_draw_strategy,
+            "detection": {"method":detection_method,"tone_weight":tone_weight,"mask_draw_strategy":mask_draw_strategy},
             "max_inflight_sr_jobs": 3 if mode == "demo" else 1,
             "max_prepared_items": 1,
         },

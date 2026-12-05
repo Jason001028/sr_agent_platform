@@ -485,6 +485,7 @@ class RepairApplicationTest(unittest.TestCase):
             self.assertTrue(reply["ok"], reply)
             plan = reply["data"]
             self.assertEqual(plan["mask_policy"], "auto_diff")
+            self.assertEqual(plan["strategy"]["mask_draw"], "balanced")
             self.assertEqual(plan["launch_policy"], "auto")
             self.assertIs(plan["auto_approve_mask"], True)
             self.assertEqual(plan["status"], "READY")
@@ -497,6 +498,7 @@ class RepairApplicationTest(unittest.TestCase):
         item, = self.store.list_goal_items(started["goal"]["goal_id"])
         self.assertEqual(item["status"], "PENDING")
         self.assertEqual(item["checkpoint"]["mask_policy"], "auto_diff")
+        self.assertEqual(item["checkpoint"]["config"]["detection"]["mask_draw_strategy"], "balanced")
         self.assertIs(item["checkpoint"]["review_required"], False)
         self.assertNotIn("land_constraint", item["checkpoint"])
         with self.assertRaisesRegex(batch_worker.ItemBlocked, "缺少掩码工件"):

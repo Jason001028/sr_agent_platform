@@ -37,6 +37,7 @@ it('requests one auto-sent Agent repair that starts when the plan is ready', () 
   expect(detail.text).toContain('不要直接提交 SR');
   expect(detail.text).toContain('准备完成后由界面自动启动');
   expect(detail.repairSettings?.auto_approve_mask).toBe(true);
+  expect(detail.repairSettings?.mask_draw_strategy).toBe('balanced');
   expect(detail.text).not.toContain('start_repair');
 });
 

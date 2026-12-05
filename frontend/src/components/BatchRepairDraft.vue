@@ -10,7 +10,7 @@ import { registerViewerObservation } from '../lib/viewerContext';
 import { compactBatchError, importProblem, viewerRepairSequences } from '../lib/batchSequences';
 import type { RepairSequence } from '../lib/batchSequences';
 import { REPAIR_EXECUTION_MODE } from '../lib/repairExecution';
-import { agentRepairSettings } from '../lib/agentRepairSettings';
+import { agentRepairSettings, MASK_DRAW_LABELS } from '../lib/agentRepairSettings';
 const emit = defineEmits<{ created: [] }>();
 const viewer = useViewerStore(), chat = useChatStore();
 const repairLaunch = useRepairLaunchStore();
@@ -21,7 +21,7 @@ const strategy = computed<'automatic' | 'review'>(() => detectionMethod.value ==
 const chosen = computed(() => groups.value.filter(g => g.checked && g.count && !g.reason && !g.loading));
 // A prepared plan is shown first; the second click is the real user
 // confirmation, recorded server-side. The Agent cannot produce that record.
-const signature = () => JSON.stringify([chat.sessionId, chosen.value.map(g => g.path), mode.value, detectionMethod.value, strategy.value, agentRepairSettings.value.require_mss_land]);
+const signature = () => JSON.stringify([chat.sessionId, chosen.value.map(g => g.path), mode.value, detectionMethod.value, strategy.value, agentRepairSettings.value.mask_draw_strategy, agentRepairSettings.value.require_mss_land]);
 const currentDraft = computed(() => repairLaunch.draft?.key === signature() ? repairLaunch.draft : undefined);
 const pendingPlan = computed(() => currentDraft.value?.plan);
 const statusError = computed(() => error.value || currentDraft.value?.error
@@ -70,6 +70,7 @@ async function prepareOnly(sessionId: string, key: string) {
   const request: Parameters<typeof apiPrepareRepair>[0] = {
     session_id: sessionId, sources, mode: mode.value,
     strategy: strategy.value, detection_method: detectionMethod.value,
+    mask_draw_strategy: agentRepairSettings.value.mask_draw_strategy,
     mask_policy: agentRepairSettings.value.require_mss_land ? 'auto' : 'auto_diff',
     title: `批量自动修复 · ${sources.length} 组`, created_by: 'tool_panel',
   };
@@ -111,7 +112,7 @@ async function start() {
 <template>
   <div class="draft" data-e2e="batch-draft" :aria-busy="busy || loading">
     <p>选择左侧生产序列，自动处理组内全部符合条件的 PAN 本体。</p>
-    <p class="note">执行方式：自动修复 · 真实 SR，确认后启动。</p>
+    <p class="note">执行方式：自动修复 · 真实 SR · 掩码绘制 {{ MASK_DRAW_LABELS[agentRepairSettings.mask_draw_strategy] }}，确认后启动。</p>
     <label>检测方法 <select v-model="detectionMethod" :disabled="busy || loading" aria-label="批量检测方法"><option value="absdiff">像素差异</option><option value="ssim">结构差异</option><option value="smart">LTD（实验性，需人工复核）</option></select></label>
     <p v-if="detectionMethod === 'smart'">LTD · 局部纹理退化检测 · 内网传统算法。候选不会自动提交 SR；先复核候选掩码，再沿用人工质量验收。未检出候选不等于质量通过。</p>
     <div class="selection"><span>{{ groups.length }} 组序列</span><button :disabled="busy || loading" @click="selectAll(true)">全选</button><button :disabled="busy || loading" @click="selectAll(false)">取消全选</button></div>

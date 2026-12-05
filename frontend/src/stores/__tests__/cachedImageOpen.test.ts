@@ -180,12 +180,15 @@ it('opens a verified new PAN without JPEG and keeps the matching native tile sou
         width: 64, height: 32, displayKey: 'equal', stretchVersion: 'tone' }) } });
     return new Response(null, { status: 404 });
   }));
+  // No preview JPEG exists: the background upgrade probe must leave the
+  // native tile overview in place.
+  vi.mocked(fetchPreviewAsset).mockRejectedValue(new ImageOpenError('该档位尚无已生成的预览', 404));
   expect(await store.displayImageRefresh(id, meta, row, undefined, () => true)).toBe(true);
   expect(store.recs).toHaveLength(1);
   expect(store.activeRec?.tileSource?.info.sourceVersion).toBe('new');
   expect(store.activeRec?.tileOverviewKey).toBe(store.activeRec?.tileSource?.key);
+  expect(store.activeRec?.previewPlan?.mode).toBe('tiles');
   expect(createPreviewAsset).toHaveBeenLastCalledWith({ sceneId: 'pan', expectedSourceRev: 'new' });
-  expect(fetchPreviewAsset).not.toHaveBeenCalled();
   const pan = store.activeRec!;
   pan.lqPath = null;
   expect(store.fineTuneTarget()?.revision).toBe('new');
@@ -252,7 +255,7 @@ it.each(['strip', undefined])('uses the selected bounded JPEG overview for a lar
   expect(store.activeRec?.tileSource).toBeTruthy();
   expect(fetchPreviewAsset).toHaveBeenCalledTimes(1);
   if (layout === 'strip') {
-    expect(fetchPreviewAsset).toHaveBeenCalledWith(source, 16, expect.any(AbortSignal), undefined, true);
+    expect(fetchPreviewAsset).toHaveBeenCalledWith(source, 1, expect.any(AbortSignal), undefined, true);
     expect(fetcher.mock.calls.some(([url]) => /\/tiles\/\d+\//.test(url))).toBe(false);
   } else {
     expect(fetchPreviewAsset).toHaveBeenCalledWith(source, 16, expect.any(AbortSignal));
@@ -262,6 +265,44 @@ it.each(['strip', undefined])('uses the selected bounded JPEG overview for a lar
   expect(store.activeRec?.layout).toContain('整图概览档位 1/16');
   expect(store.activeRec?.layout).toContain('实际约 1/16');
 });
+it('replaces a byte-budgeted whole-image tile with the automatic preview JPEG', async () => {
+  const W = 61_440, H = 59_360;
+  const source = { ...asset(), name: 'PAN.tif', W, H };
+  const tile = { rasterVersion: 'raster', sourceWidth: W, sourceHeight: H, width: 60, height: 58,
+    displayKey: 'equal', stretchVersion: 'tone' };
+  const fetcher = vi.fn(async (url: string) => {
+    if (url.includes('/tiles?')) return Response.json({ width: W, height: H, tileSize: 512, maxLevel: 16,
+      band: 1, band_count: 1, sourceVersion: 'rev', rasterVersion: 'raster', stretchVersion: 'tone',
+      displayProfiles: true, layout: 'strip', overviews: [], cacheOnlyPreview: true });
+    if (url.includes('/tiles/10/0/0?')) return new Response('png', { headers: { 'Content-Type': 'image/png',
+      'X-SR-Tile': JSON.stringify(tile) } });
+    return new Response(null, { status: 404 });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  let release!: () => void;
+  const generated = new Promise<void>(resolve => { release = resolve; });
+  vi.mocked(fetchPreviewAsset).mockImplementation(async (_asset, _div, _signal, _phase, cacheOnly) => {
+    if (cacheOnly) throw new ImageOpenError('该档位尚无已生成的预览', 404);
+    await generated;
+    return { blob: new Blob(['jpeg'], { type: 'image/jpeg' }), width: 3840, height: 3710 };
+  });
+  const store = useViewerStore();
+  await store.openPreviewAsset(source);
+  const rec = store.activeRec!;
+  expect(rec.previewPlan?.mode).toBe('tiles');
+  expect(rec.tileOverviewKey).toBe(rec.tileSource?.key);
+  expect(rec.layout).toContain('服务端 PNG');
+  expect(rec.layout).toContain('实际约 1/1024');
+  // Probe the automatic tier, not the coarser tile-overview divisor (1/32).
+  expect(fetchPreviewAsset).toHaveBeenCalledWith(source, 16, expect.any(AbortSignal), undefined, true);
+
+  release();
+  await vi.waitFor(() => expect(rec.previewPlan?.mode).toBe('whole-jpeg'));
+  expect(rec.tileOverviewKey).toBeUndefined();
+  expect(fetchPreviewAsset).toHaveBeenLastCalledWith(source, 16, expect.any(AbortSignal));
+  expect(rec.layout).toContain('概览 1/16');
+});
+
 it('reopening a Tile scene replaces the source revision without replacing its card or view', async () => {
   const store = useViewerStore();
   store.setCanvasSize(800, 600);

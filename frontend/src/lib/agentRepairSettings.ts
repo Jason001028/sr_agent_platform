@@ -1,11 +1,36 @@
 import { ref, watch } from 'vue';
-export interface AgentRepairSettings { inspection_only: boolean; detection_method: 'absdiff' | 'ssim' | 'smart'; tone_weight: boolean; skip_completed: boolean; require_mss_land: boolean; confirm_before_start: boolean; auto_approve_mask: boolean; auto_play_preview: boolean; }
+
+/** Mask drawing policy shared by the Viewer's「自动绘制」and Agent repair. */
+export type MaskDrawStrategy = 'fine' | 'balanced' | 'efficient';
+export const MASK_DRAW_STRATEGIES: readonly MaskDrawStrategy[] = ['fine', 'balanced', 'efficient'];
+export const MASK_DRAW_LABELS: Record<MaskDrawStrategy, string> = {
+  fine: '精细', balanced: '均衡', efficient: '效率',
+};
+export const MASK_DRAW_NOTES: Record<MaskDrawStrategy, string> = {
+  fine: '绘制全部检测区域，适合完整复核。',
+  balanced: '按面积与差异综合排序取前 3 个区域，提交后再合并一次重叠区域。',
+  efficient: '按面积与差异综合排序只绘制最高区域，最快完成。',
+};
+
+export interface AgentRepairSettings {
+  inspection_only: boolean;
+  detection_method: 'absdiff' | 'ssim' | 'smart';
+  mask_draw_strategy: MaskDrawStrategy;
+  tone_weight: boolean;
+  skip_completed: boolean;
+  require_mss_land: boolean;
+  confirm_before_start: boolean;
+  auto_approve_mask: boolean;
+  auto_play_preview: boolean;
+}
 export const AGENT_REPAIR_SETTINGS_KEY = 'sr.agent.repair-settings.v1';
-export const DEFAULT_AGENT_REPAIR_SETTINGS: AgentRepairSettings = {inspection_only:false,detection_method:'ssim',tone_weight:true,skip_completed:true,require_mss_land:false,confirm_before_start:false,auto_approve_mask:true,auto_play_preview:true};
+export const DEFAULT_AGENT_REPAIR_SETTINGS: AgentRepairSettings = {inspection_only:false,detection_method:'ssim',mask_draw_strategy:'balanced',tone_weight:true,skip_completed:true,require_mss_land:false,confirm_before_start:false,auto_approve_mask:true,auto_play_preview:true};
 export function normalizeAgentRepairSettings(value: Partial<AgentRepairSettings> = {}): AgentRepairSettings {
   const defaults=DEFAULT_AGENT_REPAIR_SETTINGS;
   return {inspection_only:typeof value.inspection_only==='boolean'?value.inspection_only:defaults.inspection_only,
     detection_method:['absdiff','ssim','smart'].includes(value.detection_method??'')?value.detection_method!:defaults.detection_method,
+    mask_draw_strategy:MASK_DRAW_STRATEGIES.includes(value.mask_draw_strategy as MaskDrawStrategy)
+      ?value.mask_draw_strategy as MaskDrawStrategy:defaults.mask_draw_strategy,
     tone_weight:typeof value.tone_weight==='boolean'?value.tone_weight:defaults.tone_weight,
     skip_completed:typeof value.skip_completed==='boolean'?value.skip_completed:defaults.skip_completed,
     require_mss_land:typeof value.require_mss_land==='boolean'?value.require_mss_land:defaults.require_mss_land,

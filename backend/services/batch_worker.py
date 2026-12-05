@@ -305,9 +305,11 @@ def _detection_provenance_gate(detection, mode):
             "production 批次拒绝 MockDetector 结果")
     if mode == "production":
         accounting=detection.get("candidate_accounting") or {}
+        strategy_skipped=accounting.get("strategy_skipped",0)
         if (detection.get("detector_name")!="shared-difference" or detection.get("analysis",{}).get("source")!="real-dn-grid"
             or any(isinstance(accounting.get(k),bool) or not isinstance(accounting.get(k),int) or accounting[k]<0 for k in ("total","processed","unprocessed"))
-            or accounting["processed"]+accounting["unprocessed"]!=accounting["total"]
+            or isinstance(strategy_skipped,bool) or not isinstance(strategy_skipped,int) or strategy_skipped<0
+            or accounting["processed"]+accounting["unprocessed"]+strategy_skipped!=accounting["total"]
             or accounting["processed"]!=len(detection.get("candidates",[]))):
             raise batch_detector.DetectionError("生产批次要求共享差异核心及完整的候选处理统计")
 

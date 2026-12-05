@@ -135,8 +135,13 @@ it('keeps a slow large-image bootstrap on bounded tile and cache-only paths', as
   vi.stubGlobal('fetch', fetcher);
   vi.mocked(fetchSceneJpg).mockClear();
   expect(await store.openSceneSibling('nosr')).toBe(true);
-  expect(fetcher.mock.calls.map(([url]) => url).filter(url => /\/tiles\/\d+\//.test(url) || url.includes('/preview?')))
-    .toEqual([expect.stringContaining('cache_only=true'), expect.stringContaining('/tiles/9/'), expect.stringContaining('/tiles/10/')]);
+  const urls = () => fetcher.mock.calls.map(([url]) => url)
+    .filter(url => /\/tiles\/\d+\//.test(url) || url.includes('/preview?'));
+  // The coarse tile is installed first; the background upgrade then asks for
+  // the normal preview JPEG at the automatic tier (div 16, not the coarser 32).
+  await vi.waitFor(() => expect(urls()).toContain('/api/image-open/assets/large/preview?div=16'));
+  expect(urls()).toEqual([expect.stringContaining('cache_only=true'), expect.stringContaining('/tiles/9/'),
+    expect.stringContaining('/tiles/10/'), '/api/image-open/assets/large/preview?div=16']);
   expect(fetchSceneJpg).not.toHaveBeenCalled();
 });
 

@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
-import { agentRepairSettings as settings } from '../lib/agentRepairSettings';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { agentRepairSettings as settings, MASK_DRAW_NOTES } from '../lib/agentRepairSettings';
 import LayerSwitch from './LayerSwitch.vue';
 import AppIcon from './AppIcon.vue';
 const open=ref(false),root=ref<HTMLElement|null>(null),trigger=ref<HTMLButtonElement|null>(null);
+const strategyNote=computed(()=>MASK_DRAW_NOTES[settings.value.mask_draw_strategy]);
 const panel=ref<HTMLElement|null>(null),position=ref({left:'0px',top:'0px'});
 function toggle(){
   const button=trigger.value;if(!button)return;
@@ -35,6 +36,7 @@ onBeforeUnmount(()=>document.removeEventListener('pointerdown',outside));
         <span><b>全程播放预览</b><small>Agent 修复时在左侧自动播放质检分屏、热力图与掩码绘制；手动操作即暂停</small></span><LayerSwitch :selected="settings.auto_play_preview" />
       </button>
       <div class="method-row"><label for="agent-detection-method">伪影 / 模糊定位方式</label><select id="agent-detection-method" v-model="settings.detection_method" aria-label="Agent 检测方法"><option value="absdiff">绝对差异</option><option value="ssim">结构差异 SSIM</option><option value="smart">LTD 纹理退化</option></select></div>
+      <div class="method-row"><label for="agent-mask-draw-strategy">掩码绘制策略</label><select id="agent-mask-draw-strategy" v-model="settings.mask_draw_strategy" data-e2e="agent-mask-draw-strategy" aria-label="掩码绘制策略"><option value="fine">精细</option><option value="balanced">均衡</option><option value="efficient">效率</option></select><small class="strategy-note">{{ strategyNote }}</small></div>
       <button class="setting-row" type="button" role="switch" :aria-checked="settings.tone_weight" @click="settings.tone_weight=!settings.tone_weight">
         <span><b>非线性归因权重</b><small>用于候选排序与热力图，不改变掩码阈值</small></span><LayerSwitch :selected="settings.tone_weight" />
       </button>
@@ -50,7 +52,7 @@ onBeforeUnmount(()=>document.removeEventListener('pointerdown',outside));
 .settings-panel{position:fixed;z-index:1000;width:310px;max-width:calc(100vw - 32px);max-height:calc(100vh - 110px);overflow:auto;box-sizing:border-box;padding:12px;background:var(--tb-bg);border:1px solid var(--tb-border);border-radius:12px;color:var(--tb-fg);box-shadow:0 4px 18px #173f3b14;font-size:12px;text-align:left}
 header{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}header strong{font-weight:600}header button{border:0;background:transparent;color:var(--tb-muted);font-size:18px;cursor:pointer}
 .setting-row{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:10px 0;border:0;background:transparent;color:inherit;text-align:left;cursor:pointer;font:inherit}.setting-row>span{min-width:0;display:grid;gap:4px}b{font-weight:500}small{color:var(--tb-muted);font-size:10px;line-height:1.5}
-.method-row{display:grid;gap:7px;padding:10px 0}select{min-width:0;width:100%;padding:7px 9px;border:1px solid var(--tb-border);border-radius:7px;background:var(--surface,#fff);color:inherit;font:inherit}footer{padding-top:8px;color:var(--tb-muted);font-size:10px;line-height:1.5}
+.method-row{display:grid;gap:7px;padding:10px 0}select{min-width:0;width:100%;padding:7px 9px;border:1px solid var(--tb-border);border-radius:7px;background:var(--surface,#fff);color:inherit;font:inherit}.strategy-note{color:var(--tb-muted);font-size:10px;line-height:1.5}footer{padding-top:8px;color:var(--tb-muted);font-size:10px;line-height:1.5}
 button:focus-visible,select:focus-visible{outline:2px solid var(--tb-focus);outline-offset:2px}.agent-settings-enter-active,.agent-settings-leave-active{transition:opacity 180ms ease,transform 180ms ease}.agent-settings-enter-from,.agent-settings-leave-to{opacity:0;transform:translateY(-3px)}
 @media(prefers-reduced-motion:reduce){.agent-settings-enter-active,.agent-settings-leave-active{transition:none}}
 </style>

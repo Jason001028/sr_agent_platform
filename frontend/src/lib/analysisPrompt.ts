@@ -8,7 +8,7 @@ export const ANALYZE_CURRENT_PROMPT = '请分析附件中的地貌特征，并�
 
 export function analysisPromptSummary(text: string): string | null {
   if (text.trim() === AGENT_REPAIR_PROMPT || text.startsWith(AGENT_REPAIR_PROMPT+'\n本条消息设置：')) return AGENT_REPAIR_DISPLAY_TEXT;
-  const instruction = text.trim().replace(/\n本条消息设置：检测方法=[^\n]+（(?:absdiff|ssim|smart)）；非线性归因权重=(?:开启|关闭)；自动跳过已有 PAN 备份的景=(?:开启|关闭)。$/, '');
+  const instruction = text.trim().replace(/\n本条消息设置：检测方法=[^\n]+（(?:absdiff|ssim|smart)）；(?:掩码绘制策略=[^；\n]+（(?:fine|balanced|efficient)）；)?非线性归因权重=(?:开启|关闭)；自动跳过已有 PAN 备份的景=(?:开启|关闭)。$/, '');
   if (instruction === AGENT_INSPECTION_PROMPT || instruction === PRIOR_INSPECTION_PROMPT
       || instruction === LEGACY_INSPECTION_PROMPT) {
     return '对当前工作区仅做质检，不提交 SR。';

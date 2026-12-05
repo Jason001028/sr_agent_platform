@@ -1,5 +1,5 @@
 import { REPAIR_EXECUTION_MODE } from './repairExecution';
-import { agentRepairSettings, type AgentRepairSettings } from './agentRepairSettings';
+import { agentRepairSettings, MASK_DRAW_LABELS, type AgentRepairSettings } from './agentRepairSettings';
 
 /** Stable full instruction: sent and persisted verbatim; only the bubble is summarized. */
 export const AGENT_REPAIR_PROMPT =
@@ -14,5 +14,5 @@ export function buildAgentRepairPrompt(settings: AgentRepairSettings = agentRepa
   const launch = settings.inspection_only ? ''
     : `；计划启动=${settings.confirm_before_start?'等待我在计划卡确认':'准备完成后由界面自动启动，回复只给计划要点或已知阻断原因，执行状态以工具结果为准'}；自动绘制免复核=${settings.auto_approve_mask?'开启':'关闭'}`;
   return (settings.inspection_only?AGENT_INSPECTION_PROMPT:AGENT_REPAIR_PROMPT)
-    + `\n本条消息设置：检测方法=${method}（${settings.detection_method}）；非线性归因权重=${settings.tone_weight?'开启':'关闭'}；自动跳过已有 PAN 备份的景=${settings.skip_completed?'开启':'关闭'}${launch}。`;
+    + `\n本条消息设置：检测方法=${method}（${settings.detection_method}）；掩码绘制策略=${MASK_DRAW_LABELS[settings.mask_draw_strategy]}（${settings.mask_draw_strategy}）；非线性归因权重=${settings.tone_weight?'开启':'关闭'}；自动跳过已有 PAN 备份的景=${settings.skip_completed?'开启':'关闭'}${launch}。`;
 }

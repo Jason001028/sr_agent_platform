@@ -3088,12 +3088,16 @@ export const useViewerStore = defineStore('viewer', () => {
     return { blob, width: tile.width, height: tile.height };
   }
 
-  async function coarseAssetOverview(source: TileSource, div: number, signal?: AbortSignal, phase?: (text: string) => void) {
+  async function coarseAssetOverview(source: TileSource, div: number, signal?: AbortSignal,
+    phase?: (text: string) => void, previewDiv = div) {
     if (source.info.cacheOnlyPreview && source.display !== 'binary') {
       phase?.('正在核对服务端 JPG 缓存…');
       try {
+        // Probe the same tier the rest of the platform bakes (automatic preview
+        // div). The tile overview div can be coarser by design; probing it
+        // would miss a perfectly good JPEG cache entry.
         return await withRequestDeadline(2500, requestSignal =>
-          fetchPreviewAsset(source.asset, div, requestSignal, undefined, true), signal);
+          fetchPreviewAsset(source.asset, previewDiv, requestSignal, undefined, true), signal);
       } catch (error) {
         if (signal?.aborted || (!retryableTileRead(error)
           && !(error instanceof ImageOpenError && error.status === 404))) throw error;
@@ -3111,25 +3115,28 @@ export const useViewerStore = defineStore('viewer', () => {
   }
 
   async function readAssetOverview(asset: PreviewAsset, source: TileSource | null, div: number,
-    signal?: AbortSignal, phase?: (text: string) => void) {
+    signal?: AbortSignal, phase?: (text: string) => void, previewDiv = div) {
     const edge = Math.max(asset.W, asset.H);
     // A coarse whole-image tile keeps the first read bounded for very large strip TIFFs,
     // even when the JPEG fallback divisor already meets the display-size budget.
     const largeStrip = source?.info.layout === 'strip' && edge > 4 * TILE_OVERVIEW_EDGE;
     if (source && (source.display === 'binary' || largeStrip || edge / div > TILE_OVERVIEW_EDGE)) {
       try {
-        return await coarseAssetOverview(source, div, signal, phase);
+        return await coarseAssetOverview(source, div, signal, phase, previewDiv);
       } catch (error) {
         if (signal?.aborted || source.display === 'binary' || !unavailableTiles(error)) throw error;
       }
     }
     try {
-      return await (phase ? fetchPreviewAsset(asset, div, signal, phase) : fetchPreviewAsset(asset, div, signal));
+      // The bounded tile-overview div keeps the display JPEG inside the
+      // first-frame size budget; only the cache probe may use the automatic tier.
+      return await (phase ? fetchPreviewAsset(asset, div, signal, phase)
+        : fetchPreviewAsset(asset, div, signal));
     } catch (error) {
       if (signal?.aborted || !source || !(error instanceof ImageOpenError) || error.status !== 422) throw error;
       // P0 guards its full-image decoder on large compressed TIFFs. A single
       // coarse P1 tile can still cover the complete raster in this case.
-      return coarseAssetOverview(source, div, signal, phase);
+      return coarseAssetOverview(source, div, signal, phase, previewDiv);
     }
   }
 
@@ -3149,7 +3156,7 @@ export const useViewerStore = defineStore('viewer', () => {
     const source = await openTileSource(asset);
     if (!source || !stillWanted()) return null;
     const overview = overviewDiv(asset.W, asset.H, div);
-    const result = await readAssetOverview(asset, source, overview, undefined, phase);
+    const result = await readAssetOverview(asset, source, overview, undefined, phase, div);
     return stillWanted() ? { source, blob: result.blob, div: overview } : null;
   }
 
@@ -3162,9 +3169,11 @@ export const useViewerStore = defineStore('viewer', () => {
       if (!source?.info.displayProfiles) throw new Error('服务端黑白掩码预览不可用');
       source = withTileDisplay(source, 'binary');
     }
-    const requested = effectivePreviewDiv({ ...rec, W: asset.W, H: asset.H, tileSource: source });
+    // Automatic preview tier (before the tile-overview divisor is applied):
+    // this is the tier the platform bakes and the background upgrade asks for.
+    const requested = effectivePreviewDiv({ ...rec, W: asset.W, H: asset.H, tileSource: null });
     const div = source ? overviewDiv(asset.W, asset.H, requested) : requested;
-    const result=await control.request(signal=>readAssetOverview(asset,source,div,signal),'服务端影像概览');
+    const result=await control.request(signal=>readAssetOverview(asset,source,div,signal,undefined,requested),'服务端影像概览');
     await control.checkpoint('装载服务端影像概览');
     if(!recs.value.includes(rec)||previewDivOverride.value!==selected)return;
     const note=previewResolutionNote(asset.W,asset.H,result.width,result.height,jpegPlans.get(result.blob)?.limits);
@@ -3382,6 +3391,47 @@ export const useViewerStore = defineStore('viewer', () => {
     return exact ?? recs.value.find(r => r.name === meta.name && (!meta.sceneId || !r.sceneId));
   }
 
+  /** 整图瓦片的层级受首帧字节预算约束；方形大条带图可能被压到几十像素。
+   *  它只适合当占位：按自动档补一张正常尺寸的预览 JPG，装回时保持当前视野。
+   *  预览 JPG 就绪前粗瓦片继续显示，取不到时也保留它。 */
+  const coarseUpgrades = new WeakMap<ViewerRec, { generation: number; abort: AbortController }>();
+
+  function upgradeCoarseOverview(rec: ViewerRec, meta: SceneOpenMeta, tiles: TileSource) {
+    if (rec.tileDisplay === 'binary') return;
+    const previous = coarseUpgrades.get(rec);
+    previous?.abort.abort();
+    const generation = (previous?.generation ?? 0) + 1;
+    const abort = new AbortController();
+    coarseUpgrades.set(rec, { generation, abort });
+    const asset = tiles.asset;
+    const div = previewRequestDiv(rec, rec.stageKind, rec.previewPanSize);
+    const current = () => coarseUpgrades.get(rec)?.generation === generation
+      && !abort.signal.aborted && recs.value.includes(rec)
+      && rec.tileSource?.asset.id === asset.id && rec.srcRev === asset.sourceRev;
+    // Read through a widened view: the apply below replaces this field, which
+    // TypeScript would otherwise narrow to the placeholder mode.
+    const previewMode = (): string | undefined => rec.previewPlan?.mode;
+    void (async () => {
+      try {
+        // One request: the server returns the cached JPEG or generates it.
+        const result = await fetchPreviewAsset(asset, div, abort.signal);
+        if (!current() || previewMode() !== 'tiles') return;
+        const note = previewResolutionNote(asset.W, asset.H, result.width, result.height,
+          jpegPlans.get(result.blob)?.limits);
+        const layout = `盘阵 JPG（概览 ${previewDivLabel(div)} + 直方图均衡，服务端已生成）`
+          + (note ? ' · ' + note : '');
+        const applied = await applySceneJpgToRec(rec, { ...meta, srcRev: asset.sourceRev },
+          result.blob, layout, true, current, undefined, tiles);
+        // The installed thumbnail is the automatic tier while the window can
+        // serve finer tiles; record the effective tier so activation does not
+        // treat this preview as stale and reload it again.
+        if (applied && current() && previewMode() === 'whole-jpeg') {
+          rec.detailDiv = effectivePreviewDiv(rec);
+        }
+      } catch { /* Keep the coarse placeholder when the JPEG is unavailable. */ }
+    })();
+  }
+
   /** 把「服务端生成的预览 JPG + 元数据」装进一条**已有**的 rec（新建 / 就地升级共用）。
    *
    *  收尾动作一个都不能少：云量卡要 `refreshCloudStats`、拉伸起手值要按新 route
@@ -3475,6 +3525,7 @@ export const useViewerStore = defineStore('viewer', () => {
       else paintStretch(rec, mode);
       afterPixels(rec, previousSize);
     }
+    if (coarseTile && tiles) upgradeCoarseOverview(rec, meta, tiles);
     return true;
   }
 
@@ -3780,7 +3831,8 @@ export const useViewerStore = defineStore('viewer', () => {
             source = withTileDisplay(source, 'binary');
           }
           const overview = source ? overviewDiv(asset.W, asset.H, div) : div;
-          const result = await owner.request(signal => readAssetOverview(asset, source, overview, signal, phase), '服务端影像概览');
+          const requested = previewRequestDiv(rec, rec.stageKind, rec.previewPanSize);
+          const result = await owner.request(signal => readAssetOverview(asset, source, overview, signal, phase, requested), '服务端影像概览');
           return { asset, source, result, overview };
         };
 
@@ -3982,7 +4034,7 @@ export const useViewerStore = defineStore('viewer', () => {
     if (!wanted()) return false;
     if (!blob) {
       loadedDiv = div;
-      if (tiles) blob = (await coarseAssetOverview(tiles, div)).blob;
+      if (tiles) blob = (await coarseAssetOverview(tiles, div, undefined, undefined, requested)).blob;
       else {
         blob = await fetchDropSceneJpg(loadSrConfig(), row.id, div);
         if (jpegPlans.get(blob)?.source.version !== row.srcRev) throw new Error('新成果版本已变化，请重新查看');

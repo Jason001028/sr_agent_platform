@@ -151,13 +151,28 @@ def detect(target, reference, base, config):
             rejected.append({"region_id":p["region_id"],"reason":reason or "coverage_or_degeneracy",
                              "diagnostics":p.get("diagnostics", [])}); continue
         candidates.append({"candidate_id":p["region_id"],"kind":"polygon","points":source["points"],
-                           "label":"difference", "rasterizer":adaptive_polygon.POLICY})
+                           "label":"difference", "rasterizer":adaptive_polygon.POLICY,
+                           "rank":p.get("rank")})
         if weights is not None:
             x, y, right, bottom = p.get("analysis_partition") or p["analysis_bounds"]
             valid = va[y:bottom, x:right] & vb[y:bottom, x:right]
             candidates[-1]["score"] = float(weights[y:bottom, x:right][valid].mean()) if valid.any() else 1.
     if weights is not None:
         candidates.sort(key=lambda candidate: candidate["score"], reverse=True)
+    strategy = str(config.get("mask_draw_strategy") or "fine").strip().lower()
+    if strategy not in ("fine", "balanced", "efficient"):
+        raise contracts.DetectionError("mask_draw_strategy 只支持 fine、balanced、efficient")
+    strategy_skipped = 0
+    if strategy != "fine" and candidates:
+        # Rank is the shared detector score (difference magnitude x sqrt(area)
+        # x sensor priority). The raster mask is the union of the selected
+        # polygons, so overlapping regions are merged by construction.
+        limit = 3 if strategy == "balanced" else 1
+        ordered = sorted(candidates, key=lambda c: (c.get("rank") is None, c.get("rank") or 0))
+        strategy_skipped = max(0, len(ordered) - limit)
+        candidates = ordered[:limit]
+        base["diagnostics"].append({"code": "mask_draw_strategy", "strategy": strategy,
+                                    "selected": len(candidates), "skipped": strategy_skipped})
     for ref in (target,reference):
         if (preview_jpg.source_revision(Path(ref["path"])) != ref["revision"]
                 or resource_identity(Path(ref["path"]))["image_key"]!=ref["image_key"]):
@@ -165,8 +180,11 @@ def detect(target, reference, base, config):
     # A geometry can merge detector regions or split one region into multiple
     # masks. Count the resulting work units plus regions omitted by the budget.
     counts={"total":len(auto["polygons"])+auto["unprocessed_regions"],"processed":len(candidates),
-            "unprocessed":auto["unprocessed_regions"]+len(rejected),"rejected":rejected,
+            "unprocessed":auto["unprocessed_regions"]+len(rejected),
+            "rejected":rejected,
             "region_budget":MAX_BATCH_REGIONS,"budget_exhausted":auto["truncated"]}
+    if strategy != "fine":
+        counts["strategy_skipped"]=strategy_skipped
     return contracts.validate_detection_result({**base,"provenance":"real","detector_name":"shared-difference",
         "detector_version":"1.1.1","candidates":candidates,"candidate_accounting":counts,
         "source_revision":target["revision"],

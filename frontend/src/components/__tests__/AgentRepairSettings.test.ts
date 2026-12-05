@@ -35,6 +35,18 @@ it('opens one compact panel, saves switches and chooses the inspection instructi
  panel.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await nextTick();
  expect(root.querySelector('button')!.getAttribute('aria-expanded')).toBe('false');
 });
+it('defaults the mask drawing strategy to balanced and persists a change',async()=>{
+ root.querySelector<HTMLButtonElement>('button')!.click();await nextTick();
+ const panel=document.querySelector<HTMLElement>('.settings-panel')!;
+ const strategy=panel.querySelector<HTMLSelectElement>('#agent-mask-draw-strategy')!;
+ expect(strategy.value).toBe('balanced');
+ expect(panel.textContent).toContain('取前 3 个区域');
+ strategy.value='efficient';strategy.dispatchEvent(new Event('change'));await nextTick();
+ expect(agentRepairSettings.value.mask_draw_strategy).toBe('efficient');
+ expect(JSON.parse(localStorage.getItem(AGENT_REPAIR_SETTINGS_KEY)!).mask_draw_strategy).toBe('efficient');
+ expect(buildAgentRepairPrompt()).toContain('掩码绘制策略=效率（efficient）');
+ expect(panel.textContent).toContain('只绘制最高区域');
+});
 it('keeps the teleported panel open for its own controls and closes on outside clicks',async()=>{
  root.querySelector<HTMLButtonElement>('button')!.click();await nextTick();
  const panel=document.querySelector<HTMLElement>('.settings-panel')!;
