@@ -19,8 +19,8 @@ export const CARD_STAGGER_MAX = Math.floor((CARD_CASCADE_MS - CARD_ENTER_MS) / C
 /** 第 `i` 张卡（共 `n` 张）的入场延迟；`undefined` 表示这张不做入场动画。
  *  前 `CARD_STAGGER_MAX` 张坚持 `CARD_STEP_MS` 固定累计（份数再多也不压缩步长）；
  *  其后的卡片直接显示 —— 批次越大，省掉的是尾巴，不是节奏。 */
-export function cascadeDelay(i: number, n: number): number | undefined {
+export function cascadeDelay(i: number, n: number, stepMs = CARD_STEP_MS, maxCards = CARD_STAGGER_MAX): number | undefined {
   if (n <= 1) return 0;
-  if (i >= CARD_STAGGER_MAX) return undefined;
-  return i * CARD_STEP_MS;
+  if (i >= maxCards) return undefined;
+  return i * stepMs;
 }

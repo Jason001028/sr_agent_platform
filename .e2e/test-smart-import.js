@@ -1,5 +1,6 @@
 // Run with the production-built image-open fixture. The scene API is stubbed in the page.
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
 const { launchBrowser } = require('./launchBrowser');
 
@@ -8,6 +9,9 @@ const panel = '[data-e2e=import-type-panel]';
 const submit = panel + ' button[type=submit]';
 const inputFor = value => `${panel} input[value=${value}]`;
 const cardFor = value => `${panel} label:has(input[value=${value}])`;
+const association = '[data-e2e=import-association]';
+const associationTrigger = association + ' .association-trigger';
+const associationOption = value => `${association} label:has(input[value=${value}])`;
 
 const pressFrames = (page, selector) => page.$eval(selector, el => el.getAnimations()
   .filter(a => a.effect.getKeyframes().some(frame => 'scale' in frame))
@@ -98,6 +102,7 @@ async function main() {
     }
     const canvasWidth = () => page.$eval('.view-canvas', el => el.getBoundingClientRect().width);
     const width = await canvasWidth();
+    assert.equal(await page.$eval(associationTrigger, el => el.getAttribute('aria-label')), '关联选择，未设置');
     for (const selector of ['.toolbar button.set-btn', '[data-e2e=ft-layers]']) {
       await page.$eval(selector, button => button.dispatchEvent(new PointerEvent('pointerdown',
         { bubbles: true, pointerId: 50, isPrimary: true, button: 0 })));
@@ -217,6 +222,8 @@ async function main() {
     assert.ok(busy?.disabled && busy.spinner);
     assert.equal(busy.width, busy.busyWidth);
     await page.waitForFunction(() => document.querySelector('.toast')?.textContent === '已导入 4 张');
+    await page.waitForSelector('.association-hint', { visible: true });
+    await page.click('.association-hint button');
     if (process.env.IMPORT_SCREENSHOT) await page.waitForFunction(() => {
       const cards = [...document.querySelectorAll('.file-item[data-rec-id]')];
       return cards.length === 4 && cards.every(card => getComputedStyle(card).opacity === '1');
@@ -228,13 +235,100 @@ async function main() {
       { types: ['input', 'nosr'], serials: ['production', 'nonProduction'] });
     assert.match(await page.$eval('.toast', el => el.innerText), /已导入 1 张/);
     assert.equal(await page.$(panel), null);
+
+    async function associationShot(name) {
+      const dir = process.env.IMPORT_ASSOCIATION_SHOTS;
+      if (!dir) return;
+      fs.mkdirSync(dir, { recursive: true });
+      await page.waitForFunction(() => !document.querySelector('.association-hint')
+        && [...document.querySelectorAll('.sidebar .file-item[data-rec-id]')].every(card => getComputedStyle(card).opacity === '1'));
+      await page.$eval('.sidebar', el => { el.scrollTop = 0; });
+      await page.mouse.move(550, 55);
+      const clip = await page.$eval('.sidebar', el => {
+        const { x, y, width, height } = el.getBoundingClientRect();
+        return { x, y, width, height: Math.floor(height) };
+      });
+      await page.screenshot({ path: path.join(dir, name + '.png'), clip });
+    }
+    const settledAssociation = () => page.waitForFunction(() => {
+      const fold = document.querySelector('.association-fold');
+      return !fold.getAnimations({ subtree: true }).some(animation => animation.playState === 'running');
+    });
+    const groupTop = () => page.$eval('.refresh-group', el => el.getBoundingClientRect().top);
+    const originalCards = await page.$$('.sidebar .file-item[data-rec-id]');
+    const top = await groupTop();
+    assert.equal(await page.$eval(associationTrigger, el => el.offsetHeight), 32);
+    await associationShot('01-collapsed');
+    await page.click(associationTrigger);
+    await settledAssociation();
+    assert.ok(await groupTop() > top);
+    assert.deepEqual(await page.$$eval(association + ' input', inputs => inputs.map(el => el.value)),
+      ['input', 'product', 'nosr', 'ori', 'cloud', 'mask', 'old', 'production', 'nonProduction']);
+    assert.deepEqual(await page.$$eval(association + ' .association-option', options =>
+      options.map(el => getComputedStyle(el).transitionDelay.split(',')[0])),
+    [0, 24, 48, 72, 96, 120, 144, 168, 192].map(ms => ms / 1000 + 's'));
+    await associationShot('02-expanded');
+    await page.setViewport({ width: 1366, height: 520 });
+    assert.ok(await page.$eval('.association-options', el => {
+      el.scrollTop = el.scrollHeight;
+      return el.scrollTop > 0;
+    }));
+    await page.setViewport({ width: 1600, height: 900 });
+    await page.$eval('.association-options', el => { el.scrollTop = 0; });
+    await page.click(associationOption('input'));
+    await page.click(associationOption('nosr'));
+    assert.ok(await page.$eval(association + ' button[type=submit]', el => el.disabled));
+    await page.click('.association-actions button[type=button]');
+    await settledAssociation();
+    assert.equal(await groupTop(), top);
+    assert.deepEqual(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).types, key), ['input', 'nosr']);
+    await page.click(associationTrigger);
+    await settledAssociation();
+    assert.ok(await page.$eval(associationOption('input') + ' input', el => el.checked));
+    const inlineProduct = associationOption('product');
+    await page.mouse.move(...await center(page, inlineProduct));
+    await page.mouse.down();
+    assert.deepEqual(await pressFrames(page, inlineProduct), [{ duration: 65, scales: [1, .985] }]);
+    await page.mouse.up();
+    for (const value of ['ori', 'cloud', 'mask']) await page.click(associationOption(value));
+    await page.click(associationOption('production'));
+    await page.click(association + ' button[type=submit]');
+    await settledAssociation();
+    assert.equal(await page.$eval('.association-more', el => el.textContent), '+3');
+    assert.ok(await page.$eval(associationTrigger, el => el.scrollWidth === el.clientWidth));
+    assert.equal(await groupTop(), top);
+    assert.ok(await page.evaluate((...cards) => cards.every((card, index) =>
+      card === document.querySelectorAll('.sidebar .file-item[data-rec-id]')[index]), ...originalCards));
+    assert.equal(await page.evaluate(() => window.importCalls.pixels), 0);
+    await associationShot('03-saved');
+    await page.click(associationTrigger);
+    await page.waitForFunction(() => {
+      const fold = document.querySelector('.association-fold');
+      return fold.getAnimations().some(animation => animation.transitionProperty === 'grid-template-rows');
+    }, { polling: 'raf' });
+    await page.$eval(associationTrigger, el => el.click());
+    await settledAssociation();
+    assert.equal(await groupTop(), top);
+    await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
+    await page.click(associationTrigger);
+    assert.ok(await page.$eval('.association-fold', el => el.getAnimations({ subtree: true }).every(animation => {
+      const { delay, duration } = animation.effect.getTiming();
+      return delay < 1 && Number(duration) < 1;
+    })));
+    await page.keyboard.press('Escape');
+    await page.emulateMediaFeatures([]);
+
     await page.evaluate(() => window.imageOpenTest.store.setSettingsOpen(true));
     await page.locator('::-p-text(导入偏好)').click();
     await page.waitForSelector(panel + ' input[value=product]');
     await stablePanel();
-    for (const value of ['input', 'nosr']) await toggle(value, false);
-    await toggle('product', true);
+    await expectChecked('product', true);
+    await expectChecked('production', false);
+    await toggle('production', true);
+    for (const value of ['input', 'nosr', 'ori', 'cloud', 'mask']) await toggle(value, false);
     await page.click(panel + ' button[type=submit]');
+    await page.waitForFunction(selector => document.querySelector(selector)?.getAttribute('aria-label') === '关联选择，SR 产物',
+      {}, associationTrigger);
     await count(5);
     const names = Array.from({ length: 40 }, (_, i) => `GF07A03_bulk${i}_L1_PAN`);
     await add([...names, names[0]], true);
@@ -275,11 +369,21 @@ async function main() {
         await window.__viewer.openLocalImage(new File([blob], 'local.jpg', { type: 'image/jpeg' }));
       });
       await page.waitForFunction(() => !document.querySelector('.at-input').disabled);
+      const cachedBefore = await page.evaluateHandle(() => window.imageOpenTest.store.activeRec.thumb);
+      await page.click(associationTrigger);
+      await page.click(associationTrigger);
+      await settledAssociation();
+      assert.ok(await page.evaluate(thumb => thumb === window.imageOpenTest.store.activeRec.thumb, cachedBefore));
+      await cachedBefore.dispose();
       await page.type('.at-input', 'test');
       await page.keyboard.press('Enter');
       await page.waitForFunction(() => window.importAgentSends === 1);
       await page.evaluate(() => window.__viewer.clearRecs());
       await page.waitForFunction(() => document.querySelector('.at-input').disabled);
+      const persisted = await page.$eval(associationTrigger, el => el.getAttribute('aria-label'));
+      await page.reload();
+      await page.waitForFunction((selector, text) => document.querySelector(selector)?.getAttribute('aria-label') === text,
+        {}, associationTrigger, persisted);
     }
     console.log(JSON.stringify(result));
   } finally {

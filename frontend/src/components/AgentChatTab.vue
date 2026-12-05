@@ -358,7 +358,21 @@ function annotationConversation(event: Event) {
 }
 onMounted(()=>window.addEventListener('annotation-conversation',annotationConversation));
 onBeforeUnmount(()=>window.removeEventListener('annotation-conversation',annotationConversation));
-const { hasNewActivity, followActivity, onScroll, scrollBottom } = useChatScroll(scrollEl, chat, 60);
+const nearEndDistance = 60;
+const { hasNewActivity, followActivity, onScroll, scrollBottom } = useChatScroll(scrollEl, chat, nearEndDistance);
+watch(scrollEl, (el, _, cleanup) => {
+  if (!el || typeof ResizeObserver === 'undefined') return;
+  let previousHeight = el.clientHeight;
+  const observer = new ResizeObserver(() => {
+    const height = el.clientHeight;
+    if (!height || height === previousHeight) return;
+    // 侧栏折叠改变可视高度时，沿用消息滚动的跟随规则。
+    if (previousHeight && el.scrollHeight - el.scrollTop - previousHeight < nearEndDistance) void scrollBottom();
+    previousHeight = height;
+  });
+  observer.observe(el);
+  cleanup(() => observer.disconnect());
+});
 </script>
 
 <template>

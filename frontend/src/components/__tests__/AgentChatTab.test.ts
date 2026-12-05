@@ -46,7 +46,7 @@ beforeEach(() => {
     messages: [], sending: false, sessionId: 's1', sessions: [], error: '',
     agentStatus: 'idle', pendingImages: [], thinkingProfile: 'standard', thinkingStatus: '',
     activity: { label: '' }, streamTick: 0,
-    refreshSessions: vi.fn(), newSession: vi.fn(), selectSession: vi.fn(),
+    restoreSession: vi.fn(), refreshSessions: vi.fn(), newSession: vi.fn(), selectSession: vi.fn(),
     deleteSession: vi.fn(), send: vi.fn(), loadHistory: vi.fn(),
     addPendingImage: vi.fn(), removePendingImage: vi.fn(),
   });

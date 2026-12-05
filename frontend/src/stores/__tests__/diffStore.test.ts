@@ -424,9 +424,11 @@ describe('automatic polygon staging and identity isolation', () => {
   it('does not draw onto an open PAN that was not part of the analyzed A/B', async () => {
     const d = await readyAuto();
     const v = mocks.viewer;
-    v.recs[0].stageKind = 'nosr'; v.recs[1].stageKind = 'product';
     v.recs.push(sceneRec(4, 'PAN.tif', '/production/scene', 'input', 'PAN'));
     v.activeId = 4;
+    expect(d.autoDrawReason).toBe('当前影像与分析结果不匹配');
+    expect(await d.autoDraw()).toBe(false);
+    v.recs[0].stageKind = 'nosr'; v.recs[1].stageKind = 'product';
     d.resultKey = d.currentKey();
     expect(d.autoDrawReason).toContain('当前分析的 A/B');
     expect(await d.autoDraw()).toBe(false);
@@ -549,7 +551,7 @@ describe('automatic polygon staging and identity isolation', () => {
   it('disables for NOSR/SR only, mismatched identity, stale parameters, draft and old API', async () => {
     const d = await readyAuto();
     mocks.viewer.recs[0].stageKind = 'product';
-    expect(d.autoDrawReason).toMatch(/过期|PAN/);
+    expect(d.autoDrawReason).toBe('请重新执行差异分析');
     mocks.viewer.recs[0].stageKind = 'input';
     mocks.viewer.pendingPts = [[1, 1]];
     expect(d.autoDrawReason).toContain('草稿');

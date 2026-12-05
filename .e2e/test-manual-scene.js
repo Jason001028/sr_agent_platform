@@ -1544,6 +1544,8 @@ async function main() {
       // 芯片条默认收起（工具条上那颗按钮开的），这里先展开 —— 这一段点的是真按钮。
       await page.evaluate(() => window.__viewer.setCmpStripOpen(true));
       const chipReady = async (label) => {
+        await page.evaluate(() => window.__viewer.setCmpStripOpen(true));
+        if (!await page.$eval('.compare-scenes', details => details.open)) await page.click('[data-e2e="cmp-scene-options"]');
         await waitFor(page, () => {
           const b = document.querySelector('[data-e2e="cmp-sib-product"]');
           return !!b && !b.disabled;

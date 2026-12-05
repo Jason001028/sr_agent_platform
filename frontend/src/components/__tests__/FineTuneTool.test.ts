@@ -9,11 +9,12 @@ vi.mock('../../lib/fineTune', () => ({ fineTuneEligible: state.eligible, openFin
 vi.mock('../FineTuneComparison.vue', () => ({ default: { render: () => null } }));
 import FineTuneTool from '../FineTuneTool.vue';
 
-it('only enables the toolbar button for the current verified image and viewport', async () => {
-  state.viewer = reactive({ activeRec: null, drawMode: false, center: [8, 8],
+it('opens the original mask by default and verifies the viewport when a ROI is selected', async () => {
+  state.viewer = reactive({ activeRec: null, drawMode: false, center: [8, 8], polygon: undefined,
     fineTunePublication: { busy: false, refreshing: false, error: '' },
     fineTuneTarget: () => ({ id: state.viewer.activeRec.id, scene_id: state.viewer.activeRec.sceneId,
-      revision: state.viewer.activeRec.srcRev, center: state.viewer.center, viewport: [0, 0, 32, 32] }) } as any);
+      revision: state.viewer.activeRec.srcRev, center: state.viewer.center, viewport: [0, 0, 32, 32],
+      polygon: state.viewer.polygon }) } as any);
   const regions = new Map<number, { resolve: (result: boolean) => void; signal: AbortSignal }>();
   state.region.mockImplementation((target, signal) => new Promise<boolean>(resolve => regions.set(target.center[0], { resolve, signal })));
   const pending = new Map<string, { resolve: (result: boolean) => void; signal: AbortSignal }>();
@@ -40,6 +41,9 @@ it('only enables the toolbar button for the current verified image and viewport'
     expect(button.disabled).toBe(true);
 
     pending.get('current')!.resolve(true);
+    await vi.waitFor(() => expect(button.disabled).toBe(false));
+    expect(regions.size).toBe(0);
+    state.viewer.polygon = [[1, 1], [15, 1], [1, 15]];
     await vi.waitFor(() => expect(regions.has(8)).toBe(true));
     expect(button.disabled).toBe(true);
     state.viewer.center = [12, 8];
@@ -53,6 +57,9 @@ it('only enables the toolbar button for the current verified image and viewport'
     await vi.waitFor(() => expect(regions.has(16)).toBe(true));
     regions.get(16)!.resolve(true);
     await vi.waitFor(() => expect(button.disabled).toBe(false));
+    state.viewer.polygon = undefined;
+    await nextTick();
+    expect(button.disabled).toBe(false);
     state.viewer.drawMode = true;
     await nextTick();
     expect(button.disabled).toBe(true);

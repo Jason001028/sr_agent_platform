@@ -47,6 +47,8 @@ import type { SpotlightRect } from '../lib/spotlight.js';
 const props = defineProps<{
   /** 侧栏滚动容器（`.sidebar` 本身）。 */
   viewport: HTMLElement | null;
+  /** 卡片列表的高度会随组折叠而变，侧栏视口本身的高度不变。 */
+  list?: HTMLElement | null;
   /** 卡片 id → 卡片根元素（FileList 的 `itemEls`）。 */
   elFor: (id: number) => HTMLElement | undefined;
   /** 列表结构版本（顺序/成员变化时变）。 */
@@ -244,6 +246,10 @@ function scheduleSync(): void {
   });
 }
 
+function onGroupCardEntered(event: AnimationEvent): void {
+  if (event.animationName.startsWith('group-card-in-') && store.spotlightIds.length) scheduleSync();
+}
+
 function onAfterLeave(): void {
   stopMove();
   shownHoles = [];
@@ -272,6 +278,7 @@ let ro: ResizeObserver | null = null;
 
 function detach(): void {
   if (scroller) scroller.removeEventListener('scroll', scheduleSync);
+  if (scroller) scroller.removeEventListener('animationend', onGroupCardEntered);
   scroller = null;
   if (ro) { ro.disconnect(); ro = null; }
   window.removeEventListener('resize', scheduleSync);
@@ -283,17 +290,19 @@ function attach(): void {
   if (!sb) return;
   scroller = sb;
   sb.addEventListener('scroll', scheduleSync, { passive: true });
+  sb.addEventListener('animationend', onGroupCardEntered);
   if (typeof ResizeObserver === 'function') {
     // 侧栏自身尺寸变化（窗口缩放、折叠/展开、分屏改列宽）。
     ro = new ResizeObserver(scheduleSync);
     ro.observe(sb);
+    if (props.list) ro.observe(props.list);
   }
   window.addEventListener('resize', scheduleSync);
   scheduleSync();
 }
 
 onMounted(attach);
-watch(() => props.viewport, attach);
+watch(() => [props.viewport, props.list], attach);
 onUnmounted(() => { detach(); stopMove(); });
 
 /* 选中的景变了：这里不主动滚动（滚动由 FileList 的 litTick 负责），只把窗口移过去。

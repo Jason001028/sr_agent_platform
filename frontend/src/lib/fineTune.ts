@@ -69,6 +69,7 @@ export interface FineTuneMeta extends FineTuneRevision {
   nodata: number | null;
   upper: number;
   count: number;
+  mask_complete?: boolean;
   brightness_step: number;
 }
 

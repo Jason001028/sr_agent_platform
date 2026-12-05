@@ -63,7 +63,7 @@ function maskRefusal(reg: DiffRegion) {
 </script>
 
 <template>
-  <section class="rt-sec diff-cand" aria-label="差异候选">
+  <section class="rt-sec diff-cand" aria-label="差异候选" tabindex="-1">
     <h4 class="rt-h hrow">
       <span>差异候选<template v-if="diff.result">（{{ diff.regions.length }}）</template></span>
       <button
@@ -85,7 +85,7 @@ function maskRefusal(reg: DiffRegion) {
       <p class="dc-summary">{{ summary }}</p>
       <div v-if="diff.result.method === 'smart'" class="dc-actions">
         <button class="dc-act" @click="diff.nextRegion(-1)">上一异常</button><button class="dc-act" @click="diff.nextRegion(1)">下一异常</button><button class="dc-act" @click="diff.restoreView()">恢复视野</button>
-        <button class="dc-act" :disabled="diff.busy || diff.stale || !!diff.nativeRefineReason" :title="diff.nativeRefineReason" @click="diff.refineVisible()">视野 ROI 原图精检</button>
+        <button class="dc-act" data-diff-refine :disabled="diff.busy || diff.stale || !!diff.nativeRefineReason" :title="diff.nativeRefineReason" @click="diff.refineVisible()">视野 ROI 原图精检</button>
         <button class="dc-act" :disabled="diff.busy || diff.stale || !!diff.nativeRefineReason" :title="diff.nativeRefineReason" @click="diff.refineDrawnRoi()">框选 ROI 精检</button>
       </div>
       <button v-if="diff.result.method === 'smart' && diff.selectedRegionIds.length" class="dc-act" :disabled="diff.busy || !!diff.autoDrawReason" :title="diff.autoDrawReason" @click="diff.autoDraw()">将勾选候选加入修复掩码</button>
@@ -104,7 +104,12 @@ function maskRefusal(reg: DiffRegion) {
           class="dc-row"
           :class="{ on: diff.selectedId === reg.id, hot: diff.hoveredId === reg.id }"
         >
-          <label><input type="checkbox" :checked="diff.selectedRegionIds.includes(reg.id)" :aria-label="'选择差异区域 '+reg.rank" @change="diff.toggleRegionSelection(reg.id)">选入讨论 / 草案</label>
+          <label>
+            <input type="checkbox" :checked="diff.selectedRegionIds.includes(reg.id)"
+              :data-diff-select="diff.refined && reg.maskEligible ? '' : undefined"
+              :aria-label="'选择差异区域 '+reg.rank" @change="diff.toggleRegionSelection(reg.id)">
+            {{ diff.refined && reg.maskEligible ? '选为修复区域' : '选入讨论 / 草案' }}
+          </label>
           <button
             type="button"
             class="dc-main"

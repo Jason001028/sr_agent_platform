@@ -21,8 +21,10 @@ import { useChatStore } from '../stores/chat.js';
 import { useChatShot } from '../composables/useChatShot.js';
 import { SHOT_MAX_COUNT } from '../lib/chatShot.js';
 import { isIntermediateStage } from '../lib/stage.js';
+import { cascadeDelay } from '../lib/motion.js';
 import FileListTools from './FileListTools.vue';
 import ImportTypePanel from './ImportTypePanel.vue';
+import ImportAssociation from './ImportAssociation.vue';
 import FileListSpotlight from './FileListSpotlight.vue';
 import FileThumb from './FileThumb.vue';
 import FileListCard from './FileListCard.vue';
@@ -46,6 +48,7 @@ const closedGroupsKey = 'sr.viewer.closedGroups';
 const savedClosedGroups = readTabState<string[]>(closedGroupsKey);
 const closedGroups = ref<string[]>(Array.isArray(savedClosedGroups) ? savedClosedGroups : []);
 watch(closedGroups, groups => writeTabState(closedGroupsKey, groups));
+const groupEntrances = ref(new Map<string, boolean>());
 const animationSeen = new Set<string>();
 const previousUnread = new Map<number, boolean>();
 const timers = new Set<ReturnType<typeof setTimeout>>();
@@ -56,7 +59,8 @@ const sweepId = computed(() => pageVisible.value && !reduced.value && !store.sid
 function later(fn: () => void, ms: number) { const timer = setTimeout(() => { timers.delete(timer); fn(); }, ms); timers.add(timer); }
 function updateRefreshVisibility() {
   pageVisible.value = !document.hidden;
-  refresh.setVisible(store.sidebarCollapsed ? [] : visibleCards.value, store.sidebarCollapsed ? [] : [...nearCards]);
+  refresh.setVisible(store.sidebarCollapsed ? [] : visibleCards.value.filter(itemEl),
+    store.sidebarCollapsed ? [] : [...nearCards].filter(itemEl));
 }
 watch(() => [sweepId.value, refresh.entries[sweepId.value ?? -1]?.result.version], () => {
   const id = sweepId.value, version = id == null ? undefined : refresh.entries[id]?.result.version;
@@ -75,26 +79,35 @@ watch(() => Object.values(refresh.entries).map(e => `${e.recId}:${e.unread}:${e.
 });
 function decorated(id: number) { return refresh.entries[id]?.unread || leaving.value.includes(id); }
 function groupOf(rec: { sceneDir?: string | null; lqPath?: string | null }) { return normDir(rec.sceneDir || rec.lqPath || ''); }
-const groupHeaders = computed(() => {
-  const groups = new Map<string, { firstId: number; count: number }>();
+const imageGroups = computed(() => {
+  const groups = new Map<string | number, { key: string; recs: ViewerRec[] }>();
+  // 收藏卡已经在前面，整组跟随首次出现的位置，避免标题和组员分离。
   for (const rec of store.recsOrdered) {
     const key = groupOf(rec);
-    if (!key) continue;
-    const group = groups.get(key);
-    if (group) group.count++;
-    else groups.set(key, { firstId: rec.id, count: 1 });
+    const groupId = key || rec.id;
+    const group = groups.get(groupId);
+    if (group) group.recs.push(rec);
+    else groups.set(groupId, { key, recs: [rec] });
   }
-  const refreshed = new Set(Object.values(refresh.entries).map(e => normDir(e.result.group || '')));
-  const headers = new Set<number>();
-  for (const [key, group] of groups) {
-    // 折叠后删到只剩一张时，保留展开入口。
-    if (group.count > 1 || refreshed.has(key) || closedGroups.value.includes(key)) {
-      headers.add(group.firstId);
-    }
-  }
-  return headers;
+  return [...groups.values()];
 });
-function toggleGroup(group: string) { closedGroups.value = closedGroups.value.includes(group) ? closedGroups.value.filter(g => g !== group) : [...closedGroups.value, group]; }
+const visibleGroupHeaders = computed(() => {
+  const refreshed = new Set(Object.values(refresh.entries).map(e => normDir(e.result.group || '')));
+  // 已操作的组删到只剩一张时，保留标题，展开时列表位置不突变。
+  return new Set(imageGroups.value.filter(({ key, recs }) =>
+    key && (recs.length > 1 || refreshed.has(key) || closedGroups.value.includes(key) || groupEntrances.value.has(key))
+  ).map(group => group.key));
+});
+function toggleGroup(group: string) {
+  if (closedGroups.value.includes(group)) {
+    closedGroups.value = closedGroups.value.filter(g => g !== group);
+    // 与卡片点亮同样交替动画名，快速折回再打开也能重播。
+    groupEntrances.value.set(group, !groupEntrances.value.get(group));
+  } else {
+    closedGroups.value = [...closedGroups.value, group];
+  }
+}
+const GROUP_CARD_STEP_MS = 32;
 let motionQuery: MediaQueryList | undefined;
 function syncMotion() { reduced.value = motionQuery?.matches ?? false; }
 onMounted(() => {
@@ -114,7 +127,7 @@ onMounted(() => {
     for (const el of itemEls.values()) { visibleObserver.observe(el); nearObserver.observe(el); }
   }
 });
-watch(() => store.sidebarCollapsed, updateRefreshVisibility);
+watch([() => store.sidebarCollapsed, closedGroups], updateRefreshVisibility, { flush: 'post' });
 onUnmounted(() => { visibleObserver?.disconnect(); nearObserver?.disconnect(); motionQuery?.removeEventListener('change', syncMotion); document.removeEventListener('visibilitychange', updateRefreshVisibility); timers.forEach(clearTimeout); refresh.setVisible([]); });
 const linkId = ref<number|null>(null);
 const linkPath = ref('');
@@ -225,7 +238,8 @@ function setItemEl(id: number, el: Element | ComponentPublicInstance | null): vo
 
 /** 场景聚焦遮罩用：按 id 取卡片 DOM（只量这几张，不遍历整列）。 */
 function itemEl(id: number): HTMLElement | undefined {
-  return itemEls.get(id);
+  const el = itemEls.get(id);
+  return el?.closest('[inert]') ? undefined : el;
 }
 
 /* 聚焦遮罩的「结构版本」：成员或顺序一变就变（收藏置顶、增删、撤回）。
@@ -237,6 +251,7 @@ const spotRevision = computed(() => JSON.stringify([
 
 /** 侧栏滚动容器本身（聚焦遮罩的坐标基准，也是 e2e 读 scrollTop 的那个元素）。 */
 const scrollEl = ref<HTMLElement | null>(null);
+const listEl = ref<HTMLElement | null>(null);
 
 /** 点亮的两套动画类**奇偶交替挂**：同名 keyframes 反复挂同一个类不会重放，换一个名字
  *  才重放 —— 这样既不用重建元素，也不必强制 reflow。只有命中的卡才有类。 */
@@ -262,7 +277,7 @@ function scrollBehavior(): ScrollBehavior {
  *  点行改写。这种情况下只上色（类照样挂，展开后一眼看见）。 */
 watch(() => store.litTick, () => {
   if (!store.litIds.length || store.sidebarCollapsed) return;
-  itemEls.get(store.litIds[0])?.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
+  itemEl(store.litIds[0])?.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
 });
 
 /* 三颗小标各说一件事，用法（尤其「序号」是会话内编号而不是盘阵上的编号）写进
@@ -334,9 +349,11 @@ function linkTitle(rec: ViewerRec): string {
 <template>
   <aside ref="scrollEl" class="sidebar" :class="{ collapsed: store.sidebarCollapsed }">
     <!-- 场景聚焦遮罩的零高度锚点：必须是滚动容器的首个子元素（见组件头注释）。 -->
-    <FileListSpotlight :viewport="scrollEl" :el-for="itemEl" :revision="spotRevision" />
+    <FileListSpotlight :viewport="scrollEl" :list="listEl" :el-for="itemEl" :revision="spotRevision" />
     <FileListTools />
     <ImportTypePanel />
+    <div ref="listEl">
+    <ImportAssociation />
     <div v-if="showExamples" class="demo-list" :class="{ 'demo-paused': demoPaused || demoHovered || store.sidebarCollapsed }" aria-label="影像示例" @pointermove="hoverDemoCard" @pointerleave="demoHovered = false">
       <FileListCard v-for="example in examples" :key="example.name" class="demo-card" :class="example.stage === 'PAN' ? 'demo-pan' : 'demo-nosr'" inert :draggable="false" aria-disabled="true">
         <template #thumbnail><FileThumb :size="96" :preview-src="example.src" :detail-src="example.stage === 'NOSR' ? demoPan : undefined" /></template>
@@ -349,18 +366,41 @@ function linkTitle(rec: ViewerRec): string {
       <span class="demo-guide" aria-hidden="true"><span class="demo-dot"></span></span>
       <p class="demo-tip">拖入影像开始工作</p>
     </div>
-    <template v-for="(rec, idx) in store.recsOrdered" :key="rec.id">
-      <!-- 收藏组与普通组之间一条细线：置顶靠排序，这条线让人一眼看出「上面那几张不动」。 -->
+    <template v-for="(group, idx) in imageGroups" :key="group.key || group.recs[0].id">
       <div
-        v-if="idx === store.favCount && store.favCount > 0 && store.favCount < store.recsOrdered.length"
+        v-if="idx > 0 && !group.recs[0].fav && imageGroups[idx - 1].recs[0].fav"
         class="fav-divider"
         aria-hidden="true"
       ></div>
-      <button v-if="groupHeaders.has(rec.id)" type="button" class="refresh-group" :aria-expanded="!closedGroups.includes(groupOf(rec))" @click="toggleGroup(groupOf(rec))">
-        <span>影像组 {{ store.sceneOrdinalOf(rec) }} {{ closedGroups.includes(groupOf(rec)) ? '›' : '⌄' }}</span><span v-if="refresh.groupCount(groupOf(rec))" class="refresh-group-count">{{ refresh.groupCount(groupOf(rec)) }} 张新图</span>
+      <button
+        v-if="visibleGroupHeaders.has(group.key)"
+        type="button"
+        class="refresh-group"
+        :class="{ 'group-active': group.recs.some(rec => rec.id === store.activeId) }"
+        :aria-expanded="!closedGroups.includes(group.key)"
+        @click="toggleGroup(group.key)"
+      >
+        <span>影像组 {{ String(store.sceneOrdinalOf(group.recs.find(rec => rec.sceneDir) ?? group.recs[0], group.key)).padStart(2, '0') }} · {{ group.recs.length }} 张</span>
+        <span v-if="refresh.groupCount(group.key)" class="refresh-group-count">{{ refresh.groupCount(group.key) }} 张新图</span>
+        <span class="group-chevron" aria-hidden="true"></span>
       </button>
+      <div
+        class="image-group"
+        :class="{
+          'group-closed': closedGroups.includes(group.key),
+          'group-enter-a': groupEntrances.get(group.key) === true,
+          'group-enter-b': groupEntrances.get(group.key) === false,
+        }"
+        :inert="closedGroups.includes(group.key)"
+      >
+      <div class="image-group-body">
+      <div
+        v-for="(rec, cardIndex) in group.recs"
+        :key="rec.id"
+        class="image-group-card"
+        :style="groupEntrances.has(group.key) ? { '--group-card-delay': cascadeDelay(cardIndex, group.recs.length, GROUP_CARD_STEP_MS, group.recs.length) + 'ms' } : undefined"
+      >
       <FileListCard
-        v-show="!closedGroups.includes(groupOf(rec))"
         :ref="(el) => setItemEl(rec.id, el)"
         :data-rec-id="rec.id"
         :title="imageCardTitle(rec)"
@@ -486,7 +526,11 @@ function linkTitle(rec: ViewerRec): string {
           </div>
         </template>
       </FileListCard>
+      </div>
+      </div>
+      </div>
     </template>
+    </div>
   </aside>
   <div v-if="linkId !== null" class="source-link-backdrop" @click.self="!linking && (linkId=null)">
     <form class="source-link-dialog" role="dialog" aria-modal="true" aria-labelledby="source-link-title" @submit.prevent="submitLink">
@@ -645,6 +689,82 @@ function linkTitle(rec: ViewerRec): string {
   border-color: var(--accent-3);
   box-shadow: 0 0 0 1px rgba(61, 169, 164, 0.25);
 }
+.refresh-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  margin: 0 0 6px;
+  padding: 0 10px;
+  border: 0;
+  border-left: 2px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-sub);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--motion-hover) var(--ease-standard);
+}
+.refresh-group:hover { background: var(--surface-2); }
+.refresh-group.group-active {
+  border-left-color: var(--accent-2);
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+.refresh-group:focus-visible { outline: 2px solid var(--accent-3); outline-offset: -2px; }
+.refresh-group-count { margin-left: auto; color: var(--accent-deep); font-size: 12px; }
+.group-chevron {
+  width: 6px;
+  height: 6px;
+  margin-left: auto;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform var(--motion-history-reveal) var(--ease-gear-snap);
+}
+.refresh-group-count + .group-chevron { margin-left: 4px; }
+.refresh-group[aria-expanded="true"] .group-chevron { transform: rotate(45deg); }
+
+.image-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 1fr;
+  transition: grid-template-rows var(--motion-spotlight) var(--ease-gear-snap);
+}
+.image-group.group-closed {
+  grid-template-rows: 0fr;
+  visibility: hidden;
+  transition: grid-template-rows var(--motion-history-reveal) var(--ease-standard),
+    visibility 0s var(--motion-history-reveal);
+}
+.image-group-body { min-height: 0; display: flow-root; }
+.refresh-group + .image-group > .image-group-body {
+  overflow: hidden;
+  overflow: clip;
+  overflow-clip-margin: 3px;
+}
+.refresh-group + .group-closed > .image-group-body { overflow-clip-margin: 0; }
+.image-group-card { display: flow-root; }
+.group-enter-a > .image-group-body > .image-group-card {
+  animation: group-card-in-a var(--motion-spotlight) var(--ease-gear-snap) var(--group-card-delay) backwards;
+}
+.group-enter-b > .image-group-body > .image-group-card {
+  animation: group-card-in-b var(--motion-spotlight) var(--ease-gear-snap) var(--group-card-delay) backwards;
+}
+@keyframes group-card-in-a {
+  from { opacity: 0; transform: translateY(6px) scale(.985); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes group-card-in-b {
+  from { opacity: 0; transform: translateY(6px) scale(.985); }
+  to { opacity: 1; transform: none; }
+}
+
 /* 收藏组与普通组的分界：一条短横线，不占字。 */
 .fav-divider {
   height: 1px;

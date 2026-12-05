@@ -32,8 +32,8 @@ const checking = ref(false);
 const checkingRegion = ref(false);
 const verifiedRegion = ref('');
 const target = computed(() => eligible.value && !viewer.drawMode ? viewer.fineTuneTarget() : null);
-const regionKey = computed(() => target.value ? JSON.stringify(target.value) : '');
-const canOpen = computed(() => !!regionKey.value && verifiedRegion.value === regionKey.value);
+const regionKey = computed(() => target.value?.polygon ? JSON.stringify(target.value) : '');
+const canOpen = computed(() => !!target.value && (!regionKey.value || verifiedRegion.value === regionKey.value));
 const canUndo = computed(() => eligible.value && !!viewer.activeRec?.thumb && !viewer.drawMode
   && latest.value?.id === viewer.activeRec?.id && latest.value?.revision.undo_available);
 watch([
@@ -55,7 +55,7 @@ watch([
 watch(regionKey, (key, _, cleanup) => {
   verifiedRegion.value = '';
   const current = target.value;
-  checkingRegion.value = !!current;
+  checkingRegion.value = !!key;
   if (!key || !current) return;
   const request = new AbortController();
   const timer = setTimeout(() => {
@@ -66,7 +66,7 @@ watch(regionKey, (key, _, cleanup) => {
   }, 200);
   cleanup(() => { clearTimeout(timer); request.abort(); });
 }, { immediate: true });
-const roiLabel = ref('');
+const scopedToRoi = ref(false);
 let sourceId = 0;
 let generation = 0;
 let worker: Worker | undefined;
@@ -224,10 +224,7 @@ async function open(draft?: FineTuneDraft) {
   close();
   error.value = '';
   sourceId = selection.id;
-  const roi = viewer.roiSelIndex();
-  const total = viewer.activeRec?.maskRois?.length ?? 0;
-  roiLabel.value = draft ? 'Agent 微调草稿'
-    : roi >= 0 ? `局部修复 · ${String(roi + 1).padStart(2, '0')}/${String(total).padStart(2, '0')}` : '局部修复';
+  scopedToRoi.value = !!selection.polygon;
   reset();
   boundaryBefore.value = boundaryAfter.value = null;
   changed.value = 0;
@@ -317,18 +314,24 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
     <button v-if="canUndo" type="button" class="outbtn" :disabled="busy" @click="publish(true)">撤销微调</button>
     <span v-if="!active && viewer.fineTunePublication.error" role="alert">{{ viewer.fineTunePublication.error }}</span>
     <button type="button" class="outbtn" :disabled="!canOpen || busy" data-e2e="fine-tune"
-      :title="viewer.drawMode ? '请先退出掩码绘制' : checking || checkingRegion ? '正在核对当前修复区域' : canOpen ? '当前视野可以微调' : eligible ? '请将修复区域移至视野中央，或选中视野内的修复 ROI' : '仅已核验的局部超分产物可微调'"
+      :title="viewer.drawMode ? '请先退出掩码绘制' : checking || checkingRegion ? '正在核对修复区域' : canOpen ? (regionKey ? '打开选中的修复 ROI' : '打开原超分掩码范围进行微调') : eligible ? '请选择视野内的有效修复 ROI，或取消选区' : '仅已核验的局部超分产物可微调'"
       @click="open()">超分结果微调</button>
   </div>
   <Teleport to="body">
     <dialog v-if="active" ref="dialog" class="fine-dialog" aria-labelledby="fine-title"
       @cancel.prevent="close" @keydown.stop>
       <header class="fine-head">
-        <h2 id="fine-title">超分结果微调</h2><span>{{ roiLabel }}</span>
+        <h2 id="fine-title">超分结果微调</h2>
         <button type="button" aria-label="关闭" :disabled="busy" @click="close">×</button>
       </header>
       <div v-if="opening" class="fine-wait" role="status">正在读取原生 DN 和修复掩码…</div>
       <template v-if="meta && !opening">
+        <p v-if="scopedToRoi" class="fine-scope" role="status">
+          本次仅应用于选中 ROI 内的原修复掩码像元。
+        </p>
+        <p v-else-if="meta.mask_complete === false" class="fine-scope" role="status">
+          原超分掩码超出单次微调范围，本次仅应用于轮廓内的掩码区域。
+        </p>
         <FineTuneComparison :width="meta.box[2]" :height="meta.box[3]" :before="before" :after="after" :contour="outline" />
         <fieldset class="fine-parameters" :disabled="busy || tuning" aria-label="微调参数">
           <div v-for="field in fields" :key="field.key" class="fine-param">
@@ -374,7 +377,7 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
 .fine-dialog::backdrop{background:#102a2357}
 .fine-head{display:flex;align-items:center;gap:16px;margin:0 0 15px}
 .fine-head h2{margin:0;font-size:clamp(18px,2vw,26px);letter-spacing:.035em}
-.fine-head>span{color:#576c63;font-size:13px}
+.fine-scope{color:#576c63;font-size:13px;margin:0 0 10px}
 .fine-head button{margin-left:auto;background:transparent;border:0;color:#183f39;cursor:pointer;font-size:25px;line-height:1;padding:3px 7px}
 .fine-wait{display:grid;place-items:center;min-height:240px;background:#edf3ef;border-radius:10px;color:#526961}
 .fine-footer .fine-auto{background:var(--repair-blue);border-color:var(--repair-blue);color:#fff;box-shadow:0 5px 13px #58758f29,0 2px 0 #3c536a,inset 0 1px 0 #ffffff27;transition:box-shadow var(--motion-hover,160ms) var(--ease-sr,ease-out),transform var(--motion-hover,160ms) var(--ease-sr,ease-out)}

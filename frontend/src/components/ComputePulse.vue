@@ -12,9 +12,7 @@ const batch = useBatchGoalStore();
 const queue = useQueueStore();
 const open = ref(false);
 const hidden = ref(document.hidden);
-const anchor = ref<HTMLElement>();
 const trigger = ref<HTMLButtonElement>();
-const availableHeight = ref<number>();
 const snapshot = shallowRef<GpuTelemetrySnapshot>();
 const failed = ref(false);
 const now = ref(performance.now());
@@ -203,9 +201,8 @@ function gpuList(rows: { node: string; index: number }[], includeNode = false): 
 let lastRead = -Infinity;
 let lastGoodAt = -Infinity;
 let failedSample: GpuTelemetrySnapshot | undefined;
-watch([() => props.visible, open, hidden], ([visible, expanded, background], _, cleanup) => {
+watch([() => props.visible, hidden], ([visible, background], _, cleanup) => {
   if (!visible || background) return;
-  const interval = expanded ? 2000 : 12000;
   let timer = 0;
   let staleTimer = 0;
   let requestTimeout = 0;
@@ -246,61 +243,54 @@ watch([() => props.visible, open, hidden], ([visible, expanded, background], _, 
       if (!stopped) loseSample();
     } finally {
       clearTimeout(requestTimeout);
+      request = undefined;
       if (!stopped) {
         lastRead = performance.now();
+        const interval = open.value ? 2000 : 12000;
         timer = window.setTimeout(poll, Math.max(0, interval - (lastRead - started)));
       }
     }
   }
-  const delay = Math.max(0, (expanded ? 500 : interval) - (performance.now() - lastRead));
-  timer = window.setTimeout(poll, delay);
-  const clock = expanded ? window.setInterval(() => { now.value = performance.now(); }, 1000) : undefined;
-  now.value = performance.now();
+  const stopOpen = watch(open, (expanded, _, dispose) => {
+    // 调整下次读取的节奏，当前请求继续使用同一份采样。
+    if (!request) {
+      clearTimeout(timer);
+      const delay = Math.max(0, (expanded ? 500 : 12000) - (performance.now() - lastRead));
+      timer = window.setTimeout(poll, delay);
+    }
+    now.value = performance.now();
+    if (expanded) {
+      const clock = window.setInterval(() => { now.value = performance.now(); }, 1000);
+      dispose(() => clearInterval(clock));
+    }
+  }, { immediate: true });
   cleanup(() => {
     stopped = true;
+    stopOpen();
     clearTimeout(timer);
     clearTimeout(staleTimer);
     clearTimeout(requestTimeout);
-    clearInterval(clock);
     request?.abort();
   });
 }, { immediate: true });
 
 watch(() => props.visible, visible => { if (!visible) open.value = false; });
 function visibility() { hidden.value = document.hidden; }
-function outside(event: PointerEvent) {
-  if (open.value && !anchor.value?.contains(event.target as Node)) open.value = false;
+function closeFromKeyboard() {
+  if (!open.value) return;
+  open.value = false;
+  trigger.value?.focus();
 }
-function escape(event: KeyboardEvent) {
-  if (event.key === 'Escape' && open.value) {
-    open.value = false;
-    if (anchor.value?.contains(document.activeElement)) trigger.value?.focus();
-  }
-}
-let resize: ResizeObserver | undefined;
 onMounted(() => {
-  const rail = anchor.value?.parentElement;
-  if (rail && typeof ResizeObserver !== 'undefined') {
-    resize = new ResizeObserver(() => {
-      availableHeight.value = Math.max(0, rail.getBoundingClientRect().bottom
-        - (anchor.value?.getBoundingClientRect().bottom ?? 0) - 10);
-    });
-    resize.observe(rail);
-  }
   document.addEventListener('visibilitychange', visibility);
-  document.addEventListener('pointerdown', outside);
-  document.addEventListener('keydown', escape);
 });
 onBeforeUnmount(() => {
-  resize?.disconnect();
   document.removeEventListener('visibilitychange', visibility);
-  document.removeEventListener('pointerdown', outside);
-  document.removeEventListener('keydown', escape);
 });
 </script>
 
 <template>
-  <div ref="anchor" class="pulse" data-e2e="compute-pulse">
+  <div class="pulse" data-e2e="compute-pulse" @keydown.esc="closeFromKeyboard">
     <button ref="trigger" class="pulse-toggle" type="button" :disabled="!visible" :aria-expanded="open"
       aria-controls="compute-pulse-panel" @click="open = !open">
       <i class="pulse-dot" :class="{ live: breathing, attention }" aria-hidden="true" />
@@ -308,9 +298,8 @@ onBeforeUnmount(() => {
       <span class="pulse-toggle-status" :class="{ live: running, attention }">{{ status ?? '空闲' }}</span>
       <span class="pulse-chevron" aria-hidden="true" />
     </button>
-    <Transition name="pulse-fold">
-      <section v-if="open" id="compute-pulse-panel" class="pulse-panel" aria-label="服务器计算监控详情"
-        :style="availableHeight === undefined ? undefined : { maxHeight: `${availableHeight}px` }">
+    <div class="pulse-fold" :class="{ open }" :inert="!open">
+      <section id="compute-pulse-panel" class="pulse-panel" aria-label="服务器计算监控详情">
         <section class="pulse-section">
           <h3>SR 任务</h3>
           <div v-if="hasTracks" class="pulse-tracks">
@@ -401,7 +390,7 @@ onBeforeUnmount(() => {
           </section>
         </div>
       </section>
-    </Transition>
+    </div>
   </div>
 </template>
 
@@ -414,37 +403,35 @@ onBeforeUnmount(() => {
   --bar-agent: #6d88c6;
   --bar-other: #91a5a0;
   --bar-free: #dfe7e1;
-  position: relative;
-  z-index: 12;
   flex: none;
   min-width: 0;
-  margin: 2px 9px 0;
+  background: var(--tb-bg);
   color: var(--pulse-ink);
   font-variant-numeric: tabular-nums;
+  line-height: 1.4;
 }
 .pulse-toggle {
   display: flex;
   align-items: center;
   gap: 9px;
   width: 100%;
-  height: 42px;
-  padding: 0 13px;
-  border: 1px solid transparent;
-  border-bottom-color: var(--pulse-line);
-  border-radius: 11px 11px 0 0;
-  background: transparent;
+  height: 38px;
+  padding: 0 14px;
+  border: 0;
+  background: var(--tb-bg);
   color: inherit;
   text-align: left;
   font: inherit;
   cursor: pointer;
   transition: background var(--motion-hover) var(--ease-standard);
 }
-.pulse-toggle:hover, .pulse-toggle[aria-expanded="true"] { background: #f5f9f6; }
-.pulse-toggle strong { font-size: 16px; font-weight: 600; white-space: nowrap; }
+.pulse-toggle:hover { background: var(--tb-hover); }
+.pulse-toggle strong { font-size: 13px; font-weight: 500; white-space: nowrap; }
 .pulse-toggle:focus-visible, .pulse-gpu:focus-visible, .pulse-allocation:focus-visible {
   outline: 2px solid var(--tb-focus);
   outline-offset: 2px;
 }
+.pulse-toggle:focus-visible { outline-offset: -2px; }
 .pulse-dot {
   width: 6px;
   height: 6px;
@@ -455,23 +442,20 @@ onBeforeUnmount(() => {
 .pulse-dot.live {
   background: #36b58a;
   box-shadow: 0 0 0 3px #36b58a16;
-  animation: pulse-breathe 2.4s var(--ease-loop) infinite;
+  animation: pulse-breathe var(--motion-breathe) var(--ease-loop) infinite;
 }
 .pulse-dot.attention { background: var(--warn); animation: none; box-shadow: none; }
 @keyframes pulse-breathe { 0%, 100% { opacity: .65; } 50% { opacity: 1; } }
 .pulse-toggle-status {
   margin-left: auto;
-  padding: 3px 9px;
-  border-radius: 999px;
-  background: #eaf0eb;
   color: var(--pulse-muted);
   white-space: nowrap;
   font-size: 11px;
   line-height: 1.4;
   font-weight: 500;
 }
-.pulse-toggle-status.live { background: #dcefe4; color: #235c46; }
-.pulse-toggle-status.attention { background: var(--warn-bg); color: #77551f; }
+.pulse-toggle-status.live { color: #235c46; }
+.pulse-toggle-status.attention { color: #77551f; }
 .pulse-chevron {
   width: 6px;
   height: 6px;
@@ -480,22 +464,34 @@ onBeforeUnmount(() => {
   border: solid #657b70;
   border-width: 0 1px 1px 0;
   transform: rotate(45deg);
-  transition: transform 220ms var(--ease-spotlight);
+  transition: transform var(--motion-history-reveal) var(--ease-gear-snap);
 }
 .pulse-toggle[aria-expanded="true"] .pulse-chevron { transform: translateY(3px) rotate(225deg); }
+.pulse-fold {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  transition: grid-template-rows var(--motion-live) var(--ease-gear-snap),
+    opacity var(--motion-live) var(--ease-gear-snap), visibility 0s var(--motion-live);
+}
+.pulse-fold.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+  transition-delay: 0s;
+}
 .pulse-panel {
-  position: absolute;
-  inset: calc(100% + 1px) 0 auto;
-  max-height: calc(100vh - 145px);
-  overflow: auto;
+  min-height: 0;
+  max-height: min(340px, 38vh);
+  overflow: hidden auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
-  padding: 0 14px 14px;
-  border: 1px solid var(--pulse-line);
-  border-radius: 0 0 12px 12px;
-  background: #fafcfb;
+  scrollbar-gutter: stable;
+  padding-inline: 14px;
 }
-.pulse-section { padding: 13px 0; border-bottom: 1px solid var(--pulse-line); }
+.pulse-section { padding: 7px 0; border-bottom: 1px solid var(--pulse-line); }
 .pulse-section-heading, .pulse-job {
   display: flex;
   align-items: baseline;
@@ -503,7 +499,7 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 .pulse h3, .pulse p { margin: 0; }
-.pulse h3 { font-size: 15px; line-height: 1.4; font-weight: 600; }
+.pulse h3 { font-size: 13px; line-height: 1.4; font-weight: 500; }
 .pulse small { color: var(--pulse-muted); font-size: 11px; }
 .pulse-node-label {
   min-width: 0;
@@ -511,13 +507,14 @@ onBeforeUnmount(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.pulse-tracks { display: grid; gap: 8px; margin-top: 10px; }
+.pulse-tracks { display: grid; gap: 5px; margin-top: 5px; }
 .pulse-track {
   display: grid;
   grid-template-columns: 30px minmax(0, 1fr) minmax(52px, 9ch);
   align-items: center;
   gap: 9px;
   font-size: 12px;
+  line-height: 1.25;
 }
 .pulse-count { text-align: right; white-space: nowrap; }
 .pulse-rail, .pulse-bar {
@@ -540,14 +537,13 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   align-items: baseline;
   gap: 4px;
-  margin: 8px 0 10px;
+  margin: 3px 0 5px;
   color: var(--pulse-ink);
   font-size: 14px;
   line-height: 1.1;
 }
-.pulse-headline strong { font-size: 32px; font-weight: 600; letter-spacing: -.035em; }
-.pulse-total { margin-left: 3px; color: var(--pulse-muted); font-size: 19px; }
-.pulse-total small { font-size: 14px; }
+.pulse-headline strong { font-size: 24px; font-weight: 600; }
+.pulse-total { margin-left: 2px; color: var(--pulse-muted); font-size: 15px; }
 .pulse-allocation { position: relative; border-radius: 999px; }
 .pulse-bar { height: 7px; }
 .pulse-bar-total { height: 10px; }
@@ -561,7 +557,7 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   column-gap: 11px;
   row-gap: 5px;
-  margin-top: 9px;
+  margin-top: 6px;
   color: var(--pulse-muted);
   font-size: 11px;
 }
@@ -571,7 +567,7 @@ onBeforeUnmount(() => {
 .pulse-empty { display: grid; gap: 8px; margin-top: 8px; color: var(--pulse-muted); font-size: 12px; }
 .pulse-empty .pulse-bar { height: 5px; background: #ebf0ed; }
 .pulse-memory .pulse-memory-note { margin-top: 8px; color: var(--pulse-muted); font-size: 11px; }
-.pulse-matrix { display: grid; gap: 7px; margin-top: 10px; }
+.pulse-matrix { display: grid; gap: 3px; margin-top: 6px; }
 .pulse-node {
   display: flex;
   justify-content: space-between;
@@ -586,7 +582,7 @@ onBeforeUnmount(() => {
   grid-template-columns: 43px minmax(0, 1fr) minmax(88px, max-content);
   align-items: center;
   gap: 8px;
-  min-height: 17px;
+  min-height: 16px;
   border-radius: 4px;
   font-size: 11px;
 }
@@ -614,25 +610,22 @@ onBeforeUnmount(() => {
 }
 .pulse-gpu:is(:hover, :focus-visible) .pulse-tooltip,
 .pulse-allocation:is(:hover, :focus-visible) .pulse-tooltip { opacity: 1; visibility: visible; }
-.pulse-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; margin-top: 12px; }
-.pulse-metric { min-width: 0; padding: 10px 11px; border-radius: 11px; background: #edf5f0; }
-.pulse-metric h3 { font-size: 13px; font-weight: 500; }
-.pulse-metric .pulse-metric-value { margin: 4px 0 2px; font-size: 14px; white-space: nowrap; }
-.pulse-metric strong { font-size: 26px; line-height: 1.15; font-weight: 600; letter-spacing: -.03em; }
-.pulse-metric small { display: block; line-height: 1.4; }
+.pulse-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 7px 0; }
+.pulse-metric {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: baseline;
+  gap: 3px 8px;
+  min-width: 0;
+}
+.pulse-metric + .pulse-metric { border-left: 1px solid var(--pulse-line); padding-left: 12px; }
+.pulse-metric .pulse-metric-value { font-size: 14px; white-space: nowrap; }
+.pulse-metric strong { font-size: 20px; line-height: 1.15; font-weight: 600; }
+.pulse-metric small { grid-column: 1 / -1; line-height: 1.4; }
 .pulse-metric-empty { margin-top: 5px; }
-.pulse-fold-enter-active, .pulse-fold-leave-active {
-  clip-path: inset(0 0 0 round 0 0 12px 12px);
-  transition: opacity 220ms var(--ease-spotlight), clip-path 220ms var(--ease-spotlight);
-}
-.pulse-fold-enter-from, .pulse-fold-leave-to {
-  opacity: 0;
-  clip-path: inset(0 0 10px round 0 0 12px 12px);
-  pointer-events: none;
-}
 @media (prefers-reduced-motion: reduce) {
   .pulse-dot, .pulse-dot.live { animation: none; }
-  .pulse-fold-enter-active, .pulse-fold-leave-active,
+  .pulse-fold,
   .pulse-toggle, .pulse-chevron, .pulse-rail i, .pulse-tooltip { transition: none; }
 }
 </style>

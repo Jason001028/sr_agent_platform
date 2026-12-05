@@ -293,8 +293,6 @@
 .refresh-open { border: 0; border-radius: 5px; background: #eceeff; color: #5663a2; font: inherit; font-size: 10px; padding: 2px 5px; cursor: pointer; }
 .refresh-open:disabled { opacity: .6; cursor: wait; }
 .refresh-error { color: var(--err); font-size: 10px; overflow-wrap: anywhere; }
-.refresh-group { display: flex; justify-content: space-between; align-items: center; width: 100%; margin: 0 0 6px; padding: 3px 7px; min-height: 24px; border: 0; border-radius: 7px; background: transparent; font: inherit; font-size: 11px; color: var(--ink-sub); cursor: pointer; }
-.refresh-group-count { border: 1px solid #8295f438; border-radius: 12px; padding: 1px 7px; color: #626cb4; background: #eceeff; font-variant-numeric: tabular-nums; }
 @media (prefers-reduced-motion: reduce) {
   .sr-refresh-card--enter.sr-refresh-card--sweep .sr-refresh-card__thumb::after { animation: none !important; opacity: 0; }
 }

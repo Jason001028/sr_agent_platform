@@ -24,6 +24,14 @@ const methodLabel = (method: string) => (({ absdiff: 'AbsDiff', ssim: 'SSIM', sm
 const diff = useDiffStore();
 const viewer = useViewerStore();
 const entry = ref<HTMLElement | null>(null);
+const panel = ref<HTMLElement | null>(null);
+const panelRight = ref(0);
+
+function positionPanel() {
+  if (!panel.value || !entry.value) return;
+  panelRight.value = Math.min(0, entry.value.getBoundingClientRect().right - panel.value.offsetWidth - 12);
+}
+watch(() => diff.open, positionPanel, { flush: 'post' });
 
 watch(() => diff.busy, async () => {
   const focused = document.activeElement;
@@ -104,10 +112,13 @@ function outside(e: Event) {
   if (!(e.target as Element).closest('.diff-entry')) diff.closePanel();
 }
 onMounted(() => {
+  positionPanel();
+  window.addEventListener('resize', positionPanel);
   document.addEventListener('keydown', escape);
   document.addEventListener('pointerdown', outside);
 });
 onBeforeUnmount(() => {
+  window.removeEventListener('resize', positionPanel);
   document.removeEventListener('keydown', escape);
   document.removeEventListener('pointerdown', outside);
 });
@@ -128,7 +139,7 @@ onBeforeUnmount(() => {
       <span>差异定位</span>
     </button>
 
-    <div v-if="diff.open" class="diff-popover" role="dialog" aria-label="差异定位设置">
+    <div v-if="diff.open" ref="panel" class="diff-popover" :style="{ right: panelRight + 'px' }" role="dialog" aria-label="差异定位设置">
       <header class="diff-heading">
         <span class="heading-icon"><AppIcon name="scan-search" :size="16" tint /></span>
         <div>

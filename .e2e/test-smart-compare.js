@@ -18,14 +18,35 @@ const server=http.createServer((req,res)=>{
   await new Promise(r=>server.listen(serveOnly ? 8768 : 0,'127.0.0.1',r));
   if(serveOnly){console.log('Synthetic LTD Viewer: http://127.0.0.1:8768/viewer');return;}
   const {browser,page,errors}=await launchPage();let requests=0;
+  const autoDraw = '[data-e2e="auto-mask-draw"]';
+  const shots = process.env.SR_AUTO_DRAW_SCREENSHOTS;
+  async function screenshot(state) {
+    if (!shots) return;
+    fs.mkdirSync(shots, { recursive: true });
+    await page.screenshot({ path: path.join(shots, state + '.png') });
+  }
   const responses=[];
   page.on('request',r=>{if(r.url().includes('/api/diff/analyze'))requests++;});
   page.on('response',async r=>{if(r.url().includes('/api/diff/analyze'))try{responses.push(await r.json());}catch{}});
   try{
     await page.setViewport({width:1440,height:1000});
     const base='http://127.0.0.1:'+server.address().port;
-    await page.goto(base+'/viewer',{waitUntil:'networkidle0'});
+    await page.goto(base+'/viewer',{waitUntil:'domcontentloaded'});
     await page.waitForFunction(()=>!!window.__viewer);
+    await page.waitForSelector(autoDraw);
+    await page.setViewport({ width: 1366, height: 950 });
+    assert.ok(await page.$eval('.tb-diff-actions', group => {
+      const [locate, draw, save] = [...group.children].map(el => el.getBoundingClientRect());
+      const toolbar = group.closest('.toolbar');
+      return locate.right <= draw.left && draw.right <= save.left && toolbar.scrollWidth <= toolbar.clientWidth;
+    }));
+    await page.click(autoDraw);
+    await page.waitForSelector('.diff-popover');
+    assert.ok(await page.$eval('.diff-popover', el => el.getBoundingClientRect().left >= 10));
+    await page.waitForFunction(() => document.querySelector('.toast')?.textContent === '请先完成差异定位');
+    await page.setViewport({width:1440,height:1000});
+    await screenshot('01-before-analysis');
+    await page.keyboard.press('Escape');
     await page.evaluate(async()=>{
       const fixtures=await(await fetch('/_smart_fixture')).json();
       for(const f of fixtures)await window.__viewer.openSceneJpg(f.meta,await(await fetch(f.preview)).blob());
@@ -49,9 +70,16 @@ const server=http.createServer((req,res)=>{
     assert(responses[0].regions.length>0,'no computed candidate');
     const before=requests;
     await page.$eval('input[aria-label="异常显示阈值"]',x=>{x.value='.3';x.dispatchEvent(new Event('input',{bubbles:true}));});
+    await page.click('.diff-display-section [role="radio"]:last-child');
     await page.$eval('input[aria-label="热力叠加不透明度"]',x=>{x.value='.4';x.dispatchEvent(new Event('input',{bubbles:true}));});
+    await page.click('.diff-display-section [role="radio"]:first-child');
     assert.equal(requests,before,'display control reran detector');
     await page.click('.diff-close');
+    await page.click(autoDraw);
+    await page.waitForFunction(() => document.activeElement?.hasAttribute('data-diff-refine'));
+    await page.waitForFunction(() => document.querySelector('.toast')?.textContent === '请先完成原图精检');
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('.tools-pane')).opacity === '1');
+    await screenshot('02-needs-refinement');
     await page.waitForSelector('.diff-marker');await page.click('.diff-marker');
     await page.waitForSelector('.diff-popover-card');
     assert((await page.$eval('.dc-evidence',n=>n.textContent)).includes('未验证'),'missing scene evidence should be explicit');
@@ -68,11 +96,50 @@ const server=http.createServer((req,res)=>{
     await page.waitForSelector('.diff-marker');await page.click('.diff-marker');
     await page.waitForSelector('.diff-popover-card');
     const maskButtons=await page.$$('.diff-popover-card button');
-    let maskClicked=false;
+    let maskAvailable=false;
     for(const button of maskButtons)if((await button.evaluate(n=>n.textContent)).includes('加入修复掩码')){
-      assert.equal(await button.evaluate(n=>n.disabled),false,'refined candidate is not eligible');await button.click();maskClicked=true;break;
+      assert.equal(await button.evaluate(n=>n.disabled),false,'refined candidate is not eligible');maskAvailable=true;break;
     }
-    assert(maskClicked,'mask action unavailable');
+    assert(maskAvailable,'mask action unavailable');
+    await page.click(autoDraw);
+    await page.waitForFunction(() => document.querySelector('.toast')?.textContent === '请先勾选修复区域');
+    await page.waitForFunction(() => document.activeElement?.matches('.diff-cand input[type=checkbox]'));
+    const candidate = await page.evaluate(() => {
+      const stores = document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s;
+      window.autoDrawDiff = stores.get('diff');
+      window.autoDrawDiff.setAutoDrawApproval(true);
+      return window.autoDrawDiff.orderedRegions.find(region => region.maskEligible).rank;
+    });
+    const checkbox = `[aria-label="选择差异区域 ${candidate}"]`;
+    await page.click(checkbox);
+    await page.waitForSelector(autoDraw + '.ready');
+    await page.waitForSelector('.auto-draw-hint');
+    await page.waitForFunction(() => Number(getComputedStyle(document.querySelector('.auto-draw-hint')).opacity) === 1);
+    assert.notEqual(await page.evaluate(() => document.querySelector('.toast')?.textContent), '请先勾选修复区域');
+    const toolbarLayout = () => page.$eval('.toolbar', el => {
+      const rect = el.querySelector('[data-e2e="auto-mask-draw"]').getBoundingClientRect();
+      return [rect.x, rect.y, rect.width, rect.height, el.scrollWidth - el.clientWidth];
+    });
+    assert.equal((await toolbarLayout())[4], 0);
+    await screenshot('03-ready');
+    await page.click('[aria-label="关闭就绪提示"]');
+    await page.waitForSelector('.auto-draw-hint', { hidden: true });
+    await page.click(checkbox);
+    await page.click(checkbox);
+    await page.waitForSelector(autoDraw + '.ready');
+    assert.equal(await page.$('.auto-draw-hint'), null, 'same result must only announce readiness once');
+    const beforeDrawing = await toolbarLayout();
+    await page.click(autoDraw);
+    await page.waitForFunction(() => !!window.autoDrawDiff.autoDrawing);
+    assert.equal(await page.$eval(autoDraw, el => el.textContent.trim()), '绘制中…');
+    await page.waitForSelector('[aria-label="取消自动绘制"]');
+    assert.deepEqual(await toolbarLayout(), beforeDrawing);
+    assert.ok(await page.evaluate(selector => {
+      const drawing = window.autoDrawDiff.autoDrawing;
+      document.querySelector(selector).click();
+      return drawing === window.autoDrawDiff.autoDrawing;
+    }, autoDraw));
+    await screenshot('04-drawing');
     await page.waitForSelector('.approval-actions button', {timeout:15000});
     assert.equal(await page.evaluate(()=>window.__viewer.getRois().length),0,'unreviewed masks must stay staged');
     await page.screenshot({path:path.resolve(__dirname,'artifacts/auto-mask-review.png'),fullPage:false});

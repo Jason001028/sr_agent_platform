@@ -168,9 +168,7 @@ export async function jumpToInspectionScene(name: string, imageUrl?: string | nu
 
   diff.resultVisible = true;
   viewer.setCompareMode('click');
-  // 「点选对比」要让人看得见：把工具栏下方那条对比条展开，同时调出差异定位的
-  // 设置浮层（显示方式那一栏正停在「独立热力图」）。
-  viewer.setCmpStripOpen(true);
+  // 点选模式由画布胶囊呈现，此处只打开差异定位设置。
   diff.openPanel();
   viewer.showToast(`已跳到「${trimmed}」 · ${methodLabel}热力图 · 点选对比`);
   return '';

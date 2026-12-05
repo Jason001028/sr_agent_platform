@@ -292,7 +292,7 @@ onUnmounted(() => {
         </label>
       </div>
       <div class="qp-submit-row">
-        <SRSubmitFeedback :submit="openSubmit" @accepted="onAccepted" @query="queue.list()" @view="viewTask" />
+        <SRSubmitFeedback :submit="openSubmit" @accepted="onAccepted" @query="queue.list()" />
       </div>
     </section>
 

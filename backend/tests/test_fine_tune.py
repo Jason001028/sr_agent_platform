@@ -67,7 +67,7 @@ def pan_scene(tmp_path, monkeypatch):
                                   'publication_mask': {'path': str(mask), 'identity': repair_sr.pan_identity(mask)}}),
                        encoding='utf-8')
     row = {'task_id': 5, 'status': 'COMPLETED', 'config_xml': str(cfg), 'params': {'lq_path': str(scene)}}
-    store = SimpleNamespace(list_sr_tasks=lambda **_: [row], get_sr_task_by_id=lambda _: row)
+    store = SimpleNamespace(list_completed_sr_tasks_for_scene=lambda _: [row], get_sr_task_by_id=lambda _: row)
     try:
         yield pan, mask, before, selected, receipt, store
     finally:
@@ -108,6 +108,50 @@ def test_native_bigtiff_apply_and_undo(pan_scene):
     with tune.raster(pan) as ds:
         assert np.array_equal(ds.ReadAsArray(), before)
     assert receipt.read_bytes() == originals
+
+
+def test_default_preview_and_apply_cover_mask_outside_viewport(pan_scene):
+    pan, _, before, selected, _, store = pan_scene
+    binding = tune.bind(store, pan, tune.read_state(pan))
+    center = (2000, 1300)
+    _, flags, meta = tune.frozen_window(binding, center, None)
+    assert meta['mask_complete'] is True
+    assert meta['region'] == (460, 420, 660, 520)
+    valid_mask = (selected != 0) & (before != 0)
+    assert meta['count'] == np.count_nonzero(valid_mask)
+    x, y, w, h = meta['box']
+    np.testing.assert_array_equal((flags & tune.SELECTED) != 0, valid_mask[y:y+h, x:x+w])
+
+    result = tune.transact(binding, center, None, dict(brightness=8, sharpness=0, contrast=0))
+    assert result['changed'] == meta['count']
+    with tune.raster(pan) as ds:
+        np.testing.assert_array_equal(ds.ReadAsArray(), before + 8 * valid_mask)
+
+
+def test_mask_region_maps_low_resolution_bounds_and_fits_elongated_mask():
+    active = np.zeros((5, 1401), dtype=np.uint8)
+    active[1:4, 1:] = 255
+    band = SimpleNamespace(ReadAsArray=lambda x, y, w, h: active[y:y+h, x:x+w])
+    mask = SimpleNamespace(RasterCount=1, RasterXSize=1401, RasterYSize=5, GetRasterBand=lambda _: band)
+    size = (2803, 13)
+    native = tune.native_mask(mask, (0, 0, *size), size)
+    rows, cols = np.nonzero(native)
+    region, complete = tune.mask_region(mask, size, (0, 0))
+    assert complete is True
+    assert region == (cols.min(), rows.min(), np.ptp(cols) + 1, np.ptp(rows) + 1)
+
+
+def test_oversized_mask_window_stays_near_the_anchor_and_reports_partial_coverage():
+    active = np.zeros((10, 6000), dtype=np.uint8)
+    active[0:2, :20] = 255
+    active[8:10, -20:] = 255
+    band = SimpleNamespace(ReadAsArray=lambda x, y, w, h: active[y:y+h, x:x+w])
+    mask = SimpleNamespace(RasterCount=1, RasterXSize=6000, RasterYSize=10, GetRasterBand=lambda _: band)
+    (x, y, w, h), complete = tune.mask_region(mask, (6000, 10), (5900, 0))
+    assert complete is False
+    assert x + w == 6000 and x > 20
+    assert y <= 8 < y + h
+    assert w * h <= tune.MAX_REGION_PIXELS
 
 
 def test_candidate_failure_and_concurrent_write_keep_original(pan_scene):

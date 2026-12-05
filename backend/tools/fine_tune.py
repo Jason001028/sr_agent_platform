@@ -22,7 +22,8 @@ PARAMS = {
 
 
 @tool('prepare_sr_fine_tune',
-      '为本条消息冻结的当前正式局部超分 PAN 和可见 ROI 准备一次超分结果微调。'
+      '为本条消息冻结的正式局部超分 PAN 准备微调，要求当前视野内有有效修复像元。'
+      '已选 ROI 时以该 ROI 为范围，否则以原修复掩码为范围，超出单次上限时取靠近视野中心的掩码窗口。'
       '用户明确指定参数时填入三项整数，省略值为 0。返回微调草稿供用户在工作台预览、确认和应用，不写入影像。',
       {'type': 'object', 'properties': PARAMS, 'additionalProperties': False})
 def prepare_sr_fine_tune(brightness=0, sharpness=0, contrast=0):
@@ -30,7 +31,8 @@ def prepare_sr_fine_tune(brightness=0, sharpness=0, contrast=0):
 
 
 @tool('auto_tune_sr_result',
-      '对本条消息冻结的当前正式局部超分 PAN 和可见 ROI 执行一键智能调参。'
+      '按本条消息冻结的正式局部超分 PAN、视野与选区执行一键智能调参。'
+      '已选 ROI 时以该 ROI 为范围，否则以原修复掩码为范围，超出单次上限时取靠近视野中心的掩码窗口。'
       '用已核验 NOSR 和原生 DN 样窗计算本次建议，返回可预览的微调草稿。没有稳定改善时保留零值。'
       '用户必须在 Viewer 点「应用本次微调」才能写入正式 PAN，参数仅用于本次微调。',
       {'type': 'object', 'properties': {}, 'additionalProperties': False})

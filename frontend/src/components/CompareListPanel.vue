@@ -31,7 +31,7 @@ function isActive(id: number): boolean {
     </h4>
 
     <p v-if="!store.cmpListRecs.length" class="cmp-empty">
-      还没有可比的图。拖影像进画布，或用上方的场景芯片取同场景的三类图。
+      还没有可比的图。拖影像进画布，或从顶部对比菜单打开同场景影像。
     </p>
     <div v-else class="cmp-list">
       <div
