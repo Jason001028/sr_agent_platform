@@ -8,6 +8,9 @@ const diff = useDiffStore();
 const viewer = useViewerStore();
 const drawing = computed(() => diff.autoPreparing || !!diff.autoDrawing);
 const ready = computed(() => !diff.autoDrawReason);
+const iconBase = `${import.meta.env.BASE_URL}icon/`;
+const readyIconFailed = ref(false);
+const showReadyIcon = computed(() => ready.value && !drawing.value && !readyIconFailed.value);
 const hintOpen = ref(false);
 const hintOffset = ref(0);
 const entry = ref<HTMLElement>();
@@ -83,7 +86,15 @@ function run() {
       :title="drawing ? '自动绘制进行中' : diff.autoDrawReason || '将符合条件的区域加入可编辑掩码'"
       @click="run"
     >
-      <span class="auto-draw-icon" aria-hidden="true"></span>
+      <img
+        class="auto-draw-icon"
+        :src="`${iconBase}auto-draw-${showReadyIcon ? 'ready' : 'static'}.svg`"
+        width="16"
+        height="16"
+        alt=""
+        aria-hidden="true"
+        @error="readyIconFailed = readyIconFailed || showReadyIcon"
+      />
       {{ diff.autoDrawing?.reviewing ? '待审批' : drawing ? '绘制中…' : '自动绘制' }}
     </button>
     <button
@@ -130,11 +141,6 @@ function run() {
 .auto-mask-draw:hover { background: #10695f; border-color: #10695f; }
 .auto-draw-icon {
   flex: none;
-  width: 16px;
-  height: 16px;
-  background: currentColor;
-  -webkit-mask: url('../../icon/vector-polygon.svg') center / contain no-repeat;
-  mask: url('../../icon/vector-polygon.svg') center / contain no-repeat;
 }
 .auto-mask-draw::after {
   content: '';

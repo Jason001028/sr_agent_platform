@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"
+     fill="none" stroke="currentColor" stroke-width="1.5"
+     stroke-linecap="round" stroke-linejoin="round" role="img" aria-labelledby="icon-title">
+  <title id="icon-title">自动绘制已就绪</title>
+  <style>
+    /* Self-contained SVG: suitable for both &lt;img&gt; and inline SVG. */
+    svg { color: #267C62; overflow: visible; }
+    .line { stroke-dasharray: 32; }
+    .line-1 { animation: draw-1 5.2s linear infinite; }
+    .line-2 { animation: draw-2 5.2s linear infinite; }
+    .line-3 { animation: draw-3 5.2s linear infinite; }
+    .line-4 { animation: draw-4 5.2s linear infinite; }
+    .node-1 { animation: node-1 5.2s linear infinite; }
+    .node-2 { animation: node-2 5.2s linear infinite; }
+    .node-3 { animation: node-3 5.2s linear infinite; }
+    .node-4 { animation: node-4 5.2s linear infinite; }
+    .topology {
+      transform-origin: 12px 12px;
+      animation: settle 5.2s cubic-bezier(.22,1,.36,1) infinite;
+    }
+    /* 0–1.65s: four edges draw in sequence; 1.65–4.78s: stable hold.
+       A brief fade at the end conceals the reset of dash offsets. */
+    @keyframes draw-1 {
+      0%, 2% { stroke-dashoffset: 32; opacity: 1; }
+      10%, 92% { stroke-dashoffset: 0; opacity: 1; }
+      96% { stroke-dashoffset: 0; opacity: 0; }
+      97%, 100% { stroke-dashoffset: 32; opacity: 0; }
+    }
+    @keyframes draw-2 {
+      0%, 9% { stroke-dashoffset: 32; opacity: 1; }
+      17%, 92% { stroke-dashoffset: 0; opacity: 1; }
+      96% { stroke-dashoffset: 0; opacity: 0; }
+      97%, 100% { stroke-dashoffset: 32; opacity: 0; }
+    }
+    @keyframes draw-3 {
+      0%, 16% { stroke-dashoffset: 32; opacity: 1; }
+      24%, 92% { stroke-dashoffset: 0; opacity: 1; }
+      96% { stroke-dashoffset: 0; opacity: 0; }
+      97%, 100% { stroke-dashoffset: 32; opacity: 0; }
+    }
+    @keyframes draw-4 {
+      0%, 23% { stroke-dashoffset: 32; opacity: 1; }
+      31%, 92% { stroke-dashoffset: 0; opacity: 1; }
+      96% { stroke-dashoffset: 0; opacity: 0; }
+      97%, 100% { stroke-dashoffset: 32; opacity: 0; }
+    }
+    @keyframes node-1 {
+      0%, 1% { opacity: 0; }
+      3%, 92% { opacity: 1; }
+      96%, 100% { opacity: 0; }
+    }
+    @keyframes node-2 {
+      0%, 8% { opacity: 0; }
+      11%, 92% { opacity: 1; }
+      96%, 100% { opacity: 0; }
+    }
+    @keyframes node-3 {
+      0%, 15% { opacity: 0; }
+      18%, 92% { opacity: 1; }
+      96%, 100% { opacity: 0; }
+    }
+    @keyframes node-4 {
+      0%, 22% { opacity: 0; }
+      25%, 92% { opacity: 1; }
+      96%, 100% { opacity: 0; }
+    }
+    /* One barely perceptible 1.6% settle, not an endless spinner. */
+    @keyframes settle {
+      0%, 30% { transform: scale(1); }
+      38% { transform: scale(1.016); }
+      48%, 100% { transform: scale(1); }
+    }
+    /* A browser without CSS animation simply renders the complete original glyph. */
+    @media (prefers-reduced-motion: reduce) {
+      .line, .node-1, .node-2, .node-3, .node-4, .topology { animation: none !important; }
+      .line { stroke-dashoffset: 0 !important; opacity: 1 !important; }
+      .node-1, .node-2, .node-3, .node-4 { opacity: 1 !important; }
+    }
+  </style>
+  <g class="topology">
+    <path class="line line-1" d="m12.828 4.813 5.344 2.375"/>
+    <path class="line line-2" d="M19.23 9.847 15.769 18.153"/>
+    <path class="line line-3" d="M13.312 18.926 5.687 14.074"/>
+    <path class="line line-4" d="M5.228 11.42 9.772 5.579"/>
+    <circle class="node-1" cx="11" cy="4" r="2"/>
+    <circle class="node-2" cx="20" cy="8" r="2"/>
+    <circle class="node-3" cx="15" cy="20" r="2"/>
+    <circle class="node-4" cx="4" cy="13" r="2"/>
+  </g>
+</svg>

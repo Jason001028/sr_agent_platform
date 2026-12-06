@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>自动绘制 SVG 动效预览</title>
+<style>
+:root{color-scheme:light;font-family:Inter,"PingFang SC","Microsoft YaHei",sans-serif}
+*{box-sizing:border-box}body{background:#f0f4f1;color:#244a3a;margin:0;padding:32px 16px}.panel{max-width:720px;background:#fff;margin:auto;border:1px solid #dde9df;border-radius:16px;padding:26px;box-shadow:0 12px 32px #1533230a}
+h1{font-size:19px;margin:0 0 6px}.sub{font-size:12px;color:#728779;margin:0 0 24px}.line{display:flex;align-items:center;gap:14px;flex-wrap:wrap}.btn{appearance:none;background:#eff5ef;border:1px solid #dce8df;border-radius:8px;display:inline-flex;align-items:center;gap:10px;padding:9px 13px;color:#245e47;font-weight:600;font-size:13px;cursor:pointer}.btn:active{transform:scale(.985)}.btn img{width:18px;height:18px;display:block}.btn:not(.available){opacity:.56;cursor:default}.swatch{display:flex;align-items:center;gap:12px;margin-top:24px;border-top:1px solid #e8eeea;padding-top:20px}.swatch img{height:40px;width:40px}.desc{color:#75897b;font-size:12px}.actions{display:flex;flex-wrap:wrap;gap:9px;margin-top:18px}.actions a,.actions button{background:#f7faf7;border:1px solid #e0eae2;border-radius:8px;padding:9px 12px;text-decoration:none;color:#265f48;font:inherit;font-size:12px;cursor:pointer}code{font-size:11px;color:#536e5d}
+</style></head>
+<body><div class="panel"><h1>自动绘制 · 就绪态动效</h1><p class="sub">沿用原始 Lucide vector-polygon 路径。按顺序描绘四边，再驻停；支持系统减少动态效果。</p>
+<div class="line"><button class="btn available" id="demoBtn" type="button"><img src="./auto-draw-ready.svg" alt=""><span id="demoLabel">自动绘制 · 已就绪</span></button><span class="desc" id="demoHint">5.2 秒循环，只有可绘制时播放</span></div>
+<div class="swatch"><img src="./auto-draw-ready.svg" alt="循环动效 SVG"><div><strong>动画资源</strong><div class="desc">可在浏览器中直接以 &lt;img&gt; 加载；无需 JS、外部字体或资源。</div></div></div>
+<div class="swatch"><img src="./auto-draw-static.svg" alt="静态 SVG"><div><strong>不可用时的静态图标</strong><div class="desc">与原图形形状完全一致，几何路径不变。</div></div></div>
+<div class="actions"><button type="button" id="modeBtn">模拟切换不可用</button><a href="./auto-draw-ready.svg" download="auto-draw-ready.svg">下载动画 SVG</a><a href="./auto-draw-static.svg" download="auto-draw-static.svg">下载静态 SVG</a></div>
+<p class="desc" style="margin-top:20px">实际项目中的可用状态应由现有 autoDrawReason/校验逻辑驱动，本页仅用于观看动效。</p></div>
+<script>
+const btn=document.querySelector('#demoBtn'),img=btn.querySelector('img'),mode=document.querySelector('#modeBtn'),label=document.querySelector('#demoLabel'),hint=document.querySelector('#demoHint');let ready=true;
+mode.onclick=()=>{ready=!ready;img.src=ready?'./auto-draw-ready.svg':'./auto-draw-static.svg';label.textContent=ready?'自动绘制 · 已就绪':'自动绘制 · 不可用';hint.textContent=ready?'5.2 秒循环，只有可绘制时播放':'静态图标，不播放动画';mode.textContent=ready?'模拟切换不可用':'模拟切换就绪';btn.classList.toggle('available',ready);};
+</script></body></html>
