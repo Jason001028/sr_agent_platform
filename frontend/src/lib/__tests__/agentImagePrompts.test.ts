@@ -1,0 +1,36 @@
+import { expect, it } from 'vitest';
+import { agentImagePrompts } from '../agentImagePrompts';
+
+type Image = Parameters<typeof agentImagePrompts>[0];
+const dir = '/scenes/JXGF07D03_PMS_20260101010101_200516571_101_0001_001_L1_PAN';
+const pan: Image = { id: 1, name: 'PAN.tif', W: 120, H: 90, sceneDir: dir, lqPath: dir, sceneId: 'pan', stageKind: 'input' };
+const nosr: Image = { ...pan, id: 2, name: 'PAN_ori.tif', sceneId: 'nosr', stageKind: 'nosr' };
+const sr: Image = { ...pan, id: 3, name: 'PAN_sr.tif', sceneId: 'sr', stageKind: 'product', resolvedSuffix: 'SR' };
+
+it('asks to verify GF07 PAN quality and DN with verified peers in the first displayed group', () => {
+  const prompts = agentImagePrompts(pan, [pan, nosr, sr]);
+  expect(prompts).toHaveLength(3);
+  expect(prompts[0].text).toMatch(/检查当前 GF07 PAN 影像是否存在条带/);
+  expect(prompts[0].text).toContain('同组 SR 结果');
+  expect(prompts[0].text).not.toContain(dir);
+});
+
+it('counts an identified unopened SR card but ignores pending, unverified, and incompatible peers', () => {
+  expect(agentImagePrompts(nosr, [nosr, { ...sr, W: 0, H: 0 }])[0].label).toBe('对比 NOSR 与 SR');
+  for (const excluded of [
+    { ...sr, sceneId: null }, { ...sr, pending: true }, { ...sr, pendingError: '读取失败' },
+    { ...sr, name: 'MSS_sr.tif' }, { ...sr, stageKind: undefined }, { ...sr, sceneDir: '/other' },
+  ]) {
+    expect(agentImagePrompts(nosr, [nosr, excluded])[0].label).toBe('检查条带与模糊');
+  }
+});
+
+it('keeps standalone SR and MSS tasks grounded in their own data', () => {
+  expect(agentImagePrompts(sr, [sr])[0].label).toBe('修复质量验收');
+  expect(agentImagePrompts(sr, [sr])).toHaveLength(1);
+  const old = { ...sr, resolvedSuffix: 'old_latest' };
+  expect(agentImagePrompts(old, [old])[0].text).toContain('历史 SR 结果');
+  const mss = { ...pan, name: 'MSS.tif' };
+  expect(agentImagePrompts(mss, [mss])[0].text).toContain('当前 MSS 影像');
+  expect(agentImagePrompts({ ...pan, stageKind: 'mask' }, [pan])).toEqual([]);
+});

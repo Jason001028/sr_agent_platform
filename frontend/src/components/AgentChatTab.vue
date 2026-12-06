@@ -34,6 +34,7 @@ import CurrentImagePill from './CurrentImagePill.vue';
 import AgentAssistantText from './AgentAssistantText.vue';
 import UserMessageText from './UserMessageText.vue';
 import { ANALYZE_CURRENT_PROMPT } from '../lib/analysisPrompt';
+import { agentImagePrompts } from '../lib/agentImagePrompts';
 import ReasoningBlock from './ReasoningBlock.vue';
 import { phaseLabel } from '../lib/executionOverview.js';
 import ThinkingIndicator from './ThinkingIndicator.vue';
@@ -102,6 +103,7 @@ function onPrimaryAction() {
 
 const scenes = useScenesStore();
 const draft = ref('');
+const draftInput = ref<HTMLTextAreaElement | null>(null);
 /** 交接后的输入区解锁：清单场景通常没有已加载的活动影像，只靠 `enabled` 会让底部
  *  一直罩着「未打开影像」的锁定遮罩。解锁跟着交接走，直到显式新建/切换/删除会话
  *  —— 已发出的消息本身就是上下文，追问不该因为没图又被锁回去。 */
@@ -138,6 +140,26 @@ async function openSearchScene(row: Record<string, unknown>): Promise<void> {
 const rec = computed(() => viewer.activeRec);
 /** 当前影像已加载且尺寸有效即可使用，不要求场景库身份。 */
 const enabled = computed(() => Boolean(rec.value?.thumb && rec.value.W > 0 && rec.value.H > 0));
+const imagePrompts = computed(() =>
+  enabled.value && rec.value ? agentImagePrompts(rec.value, viewer.recsOrdered) : []);
+
+async function insertImagePrompt(text: string) {
+  if (chat.sending || creating.value || !enabled.value) return;
+  if (!draft.value.includes(text)) {
+    const separator = draft.value && !/\s$/.test(draft.value) ? ' ' : '';
+    draft.value += separator + text;
+    await nextTick();
+  }
+  const input = draftInput.value;
+  input?.focus();
+  input?.setSelectionRange(input.value.length, input.value.length);
+}
+
+function onDraftEnter(event: KeyboardEvent) {
+  if (event.shiftKey || event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  void onSend();
+}
 /** 无会话时首问会自动建会话 —— 输入框始终可输入；placeholder 提示差异。 */
 const placeholder = computed(() =>
   chat.sessionId
@@ -500,26 +522,39 @@ watch(scrollEl, (el, _, cleanup) => {
         <div v-if="viewer.questionRegion" class="roi-reference"><button @click="viewer.activeRec?.id===viewer.questionRegion.recId && viewer.focusSourceBounds(viewer.activeSide,viewer.questionRegion.bounds)">{{ viewer.questionRegion.name }} · 源影像区域 {{ viewer.questionRegion.bounds.join(', ') }}</button><button @click="viewer.questionRegion=null">移除</button><small>手动发送消息时附上区域预览截图。</small></div>
         <ChatAttachTray :items="chat.pendingImages" @remove="chat.removePendingImage" />
         </div>
-        <div class="at-inputbar" :inert="!taskControl && !composerEnabled">
-          <ThinkingSlider v-model="chat.thinkingProfile" :status="chat.thinkingStatus" :disabled="!enabled" />
-          <button type="button" class="at-shot" data-e2e="chat-shot-open"
-                  aria-label="添加截图" title="添加截图（截取当前视野）"
-                  :disabled="!enabled || chat.sending || creating"
-                  @click="pickerOpen = true">
-            <AppIcon name="camera" :size="14" />
-          </button>
-          <input v-model="draft" class="at-input" type="text"
-                 :placeholder="placeholder"
-                 :disabled="!composerEnabled || chat.sending || creating"
-                 @keyup.enter="onSend()" />
-          <button type="button" class="cbtn" :class="{ 'task-primary': !!taskControl }"
-            :disabled="taskControl ? taskControl.busy : !canSend()"
-            :aria-label="taskControl?.label ?? '发送'" :title="taskControl?.label"
-            :aria-busy="taskControl?.busy" @click="onPrimaryAction">
-            <span v-if="taskControl" class="task-primary-icon" :class="{ 'task-primary-square': taskControl.icon === 'square' }" aria-hidden="true"
-              :style='{ maskImage: `url("${taskControlIcons[taskControl.icon]}")` }' />
-            <template v-else>{{ chat.sending || creating ? '…' : '发送' }}</template>
-          </button>
+        <div class="at-composer" :class="{ 'with-prompts': imagePrompts.length }" :inert="!taskControl && !composerEnabled">
+          <Transition name="at-prompts">
+            <div v-if="imagePrompts.length" class="at-prompts" :class="{ editing: draft.trim() }" role="group" aria-label="推荐处理">
+              <span class="at-prompts-label" aria-hidden="true">推荐处理</span>
+              <button v-for="prompt in imagePrompts" :key="prompt.label" type="button" class="at-prompt"
+                data-press="agent-prompt" :title="prompt.text" :disabled="chat.sending || creating"
+                @click="insertImagePrompt(prompt.text)"><span>{{ prompt.label }}</span></button>
+            </div>
+          </Transition>
+          <div class="at-inputbar">
+            <ThinkingSlider v-model="chat.thinkingProfile" :status="chat.thinkingStatus" :disabled="!enabled" />
+            <button type="button" class="at-shot" data-e2e="chat-shot-open"
+                    aria-label="添加截图" title="添加截图（截取当前视野）"
+                    :disabled="!enabled || chat.sending || creating"
+                    @click="pickerOpen = true">
+              <AppIcon name="camera" :size="14" />
+            </button>
+            <div class="at-draft-field" :class="{ 'has-draft': draft.length }">
+              <div v-if="draft" class="at-draft-preview" aria-hidden="true"><span>{{ draft + '\u200b' }}</span></div>
+              <textarea ref="draftInput" v-model="draft" class="at-input" rows="1" aria-label="聊天输入"
+                        :placeholder="imagePrompts.length ? '询问影像或当前区域…' : placeholder"
+                        :disabled="!composerEnabled || chat.sending || creating"
+                        @keydown.enter="onDraftEnter" />
+            </div>
+            <button type="button" class="cbtn" :class="{ 'task-primary': !!taskControl }"
+              :disabled="taskControl ? taskControl.busy : !canSend()"
+              :aria-label="taskControl?.label ?? '发送'" :title="taskControl?.label"
+              :aria-busy="taskControl?.busy" @click="onPrimaryAction">
+              <span v-if="taskControl" class="task-primary-icon" :class="{ 'task-primary-square': taskControl.icon === 'square' }" aria-hidden="true"
+                :style='{ maskImage: `url("${taskControlIcons[taskControl.icon]}")` }' />
+              <template v-else>{{ chat.sending || creating ? '…' : '发送' }}</template>
+            </button>
+          </div>
         </div>
         <div v-if="!taskControl && !composerEnabled" class="at-input-lock" role="status" aria-live="polite">
           <p class="at-desc">Agent 支持本地、上传及服务器影像</p>
@@ -717,12 +752,60 @@ watch(scrollEl, (el, _, cleanup) => {
 /* 有正文时工具声明缩成正文脚注，不再单占一个虚线气泡 */
 /* 托板与输入行同属底部一块：分隔线画在块顶，缩略图不悬在消息区里 */
 .at-foot { flex: none; border-top: 1px solid var(--line); background: var(--surface); }
+.at-composer.with-prompts {
+  margin: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.at-composer.with-prompts:focus-within { border-color: var(--accent-3); }
+.at-prompts {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 5px 0;
+  min-width: 0;
+}
+.at-prompts-label {
+  flex: none;
+  padding: 0 3px;
+  color: var(--ink-sub);
+  font-size: 11px;
+}
+.at-prompt {
+  min-width: 0;
+  min-height: 24px;
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--ink-sub);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background-color var(--motion-hover) var(--ease-standard), color var(--motion-hover) var(--ease-standard);
+}
+.at-prompt > span, .at-draft-preview > span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.at-prompt:first-of-type { color: var(--accent-deep); font-weight: 600; }
+.at-prompts.editing .at-prompt { background: transparent; color: var(--ink-sub); }
+.at-prompts .at-prompt:hover:enabled { background: var(--accent-soft); color: var(--accent-deep); }
+.at-prompt:focus-visible { outline: 2px solid var(--accent-deep); outline-offset: -1px; }
+.at-prompt:disabled { opacity: .5; cursor: default; }
+.at-prompts-enter-active { transition: opacity var(--motion-live) var(--ease-enter), transform var(--motion-live) var(--ease-enter); }
+.at-prompts-enter-from { opacity: 0; transform: translateY(3px); }
 .at-inputbar {
   flex: none;
   display: flex; align-items: center; gap: 6px;
   padding: 8px;
   background: var(--surface);
 }
+.with-prompts .at-inputbar { padding: 4px 3px; background: transparent; }
 .at-shot {
   flex: none; width: 30px; height: 30px;
   display: flex; align-items: center; justify-content: center;
@@ -736,15 +819,49 @@ watch(scrollEl, (el, _, cleanup) => {
 .at-shot:focus-visible { outline: 2px solid var(--accent-3); outline-offset: 1px; }
 /* 托板在窄侧舱里收紧左右内距（默认是给主聊天区留的 16px） */
 .at-foot :deep(.tray) { padding: 8px 8px 0; }
-.at-input {
-  flex: 1; min-width: 0; height: 30px; padding: 0 10px;
-  border: 1px solid var(--line); border-radius: var(--r-ctrl);
-  background: var(--surface-2); font-size: 12px; font-family: inherit; color: var(--ink);
-  outline: none; transition: border-color var(--motion-hover) var(--ease-standard), background var(--motion-hover) var(--ease-standard);
+.at-draft-field {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 30px;
+  --draft-padding-inline: 10px;
 }
+.at-input, .at-draft-preview {
+  box-sizing: border-box;
+  padding: 5px var(--draft-padding-inline);
+  border: 1px solid transparent;
+  border-radius: var(--r-ctrl);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.at-draft-preview { position: relative; z-index: 1; pointer-events: none; }
+.at-draft-field:focus-within .at-draft-preview { visibility: hidden; }
+.at-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border-color: var(--line);
+  background: var(--surface-2);
+  resize: none;
+  overflow: auto;
+  outline: none;
+  transition: border-color var(--motion-hover) var(--ease-standard), background var(--motion-hover) var(--ease-standard);
+}
+.at-draft-field.has-draft:not(:focus-within) .at-input { color: transparent; overflow: hidden; }
 .at-input::placeholder { color: var(--ink-faint); }
 .at-input:focus { border-color: var(--accent-3); background: var(--surface); }
 .at-input:disabled { background: var(--surface-2); color: var(--ink-faint); }
+.with-prompts .at-draft-field { --draft-padding-inline: 6px; }
+.with-prompts .at-input { border-color: transparent; background: transparent; }
+.with-prompts .at-input:focus-visible { box-shadow: inset 0 -1px var(--accent-3); }
+@media (prefers-reduced-motion: reduce) {
+  .at-prompts-enter-active, .at-prompt, .at-input { transition: none; }
+}
 .cbtn {
   flex: none; height: 30px; padding: 0 12px;
   border: none; border-radius: var(--r-ctrl);

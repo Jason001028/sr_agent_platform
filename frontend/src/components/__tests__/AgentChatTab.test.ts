@@ -39,7 +39,7 @@ beforeEach(() => {
       addListener: vi.fn(), removeListener: vi.fn() })),
   });
   state.viewer = reactive({
-    activeRec: null, activeStretch: 'linear', settingsOpen: false, panes: [], recs: [],
+    activeRec: null, activeStretch: 'linear', settingsOpen: false, panes: [], recs: [], recsOrdered: [],
     questionRegion: null, roiStats: null, roiSelIndex: () => -1,
   });
   state.chat = reactive({
@@ -69,6 +69,63 @@ function handoff(autoSend: boolean): void {
 it('locks the composer while no image is loaded', () => {
   expect(root.querySelector('.at-input-lock')).not.toBeNull();
   expect(root.querySelector('.at-foot')!.classList.contains('locked')).toBe(true);
+  expect(root.querySelector('.at-prompts')).toBeNull();
+});
+
+it('uses the visible first group and appends a recommendation without sending or losing the draft', async () => {
+  const nosr = { id: 1, name: 'PAN_ori.tif', stageKind: 'nosr', W: 40, H: 40,
+    sceneId: 'nosr', sceneDir: '/scenes/one', thumb: { width: 40, height: 40 } };
+  const sr = { ...nosr, id: 2, name: 'PAN_SR.tif', stageKind: 'product', sceneId: 'sr' };
+  const unrelated = { ...sr, id: 3, sceneId: 'other', sceneDir: '/scenes/two' };
+  state.viewer.activeRec = nosr;
+  state.viewer.recs = [unrelated, nosr, sr];
+  state.viewer.recsOrdered = [nosr, unrelated];
+  await nextTick();
+  const input = root.querySelector<HTMLTextAreaElement>('.at-input')!;
+  expect(root.querySelector('.at-prompt')?.textContent).toBe('检查条带与模糊');
+  input.value = '优先检查影像左上角。';
+  input.dispatchEvent(new Event('input'));
+  state.viewer.recsOrdered = [nosr, unrelated, sr];
+  await nextTick();
+  const prompt = root.querySelector<HTMLButtonElement>('.at-prompt')!;
+  expect(prompt.textContent).toBe('对比 NOSR 与 SR');
+  prompt.click();
+  await nextTick();
+  expect(input.value).toBe('优先检查影像左上角。 ' + prompt.title);
+  expect(document.activeElement).toBe(input);
+  expect(state.chat.send).not.toHaveBeenCalled();
+  prompt.click();
+  expect(input.value).toBe('优先检查影像左上角。 ' + prompt.title);
+
+  state.viewer.recsOrdered = [unrelated, nosr, sr];
+  await nextTick();
+  expect(root.querySelector('.at-prompt')?.textContent).toBe('检查条带与模糊');
+  expect(input.value).toContain('对比当前 NOSR 与同组 SR');
+  input.value += ' 先给出检查计划。';
+  input.dispatchEvent(new Event('input'));
+  await nextTick();
+  root.querySelector<HTMLButtonElement>('.at-inputbar .cbtn')!.click();
+  expect(state.chat.send).toHaveBeenCalledWith(expect.stringContaining('先给出检查计划。'));
+});
+
+it('keeps the full multiline draft while reserving Enter for sending', async () => {
+  handoff(true);
+  await nextTick();
+  state.chat.send.mockClear();
+  const input = root.querySelector<HTMLTextAreaElement>('.at-input')!;
+  const text = '第一行\n第二行\n第三行\n第四行';
+  input.value = text;
+  input.dispatchEvent(new Event('input'));
+  await nextTick();
+  expect(root.querySelector('.at-draft-preview')?.getAttribute('aria-hidden')).toBe('true');
+  expect(input.value).toBe(text);
+  const key = (init: KeyboardEventInit = {}) =>
+    new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init });
+  expect(input.dispatchEvent(key({ shiftKey: true }))).toBe(true);
+  expect(input.dispatchEvent(key({ isComposing: true }))).toBe(true);
+  expect(state.chat.send).not.toHaveBeenCalled();
+  expect(input.dispatchEvent(key())).toBe(false);
+  expect(state.chat.send).toHaveBeenCalledWith(text);
 });
 
 it('unlocks the composer on the auto-sent Agent协助 handoff', async () => {
@@ -83,7 +140,7 @@ it('keeps the composer unlocked after sending the handed-off context', async () 
   handoff(true);
   await nextTick();
   state.chat.send.mockClear();
-  const input = root.querySelector<HTMLInputElement>('.at-input')!;
+  const input = root.querySelector<HTMLTextAreaElement>('.at-input')!;
   expect(input.disabled).toBe(false);
   input.value = '继续追问';
   input.dispatchEvent(new Event('input'));
@@ -110,7 +167,7 @@ it('keeps the Agent assist plan and follow-up in the conversation even with a le
   expect(root.textContent).not.toMatch(/返回聊天|去 Chat 页继续/);
   state.chat.sending = false;
   await nextTick();
-  expect(root.querySelector<HTMLInputElement>('.at-input')?.disabled).toBe(false);
+  expect(root.querySelector<HTMLTextAreaElement>('.at-input')?.disabled).toBe(false);
   state.chat.sessionId = 's2';
   state.chat.messages = [];
   await nextTick();
