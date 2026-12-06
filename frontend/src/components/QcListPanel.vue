@@ -424,12 +424,8 @@ watch(
 </template>
 
 <style scoped>
-/* 与 RoiToolsTab 的 .rt-sec 同族（那是 scoped 的，跨组件拿不到，这里照写一份） */
 .qc-sec {
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  border-radius: var(--r-ctrl);
-  padding: 8px 10px;
+  min-width: 0;
 }
 /* 行是新建 DOM 时淡入（CSS 动画只在元素插入时跑一次，复用的行不会重放）。
    **刻意不用 TransitionGroup**：它的离场行会多留在 DOM 里一两帧起步，筛选/计数
@@ -439,16 +435,17 @@ watch(
   to { opacity: 1; transform: translateY(0); }
 }
 .qc-h {
-  margin: 0 0 6px;
+  margin: 0 0 8px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--ink);
 }
 .qc-title {
-  flex: 1;
+  flex: 1 1 92px;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -462,29 +459,30 @@ watch(
 }
 .qc-ob {
   flex: none;
-  height: 22px;
-  padding: 0 8px;
-  font-size: 11px;
+  min-height: 32px;
+  padding: 0 10px;
+  font-size: 13px;
   border: 1px solid var(--line);
-  border-radius: var(--r-ctrl);
+  border-radius: 6px;
   background: var(--surface);
   color: var(--ink-sub);
   cursor: pointer;
   font-family: inherit;
   transition: border-color var(--motion-fade) var(--ease-standard), background var(--motion-fade) var(--ease-standard), color var(--motion-fade) var(--ease-standard);
 }
+.qc-ob.qc-x { min-width: 32px; padding-inline: 6px; }
 .qc-ob:hover { border-color: var(--accent-2); }
 .qc-ob.on { background: var(--accent-soft); border-color: var(--accent-2); color: var(--accent-deep); }
 .qc-x:hover { border-color: var(--err-line); background: var(--err-bg); color: var(--err); }
 
-.qc-empty { margin: 0; font-size: 11px; line-height: 1.7; color: var(--ink-sub); }
+.qc-empty { margin: 0; font-size: 12px; line-height: 1.5; color: var(--ink-sub); }
 .qc-busy { margin: 6px 0 0; font-size: 11px; color: var(--accent-deep); }
 
 /* 三个入口依次使用雾霭蓝、烟晶紫、香槟砂金，文字统一为白色。 */
 .qc-go-row {
   --agent-purple: #817095;
   --parse-gold: #A08767;
-  display: flex; align-items: center; gap: 6px; margin: 0 0 6px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 8px;
 }
 .qc-smart {
   flex: none;
@@ -570,7 +568,6 @@ watch(
   border-top: 1px dashed var(--line);
   display: flex;
   flex-direction: column;
-  gap: 3px;
   max-height: 120px;
   overflow-y: auto;
 }
@@ -601,16 +598,19 @@ watch(
   overflow-y: auto;
 }
 .qc-row {
-  border: 1px solid var(--line);
-  border-radius: var(--r-ctrl);
-  background: var(--surface);
-  padding: 4px 7px;
+  border-top: 1px solid var(--line);
+  border-inline-start: 2px solid transparent;
+  padding: 6px 8px;
   cursor: pointer;
   transition: border-color var(--motion-fade) var(--ease-standard), background var(--motion-fade) var(--ease-standard);
   animation: qc-row-in var(--motion-fade) var(--ease-enter);
 }
-.qc-row:hover { border-color: var(--accent-2); }
-.qc-row.on { border-color: var(--accent-2); background: var(--accent-soft); }
+.qc-row:hover { background: var(--surface); }
+.qc-row.on { border-inline-start-color: var(--accent-deep); background: var(--accent-soft); }
+.qc-sec :is(button, input):focus-visible { outline: 2px solid var(--accent-deep); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  .qc-row { animation: none; transition: none; }
+}
 .qc-l1 { display: flex; align-items: center; gap: 6px; }
 .qc-dot {
   flex: none;

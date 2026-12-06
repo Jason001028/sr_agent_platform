@@ -83,19 +83,23 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
     @click="collapsed = !collapsed"
   >{{ toggleGlyph() }}</button>
 
-  <aside id="viewer-context-panel" ref="rail" class="ctx-rail" :class="{ collapsed }" :inert="collapsed">
+  <aside id="viewer-context-panel" ref="rail" class="ctx-rail" :class="{ collapsed }" :inert="collapsed" aria-label="查看器侧舱">
     <ComputePulse :visible="!collapsed" />
-    <div class="ctx-tabs">
+    <div class="ctx-tabs" role="group" aria-label="侧舱视图">
       <button
         type="button"
         class="ctx-tab"
         :class="{ on: shownTab === 'roi' }"
+        :aria-pressed="shownTab === 'roi'"
+        aria-controls="viewer-tools"
         @click="tab = 'roi'"
         >工具栏<span v-if="batch.snapshot && !batch.isDone" class="task-dot" aria-label="有活动批次">•</span></button>
       <button
         type="button"
         class="ctx-tab"
         :class="{ on: shownTab === 'agent' }"
+        :aria-pressed="shownTab === 'agent'"
+        aria-controls="viewer-agent"
         @click="tab = 'agent'"
         ><AgentBotIcon :status="chat.agentStatus" :size="16" />Agent</button>
     </div>
@@ -104,7 +108,7 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
            新进来那块，旧的立即让位。pane 绝对定位叠在同一块区域 —— 否则 v-show 离场
            的那 100ms 里各块各占 100% 高度，正在进入的那块会被挤出可视区。 -->
       <Transition name="ctx-content-fade">
-        <div v-show="shownTab === 'roi'" class="ctx-pane tools-pane">
+        <div v-show="shownTab === 'roi'" id="viewer-tools" class="ctx-pane tools-pane">
           <button v-if="store.fineTuneCompareAvailable || store.fineTuneCompareOpening"
             type="button" class="outbtn fine-tune-compare-entry" :aria-pressed="!!store.fineTuneCompare"
             :aria-busy="store.fineTuneCompareOpening" @click="store.toggleFineTuneCompare()">对比微调效果</button>
@@ -112,7 +116,7 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
         </div>
       </Transition>
       <Transition name="ctx-content-fade">
-        <div v-show="shownTab === 'agent'" class="ctx-pane">
+        <div v-show="shownTab === 'agent'" id="viewer-agent" class="ctx-pane">
           <AgentChatTab />
         </div>
       </Transition>
@@ -149,10 +153,12 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
 }
 
 .ctx-rail {
-  width: 400px;
+  --tools-gutter: 16px;
+  --tools-line: #dce2e7;
+  width: min(400px, 74vw);
   flex: none;
   background: var(--chrome);
-  border-left: 1px solid var(--line);
+  border-left: 1px solid var(--tools-line);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -166,13 +172,13 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
 .ctx-tabs {
   flex: none;
   display: flex;
-  padding: 0 8px;
-  border-block: 1px solid var(--line);
+  padding: 0 var(--tools-gutter);
+  border-bottom: 1px solid var(--tools-line);
   background: var(--surface);
 }
 .ctx-tab {
   flex: 1;
-  height: 34px;
+  min-height: 38px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -181,7 +187,7 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
   border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--ink-sub);
-  font-size: 12px;
+  font-size: 14px;
   font-weight: 600;
   font-family: inherit;
   cursor: pointer;
@@ -206,14 +212,15 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
 .fine-tune-compare-entry {
   align-self: flex-start;
   flex: none;
-  margin: 8px 12px 4px;
+  margin: 8px var(--tools-gutter) 4px;
+  min-height: 32px;
   padding: 6px 11px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: 6px;
   background: var(--surface-1);
   color: var(--ink-sub);
   font: inherit;
-  font-size: 12px;
+  font-size: 13px;
   cursor: pointer;
 }
 .fine-tune-compare-entry:hover, .fine-tune-compare-entry[aria-pressed='true'] {
@@ -225,4 +232,10 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
    没有 leave 规则 = Vue 认为无过渡，切 tab 时旧内容立即隐藏。 */
 .ctx-content-fade-enter-active { transition: opacity var(--motion-fold) var(--ease-standard); }
 .ctx-content-fade-enter-from { opacity: 0; }
+@media (max-width: 760px) {
+  .ctx-rail { --tools-gutter: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ctx-rail, .ctx-content-fade-enter-active { transition: none; }
+}
 </style>

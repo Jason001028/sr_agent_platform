@@ -120,7 +120,7 @@ function fmtArea(n: number): string {
 }
 function markerStyle(m: Marker): Record<string, string> {
   const style: Record<string, string> = { left: m.x + 'px', top: m.y + 'px' };
-  if (m.tone) style.opacity = (0.6 + 0.4 * m.tone.norm).toFixed(3);
+  if (m.tone && diff.selectedId !== m.id) style.opacity = (0.6 + 0.4 * m.tone.norm).toFixed(3);
   return style;
 }
 function pct(v: number): string {
@@ -140,7 +140,7 @@ function popoverTop(m: Marker, h: number): number {
 function outside(e: Event) {
   if (viewer.drawMode) return;
   const el = e.target as Element | null;
-  if (el?.closest?.('.diff-interactive, [data-diff-id], .diff-entry, .diff-visibility')) return;
+  if (el?.closest?.('.diff-interactive, [data-diff-id], .diff-entry, .diff-visibility, .diff-cand')) return;
   diff.selectRegion(null);
 }
 onMounted(() => window.addEventListener('pointerdown', outside));
@@ -219,12 +219,12 @@ onBeforeUnmount(() => window.removeEventListener('pointerdown', outside));
 .viewer-legend{position:absolute;left:14px;bottom:14px;width:220px;padding:9px 11px;border:1px solid var(--tb-border);border-radius:9px;background:var(--surface);box-shadow:0 2px 10px #0002;pointer-events:none}
 .diff-pane{position:absolute;overflow:hidden;pointer-events:none}
 .diff-geometry{position:absolute;inset:0;overflow:visible;pointer-events:none}
-.diff-contour{fill:rgba(224,86,50,.12);stroke:#e05632;stroke-width:2;vector-effect:non-scaling-stroke;stroke-linejoin:round}
+.diff-contour{fill:rgba(30,123,120,.12);stroke:var(--accent-deep);stroke-width:2;vector-effect:non-scaling-stroke;stroke-linejoin:round}
 .diff-contour-halo{fill:none;stroke:rgba(255,255,255,.9);stroke-width:4.5;stroke-linejoin:round}
 .diff-marker{position:absolute;transform:translate(-50%,-50%);min-width:26px;height:20px;padding:0 5px;box-sizing:border-box;border:2px solid rgba(255,255,255,.95);border-radius:10px;background:#d95a33;color:#fff;font:600 10px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.02em;cursor:pointer;box-shadow:0 1px 4px #0003;pointer-events:auto;transition:filter var(--motion-hover),background-color var(--motion-hover)}
 .diff-marker:hover,.diff-marker.hot{filter:brightness(1.08);background:#c74a26}
-.diff-marker.on{background:#a83a1c;box-shadow:0 0 0 3px rgba(224,86,50,.28),0 1px 4px #0003}
-.diff-marker:focus-visible{outline:2px solid #e05632;outline-offset:2px}
+.diff-marker.on{background:var(--accent-deep);box-shadow:0 0 0 3px #1e7b784d,0 1px 4px #0003}
+.diff-marker:focus-visible{outline:2px solid var(--accent-deep);outline-offset:2px}
 .diff-popover-card{position:absolute;box-sizing:border-box;width:232px;max-height:160px;overflow:auto;background:var(--surface);border:1px solid #e2cfc8;border-radius:10px;padding:10px 11px;box-shadow:0 4px 16px #0002;color:var(--ink);font-size:11px;pointer-events:auto}
 .diff-popover-card header{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .diff-popover-card strong{font-size:12px;font-weight:650}

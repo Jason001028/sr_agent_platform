@@ -63,7 +63,7 @@ function maskRefusal(reg: DiffRegion) {
 </script>
 
 <template>
-  <section class="rt-sec diff-cand" aria-label="差异候选" tabindex="-1">
+  <section class="diff-cand" aria-label="差异候选" tabindex="-1">
     <h4 class="rt-h hrow">
       <span>差异候选<template v-if="diff.result">（{{ diff.regions.length }}）</template></span>
       <button
@@ -110,37 +110,40 @@ function maskRefusal(reg: DiffRegion) {
               :aria-label="'选择差异区域 '+reg.rank" @change="diff.toggleRegionSelection(reg.id)">
             {{ diff.refined && reg.maskEligible ? '选为修复区域' : '选入讨论 / 草案' }}
           </label>
-          <button
-            type="button"
-            class="dc-main"
-            :aria-pressed="diff.selectedId === reg.id"
-            @pointerenter="diff.hoverRegion(reg.id)"
-            @pointerleave="diff.hoverRegion(null)"
-            @focus="diff.hoverRegion(reg.id)"
-            @blur="diff.hoverRegion(null)"
-            @click="choose(reg)"
-          >
-            <span class="dc-no">#{{ pad(reg.rank) }}</span>
-            <span class="dc-text">
-              <b>{{ reg.diagnostics ? (reg.diagnostics.classification === 'difference_only' ? '差异 · 模糊证据不足' : '疑似模糊 · 待复核') : '差异区域' }}</b>
-              <small>面积 {{ areaText(reg.areaPx) }} px² · 平均强度 {{ reg.meanDiff.toFixed(3) }}</small>
-              <template v-if="diff.toneWeight && reg.tone">
-                <span class="dc-tone" :title="'复核权重 ' + reg.tone.weight.toFixed(2) + '×'">
-                  <i class="dc-tone-track"><i class="dc-tone-fill" :style="{ width: pct(reg.tone.norm) }"></i></i>
-                  <em>{{ reg.tone.weight.toFixed(2) }}×</em>
-                </span>
-                <small class="dc-tone-note">
-                  灰 {{ Math.round(reg.tone.meanA) }} · 中间调 {{ pct(reg.tone.mid) }} · 平坦 {{ pct(reg.tone.flat) }} · 变化 {{ deltaText(reg.tone.delta) }}
-                </small>
-              </template>
-            </span>
-            <span class="dc-more" :title="'查看轮廓 #' + pad(reg.rank)" @click.stop="toggle(reg)">⋯</span>
-          </button>
+          <div class="dc-locate">
+            <button
+              type="button"
+              class="dc-main"
+              :aria-pressed="diff.selectedId === reg.id"
+              @pointerenter="diff.hoverRegion(reg.id)"
+              @pointerleave="diff.hoverRegion(null)"
+              @focus="diff.hoverRegion(reg.id)"
+              @blur="diff.hoverRegion(null)"
+              @click="choose(reg)"
+            >
+              <span class="dc-no">#{{ pad(reg.rank) }}</span>
+              <span class="dc-text">
+                <b>{{ reg.diagnostics ? (reg.diagnostics.classification === 'difference_only' ? '差异 · 模糊证据不足' : '疑似模糊 · 待复核') : '差异区域' }}</b>
+                <small>面积 {{ areaText(reg.areaPx) }} px² · 平均强度 {{ reg.meanDiff.toFixed(3) }}</small>
+                <template v-if="diff.toneWeight && reg.tone">
+                  <span class="dc-tone" :title="'复核权重 ' + reg.tone.weight.toFixed(2) + '×'">
+                    <i class="dc-tone-track"><i class="dc-tone-fill" :style="{ width: pct(reg.tone.norm) }"></i></i>
+                    <em>{{ reg.tone.weight.toFixed(2) }}×</em>
+                  </span>
+                  <small class="dc-tone-note">
+                    灰 {{ Math.round(reg.tone.meanA) }} · 中间调 {{ pct(reg.tone.mid) }} · 平坦 {{ pct(reg.tone.flat) }} · 变化 {{ deltaText(reg.tone.delta) }}
+                  </small>
+                </template>
+              </span>
+            </button>
+            <button type="button" class="dc-more" :aria-expanded="diff.selectedId === reg.id"
+              :aria-label="'区域详情 #' + pad(reg.rank)" @click="toggle(reg)">⋯</button>
+          </div>
           <div v-if="diff.selectedId === reg.id" class="dc-actions">
             <button type="button" class="dc-act" @click="diff.openFlicker()" title="用这两张影像进入交替对比">交替对比</button>
             <button
               type="button"
-              class="dc-act"
+              class="dc-act dc-act-primary"
               :disabled="!!maskRefusal(reg)"
               :title="maskRefusal(reg) || (diff.result.method === 'smart' && diff.autoDrawApproval
                 ? '预览并审批此区域' : '把该区域轮廓加入结果对应影像的人工掩码')"
@@ -182,38 +185,41 @@ function maskRefusal(reg: DiffRegion) {
 </template>
 
 <style scoped>
-/* 子组件里的 .rt-h / .rt-empty 拿不到父组件 scoped 样式，这里补一份同值定义。 */
-.diff-cand .rt-h{margin:0 0 6px;font-size:12px;font-weight:600;color:var(--ink)}
-.diff-cand .rt-empty{margin:0;font-size:10.5px;line-height:16px;color:var(--ink-sub)}
-.diff-cand .hrow{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.diff-cand .ob{height:22px;padding:0 8px;border:1px solid var(--line);border-radius:5px;background:var(--surface);color:var(--ink-sub);font:inherit;font-size:10px;cursor:pointer}
-.diff-cand .ob:hover:enabled{background:var(--surface-2);color:var(--ink)}
-.dc-summary{margin:0 0 6px;font-size:10px;line-height:15px;color:var(--ink-sub);overflow-wrap:anywhere}
+.diff-cand .rt-h{margin:0 0 8px;font-size:13px;font-weight:600;color:var(--ink)}
+.diff-cand .rt-empty,.dc-summary{margin:0 0 8px;font-size:12px;line-height:18px;color:var(--ink-sub);overflow-wrap:anywhere}
+.diff-cand .hrow{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
+.diff-cand .ob,.dc-act{min-height:32px;padding:4px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--ink);font:inherit;font-size:13px;cursor:pointer}
+.diff-cand .ob:hover:enabled,.dc-act:hover:enabled{background:var(--surface-2);border-color:var(--accent-deep)}
 .dc-refined{margin:0 0 6px;padding:5px 6px;border-radius:5px;background:var(--surface-2);font-size:10px;line-height:15px;color:var(--ink-sub)}
 .dc-refined button{margin-left:4px;border:0;background:none;color:var(--accent-2,#2f8f89);font:inherit;font-size:10px;cursor:pointer;text-decoration:underline}
-.dc-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
-.dc-row{border:1px solid var(--line);border-radius:6px;background:var(--surface);overflow:hidden}
-.dc-row.hot{border-color:#e0a294}
-.dc-row.on{border-color:var(--tb-primary);background:var(--tb-active-bg)}
-.dc-main{display:flex;align-items:center;gap:7px;width:100%;border:0;background:transparent;padding:6px 7px;text-align:left;font:inherit;cursor:pointer;color:var(--ink)}
-.dc-main:hover{background:var(--surface-2)}
-.dc-no{flex:none;font:600 10px/14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#b34a2a}
+.dc-list{list-style:none;margin:8px 0 0;padding:0}
+.dc-row{padding:6px 8px;border-top:1px solid var(--line);border-inline-start:2px solid transparent}
+.dc-row.hot{background:var(--surface)}
+.dc-row.on{border-inline-start-color:var(--accent-deep);background:var(--accent-soft)}
+.dc-row label{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--ink-sub)}
+.dc-row input{margin:0;accent-color:var(--accent-deep)}
+.dc-locate{display:flex;align-items:center;gap:4px}
+.dc-main{display:flex;align-items:center;gap:8px;flex:1;min-width:0;min-height:32px;border:0;background:transparent;padding:6px 0;text-align:left;font:inherit;cursor:pointer;color:var(--ink)}
+.dc-no{flex:none;font-size:13px;font-weight:600;font-variant-numeric:tabular-nums;color:#b34a2a}
+.dc-row.on .dc-no{color:var(--accent-deep)}
 .dc-text{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
-.dc-text b{font-size:11px;font-weight:600}
-.dc-text small{font-size:9.5px;line-height:13px;color:var(--ink-sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dc-text b{font-size:13px;font-weight:600}
+.dc-text small{font-size:12px;line-height:18px;color:var(--ink-sub);overflow-wrap:anywhere}
 .dc-tone{display:flex;align-items:center;gap:5px;margin-top:2px}
 .dc-tone-track{flex:1;height:3px;border-radius:2px;background:var(--surface-2,#eef1ef);overflow:hidden}
 .dc-tone-fill{display:block;height:100%;border-radius:2px;background:linear-gradient(90deg,#4e7ca8,#e05632)}
 .dc-tone em{flex:none;font-style:normal;font-size:9px;line-height:11px;color:var(--ink-sub)}
 .dc-tone-note{font-size:9px;line-height:12px;color:var(--ink-sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dc-more{flex:none;width:20px;height:20px;display:grid;place-items:center;border-radius:4px;color:var(--ink-sub);font-size:13px;line-height:1}
-.dc-more:hover{background:var(--surface-2);color:var(--ink)}
-.dc-actions{display:flex;flex-wrap:wrap;gap:4px;padding:0 7px 6px}
-.dc-evidence{padding:0 7px 7px;font-size:10px;line-height:15px;color:var(--ink-sub);overflow-wrap:anywhere}
+.dc-more{flex:none;width:32px;height:32px;border:0;border-radius:6px;background:transparent;color:var(--ink-sub);font:inherit;cursor:pointer}
+.dc-more:hover{background:var(--surface);color:var(--ink)}
+.dc-actions{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+.dc-row .dc-actions{margin:4px 0}
+.dc-evidence{font-size:12px;line-height:18px;color:var(--ink-sub);overflow-wrap:anywhere}
 .dc-evidence p{margin:3px 0}
-.dc-act{flex:1;height:23px;border:1px solid var(--line);border-radius:5px;background:var(--surface);color:var(--ink-sub);font:inherit;font-size:10px;cursor:pointer;padding:0 4px}
-.dc-act:hover:enabled{background:var(--surface-2);color:var(--ink)}
-.dc-note{margin:6px 0 0;font-size:9.5px;line-height:14px;color:var(--ink-sub)}
+.dc-act-primary:enabled{background:var(--accent-deep);border-color:var(--accent-deep);color:#fff}
+.dc-act-primary:hover:enabled{background:#176562}
+.diff-cand :is(button, input, summary):focus-visible,.diff-cand:focus-visible{outline:2px solid var(--accent-deep);outline-offset:2px}
+.dc-note{margin:6px 0 0;font-size:12px;line-height:18px;color:var(--ink-sub)}
 .dc-warn{margin-top:6px;font-size:10px;line-height:15px;color:var(--ink-sub)}
 .dc-warn summary{cursor:pointer}
 .dc-warn p{margin:4px 0 0}

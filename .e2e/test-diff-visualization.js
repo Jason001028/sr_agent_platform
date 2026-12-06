@@ -1,4 +1,5 @@
 // Synthetic browser regression: built app + intercepted read-only analysis, no TIFF reloads.
+// Pass --side-toolbar to check candidate actions in the right toolbar.
 const assert = require('assert/strict');
 const http = require('http');
 const fs = require('fs');
@@ -87,6 +88,29 @@ let browser, calls = 0;
       const p = v.panes[0]; v.setPaneView(p.side, { scale: 5, ox: p.rect.w/2-640, oy: p.rect.h/2-640 });
     });
     assert.equal(await page.evaluate(() => testStores.diff.analyze()), true);
+    if (process.argv.includes('--side-toolbar')) {
+      await page.evaluate(() => {
+        const { viewer, diff } = testStores;
+        viewer.setCtxRailOpen(true);
+        diff.resultVisible = true;
+        diff.display = 'regions';
+      });
+      await page.click('.ctx-tab:first-child');
+      await page.click('.dc-main');
+      await page.waitForSelector('.diff-marker.on');
+      assert.equal(await page.evaluate(() => testStores.diff.selectedId), 'r001');
+      const maskCount = () => page.evaluate(() => {
+        const { viewer, diff } = testStores;
+        return viewer.recs.find(rec => rec.id === diff.result.imageA.id).maskRois?.length ?? 0;
+      });
+      const beforeMask = await maskCount();
+      assert.equal(beforeMask, 0, 'locating the candidate leaves the mask unchanged');
+      await page.click('.dc-row.on .dc-act-primary');
+      assert.equal(await maskCount(), beforeMask + 1, 'pointer click adds the selected candidate to the mask');
+      assert.deepEqual(errors, []);
+      console.log('PASS: right toolbar selects and locates the candidate, then adds it with an explicit click');
+      return;
+    }
     await page.evaluate(() => {
       const { viewer: v, diff: d } = testStores, p = v.panes[0];
       v.setPaneView(p.side, { scale: 1, ox: p.rect.w/2-128, oy: p.rect.h/2-128 });

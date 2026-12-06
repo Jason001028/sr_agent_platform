@@ -111,16 +111,10 @@ function areaText(a: number): string {
 
     <!-- 差异候选：与点选清单相邻 —— 同样是「一列可点的区域」，但来自只读分析，
          点「加入掩码」才写进人工掩码。 -->
-    <section class="tool-group" aria-labelledby="diff-tools-title">
-      <h3 id="diff-tools-title" class="tool-group-title">差异定位 · 差异候选</h3>
-      <DiffCandidatesPanel />
-    </section>
-
-    <section class="tool-group" aria-labelledby="image-tools-title">
-      <h3 id="image-tools-title" class="tool-group-title">影像工具 · ROI 与云量</h3>
+    <DiffCandidatesPanel />
 
     <!-- 云量估算（阶段6 启发：无真实云掩码时 = 显示层高亮占比估算 + 疑似云区红叠） -->
-    <section class="rt-sec">
+    <section>
       <h4 class="rt-h hrow">
         <span>云量估算<template v-if="routeLabel"> · {{ routeLabel }}</template></span>
         <button
@@ -135,18 +129,18 @@ function areaText(a: number): string {
       </h4>
 
       <p v-if="!rec || !rec.thumb" class="rt-empty">先在左侧打开一张图（或盘阵场景），看整景 / 当前视野疑似云占比。</p>
-      <div v-else class="stats-card">
+      <div v-else>
         <dl class="st-grid">
-          <div class="pct"><dt>整景 云≥{{ STAT_HI }}</dt><dd>{{ pctText(cloudScene, 'hiPct') }}</dd></div>
-          <div class="pct"><dt>当前视野 云≥{{ STAT_HI }}</dt><dd>{{ pctText(cloudView, 'hiPct') }}</dd></div>
-          <div class="pct"><dt>整景 过曝≥{{ STAT_CLIP }}</dt><dd>{{ pctText(cloudScene, 'clipPct') }}</dd></div>
-          <div class="pct"><dt>视野 过曝≥{{ STAT_CLIP }}</dt><dd>{{ pctText(cloudView, 'clipPct') }}</dd></div>
+          <div><dt>整景 云≥{{ STAT_HI }}</dt><dd>{{ pctText(cloudScene, 'hiPct') }}</dd></div>
+          <div><dt>当前视野 云≥{{ STAT_HI }}</dt><dd>{{ pctText(cloudView, 'hiPct') }}</dd></div>
+          <div><dt>整景 过曝≥{{ STAT_CLIP }}</dt><dd>{{ pctText(cloudScene, 'clipPct') }}</dd></div>
+          <div><dt>视野 过曝≥{{ STAT_CLIP }}</dt><dd>{{ pctText(cloudView, 'clipPct') }}</dd></div>
         </dl>
         <p v-if="cloudScene?.sampled || cloudView?.sampled" class="st-note">{{ sampledText }}</p>
         <p v-else class="st-note">
           整景 {{ pxText(cloudScene) }} 像元 · 视野 {{ pxText(cloudView) }} 像元（阈值与 ROI 统计同源）
         </p>
-        <p class="st-note caveat">
+        <p class="st-note">
           当前显示层 Y≥{{ STAT_HI }} 高亮占比估算；PAN 没有真实云掩码，亮雪 / 亮建筑会同样计入，「叠加」红区为疑似云区而非真实云掩码。
           <template v-if="!cloudScene && !cloudView">（整幅读取失败——超大图受浏览器内存限制，整景/视野暂不可用）</template>
           <template v-else-if="viewer.cloudShow && !viewer.cloudOverlay">（红叠生成失败，仅数字可见）</template>
@@ -155,7 +149,7 @@ function areaText(a: number): string {
     </section>
 
     <!-- ROI 列表 -->
-    <section class="rt-sec">
+    <section>
       <h4 class="rt-h">掩码区域<template v-if="rec">（{{ rois.length }}）</template></h4>
       <p v-if="!rec" class="rt-empty">先在左侧打开一张图（或盘阵场景）。</p>
       <div v-else-if="!rois.length" class="rt-empty">
@@ -163,31 +157,27 @@ function areaText(a: number): string {
         <button type="button" class="cbtn" @click="viewer.enterDraw()">开始绘制</button>
       </div>
       <ul v-else class="roi-list">
-        <li
-          v-for="row in rows"
-          :key="row.i"
-          class="roi-item"
-          :class="{ on: selIndex === row.i }"
-          @click="viewer.selectRoi(row.i)"
-        >
-          <span class="roi-no">#{{ row.i + 1 }}</span>
-          <span class="roi-geom">
-            <template v-if="row.g">{{ row.g.w }}×{{ row.g.h }} px</template>
-            <template v-else>…</template>
-          </span>
-          <span class="roi-area">
-            <template v-if="row.g">{{ areaText(row.g.area) }}</template>
-          </span>
-          <span class="roi-sel">{{ selIndex === row.i ? '✓' : '' }}</span>
+        <li v-for="row in rows" :key="row.i">
+          <button type="button" class="roi-item" :aria-pressed="selIndex === row.i" @click="viewer.selectRoi(row.i)">
+            <span class="roi-no">#{{ row.i + 1 }}</span>
+            <span class="roi-geom">
+              <template v-if="row.g">{{ row.g.w }}×{{ row.g.h }} px</template>
+              <template v-else>…</template>
+            </span>
+            <span class="roi-area">
+              <template v-if="row.g">{{ areaText(row.g.area) }}</template>
+            </span>
+            <span class="roi-sel" aria-hidden="true">{{ selIndex === row.i ? '✓' : '' }}</span>
+          </button>
         </li>
       </ul>
     </section>
 
     <!-- 选中 ROI 的确定性统计 -->
-    <section class="rt-sec">
-      <h4 class="rt-h">统计<template v-if="selValid"> · ROI #{{ selIndex + 1 }}</template></h4>
+    <section>
+      <h4 class="rt-h">ROI 统计<template v-if="selValid"> · #{{ selIndex + 1 }}</template></h4>
 
-      <div v-if="selValid && selGeom" class="stats-card">
+      <div v-if="selValid && selGeom">
         <p class="st-geom">{{ selGeom.w }}×{{ selGeom.h }} px · 面积 ≈ {{ areaText(selGeom.area) }}</p>
         <template v-if="selStats && selStats.n > 0">
           <dl class="st-grid">
@@ -196,8 +186,8 @@ function areaText(a: number): string {
             <div><dt>max</dt><dd>{{ f1(selStats.max) }}</dd></div>
             <div><dt>mean</dt><dd>{{ f1(selStats.mean) }}</dd></div>
             <div><dt>std</dt><dd>{{ f1(selStats.std) }}</dd></div>
-            <div class="pct"><dt>亮像元 ≥{{ STAT_HI }}</dt><dd>{{ f2p(selStats.hiPct) }}%</dd></div>
-            <div class="pct"><dt>过曝 ≥{{ STAT_CLIP }}</dt><dd>{{ f2p(selStats.clipPct) }}%</dd></div>
+            <div><dt>亮像元 ≥{{ STAT_HI }}</dt><dd>{{ f2p(selStats.hiPct) }}%</dd></div>
+            <div><dt>过曝 ≥{{ STAT_CLIP }}</dt><dd>{{ f2p(selStats.clipPct) }}%</dd></div>
           </dl>
           <p v-if="selStats.sampled" class="st-note">
             行抽样统计（每 {{ selStats.stride }} 行取 1 行，覆盖 {{ selStats.rowsSampled }}/{{ selStats.rowSpan }} 行）
@@ -208,88 +198,71 @@ function areaText(a: number): string {
       <p v-else class="rt-empty">未选中 ROI —— 点上方「掩码区域」行看统计。</p>
     </section>
 
-    </section>
   </div>
 </template>
 
 <style scoped>
 .rt {
-  height: 100%;
-  overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 8px 10px 14px;
-  box-sizing: border-box;
-  background: var(--surface);
+  padding: 12px var(--tools-gutter, 16px) 20px;
 }
-.tool-group > summary { min-height: 36px; align-content: center; cursor: pointer; font-size: 12px; color: var(--ink-sub); }
-.tool-group-title { display: flex; align-items: center; min-height: 36px; margin: 0; font-size: 12px; font-weight: 600; color: var(--ink); }
-.tool-group { border-bottom: 1px solid var(--line); }
+.rt > * + * { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 12px; }
+.tool-group > summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--ink-sub); }
 .tool-group[open] > summary { color: var(--ink); }
-.rt-sec { background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-ctrl); padding: 8px 10px; }
-.rt-h { margin: 0 0 6px; font-size: 12px; font-weight: 600; color: var(--ink); }
-.rt-h.hrow { display: flex; align-items: center; justify-content: space-between; }
+.rt-h { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--ink); }
+.rt-h.hrow { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
 
-.rt-empty { margin: 0; color: var(--ink-sub); font-size: 12px; line-height: 1.7; }
+.rt-empty { margin: 0; color: var(--ink-sub); font-size: 12px; line-height: 1.5; }
 .rt-empty p { margin: 0 0 6px; }
 
-.cbtn {
-  height: 26px; padding: 0 12px;
-  border: none; border-radius: var(--r-ctrl);
-  background: var(--accent-grad); color: #fff; cursor: pointer; font-size: 12px;
-  font-weight: 500; font-family: inherit;
-  box-shadow: 0 2px 5px rgba(45, 164, 162, 0.22);
-  transition: filter var(--motion-hover) var(--ease-standard);
+.cbtn, .ob {
+  min-height: 32px; padding: 0 10px;
+  border: 1px solid var(--line); border-radius: 6px;
+  background: var(--surface); color: var(--ink-sub);
+  cursor: pointer; font-family: inherit; font-size: 13px; font-weight: 500;
 }
-.cbtn:hover { filter: brightness(1.05); }
+.cbtn { background: var(--accent-deep); border-color: var(--accent-deep); color: #fff; }
+.cbtn:hover { filter: brightness(.92); }
 
 /* ROI 列表 */
-.roi-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.roi-list { list-style: none; margin: 0; padding: 0; }
+.roi-list li + li { border-top: 1px solid var(--line); }
 .roi-item {
-  display: flex; align-items: center; gap: 6px;
-  padding: 5px 8px; border: 1px solid var(--line); border-radius: var(--r-ctrl);
-  background: var(--surface); cursor: pointer; font-size: 12px;
-  transition: border-color var(--motion-fade) var(--ease-standard), background var(--motion-fade) var(--ease-standard);
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  width: 100%; min-height: 32px; text-align: left;
+  padding: 5px 8px; border: 0; border-inline-start: 2px solid transparent;
+  background: transparent; color: var(--ink); cursor: pointer; font: inherit; font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
-.roi-item:hover { border-color: var(--accent-2); }
-.roi-item.on {
-  border-color: var(--accent-2); background: var(--accent-soft);
-  box-shadow: 0 0 0 1px rgba(61, 169, 164, 0.2);
+.roi-item:hover { background: var(--surface); }
+.roi-item[aria-pressed='true'] {
+  border-inline-start-color: var(--accent-deep); background: var(--accent-soft);
 }
-.roi-no { font-weight: 700; color: var(--accent-deep); font-family: var(--font-mono); }
-.roi-geom { flex: 1; color: var(--ink-body); }
-.roi-area { color: var(--ink-sub); font-size: 11px; }
+.roi-no { font-weight: 600; color: var(--accent-deep); }
+.roi-geom { flex: 1; }
+.roi-area { color: var(--ink-sub); font-size: 12px; }
 .roi-sel { color: var(--accent-deep); width: 12px; text-align: center; }
 
-/* 统计卡 */
-.stats-card { }
-.st-geom { margin: 0 0 6px; font-size: 11px; color: var(--ink-sub); }
+/* 影像统计数值按列对齐 */
+.st-geom { margin: 0 0 6px; font-size: 12px; color: var(--ink-sub); }
 .st-grid {
-  margin: 0; display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px 10px;
+  margin: 0;
 }
 .st-grid > div {
-  display: flex; align-items: baseline; justify-content: space-between;
-  background: var(--surface); border: 1px solid var(--line); border-radius: 8px;
-  padding: 4px 8px;
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  padding: 3px 0;
 }
-.st-grid dt { font-size: 11px; color: var(--ink-sub); }
-.st-grid dd { margin: 0; font-size: 12.5px; font-weight: 600; color: var(--ink); font-family: var(--font-mono); }
-.st-grid .pct dd { color: var(--accent-deep); }
-.st-note { margin: 6px 0 0; font-size: 11px; color: var(--ink-faint); }
+.st-grid dt { font-size: 12px; color: var(--ink-sub); }
+.st-grid dd { margin: 0; font-size: 13px; font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; text-align: right; }
+.st-note { margin: 6px 0 0; font-size: 12px; line-height: 1.5; color: var(--ink-sub); }
 
 /* 云量卡「叠加」开关 */
-.ob {
-  height: 22px; padding: 0 8px; font-size: 11px;
-  border: 1px solid var(--line); border-radius: var(--r-ctrl);
-  background: var(--surface); color: var(--ink-sub);
-  cursor: pointer; font-family: inherit;
-  transition: border-color var(--motion-fade) var(--ease-standard), background var(--motion-fade) var(--ease-standard), color var(--motion-fade) var(--ease-standard);
-}
-.ob:hover:not(:disabled) { border-color: var(--accent-2); }
+.ob:hover:not(:disabled) { border-color: var(--accent-deep); }
 .ob:disabled { opacity: 0.5; cursor: default; }
 .ob.on {
   background: var(--err-bg); border-color: var(--err-line); color: var(--err); font-weight: 600;
 }
-.st-note.caveat { color: var(--ink-sub); }
+.rt :is(button, summary):focus-visible { outline: 2px solid var(--accent-deep); outline-offset: 2px; }
+.rt .roi-item:focus-visible { outline-offset: -2px; }
 </style>
