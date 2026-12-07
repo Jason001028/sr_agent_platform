@@ -279,10 +279,10 @@ export const useDiffStore = defineStore('diff', () => {
   let savedViews: { side:'A'|'B'; id:number; view:typeof viewer.view }[] | null = null;
   /** 「延续到下一景」正在切景：抑制活动景 watcher 的 ensurePair，别覆盖刚按角色挑好的组合。 */
   const continuing = ref(false);
-  const method = ref<DiffMethod>('absdiff');
+  const method = ref<DiffMethod>('ssim');
   const sensitivity = ref<DiffSensitivity>('standard');
   const scope = ref<DiffScope>('common');
-  const display = ref<DiffDisplay>('regions');
+  const display = ref<DiffDisplay>('heat');
   const feather = ref<DiffFeather>('light');
   /** 亮度归因权重：连续非线性先验，只影响候选排序与轮廓冷暖，不改差异数值。默认开启。 */
   const toneWeight = ref(true);

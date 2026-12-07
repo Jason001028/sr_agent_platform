@@ -676,6 +676,7 @@ describe('diff store — 请求与结果身份', () => {
     let resolve!: (value: DiffResult) => void;
     mocks.api.mockReturnValue(new Promise<DiffResult>((r) => { resolve = r; }));
     const diff = useDiffStore();
+    diff.method = 'absdiff';
     diff.aId = 1;
     diff.bId = 2;
     const pending = diff.analyze();
@@ -839,6 +840,12 @@ describe('diff store — 候选绑定结果影像', () => {
 
 
 describe('diff visualization controls', () => {
+  it('defaults to SSIM and the standalone heatmap', () => {
+    const diff = useDiffStore();
+    expect(diff.method).toBe('ssim');
+    expect(diff.display).toBe('heat');
+  });
+
   it('hides and restores cached layers and selection without changing camera, parameters or results', async () => {
     mocks.api.mockResolvedValue(fakeResult());
     const diff = useDiffStore();

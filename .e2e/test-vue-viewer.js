@@ -800,7 +800,7 @@ async function main() {
       // `long`，构造时传小数会被取整；而处理函数是拿 `clientX - rect.left` 反推格局部的，
       // rect.left 本身是小数 —— 传 `r.left + 300` 进去，处理函数看到的是 299.8125，
       // 与测试这边以为的 300 差 0.19px，肉眼看着「守恒」但 1e-6 的断言会红。
-      const anchor = await page.evaluate(() => {
+      const anchor = await page.evaluate(async () => {
         const c = document.querySelector('canvas.view-canvas');
         const r = c.getBoundingClientRect();
         const clientX = Math.round(r.left + 300), clientY = Math.round(r.top + 200);
@@ -813,6 +813,7 @@ async function main() {
         c.dispatchEvent(new WheelEvent('wheel', {
           clientX, clientY, deltaY: -100, bubbles: true, cancelable: true,
         }));
+        await new Promise(resolve => setTimeout(resolve, 180));
         const after = window.__viewer.cmpPanes();
         return {
           a0: pair(A, mx, my), a1: pair(after[0], mx, my),

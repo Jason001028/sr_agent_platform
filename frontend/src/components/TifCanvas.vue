@@ -26,6 +26,7 @@ import { useDiffStore } from '../stores/diff';
 import type { Pane } from '../stores/viewer';
 import { useQcListStore } from '../stores/qclist';
 import { easeOutCubic, mouseToThumb, thumbToScreen, thumbToDisplaySource, clampSourcePixel, paneAtX, sourceScale } from '../lib/viewMath';
+import { useWheelZoomMotion } from '../lib/wheelZoomMotion';
 import { TileRenderer } from '../lib/tileRenderer';
 import { withTileDisplay } from '../lib/tileSource';
 import type { TilePane } from '../lib/tileScheduler';
@@ -614,22 +615,28 @@ function askSelected(){
  const xs=poly.map(p=>p[0]*r.W/r.thumb!.width),ys=poly.map(p=>p[1]*r.H/r.thumb!.height);
  store.bindQuestionRegion([Math.max(0,Math.min(...xs)),Math.max(0,Math.min(...ys)),Math.min(r.W,Math.max(...xs)),Math.min(r.H,Math.max(...ys))]);
 }
+const wheelZoomMotion = useWheelZoomMotion();
+watch(() => store.panes.map(pane => pane.rec?.id).join(','), wheelZoomMotion.cancel, { flush: 'sync' });
+
 function onWheel(e: WheelEvent) {
   copyCoordinateMenu.value = null;
   const vc = viewCanvasRef.value;
   // 分屏下只要**任一侧**有图就该响应：活动侧恰好空着时也还能缩放另一侧。
-  if (!vc || !store.panes.some((p) => p.rec?.thumb || p.rec?.progressivePreview)) return;
+  if (!e.deltaY || !vc || !store.panes.some((p) => p.rec?.thumb || p.rec?.progressivePreview)) return;
   const r = vc.getBoundingClientRect();
   const mx = e.clientX - r.left, my = e.clientY - r.top;
-  const f = e.deltaY < 0 ? 1.2 : 1 / 1.2;
   e.preventDefault();
-  store.onWheel(mx, my, f);
   pointerEvent = e;
-  updatePrediction(e);
+  const channel = store.split ? paneAtX(mx, store.splitX) : '';
+  wheelZoomMotion.push(e, factor => {
+    store.onWheel(mx, my, factor);
+    if (pointerEvent) updatePrediction(pointerEvent);
+  }, channel);
 }
 
 function onMouseDown(e: MouseEvent) {
   if (e.button !== 0 && e.button !== 1) return;
+  wheelZoomMotion.cancel();
   e.preventDefault();
   if (dragging.value) return;
   pointerEvent = e;

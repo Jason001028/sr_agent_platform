@@ -7,6 +7,7 @@ import { colorizeHeatBytes, drawDiffSource, HEAT_GRADIENT, SMART_HEAT_GRADIENT }
 import { gridCoverageToThumb, gridRectToThumb } from '../lib/diffLocate';
 import type { DiffMethod } from '../lib/diffLocate';
 import { fitView, wheelZoom } from '../lib/viewMath';
+import { useWheelZoomMotion } from '../lib/wheelZoomMotion';
 
 const diff=useDiffStore(), viewer=useViewerStore();
 const methods:DiffMethod[]=['absdiff','ssim','smart'];
@@ -18,9 +19,10 @@ const layers=new Map<DiffMethod,{raw:NonNullable<Awaited<ReturnType<typeof diff.
 const source=computed(()=>viewer.recs.find(r=>r.id===diff.aId));
 let observer:ResizeObserver|null=null, frame=0, generation=0, width=1,height=1;
 let drag:{id:number;x:number;y:number}|null=null;
+const wheelMotion = useWheelZoomMotion(Math.exp(.15));
 function basis(){return {w:source.value?.thumb?.width??source.value?.W??1,h:source.value?.thumb?.height??source.value?.H??1};}
 function schedule(){if(!frame)frame=requestAnimationFrame(()=>{frame=0;draw();});}
-function fit(){const b=basis();camera.value=fitView(b.w,b.h,width,height);schedule();}
+function fit(){wheelMotion.cancel();const b=basis();camera.value=fitView(b.w,b.h,width,height);schedule();}
 function resize(){if(!host.value)return;width=Math.max(1,Math.floor(host.value.clientWidth/3));height=Math.max(1,host.value.clientHeight);fit();}
 function colorize(){
   for(const [method,{raw,heat}] of layers){
@@ -44,7 +46,13 @@ function draw(){
   }
 }
 function point(event:PointerEvent|WheelEvent){const rect=(event.currentTarget as HTMLElement).getBoundingClientRect();return {x:(event.clientX-rect.left)*width/rect.width,y:(event.clientY-rect.top)*height/rect.height};}
-function wheel(event:WheelEvent){const p=point(event);camera.value=wheelZoom(camera.value,p.x,p.y,Math.exp(-Math.sign(event.deltaY)*.15));schedule();}
+function wheel(event: WheelEvent) {
+  const { x, y } = point(event);
+  wheelMotion.push(event, factor => {
+    camera.value = wheelZoom(camera.value, x, y, factor);
+    schedule();
+  });
+}
 function down(event:PointerEvent){if(event.button!==0)return;const p=point(event);drag={id:event.pointerId,...p};(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);}
 function move(event:PointerEvent){if(!drag||drag.id!==event.pointerId)return;const p=point(event);camera.value={...camera.value,ox:camera.value.ox+p.x-drag.x,oy:camera.value.oy+p.y-drag.y};drag={id:event.pointerId,...p};schedule();}
 async function load(){
@@ -58,6 +66,7 @@ watch([()=>diff.displayThreshold,heatPalette],colorize);
 watch([mode,()=>diff.opacity],schedule);
 watch(()=>diff.selectedRegion,region=>{
   if(!region||!diff.result)return;
+  wheelMotion.cancel();
   const b=basis(),[x,y,w,h]=gridRectToThumb(diff.result,region.bbox,b.w,b.h);
   const scale=Math.min(width*.8/Math.max(1,w),height*.8/Math.max(1,h));
   camera.value={scale,ox:width/2-(x+w/2)*scale,oy:height/2-(y+h/2)*scale};schedule();
