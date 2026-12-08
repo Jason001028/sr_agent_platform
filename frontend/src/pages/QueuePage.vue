@@ -132,6 +132,8 @@ const ELAPSED_TITLE =
   '本次运行时长 = finished_at − started_at：'
   + '后端首次看到「运行中」到落终态之间的时间，纯算力、不含排队；运行中的行每秒刷新。'
   + '「—」= 这次运行没被观测到（整段期间后端不在），或这一行建于加这两列之前。';
+const QUALITY_ELAPSED_TITLE = '从 SR 推理开始到微调前的 SR 结果生成，不含排队、自动质检、微调和复检。'
+  + '「—」表示暂无可核验的 SR 耗时。';
 
 /** 将读的掩码（后端 §4.3 推导；仅展示，不随 body 提交 —— formToSubmit 恒发
     mask_path: null，让后端按同一规则重推一遍）。
@@ -328,7 +330,7 @@ onUnmounted(() => {
               </div>
             </td>
             <td class="created">{{ fmtTime(t.created_at) }}</td>
-            <td class="elapsed" :title="ELAPSED_TITLE">{{ elapsedText(t) }}</td>
+            <td class="elapsed" :title="t.sr_elapsed_seconds !== undefined ? QUALITY_ELAPSED_TITLE : ELAPSED_TITLE">{{ elapsedText(t) }}</td>
             <td class="qp-ops">
               <button v-if="isActive(t) && t.job_id" type="button" class="btn mini ghost"
                       :disabled="cancelling === t.task_id" @click="onCancel(t)">

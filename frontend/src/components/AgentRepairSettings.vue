@@ -35,7 +35,7 @@ onBeforeUnmount(()=>document.removeEventListener('pointerdown',outside));
       <button class="setting-row" type="button" role="switch" :aria-checked="settings.auto_play_preview" data-e2e="agent-auto-play-preview" @click="settings.auto_play_preview=!settings.auto_play_preview">
         <span><b>全程播放预览</b><small>Agent 修复时在左侧自动播放质检分屏、热力图与掩码绘制；手动操作即暂停</small></span><LayerSwitch :selected="settings.auto_play_preview" />
       </button>
-      <div class="method-row"><label for="agent-detection-method">伪影 / 模糊定位方式</label><select id="agent-detection-method" v-model="settings.detection_method" aria-label="Agent 检测方法"><option value="absdiff">绝对差异</option><option value="ssim">结构差异 SSIM</option><option value="smart">LTD 纹理退化</option></select></div>
+      <div class="method-row"><span>检测方法</span><strong>结构差异 SSIM</strong></div>
       <div class="method-row"><label for="agent-mask-draw-strategy">掩码绘制策略</label><select id="agent-mask-draw-strategy" v-model="settings.mask_draw_strategy" data-e2e="agent-mask-draw-strategy" aria-label="掩码绘制策略"><option value="fine">精细</option><option value="balanced">均衡</option><option value="efficient">效率</option></select><small class="strategy-note">{{ strategyNote }}</small></div>
       <button class="setting-row" type="button" role="switch" :aria-checked="settings.tone_weight" @click="settings.tone_weight=!settings.tone_weight">
         <span><b>非线性归因权重</b><small>用于候选排序与热力图，不改变掩码阈值</small></span><LayerSwitch :selected="settings.tone_weight" />

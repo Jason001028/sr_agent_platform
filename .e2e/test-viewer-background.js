@@ -21,6 +21,49 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const background=()=>page.$eval('.viewer-backdrop',e=>e.dataset.background);
   assert.equal(await background(),'grid');
   await page.evaluate(()=>window.__viewer.setSettingsOpen(true));
+  const themeGroup = '[data-e2e="set-ui-theme"]';
+  const selectedTheme = themeGroup + ' [aria-checked="true"]';
+  const theme = () => page.$eval('html', e => e.dataset.uiTheme);
+  const compareColor = () => page.$eval('.compare-split-button', e => getComputedStyle(e).backgroundColor);
+  const autoDraw = '[data-e2e="auto-mask-draw"]';
+  const themeActionColors = {
+   verdant: 'rgb(22, 108, 103)', celadon: 'rgb(63, 104, 89)',
+   dunhuang: 'rgb(48, 94, 80)', indigo: 'rgb(59, 89, 110)',
+  };
+  const waitAutoDrawColor = color => page.waitForFunction((selector, color) => {
+   const style = getComputedStyle(document.querySelector(selector));
+   return style.backgroundColor === color && style.borderTopColor === color && style.color === 'rgb(255, 255, 255)';
+  }, {}, autoDraw, color);
+  const changeThemeAndWait = async (action, value) => {
+   await Promise.all([page.waitForNavigation(), action()]);
+   await page.waitForFunction((selector, value) => {
+    const selected = document.querySelector(selector);
+    return selected?.dataset.value === value && selected === document.activeElement;
+   }, {}, selectedTheme, value);
+   await waitAutoDrawColor(themeActionColors[value]);
+  };
+  assert.equal(await page.$eval(selectedTheme,e=>e.dataset.value),'verdant');
+  assert.equal(await compareColor(),'rgb(225, 240, 231)');
+  await page.focus(selectedTheme);
+  await changeThemeAndWait(()=>page.keyboard.press('ArrowRight'),'celadon');
+  assert.equal(await theme(),'celadon');
+  await changeThemeAndWait(()=>page.click(themeGroup+' [data-value="dunhuang"]'),'dunhuang');
+  assert.equal(await theme(),'dunhuang');
+  assert.equal(await compareColor(),'rgb(134, 77, 55)');
+  await changeThemeAndWait(()=>page.keyboard.press('End'),'indigo');
+  assert.equal(await theme(),'indigo');
+  assert.equal(await compareColor(),'rgb(69, 100, 119)');
+  await page.reload();
+  await page.waitForFunction(()=>!!window.__viewer);
+  assert.equal(await theme(),'indigo');
+  assert.equal(await page.$(themeGroup),null);
+  assert.equal(await background(),'grid');
+  await page.hover(autoDraw);
+  await waitAutoDrawColor('rgb(46, 72, 91)');
+  await page.evaluate(()=>window.__viewer.setSettingsOpen(true));
+  await changeThemeAndWait(()=>page.click(themeGroup+' [data-value="verdant"]'),'verdant');
+  assert.equal(await theme(),'verdant');
+  assert.equal(await compareColor(),'rgb(225, 240, 231)');
   const selectedBackground = '[data-e2e="set-canvas-background"] [aria-checked="true"]';
   await page.focus(selectedBackground);
   await page.keyboard.press('ArrowRight');
@@ -56,6 +99,23 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   await page.evaluate(()=>window.__viewer.commitRect({x0:20,y0:20,x1:140,y1:100}));await sleep(80);
   const original=await state();
   const overlay=await page.$eval('.draw-canvas',e=>e.toDataURL());
+  const setAutoDrawPreparing = value => page.evaluate(value => {
+   document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('diff').autoPreparing = value;
+  }, value);
+  await setAutoDrawPreparing(true);
+  await page.waitForSelector(autoDraw+'[aria-busy="true"]');
+  await page.evaluate(()=>window.__viewer.setSettingsOpen(true));
+  for(const value of ['celadon','dunhuang','indigo','verdant']){
+   await page.click(themeGroup+' [data-value="'+value+'"]');
+   await waitAutoDrawColor(themeActionColors[value]);
+   assert.deepEqual(await state(),original,'theme must preserve the camera and image pixels');
+   assert.equal(await page.$eval('.draw-canvas',e=>e.toDataURL()),overlay);
+   assert.equal(await background(),'graphite');
+  }
+  await page.keyboard.press('Escape');
+  await page.hover(autoDraw);
+  await waitAutoDrawColor(themeActionColors.verdant);
+  await setAutoDrawPreparing(false);
   const hole=await page.$eval('.stage:has(> .view-canvas)',e=>{const b=e.getBoundingClientRect();return {x:Math.round(b.x+b.width/2-10),y:Math.round(b.y+b.height/2-10),width:20,height:20};});
   let matte;
   for(const mode of modes){
@@ -86,6 +146,6 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   await page.mouse.move(divider.x,divider.y);await page.mouse.down();await page.mouse.move(divider.x+40,divider.y,{steps:5});await page.mouse.up();await sleep(100);
   const panes=await page.evaluate(()=>window.__viewer.cmpPanes());assert.notEqual(panes[0].rect.w,panes[1].rect.w);
   await page.emulateMediaFeatures([{name:'prefers-reduced-motion',value:'reduce'}]);assert(await page.$eval('.backdrop-surface',e=>parseFloat(getComputedStyle(e).transitionDuration)<=.00001));
-  assert.deepEqual(errors,[]);console.log('PASS four backgrounds: settings/persistence, empty/single/split, wide/tall alpha matte, unchanged Canvas/pixels/Camera/draw count, fixed texture, zoom/drag/minimap/divider, reduced motion');
+  assert.deepEqual(errors,[]);console.log('PASS themes and backgrounds: settings/persistence, empty/single/split, wide/tall alpha matte, unchanged Canvas/pixels/Camera/draw count, fixed texture, zoom/drag/minimap/divider, reduced motion');
  }finally{await browser.close();server.close();}
 })().catch(e=>{console.error(e);process.exit(1);});

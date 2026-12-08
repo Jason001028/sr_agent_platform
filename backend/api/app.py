@@ -1632,6 +1632,21 @@ def create_app() -> FastAPI:
             except ValueError as exc:
                 raise image_diff.DiffError(str(exc)) from exc
             body["method"] = image_diff._method(body.get("method"))
+            if body.get("precision") == "workbench-ssim":
+                from backend.services import batch_difference
+                from backend.services.spatial_identity import resource_identity
+                specs = [body.get(key) for key in ("image_a", "image_b")]
+                if body["method"] != "ssim" or not all(
+                        isinstance(spec, dict) and spec.get("sceneId") for spec in specs):
+                    raise image_diff.DiffError("Workbench SSIM requires two server images")
+                pair = [_diff_source_path(spec["sceneId"], root) for spec in specs]
+                refs = [{"path": str(path), "width": spec.get("sourceWidth"),
+                         "height": spec.get("sourceHeight"), "revision": spec.get("sourceRevision"),
+                         "image_key": resource_identity(path)["image_key"]}
+                        for path, spec in zip(pair, specs)]
+                pan, nosr, *_ = batch_difference.validate_pair(*refs)
+                return batch_difference.analyze_workbench(
+                    pan, nosr, specs, body, root=root, check=check_cancelled)
             if body.get("method") == "smart" or body.get("compare") is True:
                 from backend.services import smart_compare
                 precision = body.get("precision") or "source-grid"

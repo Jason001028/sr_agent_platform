@@ -12,6 +12,9 @@ const python = process.env.SR_TEST_PYTHON || (fs.existsSync(venvPython) ? venvPy
 const artifacts = process.env.SR_MASK_E2E_ARTIFACTS || path.join(__dirname, 'artifacts');
 const mime = { '.html':'text/html', '.js':'text/javascript', '.css':'text/css', '.svg':'image/svg+xml' };
 const forbidden = [], metrics = [];
+const readOnlyPosts = new Set([
+  '/api/fine-tune/compare', '/api/fine-tune/eligibility', '/api/repair-restore/eligibility',
+]);
 let calls = 0, legacy = false;
 function analyze(body) {
   return new Promise((resolve, reject) => {
@@ -54,7 +57,9 @@ const server = http.createServer(async (req, res) => {
         srcRev:'fixture-v1',W:256,H:256,kind:i?'nosr':'input',tourIdentity:{sequence:'fixture',role:i?'nosr':'pan'}}))})); return;
     }
     if (url.pathname.startsWith('/api/')) {
-      if (req.method !== 'GET') forbidden.push(req.method+' '+url.pathname);
+      if (req.method !== 'GET' && !(req.method === 'POST' && readOnlyPosts.has(url.pathname))) {
+        forbidden.push(req.method+' '+url.pathname);
+      }
       res.statusCode=404; res.end('{}'); return;
     }
     let file = path.join(dist, decodeURIComponent(url.pathname));
@@ -86,7 +91,8 @@ let browser;
       const ctx=canvas.getContext('2d');
       for(let x=0;x<256;x++){ctx.fillStyle=`rgb(${50+x/3},${50+x/3},${50+x/3})`;ctx.fillRect(x,0,1,256);}
       const base=await new Promise(r=>canvas.toBlob(r,'image/jpeg',1));
-      ctx.fillStyle='white'; ctx.fillRect(30,35,65,55); ctx.fillRect(105,35,60,55); // 10px gap
+      // Keep the two blocks separate after dilation of the SSIM response.
+      ctx.fillStyle='white'; ctx.fillRect(30,35,65,55); ctx.fillRect(125,35,60,55);
       ctx.beginPath();ctx.arc(165,165,35,0,2*Math.PI);ctx.fill();
       const changed=await new Promise(r=>canvas.toBlob(r,'image/jpeg',1));
       stores.v.addFiles([new File([base],'PAN.jpg'),new File([changed],'PAN_NOSR.jpg')]);

@@ -221,7 +221,8 @@ def assess_candidate(gdal, path, record, body, nosr, mask, model, candidate, com
             record["auto_repair"] = attempt
             if attempt.get("params"):
                 datasets.pop(candidate)
-                compensation = recompose(attempt["params"])
+                candidate, compensation = recompose(attempt["params"])
+                files["output"] = candidate
                 attempt["recomposition_io"] = compensation.get("quality_recomposition_io")
                 datasets[candidate] = repair_sr._open(gdal, candidate)
             attempt["elapsed_ms"] = round((perf_counter() - started) * 1000, 2)
@@ -232,6 +233,8 @@ def assess_candidate(gdal, path, record, body, nosr, mask, model, candidate, com
                 stage_started = perf_counter()
                 record["qc2"], record["evidence"] = _assess(
                     files, regions, size, reference, read, metrics, compensation)
+                if record["evidence"]:
+                    record["evidence"]["version"] = "tuned"
                 if record["qc2"]["verdict"] == "PASSED":
                     attempt["outcome"] = "IMPROVED"
     except (ValueError, OSError, RuntimeError) as exc:

@@ -72,6 +72,49 @@ it('locks the composer while no image is loaded', () => {
   expect(root.querySelector('.at-prompts')).toBeNull();
 });
 
+it('inserts the short GF07 repair draft and keeps user additions before sending', async () => {
+  const image = { id: 1, name: 'PAN.tif', stageKind: 'input', W: 40, H: 40,
+    sceneId: 'pan', sceneDir: '/scenes/JXGF07D03_scene_PAN', thumb: { width: 40, height: 40 } };
+  state.viewer.activeRec = image;
+  state.viewer.recs = [image];
+  state.viewer.recsOrdered = [image];
+  await nextTick();
+
+  const prompt = root.querySelector<HTMLButtonElement>('.at-prompt')!;
+  const input = root.querySelector<HTMLTextAreaElement>('.at-input')!;
+  expect(root.querySelectorAll('.at-prompt')).toHaveLength(2);
+  expect(prompt.textContent).toBe('修复并质检');
+  prompt.click();
+  await nextTick();
+  expect(input.value).toBe('请你开始修复这张GF07图像，最后质检一下修复效果。');
+  expect(document.activeElement).toBe(input);
+  expect(input.selectionStart).toBe(input.value.length);
+  expect(state.chat.send).not.toHaveBeenCalled();
+
+  const editedDraft = input.value + ' 重点关注左上角的条带。';
+  input.value = editedDraft;
+  input.dispatchEvent(new Event('input'));
+  await nextTick();
+  root.querySelector<HTMLButtonElement>('.at-inputbar .cbtn')!.click();
+  expect(state.chat.send).toHaveBeenCalledWith(expect.stringContaining(editedDraft));
+});
+
+it('offers repair all for the full list even before opening an image', async () => {
+  state.viewer.recsOrdered = [{ id: 1, name: '景一' }, { id: 2, name: '景二' }];
+  state.viewer.recs = state.viewer.recsOrdered;
+  await nextTick();
+  const button = [...root.querySelectorAll<HTMLButtonElement>('.at-prompt')]
+    .find(prompt => prompt.textContent === '修复全部')!;
+  expect(button).toBeDefined();
+  button.click();
+  await nextTick();
+  expect(state.chat.send).toHaveBeenCalledExactlyOnceWith(
+    expect.stringContaining('scope=workspace'),
+    expect.objectContaining({ repairSettings: expect.objectContaining({ inspection_only: false }) }),
+  );
+  expect(state.chat.send.mock.calls[0][0]).toContain('未选中或未上屏');
+});
+
 it('uses the visible first group and appends a recommendation without sending or losing the draft', async () => {
   const nosr = { id: 1, name: 'PAN_ori.tif', stageKind: 'nosr', W: 40, H: 40,
     sceneId: 'nosr', sceneDir: '/scenes/one', thumb: { width: 40, height: 40 } };

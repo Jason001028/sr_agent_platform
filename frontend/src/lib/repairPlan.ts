@@ -22,9 +22,33 @@ export function compactRepairTools(message: ChatMsg, messages: ChatMsg[] = [], i
     && !rest.some(row => row.toolCalls?.some(other => other.name === tool.name)));
 }
 /** Scope narrative folding to a turn with a real structured plan, never parse prose. */
-export function hasRepairPlanInTurn(messages: ChatMsg[], index: number): boolean {
+export function hasRepairPlanInTurn(messages: readonly ChatMsg[], index: number): boolean {
   let start = index, end = index + 1;
   while (start > 0 && messages[start - 1].role !== 'user') start--;
   while (end < messages.length && messages[end].role !== 'user') end++;
   return messages.slice(start, end).some(m => m.role === 'tool' && !!repairPlanId(m.data));
+}
+
+const repairTraceTools = new Set(['prepare_repair', 'start_repair', 'query_batch_repair']);
+
+export function isRepairTraceTurn(messages: readonly ChatMsg[], index: number): boolean {
+  let start = index, end = index + 1;
+  while (start > 0 && messages[start].role !== 'user') start--;
+  while (end < messages.length && messages[end].role !== 'user') end++;
+  return messages.slice(start, end).some(message => {
+    if (message.role === 'user') return !!message.repairTrace;
+    if (message.role === 'assistant') return message.toolCalls?.some(call => repairTraceTools.has(call.name));
+    if (message.role !== 'tool') return false;
+    const result = message.data as { kind?: string; data?: { kind?: string } } | undefined;
+    return repairTraceTools.has(message.toolName ?? '') || !!repairPlanId(result)
+      || (result?.data ?? result)?.kind === 'repair_start_receipt.v1';
+  });
+}
+
+export function isRepairPlanCommentary(messages: ChatMsg[], index: number): boolean {
+  const message = messages[index];
+  if (!message || message.role !== 'assistant' || message.isError) return false;
+  const planning = message.toolCalls?.some(call => call.name === 'prepare_repair')
+    || /^\s*(?:[*#]+\s*)?(?:自动)?修复计划(?:已就绪|已准备|已生成|准备就绪)/.test(message.content ?? '');
+  return !!planning && hasRepairPlanInTurn(messages, index);
 }

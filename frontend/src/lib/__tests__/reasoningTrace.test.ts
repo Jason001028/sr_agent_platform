@@ -9,6 +9,24 @@ const keys = (messages: ChatMsg[]): string[] => messages.map((_, i) => `x${i}`);
 const timing = (seconds: number, segments = 1): ReasoningTiming => ({ seconds, segments });
 
 describe('reasoningViews', () => {
+  it.each([
+    ['a structured plan', { kind: 'repair_plan.v1', plan_id: 'plan' }, false],
+    ['a start receipt from an existing plan', { data: { kind: 'repair_start_receipt.v1' } }, false],
+    ['a live Viewer repair handoff before its tools respond', undefined, true],
+  ] as const)('keeps short thinking stages open and in place for %s', (_, data, repairTrace) => {
+    const messages = [
+      msg({ role: 'user', repairTrace }),
+      msg({ reasoning: 'first thought' }),
+      msg({ role: 'tool', data }),
+      msg({ reasoning: 'second thought' }),
+      msg({ content: 'completed' }),
+    ];
+    const views = reasoningViews(messages, keys(messages), { x1: timing(2), x3: timing(3) });
+    expect([...views.keys()]).toEqual([1, 3]);
+    expect(views.get(1)).toMatchObject({ text: 'first thought', expandedByDefault: true, merged: false });
+    expect(views.get(3)).toMatchObject({ text: 'second thought', expandedByDefault: true, merged: false });
+  });
+
   it('merges consecutive short reasoning stages into the last block', () => {
     const messages: ChatMsg[] = [
       msg({ role: 'user', content: 'find it' }),

@@ -33,7 +33,7 @@ import { MaskHistory, replaceAutoGroup } from '../lib/maskHistory';
 import type { OwnedPoly } from '../lib/maskHistory';
 import {
   floodSelect, fillRegionHoles, traceContour, simplifyPoly,
-  mergeConnectedAsync, buildTiff, buildMaskTxt,
+  mergeConnectedAsync, mergeOverlappingMasks, sameMaskCoverage, buildTiff, buildMaskTxt,
 } from '../lib/maskgen.js';
 import { fitView, locateView, wheelZoom, hitRoi, thumbToSource, sourceToMaskThumb, clampSourcePixel, origToThumb, thumbToDisplaySource, visibleThumbRect,
   clampSplitRatio, splitRects, paneAtX, wheelZoomBoth, panBoth,
@@ -5386,16 +5386,37 @@ export const useViewerStore = defineStore('viewer', () => {
       void preparePan(rec, rec.sceneId, rec.srcRev, attempt);
     }
   }
-  function addMaskPolygonBatch(recId: number, polys: OwnedPoly[], analysisId: string): boolean {
+  async function addMaskPolygonBatch(
+    recId: number, polys: OwnedPoly[], analysisId: string, canCommit: () => boolean = () => true,
+  ): Promise<boolean> {
     const rec = recs.value.find(r => r.id === recId);
-    if (!rec || activeId.value !== recId || !canDrawOn(rec) || pendingPts.value?.length || pendingRect.value) return false;
+    if (!rec || activeId.value !== recId || !canDrawOn(rec) || merging.value
+        || pendingPts.value?.length || pendingRect.value) return false;
     if (!polys.length || polys.some(p => p.length < 3 || p.length > 24 || p.some(v => !v.every(Number.isFinite)))) return false;
     if (!analysisId || new Set(polys.map(p => p.autoDiff?.region_id)).size !== polys.length
       || polys.some(p => p.autoDiff?.source !== 'auto_diff' || p.autoDiff.image_id !== recId
         || p.autoDiff.analysis_id !== analysisId || !p.autoDiff.group_id || !p.autoDiff.parameter_version
         || p.some(([x,y]) => x < 0 || y < 0 || x > rec.thumb!.width - 1 || y > rec.thumb!.height - 1))) return false;
-    // All validation before this assignment: animation never partially writes.
-    changeMasks(rec, replaceAutoGroup(rec.maskRois ?? [], polys, analysisId));
+    const before = rec.maskRois;
+    const original = JSON.stringify(before);
+    const thumb = rec.thumb!;
+    const stillCurrent = () => canCommit() && activeId.value === recId && rec.thumb === thumb
+      && rec.maskRois === before && JSON.stringify(rec.maskRois) === original
+      && !merging.value && !pendingPts.value?.length && !pendingRect.value;
+    const next = replaceAutoGroup(before ?? [], polys, analysisId);
+    let final = next;
+    if (next.length > 1) {
+      const merged = await mergeOverlappingMasks(next, thumb.width, thumb.height);
+      if (!stillCurrent()) return false;
+      if (merged.length > 0 && merged.length < next.length) {
+        const adaptive = adaptiveMaskIndices(next);
+        if (await sameMaskCoverage(rec.W, rec.H, next.map(p => maskExportPoints(rec, p)),
+            merged.map(p => maskExportPoints(rec, p)), adaptive)) final = merged;
+      }
+    }
+    // Commit once: even the merged result is one undo operation.
+    if (!stillCurrent()) return false;
+    changeMasks(rec, final);
     return true;
   }
   function redoRoi() {
@@ -5674,6 +5695,7 @@ export const useViewerStore = defineStore('viewer', () => {
   }
 
   async function mergeRois() {
+    if (merging.value) return;
     const rec = activeRec.value;
     if (!rec || !rec.thumb) { showErr('请先打开一张图'); return; }
     const rois = getRois();
@@ -5683,25 +5705,34 @@ export const useViewerStore = defineStore('viewer', () => {
     const owner = rec;   // 捕获：合并期间切图则丢弃结果（同步耗时大，防止写到别的图上）
     merging.value = true;
     showMask('正在合并重叠（缩略图 ' + tw + '×' + th + '，' + before + ' 个区域）…', '准备中…', true);
+    const mergeOverlay = overlay.value;
     try {
       const merged = await mergeConnectedAsync(rois, tw, th, {
-        onPhase: (phase) => { overlay.value.sub = phase + '…'; },
-        onProgress: (f) => { updateProgressUI(f); },
+        onPhase: (phase) => { mergeOverlay.sub = phase + '…'; },
+        onProgress: (fraction) => {
+          if (overlay.value === mergeOverlay) updateProgressUI(fraction * 0.98, mergeOverlay.sub);
+        },
       });
-      hideMask(); merging.value = false;
-      if (activeId.value !== owner.id) return;   // 合并期间切了图，丢弃不写
+      if (activeId.value !== owner.id || overlay.value !== mergeOverlay || owner.maskRois !== rois) return;
       if (!merged.length) { showErr('合并失败：没有可保留的区域'); return; }
       changeMasks(owner, merged);
       refreshRoiStats();                          // 合并重建对象 → 旧选择失效即清
       pendingPts.value = null; pendingRect.value = null;
       hoverRoi.value = -1; flashRoi.value = -1;
       renderTick.value++;
-      showToast('合并重叠：' + before + ' 个区域 → ' + merged.length + ' 个连通区');
+      updateProgressUI(1, '合并完成');
+      // Let the progress bar finish its 200 ms width transition before fading out.
+      await new Promise(resolve => setTimeout(resolve, 240));
+      if (activeId.value === owner.id && overlay.value === mergeOverlay) {
+        showToast('合并重叠：' + before + ' 个区域 → ' + merged.length + ' 个连通区');
+      }
     } catch (e) {
-      hideMask(); merging.value = false;
       if (activeId.value === owner.id) {
         showErr('合并失败：' + ((e instanceof Error ? e.message : e) as string));
       }
+    } finally {
+      if (overlay.value === mergeOverlay) hideMask();
+      merging.value = false;
     }
   }
 
@@ -5784,6 +5815,16 @@ export const useViewerStore = defineStore('viewer', () => {
     showToast('已导出掩码 JSON（' + polys.length + ' 个区域）。运行：python -m backend.services.mask <json文件> 掩码.tif 掩膜中心点坐标.txt；或直接点工具栏「生成掩码」在浏览器直出');
   }
 
+  function adaptiveMaskIndices(rois: Poly[]): Set<number> {
+    const adaptivePolygons = new Set<number>();
+    rois.forEach((poly, index) => {
+      const origin = (poly as OwnedPoly).autoDiff;
+      if (origin?.parameter_version === 'adaptive-4to6-v1'
+        && origin.initial_points === JSON.stringify(poly)) adaptivePolygons.add(index);
+    });
+    return adaptivePolygons;
+  }
+
   /** 浏览器直出掩码：全分辨率栅格化 → mask.tif + mask.txt 两次下载 */
   async function genMask() {
     const rec = activeRec.value;
@@ -5795,14 +5836,8 @@ export const useViewerStore = defineStore('viewer', () => {
     const base = rec.name.replace(/\.tiff?$/i, '');
     showMask('正在生成掩码（全分辨率 ' + W + '×' + H + '，' + polys.length + ' 区域）…', '', true);
     try {
-      const adaptivePolygons = new Set<number>();
-      rois.forEach((poly, index) => {
-        const origin = (poly as OwnedPoly).autoDiff;
-        if (origin?.parameter_version === 'adaptive-4to6-v1'
-          && origin.initial_points === JSON.stringify(poly)) adaptivePolygons.add(index);
-      });
       const tif = await buildTiff(W, H, polys, {
-        adaptivePolygons,
+        adaptivePolygons: adaptiveMaskIndices(rois),
         batch: 128,
         onProgress: (f) => {
           updateProgressUI(f);
@@ -6433,11 +6468,11 @@ export const useViewerStore = defineStore('viewer', () => {
   function hideMask() {
     overlay.value.visible = false;
   }
-  function updateProgressUI(f: number) {
+  function updateProgressUI(f: number, label?: string) {
     if(!Number.isFinite(f))return;
     overlay.value.progress = Math.round(Math.max(0,Math.min(1,f)) * 100);
     overlay.value.indeterminate=false;
-    overlay.value.sub = '当前阶段进度：' + overlay.value.progress + '%';
+    overlay.value.sub = label ?? ('当前阶段进度：' + overlay.value.progress + '%');
   }
   function showToast(msg: string) {
     toast.value = msg;

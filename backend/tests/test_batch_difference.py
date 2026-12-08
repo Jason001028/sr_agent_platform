@@ -33,6 +33,36 @@ def test_nonlinear_prior_changes_display_not_candidate_geometry(tmp_path):
     assert raw['candidate_accounting']==weighted['candidate_accounting']
 
 
+def test_workbench_ssim_matches_agent_mask(tmp_path):
+    target, reference, original = refs(tmp_path)
+    specs = [
+        {"id": i, "sourceWidth": ref["width"], "sourceHeight": ref["height"],
+         "sourceRevision": ref["revision"]}
+        for i, ref in enumerate((target, reference), 1)
+    ]
+    viewer = batch_difference.analyze_workbench(
+        Path(target["path"]), Path(reference["path"]), specs)
+    detected = batch_detector.detect(target, reference, {
+        "mode": "diff", "method": "ssim", "version": batch_difference.WORKBENCH_SSIM,
+        "mask_draw_strategy": "balanced",
+    })
+    assert detected["analysis"]["differenceMap"] == viewer["differenceMap"]
+    assert detected["analysis"]["detected_regions"] == viewer["regionAccounting"]["eligible"]
+    polygons = [
+        p["source_polygons"][0]["points"]
+        for p in sorted(viewer["autoMask"]["polygons"], key=lambda p: p["rank"])
+        if p["coverage_ratio"] == p["supersample_coverage_ratio"] == 1
+        and p["source_polygons"][0]["drawable"]
+    ][:5]
+    assert polygons
+    assert [c["points"] for c in detected["candidates"]] == polygons
+    result = batch_mask.build_mask_result(
+        detected, target, {"path": str(tmp_path / "agent-mask.tif"), "rows_per_strip": 7})
+    with Image.open(result["path"]) as actual:
+        np.testing.assert_array_equal(
+            np.asarray(actual) > 0, rasterize_polygons(*original.shape[::-1], polygons) > 0)
+
+
 def test_nonlinear_weights_preserve_neutral_and_raise_flat_midtones():
     from backend.services.repair_tone import weight_map
     a=np.tile(np.linspace(0,1,101,dtype=np.float32),(101,1));b=a.copy();b[:,45:55]+=.05
@@ -70,7 +100,7 @@ def test_http_and_batch_share_core_and_batch_keeps_more_than_16(tmp_path):
         batch_mask.build_mask_result(detection,{**target,'image_key':'different-image'},{'path':str(tmp_path/'bad'/'mask.tif')})
 
 
-@pytest.mark.parametrize('strategy,expected', [('balanced', 3), ('efficient', 1)])
+@pytest.mark.parametrize('strategy,expected', [('balanced', 5), ('efficient', 3)])
 def test_mask_draw_strategy_limits_candidates_by_rank(tmp_path, strategy, expected):
     target, reference, _ = refs(tmp_path)
     config = {'mode':'diff','min_area_px':1,'blur':False,'open_kernel':1,'close_kernel':1,
@@ -85,6 +115,19 @@ def test_mask_draw_strategy_limits_candidates_by_rank(tmp_path, strategy, expect
     assert accounting['strategy_skipped'] == 25 - expected
     assert accounting['processed'] + accounting['unprocessed'] + accounting['strategy_skipped'] \
         == accounting['total'] == 25
+
+
+def test_final_mask_unions_overlapping_regions_without_filling_gaps(tmp_path):
+    boxes = [(2, 2, 7, 7), (5, 2, 10, 7), (13, 2, 15, 7)]
+    candidates = [{"candidate_id": str(i), "kind": "bbox", "bbox": box}
+                  for i, box in enumerate(boxes)]
+    path = tmp_path / "mask.tif"
+    batch_mask.build_mask(path, width=18, height=10, candidates=candidates, rows_per_strip=3)
+    expected = np.zeros((10, 18), dtype=np.uint8)
+    expected[2:8, 2:11] = 255
+    expected[2:8, 13:16] = 255
+    with Image.open(path) as image:
+        np.testing.assert_array_equal(np.asarray(image), expected)
 
 
 def test_batch_processes_more_than_the_old_512_candidate_budget(tmp_path):

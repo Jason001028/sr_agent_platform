@@ -7,12 +7,12 @@ const pan: Image = { id: 1, name: 'PAN.tif', W: 120, H: 90, sceneDir: dir, lqPat
 const nosr: Image = { ...pan, id: 2, name: 'PAN_ori.tif', sceneId: 'nosr', stageKind: 'nosr' };
 const sr: Image = { ...pan, id: 3, name: 'PAN_sr.tif', sceneId: 'sr', stageKind: 'product', resolvedSuffix: 'SR' };
 
-it('asks to verify GF07 PAN quality and DN with verified peers in the first displayed group', () => {
-  const prompts = agentImagePrompts(pan, [pan, nosr, sr]);
-  expect(prompts).toHaveLength(3);
-  expect(prompts[0].text).toMatch(/检查当前 GF07 PAN 影像是否存在局部模糊/);
-  expect(prompts[0].text).toContain('同组 SR 结果');
-  expect(prompts[0].text).not.toContain(dir);
+it('offers one short repair and quality-check draft for a bound GF07 PAN', () => {
+  const prompt = { label: '修复并质检', text: '请你开始修复这张GF07图像，最后质检一下修复效果。' };
+  expect(agentImagePrompts(pan, [pan, nosr, sr])).toEqual([prompt]);
+  expect(agentImagePrompts(pan, [pan])).toEqual([prompt]);
+  const unbound = { ...pan, sceneId: null };
+  expect(agentImagePrompts(unbound, [unbound])[0].label).toBe('检查局部模糊');
 });
 
 it('counts an identified unopened SR card but ignores pending, unverified, and incompatible peers', () => {

@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vu
 import { useBatchGoalStore } from '../stores/batchGoal';
 import { formatDuration, isActiveState, taskElapsed, useQueueStore } from '../stores/queue';
 import { goalStatusLabel } from '../lib/batchUi';
+import type { QueueTask } from '../lib/api';
 import { batchDisplayProgress, displayPercent } from '../lib/batchDisplayProgress';
 import { missionTrackText } from '../lib/batchMission';
 import { fetchGpuTelemetry, memoryGB, type GpuNode, type GpuSample, type GpuTelemetrySnapshot } from '../lib/gpuTelemetry';
@@ -18,13 +19,19 @@ const failed = ref(false);
 const now = ref(performance.now());
 const STALE_SAMPLE_MS = 20000;
 const RECENT_UNKNOWN_SECONDS = 15 * 60;
+const COMPLETION_SECONDS = 30;
 
 const job = computed(() => queue.tasks.find(row => row.state === 'RUNNING')
   ?? queue.tasks.find(row => isActiveState(row.state)));
+const completedBatch = computed(() => {
+  const current = batch.snapshot;
+  return current && current.goal.status !== 'BLOCKED'
+    && (current.goal.status === 'COMPLETED' || batch.isDone) ? current : null;
+});
 const activeBatch = computed(() => {
   const current = batch.snapshot;
-  if (!current || current.goal.status === 'BLOCKED') return null;
-  return job.value && (batch.isDone || current.goal.status === 'PAUSED') ? null : current;
+  if (!current || completedBatch.value || current.goal.status === 'BLOCKED') return null;
+  return job.value && current.goal.status === 'PAUSED' ? null : current;
 });
 const batchJobs = computed(() => activeBatch.value?.active_jobs?.filter(row =>
   ['SUBMITTING', 'WAITING_SR', 'VERIFYING'].includes(row.status)) ?? []);
@@ -32,8 +39,34 @@ const unknownJob = computed(() => queue.tasks.find(row => row.state === 'UNKNOWN
     && (batchJobs.value.some(item => item.job_id !== null && item.job_id === row.job_id)
       || (row.updated_at > 0 && queue.serverNowSeconds(now.value) - row.updated_at <= RECENT_UNKNOWN_SECONDS)))
   ?? batchJobs.value.find(row => row.unknown || row.sr_status === 'UNKNOWN' || row.task_status === 'UNKNOWN'));
+const lastCompletedJob = computed(() => queue.tasks.reduce<QueueTask | undefined>((latest, row) => {
+  const endedAt = row.finished_at ?? 0;
+  if ((row.state === 'COMPLETED' || row.state === 'FAILED') && endedAt > (latest?.finished_at ?? 0)) return row;
+  return latest;
+}, undefined));
+const completion = computed(() => {
+  const snapshot = completedBatch.value;
+  const batchTime = snapshot?.goal.finished_at ?? snapshot?.goal.updated_at ?? 0;
+  const task = lastCompletedJob.value;
+  const taskTime = task?.finished_at ?? 0;
+  if (snapshot && batchTime > 0 && batchTime >= taskTime) {
+    return { timestamp: batchTime, batch: snapshot, task: null };
+  }
+  return task ? { timestamp: taskTime, batch: null, task } : null;
+});
+const completionVisible = ref(false);
+watch([completion, hidden, () => queue.serverNowSeconds(performance.now())], ([latest, , serverNow], _, cleanup) => {
+  const remaining = latest ? (latest.timestamp + COMPLETION_SECONDS - serverNow) * 1000 : 0;
+  completionVisible.value = remaining > 0;
+  if (remaining <= 0) return;
+  const timer = window.setTimeout(() => { completionVisible.value = false; }, Math.ceil(remaining));
+  cleanup(() => window.clearTimeout(timer));
+}, { immediate: true });
+const recentCompletion = computed(() => completionVisible.value && !job.value && !activeBatch.value && !unknownJob.value
+  ? completion.value : null);
+const displayBatch = computed(() => activeBatch.value ?? recentCompletion.value?.batch);
 const jobLabel = computed(() => {
-  const selected = job.value ?? unknownJob.value;
+  const selected = job.value ?? unknownJob.value ?? recentCompletion.value?.task;
   if (!selected) return '暂无活动作业';
   return selected.job_id == null ? '单景作业' : `Job #${selected.job_id}`;
 });
@@ -45,6 +78,8 @@ const status = computed(() => {
     return goal.phase === 'waiting_quality_review' ? '等待人工验收'
       : goal.phase === 'waiting_review' ? '等待掩码复核' : goalStatusLabel(goal.status);
   }
+  const recent = recentCompletion.value;
+  if (recent) return goalStatusLabel(recent.batch?.goal.status ?? recent.task?.state ?? '');
   return queue.error ? '状态待确认' : undefined;
 });
 const running = computed(() => {
@@ -56,17 +91,18 @@ const running = computed(() => {
         && batchJobs.value.some(row => row.sr_status === 'RUNNING' || row.task_status === 'RUNNING')));
 });
 const attention = computed(() => !job.value && (!!unknownJob.value
-  || (activeBatch.value ? activeBatch.value.goal.status === 'FAILED' : !!queue.error)));
+  || (displayBatch.value ? displayBatch.value.goal.status === 'FAILED'
+    : recentCompletion.value?.task ? recentCompletion.value.task.state === 'FAILED' : !!queue.error)));
 const breathing = computed(() => props.visible && !hidden.value && running.value);
 const tracks = computed(() => {
-  const progress = batchDisplayProgress(activeBatch.value?.counts);
+  const progress = batchDisplayProgress(displayBatch.value?.counts);
   return [
     { label: '检测', track: progress.detection, percent: displayPercent(progress.detection) },
     { label: '提交', track: progress.submission, percent: displayPercent(progress.submission) },
     { label: '验收', track: progress.verification, percent: displayPercent(progress.verification) },
   ];
 });
-const hasTracks = computed(() => !!activeBatch.value && tracks.value.some(row => row.track.applicable && row.track.known));
+const hasTracks = computed(() => !!displayBatch.value && tracks.value.some(row => row.track.applicable && row.track.known));
 const jobDuration = computed(() => {
   if (job.value?.state !== 'RUNNING') return null;
   const elapsed = taskElapsed(job.value, queue.serverNowSeconds(now.value));
@@ -315,7 +351,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div v-else class="pulse-job">
-            <span>{{ activeBatch ? (activeBatch.counts?.eligible === 0 ? '暂无待处理目标' : '批次进度待确认') : jobLabel }}</span>
+            <span>{{ displayBatch ? (displayBatch.counts?.eligible === 0 ? '暂无待处理目标' : '批次进度待确认') : jobLabel }}</span>
             <span v-if="jobDuration">已运行 {{ jobDuration }}</span>
           </div>
         </section>

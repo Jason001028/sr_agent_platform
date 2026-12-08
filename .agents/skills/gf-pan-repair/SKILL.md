@@ -5,6 +5,8 @@ description: 用于影像工作台中 GF 系列同景、无文件名序列后缀
 
 # GF 系列单景 PAN 修复
 
+体检后按 `execution.next_action` 和当前会话已有的标识继续。仅在体检明确建议 `query_existing_repair` 并返回 `repair_history.goal_id`，或本轮已收到启动回执的 `goal_id` 时，查询批次进度。`query_existing_job` 使用 `repair_history.job_id` 调用 `sr_job_status`。`wait_for_existing_repair` 说明占用并等待。`query_existing_plan` 对应计划卡，`plan_id` 不作批次标识。准备计划返回就绪后，等待卡片按设置完成启动交接。
+
 以本轮 Viewer 快照中的当前景为范围。无文件名序列后缀时，按同一生产场景和影像角色配对。当前目标为本体 `PAN.tif`，原始低分辨率参考为 `PAN_ori.tif`。两个文件名相同的不同目录仍是不同场景。GF07 以外先核实服务端能解析这一对本体和参考。
 
 1. 用 `inspect_gf_repair_context` 体检当前绑定影像，核对正式 PAN、实际 NOSR、掩码网格、任务历史和生产准入。有进行中作业、待审核、现有计划或未决副作用时，先按体检的下一步查看原记录。用 `get_current_image_info` 核对本轮设置。要求「结构差异 SSIM」和「非线性归因权重」开启，即 `detection_method=ssim`、`tone_weight=true`。本轮设置会覆盖计划参数，设置不符时请用户调整后重发。只看差异时使用 Viewer 的「差异定位」，或开启 Agent「仅质检」后重发。在「仅质检」模式调用 `inspect_repair_workspace(scope="current")`，按 `next_cursor` 读完所需检测结果。

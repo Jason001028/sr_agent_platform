@@ -208,7 +208,7 @@ export interface DiffRequest {
   roi?: { x: number; y: number; w: number; h: number } | null;
   image_a: DiffImageInput;
   image_b: DiffImageInput;
-  precision?: 'source-roi' | 'source-grid' | 'preview' | 'source-tiled';
+  precision?: 'source-roi' | 'source-grid' | 'preview' | 'source-tiled' | 'workbench-ssim';
 }
 
 export interface AutoMaskSource {

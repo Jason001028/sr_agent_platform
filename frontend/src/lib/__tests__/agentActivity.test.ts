@@ -90,6 +90,29 @@ it('associates repeated names and concurrent outcomes by ID, not name or order',
   expect([...p.groups.values()][0][0].steps).toHaveLength(3);
   expect(projectAgentActivity(rows,false).steps[2].state).toBe('interrupted');
 });
+
+it('shows a verified SR result and a separate unresolved automatic recheck', () => {
+  const event = { goal_id: 'g', created_at: 0 };
+  const steps = projectRepairToolCalls([
+    { ...event, seq: 1, event_type: 'agent_action_selected', payload: { item_id: 'i', action: 'verify_repair_output' } },
+    { ...event, seq: 2, event_type: 'item_state_changed', payload: { item_id: 'i', to: 'FAILED', sr_output_verified: true } },
+    { ...event, seq: 3, event_type: 'repair_output_verified', payload: { item_id: 'i', job_id: 42 } },
+    { ...event, seq: 4, event_type: 'repair_quality_unresolved',
+      payload: { item_id: 'i', job_id: 42, recheck: 'FAILED', reason: 'DN 亮度偏差' } },
+  ], true, new Map([['i', 1]]));
+  expect(steps.map(({ state, summary }) => [state, summary])).toEqual([
+    ['success', '产物校验通过'],
+    ['failed', '保留微调前的 SR 结果'],
+  ]);
+  expect(toolDetails(steps[1])).toContainEqual({ label: '原因', value: 'DN 亮度偏差' });
+  expect(steps[1].label).toBe('自动质检 · 第 1 景');
+  expect(toolDetails(steps[1])).toContainEqual({ label: '作业编号', value: '42' });
+  expect(toolDetails(steps[1])).toContainEqual({ label: '复检结果', value: '微调后复检未通过' });
+  const [passed] = projectRepairToolCalls([
+    { ...event, seq: 5, event_type: 'repair_quality_rechecked', payload: { item_id: 'i', job_id: 42 } },
+  ], true, new Map([['i', 1]]));
+  expect(passed).toMatchObject({ state: 'success', summary: '首检未通过 · 微调后复检通过' });
+});
 it('deduplicates SSE replay declarations/results and keeps stable history keys', () => {
   const p = projectAgentActivity([user,calls('a'),result('a'),calls('a'),result('a')],false);
   expect(p.steps).toHaveLength(1);
@@ -113,6 +136,16 @@ it('retains fresh launch intent when the model rereads the same plan revision', 
   expect(projectAgentActivity(rows, false).business.get(1)?.[0].result?.autoStartRepair).toBe(true);
   const revised = { ...read, data: { ...data, version: 2 } };
   expect(projectAgentActivity([user, prepared, revised], false).business.get(1)?.[0].result?.autoStartRepair).toBeUndefined();
+});
+it('presents a ready repair plan as a neutral completed operation', () => {
+  const prepared: ChatMsg = { ...result('p'), toolName: 'prepare_repair', data: {
+    kind: 'repair_plan.v1', plan_id: 'plan-one', status: 'READY', confirmation_required: true,
+    execution: { allowed: true }, targets: { applicable: 1 },
+  } };
+  const step = projectAgentActivity([user, prepared], false).steps[0];
+  expect(step.summary).toBe('计划已就绪 · 1 景');
+  expect(step.state).toBe('success');
+  expect(step.attention).toBeUndefined();
 });
 it('matches legacy calls FIFO without merging legitimate identical operations', () => {
   const call: ChatMsg = {seq:2,role:'assistant',content:'',toolCalls:[{name:'read_skill',args:{}},{name:'read_skill',args:{}}]};
@@ -163,7 +196,7 @@ it('keeps a blocked plan on the original tool row and projects its card before t
   const active = projectAgentActivity([user, declaration], true);
   const received = projectAgentActivity([user, declaration, plan], true);
   expect(received.groups.get(1)?.[0].steps[0]).toMatchObject({
-    key: active.steps[0].key, summary: '计划受阻', resultLink: { key: active.steps[0].key, label: '查看计划' },
+    key: active.steps[0].key, summary: '计划受阻',
   });
   expect(received.business.get(2)?.[0].business).toBe('plan');
 });

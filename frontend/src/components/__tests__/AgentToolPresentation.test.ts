@@ -55,7 +55,7 @@ it('renders one visible inspection table after all positions have arrived', asyn
   const dialog = el.querySelector('dialog')!;
   dialog.showModal = vi.fn();
   dialog.close = () => dialog.dispatchEvent(new Event('close'));
-  el.querySelector<HTMLButtonElement>('.inspection-card > button')!.click();
+  el.querySelector<HTMLButtonElement>('.inspection-card .expand-table')!.click();
   await nextTick();
   expect(dialog.showModal).toHaveBeenCalledOnce();
   expect(dialog.querySelector('table')).toBe(table);
@@ -82,7 +82,8 @@ it('keeps the original call group while showing actionable business results',asy
   app.mount(el); await nextTick();
   expect(el.querySelectorAll('[data-business]')).toHaveLength(4);
   expect(el.querySelectorAll('.activity-timeline')).toHaveLength(1);
-  expect(el.querySelectorAll('.activity-step:not([hidden])')).toHaveLength(1);
+  expect(el.querySelector('.activity-timeline a, .activity-timeline button:not(.group-toggle), .activity-timeline [role="link"]')).toBeNull();
+  expect(el.querySelectorAll('.activity-step:not([hidden])')).toHaveLength(4);
   el.querySelector<HTMLButtonElement>('[data-business=scenes]')!.click();
   expect(open).toHaveBeenCalledWith({name:'candidate'});
   expect(el.querySelector('pre')).toBeNull();
@@ -90,20 +91,26 @@ it('keeps the original call group while showing actionable business results',asy
 });
 
 it('reuses the same report table, with five repair rows and Viewer coordinates in its expanded view', async () => {
+  const overview = '/api/scenes/current/preview?div=32';
   const rows = Array.from({ length: 6 }, (_, index) => ({
     item_id: String(index), name: `GF 景 ${index}`, status: index === 5 ? '质检通过·待验收' : '需要人工处理',
     reason: '详见复检证据', scene_url: '/api/scenes/current/preview', bbox: [1, 2, 30, 40],
-    region_id: 'r1', images: { pan: '/roi/before', nosr: '/roi/after' },
+    ...(index === 0 ? { no_repair: true, scene_thumbnail: overview }
+      : { region_id: 'r1', images: { pan: '/roi/before', nosr: '/roi/after' } }),
   }));
   const el = document.createElement('div');
   const app = createApp(() => h(AgentInspectionCard, { data: {
-    kind: 'repair_quality', totals: { total: 6, qualified: 0, manual: 5, processing: 1 }, items: rows,
+    kind: 'repair_quality', totals: { total: 6, qualified: 0, no_repair: 1, manual: 4, processing: 1 }, items: rows,
   } }));
   app.mount(el);
   try {
     const table = el.querySelector('table')!;
     expect([...table.querySelectorAll('th')].map(cell => cell.textContent)).toEqual(['修复前', '修复后', '修复状态']);
     expect(table.querySelectorAll('tbody tr')).toHaveLength(5);
+    expect(el.querySelector('.repair-totals div:nth-child(2)')?.textContent).toBe('通过1');
+    const cleanRow = table.querySelector('tbody tr')!;
+    expect([...cleanRow.querySelectorAll('img')].map(img => img.getAttribute('src'))).toEqual([overview, overview]);
+    expect(cleanRow.querySelector('td:last-child')?.textContent?.trim()).toBe('无需修复');
     expect(table.textContent).not.toContain(rows[0]!.reason);
     el.querySelector<HTMLButtonElement>('.repair-pages button:last-child')!.click();
     await nextTick();
@@ -119,6 +126,29 @@ it('reuses the same report table, with five repair rows and Viewer coordinates i
     await vi.waitFor(() => expect(jump).toHaveBeenLastCalledWith(
       rows[5]!.name, rows[5]!.scene_url, { repair: true, bounds: rows[5]!.bbox },
     ));
+  } finally {
+    app.unmount();
+  }
+});
+
+it('shows multi-scene results inline without a disclosure heading', async () => {
+  const el = document.createElement('div');
+  const app = createApp(() => h(AgentInspectionCard, { embedded: true, data: {
+    kind: 'repair_quality',
+    totals: { total: 2, qualified: 0, no_repair: 1, manual: 1, processing: 0 },
+    items: [
+      { item_id: '1', name: 'PAN-A.tif', status: '无需修复', no_repair: true },
+      { item_id: '2', name: 'PAN-B.tif', status: '尝试修复且失败', candidate_label: '未采用的微调候选' },
+    ],
+  } }));
+  app.mount(el);
+  try {
+    expect(el.querySelector('details, summary')).toBeNull();
+    expect(el.textContent).not.toContain('逐景结果');
+    expect(el.querySelector('.inline-repair-summary')?.textContent).toContain('1 景需人工处理');
+    expect(el.querySelectorAll('.table-scroll tbody tr')).toHaveLength(2);
+    expect(el.textContent).toContain('尝试修复且失败');
+    expect(el.textContent).not.toContain('未采用的微调候选');
   } finally {
     app.unmount();
   }

@@ -40,6 +40,8 @@ export interface ToolUse {
 
 /** 展示消息：SSE 与历史投影的统一形状。seq=null 表示仍在流（未落库）。 */
 export interface ChatMsg {
+  /** Live Viewer handoff requesting full repair, available before the first tool call. */
+  repairTrace?: boolean;
   /** Local launch intent attached only to a fresh prepare_repair response. */
   autoStartRepair?: true;
   toolCallId?: string;
@@ -306,7 +308,7 @@ export const useChatStore = defineStore('chat', () => {
   const recovery = computed(() => sessionId.value ? recoveries.value.get(sessionId.value) : undefined);
   const activity = ref(startActivity());
   const thinkingStatus = ref('');
-  const thinkingProfile = ref<'fast' | 'low' | 'balanced' | 'deep'>('low');
+  const thinkingProfile = ref<'fast' | 'low' | 'balanced' | 'deep'>('fast');
   const agentStatus = ref<'idle' | 'thinking' | 'responding'>('idle');
   /** 流式增量批次号：token/reasoning 批量合并后 +1，供滚动跟随用。 */
   const streamTick = ref(0);
@@ -572,6 +574,7 @@ export const useChatStore = defineStore('chat', () => {
     // 乐观上屏用户消息；SSE 事件逐帧归并在其后
     messages.value = [...messages.value, {
       seq: null, role: 'user', content: text,
+      ...(options?.repairSettings && !options.repairSettings.inspection_only ? { repairTrace: true } : {}),
       images: optimistic.length ? optimistic : null,
     }];
     try {

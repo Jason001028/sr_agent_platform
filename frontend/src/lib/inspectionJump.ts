@@ -17,6 +17,7 @@ import router from '../router';
 import { useViewerStore } from '../stores/viewer';
 import { useScenesStore } from '../stores/scenes';
 import { useDiffStore } from '../stores/diff';
+import { DEFAULT_ADVANCED } from './diffLocate';
 import { loadSrConfig } from './scene';
 import { apiSceneSiblings, nosrItemOf } from './api';
 import type { SceneSiblings } from './api';
@@ -59,6 +60,8 @@ export function sceneRefFromPreviewUrl(url?: string | null): InspectionSceneRef 
  */
 export async function jumpToInspectionScene(name: string, imageUrl?: string | null, settings?: {
   method?: unknown; toneWeight?: unknown;
+  revisions?: [string, string];
+  drawStrategy?: unknown;
   repair?: boolean; bounds?: [number, number, number, number];
 }): Promise<string> {
   const trimmed = String(name ?? '').trim();
@@ -149,6 +152,18 @@ export async function jumpToInspectionScene(name: string, imageUrl?: string | nu
   // 让原图回到当前格：分析结果与原图标记都落在它上面。
   if (viewer.activeId !== aId) await viewer.activate(aId);
 
+  if (settings?.revisions) {
+    const current = [aId, bId].map(id => viewer.recs.find(rec => rec.id === id)?.srcRev);
+    if (current.some((revision, i) => revision !== settings.revisions![i])) {
+      const msg = '源影像版本已变化，请重新质检';
+      viewer.showErr(msg);
+      return msg;
+    }
+    diff.sensitivity = 'standard';
+    diff.minAreaPx = 64;
+    diff.advanced = { ...DEFAULT_ADVANCED };
+  }
+
   if (diff.busy) diff.cancelAnalysis();
   const method = settings?.method;
   diff.method = method === 'absdiff' || method === 'smart' ? method : 'ssim';
@@ -164,7 +179,9 @@ export async function jumpToInspectionScene(name: string, imageUrl?: string | nu
   viewer.overlayMasterVisible = true;
   diff.setPair(aId, bId);
   viewer.showToast(`正在加载「${trimmed}」原图与 NOSR · ${methodLabel}…`);
-  const analyzed = await diff.analyze();
+  const strategy = settings?.drawStrategy;
+  const analyzed = await diff.analyze(strategy === 'fine' || strategy === 'balanced' || strategy === 'efficient'
+    ? { inspectionDrawStrategy: strategy } : undefined);
   if (!analyzed) {
     const msg = diff.error || '差异定位未完成';
     viewer.showErr(msg);

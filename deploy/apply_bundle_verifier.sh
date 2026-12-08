@@ -35,8 +35,8 @@ SRC="$APP/SR_code/variants/verify_sr_run.py"
 SRC_REPAIR="$APP/SR_code/variants/repair_sr.py"
 DST="$BUNDLE/verify_sr_run.py"
 
-EXPECT_VERIFY=e3eb2fc560489117e3f9ed8980973f059eec07d757e0194a17b539bdc095aa4a
-EXPECT_REPAIR=f301d2341d4863c9b1924f305796342fde1cbe99493b829e109979de2079fd35
+EXPECT_VERIFY=9d63c8145eb8cc6090fadc5c6ff853106fcfdd99635b027fd4c405ae5d9aac06
+EXPECT_REPAIR=291e779c3a4d147e022e9a95d62c207a34b5a2e29474ea05f0b1a8fe3ee8547b
 
 say() { printf '%s\n' "$*"; }
 hr()  { printf '%s\n' "------------------------------------------------------------"; }

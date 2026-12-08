@@ -10,7 +10,7 @@ import time
 import numpy as np
 
 from backend.services import adaptive_polygon, image_diff, batch_contracts as contracts, preview_jpg
-from backend.services.auto_mask_geometry import MAX_BATCH_REGIONS, bind_auto_mask
+from backend.services.auto_mask_geometry import MAX_BATCH_REGIONS, MAX_REGIONS, bind_auto_mask
 from backend.services.tour_identity import image_identity
 from backend.services.spatial_identity import resource_identity
 
@@ -100,6 +100,78 @@ def validate_pair(target, reference):
     return pan, nosr, (width,height), (rw,rh), bool(x)
 
 
+WORKBENCH_SSIM = "workbench-ssim.v1"
+
+
+def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None):
+    """The whole-scene workbench SSIM calculation, independent of viewer zoom."""
+    from backend.api import paths
+
+    options = options or {}
+    arrays = []
+    shape = image_diff.common_grid_shape(*[
+        (spec["sourceHeight"], spec["sourceWidth"]) for spec in specs
+    ])
+    for path, spec in zip((pan, nosr), specs):
+        if check:
+            check()
+        if preview_jpg.source_revision(path) != spec.get("sourceRevision"):
+            raise contracts.DetectionError("PAN/NOSR 源版本已变化，请重新分析")
+        preview = preview_jpg.ensure_preview_jpg(
+            path, paths.preview_jpg_for(path, root or paths.scenes_root()),
+            div=preview_jpg.LEGACY_PREVIEW_DIV)
+        gray, valid = image_diff.load_gray_image(preview["path"])
+        arrays.append(image_diff.resize_to(shape, gray, valid))
+    (a, va), (b, vb) = arrays
+    common = np.flatnonzero(va & vb)
+    if not common.size:
+        raise contracts.DetectionError("PAN/NOSR 没有共同有效像素")
+    step = max(1, a.size // 100_000)
+    # Match Viewer jointRange, including its advance to the next valid sample.
+    if common.size == a.size:
+        indices = common[::step]
+    else:
+        sampled = []
+        index = 0
+        while index < common.size:
+            pixel = common[index]
+            sampled.append(pixel)
+            index = int(np.searchsorted(common, pixel + step))
+        indices = sampled
+    values = np.sort(np.concatenate((a.flat[indices], b.flat[indices])))
+    lo, hi = (float(values[int(q * (len(values) - 1))]) for q in (.01, .99))
+    if hi - lo < 1e-6:
+        lo, hi = float(values[0]), float(values[-1])
+    if hi - lo < 1e-6:
+        lo, hi = 0., 1.
+
+    def quantize(gray):
+        return np.floor(np.clip((gray.astype(np.float64) - lo) / (hi - lo), 0, 1) * 255 + .5).astype(np.float32) / 255
+
+    result = image_diff.analyze_arrays(
+        quantize(a), quantize(b), valid_a=va, valid_b=vb,
+        method="ssim", sensitivity=options.get("sensitivity", "standard"),
+        threshold=options.get("threshold"), min_area_px=options.get("minAreaPx", 64),
+        blur=options.get("blur", True), open_kernel=options.get("openKernel", 3),
+        close_kernel=options.get("closeKernel", 5), ssim_window=options.get("ssimWindow", 7),
+        ssim_gaussian=options.get("ssimGaussian", False),
+        source="preview", auto_mask=True, auto_mask_geometry_policy=adaptive_polygon.POLICY,
+        warnings=["整景 SSIM 使用服务端 1/2 档预览灰度。"])
+    gh, gw = shape
+    for side, spec in zip(("A", "B"), specs):
+        result[f"image{side}"] = {**{key: spec.get(key) for key in (
+            "id", "name", "sourceWidth", "sourceHeight", "thumbWidth", "thumbHeight")},
+            "gridWidth": gw, "gridHeight": gh}
+    result["analysisGrid"]["mode"] = "preview"
+    bind_auto_mask(result, specs)
+    for path, spec in zip((pan, nosr), specs):
+        if preview_jpg.source_revision(path) != spec["sourceRevision"]:
+            raise contracts.DetectionError("检测期间源影像被替换")
+    if check:
+        check()
+    return result
+
+
 def detect(target, reference, base, config):
     started = time.perf_counter()
     version_policy = None
@@ -110,32 +182,40 @@ def detect(target, reference, base, config):
             raise contracts.DetectionError("不支持的冻结 LTD 版本，请重新导入清单")
         version_policy = {"requested":frozen,"executed":VERSION,"policy":"exact" if frozen==VERSION else "experimental-upgrade-human-review-required"}
     pan, nosr, (w,h), (rw,rh), registered = validate_pair(target, reference)
-    max_edge = image_diff.resolve_max_edge(config.get("max_edge", 2048))
-    if config.get("method") == "smart":
-        max_edge = min(2048, max_edge)
-    shape = image_diff.common_grid_shape((h,w),(rh,rw),max_edge)
-    a, va = sample_grid(pan,w,h,shape,config)
-    b, vb = sample_grid(nosr,rw,rh,shape,config)
-    result = image_diff.analyze_arrays(a,b,valid_a=va,valid_b=vb,
-        method=config.get("method","absdiff"), sensitivity=config.get("sensitivity","standard"),
-        reference_side="B", smart_options=config.get("smart_options"),
-        threshold=config.get("threshold"), min_area_px=config.get("min_area_px",64),
-        blur=config.get("blur",True), open_kernel=config.get("open_kernel",3),
-        close_kernel=config.get("close_kernel",5), ssim_window=config.get("ssim_window",7),
-        ssim_gaussian=config.get("ssim_gaussian",False), source="source-grid",
-        auto_mask=True, auto_mask_limit=MAX_BATCH_REGIONS, auto_mask_margin=config.get("margin","standard"),
-        auto_mask_geometry_policy=adaptive_polygon.POLICY,
-        scale_a=(w/shape[1], h/shape[0]), scale_b=(rw/shape[1], rh/shape[0]))
-    gh, gw = shape
-    for key, ref in (("imageA",target),("imageB",reference)):
-        width,height=contracts.image_size(ref)
-        result[key]={"id":ref["image_key"],"sourceWidth":width,"sourceHeight":height,"gridWidth":gw,"gridHeight":gh}
-    result["analysisGrid"]["mode"]="preview"  # affine grid convention; input is REAL DN, not preview JPG
-    bind_auto_mask(result, ({"sourceRevision":target["revision"]},{"sourceRevision":reference["revision"]}))
+    workbench = config.get("version") == WORKBENCH_SSIM and config.get("method") == "ssim"
+    if workbench:
+        specs = [{"id": ref["image_key"], "sourceRevision": ref["revision"],
+                  "sourceWidth": width, "sourceHeight": height}
+                 for ref, (width, height) in zip((target, reference), ((w, h), (rw, rh)))]
+        result = analyze_workbench(pan, nosr, specs, check=config.get("cancel_check"))
+        gw, gh = result["imageA"]["gridWidth"], result["imageA"]["gridHeight"]
+    else:
+        max_edge = image_diff.resolve_max_edge(config.get("max_edge", 2048))
+        if config.get("method") == "smart":
+            max_edge = min(2048, max_edge)
+        shape = image_diff.common_grid_shape((h,w),(rh,rw),max_edge)
+        a, va = sample_grid(pan,w,h,shape,config)
+        b, vb = sample_grid(nosr,rw,rh,shape,config)
+        result = image_diff.analyze_arrays(a,b,valid_a=va,valid_b=vb,
+            method=config.get("method","absdiff"), sensitivity=config.get("sensitivity","standard"),
+            reference_side="B", smart_options=config.get("smart_options"),
+            threshold=config.get("threshold"), min_area_px=config.get("min_area_px",64),
+            blur=config.get("blur",True), open_kernel=config.get("open_kernel",3),
+            close_kernel=config.get("close_kernel",5), ssim_window=config.get("ssim_window",7),
+            ssim_gaussian=config.get("ssim_gaussian",False), source="source-grid",
+            auto_mask=True, auto_mask_limit=MAX_BATCH_REGIONS, auto_mask_margin=config.get("margin","standard"),
+            auto_mask_geometry_policy=adaptive_polygon.POLICY,
+            scale_a=(w/shape[1], h/shape[0]), scale_b=(rw/shape[1], rh/shape[0]))
+        gh, gw = shape
+        for key, ref in (("imageA",target),("imageB",reference)):
+            width,height=contracts.image_size(ref)
+            result[key]={"id":ref["image_key"],"sourceWidth":width,"sourceHeight":height,"gridWidth":gw,"gridHeight":gh}
+        result["analysisGrid"]["mode"]="preview"  # affine grid convention; input is REAL DN, not preview JPG
+        bind_auto_mask(result, ({"sourceRevision":target["revision"]},{"sourceRevision":reference["revision"]}))
     auto=result["autoMask"]
     tone = {}
     weights = None
-    if config.get('tone_weight'):
+    if config.get('tone_weight') and not workbench:
         from backend.services.repair_tone import weight_map,VERSION as TONE_VERSION
         weights=weight_map(a,b,va&vb)
         difference,_=image_diff.decode_gray_png(result['differenceMap'])
@@ -167,7 +247,7 @@ def detect(target, reference, base, config):
         # Rank is the shared detector score (difference magnitude x sqrt(area)
         # x sensor priority). The raster mask is the union of the selected
         # polygons, so overlapping regions are merged by construction.
-        limit = 3 if strategy == "balanced" else 1
+        limit = 5 if strategy == "balanced" else 3
         ordered = sorted(candidates, key=lambda c: (c.get("rank") is None, c.get("rank") or 0))
         strategy_skipped = max(0, len(ordered) - limit)
         candidates = ordered[:limit]
@@ -179,18 +259,22 @@ def detect(target, reference, base, config):
             raise contracts.DetectionError("检测期间源影像被替换")
     # A geometry can merge detector regions or split one region into multiple
     # masks. Count the resulting work units plus regions omitted by the budget.
-    counts={"total":len(auto["polygons"])+auto["unprocessed_regions"],"processed":len(candidates),
-            "unprocessed":auto["unprocessed_regions"]+len(rejected),
+    budget_omitted = auto["unprocessed_regions"]
+    if workbench:
+        strategy_skipped += budget_omitted
+    counts={"total":len(auto["polygons"])+budget_omitted,"processed":len(candidates),
+            "unprocessed":len(rejected)+(0 if workbench else budget_omitted),
             "rejected":rejected,
-            "region_budget":MAX_BATCH_REGIONS,"budget_exhausted":auto["truncated"]}
-    if strategy != "fine":
+            "region_budget":MAX_REGIONS if workbench else MAX_BATCH_REGIONS,"budget_exhausted":auto["truncated"]}
+    if strategy != "fine" or workbench:
         counts["strategy_skipped"]=strategy_skipped
     return contracts.validate_detection_result({**base,"provenance":"real","detector_name":"shared-difference",
         "detector_version":"1.1.1","candidates":candidates,"candidate_accounting":counts,
         "source_revision":target["revision"],
         "requires_geometry_review":config.get("method") == "smart" or any(p["needs_review"] for p in auto["polygons"]),
         "geometry_diagnostics":[{k:p[k] for k in ("region_id","vertex_count","coverage_ratio","supersample_coverage_ratio","buffer_px","buffer_space","needs_review","diagnostics","area_ratio","holes","fallback")} for p in auto["polygons"]],
-        "analysis":{"source":"real-dn-grid","size":[gw,gh],"parameters":result["parameters"],**tone,
+        "analysis":{"source":WORKBENCH_SSIM if workbench else "real-dn-grid","size":[gw,gh],"parameters":result["parameters"],**tone,
+                    **({"detected_regions":result["regionAccounting"]["eligible"]} if workbench else {}),
                     "differenceMap":result["differenceMap"],"validityMap":result["validityMap"],
                     "grid_to_pan":auto["sources"][0]["transform"],"grid_to_nosr":auto["sources"][1]["transform"],
                     "coverage_scope":"projected_analysis_pixel_centres","downsampled":gw<w or gh<h,

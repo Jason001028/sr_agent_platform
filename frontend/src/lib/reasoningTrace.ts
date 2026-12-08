@@ -11,6 +11,7 @@
  */
 import type { ChatMsg } from '../stores/chat.js';
 import type { ChatPhase } from './api.js';
+import { isRepairTraceTurn } from './repairPlan';
 
 /** 超过这个秒数的阶段不再并入「N 段思考」，避免把长思考压成一行。 */
 export const SHORT_THINKING_SEC = 15;
@@ -23,6 +24,7 @@ export interface ReasoningTiming {
 }
 
 export interface ReasoningView {
+  expandedByDefault?: boolean;
   text: string;
   streaming: boolean;
   phase: ChatPhase | null;
@@ -48,7 +50,7 @@ export function reasoningViews(
   const views = new Map<number, ReasoningView>();
   let run: number[] = [];
 
-  const single = (index: number): void => {
+  const single = (index: number, expandedByDefault = false): void => {
     const timing = timings[keys[index]];
     views.set(index, {
       text: messages[index].reasoning ?? '',
@@ -57,6 +59,7 @@ export function reasoningViews(
       count: timing?.segments ?? 1,
       seconds: timing?.seconds ?? null,
       merged: false,
+      expandedByDefault,
     });
   };
   const shortAndDone = (index: number): boolean => {
@@ -113,6 +116,11 @@ export function reasoningViews(
       return;
     }
     if (message.reasoning) {
+      if (isRepairTraceTurn(messages, index)) {
+        flush();
+        single(index, true);
+        return;
+      }
       run.push(index);
     } else if (message.content) {
       // A visible answer ends the current reasoning run; an assistant message

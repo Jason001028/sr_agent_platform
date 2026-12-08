@@ -7,7 +7,8 @@ import BatchControls from './BatchControls.vue';
 import AgentInspectionCard from './AgentInspectionCard.vue';
 import { apiRepairQualityReport, loadSrConfig } from '../lib/api';
 import type { BatchSnapshot } from '../lib/api';
-const props = defineProps<{ snapshot?: BatchSnapshot | null; repairGoalId?: string; version?: number }>();
+const props = defineProps<{ snapshot?: BatchSnapshot | null; repairGoalId?: string; version?: number; embedded?: boolean }>();
+const emit = defineEmits<{ ready: [] }>();
 const batch = useBatchGoalStore();
 const snap = computed(() => props.snapshot ?? batch.snapshot);
 const repairReady = computed(() => !!props.repairGoalId || snap.value?.report.repair_quality === true);
@@ -23,7 +24,10 @@ watch(() => [props.repairGoalId || snap.value?.goal.goal_id, repairReady.value,
     onCleanup(() => controller.abort());
     try {
       const result = await apiRepairQualityReport(loadSrConfig(), goalId, controller.signal);
-      if (!controller.signal.aborted) report.value = result;
+      if (!controller.signal.aborted) {
+        if (!report.value) emit('ready');
+        report.value = result;
+      }
     } catch (cause) {
       if (!controller.signal.aborted) error.value = cause instanceof Error ? cause.message : '修复结果读取失败';
     }
@@ -32,7 +36,7 @@ watch(() => [props.repairGoalId || snap.value?.goal.goal_id, repairReady.value,
 <template>
   <section v-if="repairReady || snap?.report.available" class="result" data-e2e="batch-result">
     <template v-if="repairReady">
-      <AgentInspectionCard v-if="report" :data="report" />
+      <AgentInspectionCard v-if="report" :data="report" :embedded="embedded" />
       <p v-if="error" class="note" role="alert">{{ error }}</p>
       <p v-else-if="!report" class="note" role="status">正在读取修复结果…</p>
     </template>

@@ -11,10 +11,11 @@
  *
  * 关法三种：再点一次工具栏那颗按钮、点浮层外的任意处（透明捕手）、Esc。
  */
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useDiffStore } from '../stores/diff';
 import { agentRepairSettings } from '../lib/agentRepairSettings';
 import { useQcListStore } from '../stores/qclist';
+import { useChatStore } from '../stores/chat';
 import { useViewerStore } from '../stores/viewer';
 import {
   clearDeveloperMode, isDeveloperMode, verifyDeveloperPassword,
@@ -22,6 +23,8 @@ import {
 import { isStreamingEnabled, setStreamingEnabled } from '../lib/streaming';
 import { SPOTLIGHT_MODE_OPTIONS } from '../lib/spotlight.js';
 import { VIEWER_BACKGROUNDS } from '../lib/viewerBackground';
+import { setUiTheme, uiTheme, uiThemeOptions } from '../lib/uiTheme';
+import { readTabState, writeTabState } from '../lib/tabState';
 import { heatPalette } from '../lib/heatPalette';
 import { HEAT_GRADIENT, SMART_HEAT_GRADIENT } from '../lib/diffRender';
 import { PREVIEW_TRUE_MAX_EDGE } from '../lib/previewLevel';
@@ -34,6 +37,8 @@ import SettingsOptionSlider from './SettingsOptionSlider.vue';
 const store = useViewerStore();
 const diff = useDiffStore();
 const qc = useQcListStore();
+const settingsPanel = ref<HTMLElement | null>(null);
+const reopenAfterThemeKey = 'sr.ui-theme.reopen-settings';
 const imagePicker = ref<InstanceType<typeof ImagePickerDialog> | null>(null);
 const fileInput = ref<HTMLInputElement | null>(null);
 const pickerInstaller = `${import.meta.env.BASE_URL}client-explorer/SrExplorer-Setup.zip`;
@@ -65,6 +70,17 @@ const edgeOptions = computed(() => store.previewMaxEdgeOptions.map(value => ({
   value, label: String(value), default: value === PREVIEW_TRUE_MAX_EDGE,
 })));
 const savingPreviewEdge = ref(false);
+
+function changeUiTheme(value: typeof uiTheme.value) {
+  if (!setUiTheme(value)) return;
+  const chat = useChatStore();
+  const draft = document.querySelector<HTMLTextAreaElement>('.at-input')?.value;
+  if (store.recs.length || store.busy || store.imageLoad.active || store.srBusy || qc.loaded
+      || chat.sending || chat.recovery?.running || chat.recovery?.waiting || chat.recovery?.checking
+      || chat.pendingImages.length || draft) return;
+  writeTabState(reopenAfterThemeKey, true);
+  if (readTabState<boolean>(reopenAfterThemeKey)) window.location.reload();
+}
 
 async function changePreviewMaxEdge(value: number) {
   if (savingPreviewEdge.value || store.previewMaxEdge === value) return;
@@ -151,6 +167,15 @@ watch(() => store.settingsOpen, open => { if (open) positionPanel(); }, { flush:
 onMounted(() => {
   window.addEventListener('keydown', onKey);
   window.addEventListener('resize', positionPanel);
+  if (readTabState<boolean>(reopenAfterThemeKey)) {
+    writeTabState(reopenAfterThemeKey, null);
+    store.setSettingsOpen(true);
+    void nextTick(() => {
+      settingsPanel.value?.querySelector<HTMLButtonElement>(
+        '[data-e2e="set-ui-theme"] [aria-checked="true"]',
+      )?.focus({ preventScroll: true });
+    });
+  }
 });
 onUnmounted(() => {
   window.removeEventListener('keydown', onKey);
@@ -162,7 +187,7 @@ onUnmounted(() => {
   <template v-if="store.settingsOpen">
     <!-- 透明捕手：点浮层之外的任何地方即关（比只认「关」按钮省事，也不遮住画面） -->
     <div class="set-catch" @click="store.setSettingsOpen(false)"></div>
-    <div class="set-panel" data-e2e="set-panel" role="dialog" aria-labelledby="set-title"
+    <div ref="settingsPanel" class="set-panel" data-e2e="set-panel" role="dialog" aria-labelledby="set-title"
       :style="{ '--settings-top': panelTop === undefined ? undefined : panelTop + 'px' }">
       <header class="set-header">
         <span class="set-heading-icon"><AppIcon name="settings" :size="16" /></span>
@@ -170,6 +195,20 @@ onUnmounted(() => {
         <button type="button" class="set-close" aria-label="关闭设置" @click="store.setSettingsOpen(false)">×</button>
       </header>
       <div class="set-body">
+        <section class="set-section" aria-labelledby="set-appearance-title">
+          <h3 id="set-appearance-title">界面配色</h3>
+          <SettingsOptionSlider :model-value="uiTheme" :options="uiThemeOptions"
+            labelled-by="set-appearance-title" aria-describedby="set-appearance-note"
+            data-e2e="set-ui-theme" @update:model-value="changeUiTheme">
+            <template #preview="{ value }">
+              <span class="theme-swatch" aria-hidden="true">
+                <span v-for="color in uiThemeOptions.find(option => option.value === value)?.swatch"
+                  :key="color" :style="{ backgroundColor: color }" />
+              </span>
+            </template>
+          </SettingsOptionSlider>
+          <div id="set-appearance-note" class="set-note">即时应用，本机记住选择。工作台空闲时会刷新页面并保留设置面板。</div>
+        </section>
         <section class="set-section" aria-labelledby="set-analysis-title">
           <h3 id="set-analysis-title">差异分析与修复</h3>
           <div class="set-row">
@@ -466,6 +505,15 @@ onUnmounted(() => {
 .set-switch:hover:not(:disabled) { color: var(--tb-primary); }
 .set-switch:disabled { opacity: .5; cursor: default; }
 .set-panel :is(button, input, a):focus-visible { outline: 2px solid var(--tb-focus); outline-offset: 2px; }
+.theme-swatch {
+  display: grid;
+  grid-template-columns: 2fr 1fr 2fr;
+  width: min(56px, 80%);
+  height: 14px;
+  overflow: hidden;
+  border: 1px solid var(--tb-border);
+  border-radius: 4px;
+}
 .heat-swatch { width: 84%; height: 7px; border-radius: 9px; }
 .background-swatch {
   width: 38px;

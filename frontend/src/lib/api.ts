@@ -255,10 +255,11 @@ export const batchReportUrl = (cfg: SrConfig, goalId: string): string =>
 export async function apiRepairQualityReport(cfg: SrConfig, goalId: string, signal: AbortSignal) {
   const report = await timedJson<{
     kind: 'repair_quality';
-    totals: Record<'total' | 'qualified' | 'manual' | 'processing', number>;
-    items: { images?: Partial<Record<'pan' | 'nosr', string>> }[];
+    totals: Record<'total' | 'qualified' | 'manual' | 'processing', number> & { no_repair?: number };
+    items: { scene_thumbnail?: string; images?: Partial<Record<'pan' | 'nosr', string>> }[];
   }>(batchReportUrl(cfg, goalId), { signal });
   for (const row of report.items) {
+    if (row.scene_thumbnail) row.scene_thumbnail = apiUrl(cfg, row.scene_thumbnail);
     for (const role of ['pan', 'nosr'] as const) {
       const url = row.images?.[role];
       if (row.images && url) row.images[role] = apiUrl(cfg, url);
@@ -530,6 +531,7 @@ export type PlatformSseEvent =
 
 /** 队列任务（GET /api/queue 行；params 已按契约投影子集）。 */
 export interface QueueTask {
+  sr_elapsed_seconds?: number | null;
   task_id: number;
   fingerprint: string;
   session_id: string | null;

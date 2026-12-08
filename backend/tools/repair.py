@@ -89,11 +89,10 @@ def _prepare(ctx, scope, mode, strategy, detection_method, mask_policy, title,
             return err(
                 "这条消息没有绑定 Viewer 工作区；请先打开本地、上传或服务器影像，"
                 "不要用场景库检索代替当前工作区。")
-        kwargs = {}
+        kwargs = {'mask_draw_strategy': ctx.preferences.get('mask_draw_strategy', 'balanced')}
+        detection_method = "ssim"
         if ctx.preferences:
-            detection_method=ctx.preferences['detection_method']
             kwargs.update(tone_weight=ctx.preferences['tone_weight'],skip_completed=ctx.preferences['skip_completed'])
-            kwargs['mask_draw_strategy'] = ctx.preferences.get('mask_draw_strategy', 'balanced')
             kwargs['auto_approve_mask'] = ctx.preferences.get('auto_approve_mask')
             if mask_policy == 'auto' and ctx.preferences.get('require_mss_land') is False:
                 mask_policy = 'auto_diff'
@@ -110,7 +109,8 @@ def _prepare(ctx, scope, mode, strategy, detection_method, mask_policy, title,
             current=ctx.current, selected_images=ctx.selected_images,
             scope=scope, mode=mode, strategy=strategy,
             detection_method=detection_method, mask_policy=mask_policy,
-            title=title, created_by=source, raster_runner=ctx.raster_runner, **kwargs)
+            title=title, created_by=source, raster_runner=ctx.raster_runner,
+            workbench_ssim=True, **kwargs)
         if 'confirm_before_start' in ctx.preferences:
             plan = {**plan, "launch_policy": "confirm" if ctx.preferences['confirm_before_start'] else "auto"}
         return ok(plan)
@@ -340,8 +340,8 @@ _PREPARE_PARAMS = {
             "description": "掩码策略：automatic 自动生成，review 在提交前等待人工复核；智能对比固定进入 review。",
         },
         "detection_method": {
-            "type": "string", "enum": ["absdiff", "ssim", "smart"], "default": "ssim",
-            "description": "检测方法：ssim 结构差异（默认）、absdiff 像素差异、smart 实验性智能对比。",
+            "type": "string", "enum": ["ssim"], "default": "ssim",
+            "description": "使用工作台整景 SSIM 差异定位。",
         },
         "mask_policy": {
             "type": "string", "enum": ["auto", "existing"], "default": "auto",
@@ -559,12 +559,12 @@ def inspection_result_view(result):
 
 
 def inspection_tool(snapshot,store,session_id,*,raster_runner=None,on_progress=None):
-    """Read-only, paged DN inspection. No MaskBuilder, repair plan or Goal."""
+    """Read-only, paged workbench SSIM inspection."""
     from backend.services import batch_manifest,batch_detector,agent_repair_settings
     from backend.api.paths import scene_id_abs
     from urllib.parse import quote
     settings=agent_repair_settings.normalize((snapshot or {}).get('agent_repair_settings')) or {}
-    method = settings.get('detection_method', 'ssim')
+    method = "ssim"
     frozen=snapshot or {};manifests={}
     def run(scope='workspace',cursor=0,limit=5):
         if scope not in ('workspace','current','selection') or type(cursor) is not int or cursor<0 or type(limit) is not int or not 1<=limit<=5:
@@ -596,7 +596,9 @@ def inspection_tool(snapshot,store,session_id,*,raster_runner=None,on_progress=N
                         raise ValueError('没有可质检的服务端影像，请先解析影像与 NOSR 配对')
                     imported=batch_manifest.import_manifest(text='',sources=sources,mode='production',
                         detection_method=method,tone_weight=settings.get('tone_weight',True),
-                        skip_completed=settings.get('skip_completed',True))
+                        skip_completed=settings.get('skip_completed',True),
+                        mask_draw_strategy=settings.get('mask_draw_strategy','balanced'),
+                        workbench_ssim=True)
                     manifest = batch_manifest.load_manifest(imported['manifest_ref'])
                     for diagnostic in manifest['diagnostics']:
                         code = diagnostic.get('code')
@@ -621,6 +623,8 @@ def inspection_tool(snapshot,store,session_id,*,raster_runner=None,on_progress=N
                 try:
                     detected=raster_runner(inspect) if raster_runner else inspect()
                     candidates=detected.get('candidates') or []
+                    analysis = detected.get('analysis') or {}
+                    detected_count = analysis.get('detected_regions', len(candidates))
                     images={'pan': '/api/scenes/'+quote(scene_id_abs(item['target_image']['path']),safe='')+'/preview?div=16',
                         'nosr':'/api/scenes/'+quote(scene_id_abs(item['reference_image']['path']),safe='')+'/preview?div=16'}
                     # Only a bounded local crop, never the full difference PNG.
@@ -628,22 +632,26 @@ def inspection_tool(snapshot,store,session_id,*,raster_runner=None,on_progress=N
                     if thumbnail:
                         images['difference']=thumbnail
                     rows.append({'item_id':item['item_id'],'name':item['name'],'ordinal':item['ordinal'],
-                        'status':'candidates' if candidates else 'no_candidate','candidate_count':len(candidates),
+                        'status':'candidates' if detected_count else 'no_candidate','candidate_count':detected_count,
+                        'draw_count':len(candidates),
+                        'draw_truncated':bool((detected.get('candidate_accounting') or {}).get('budget_exhausted')),
+                        'source_revisions':[item['target_image'].get('revision'), item['reference_image'].get('revision')],
                         'images':images,
-                        'source':'real-dn-grid','candidates':[{'candidate_id':c['candidate_id'],'bbox':c.get('bbox'),'label':c.get('label')} for c in candidates[:12]],
+                        'source':analysis.get('source'),'candidates':[{'candidate_id':c['candidate_id'],'bbox':c.get('bbox'),'label':c.get('label')} for c in candidates[:12]],
                         'candidates_truncated':len(candidates)>12})
                 except Exception as exc:
                     rows.append({'item_id':item['item_id'],'name':item['name'],'ordinal':item['ordinal'],
                                  'status':'failed','reason':str(exc)[:300]})
             next_cursor=cursor+len(rows)
             return ok({'kind':'repair_inspection.v1','inspection_only':True,'detection_method':method,
-                'tone_weight':settings.get('tone_weight',True),'scope':scope,'cursor':cursor,
+                'tone_weight':settings.get('tone_weight',True),
+                'mask_draw_strategy':settings.get('mask_draw_strategy','balanced'),'scope':scope,'cursor':cursor,
                 'total':len(items),'items':rows,'diagnostics':manifest.get('diagnostics',[]),
                 'requested_total':requested,'not_inspected':omitted,
                 'has_more':next_cursor<len(items),'next_cursor':next_cursor if next_cursor<len(items) else None,
                 'note':'只读检测候选，不代表确认缺陷；未生成掩码、修复计划、Goal 或 SR 作业'})
         except (ValueError,OSError) as exc:return err(str(exc))
-    return Tool(name='inspect_repair_workspace',description='仅质检：对本消息冻结的 Viewer PAN/NOSR 读取真实 DN 并复用差异检测。整批使用 limit=5，从 cursor=0 按 next_cursor 继续直到 has_more=false。直接调用工具，避免逐页播报快照字段、游标和分页计划。全部分页收齐后界面自动展示总表。返回候选与失败/跳过事实，不生成掩码、计划或 SR 作业。',
+    return Tool(name='inspect_repair_workspace',description='仅质检：对本消息冻结的 Viewer PAN/NOSR 执行工作台整景 SSIM 差异定位。整批使用 limit=5，从 cursor=0 按 next_cursor 继续直到 has_more=false。直接调用工具，避免逐页播报快照字段、游标和分页计划。全部分页收齐后界面自动展示总表。返回候选与失败/跳过事实，不生成掩码、计划或 SR 作业。',
         result_protected_fields=('next_cursor',), result_record_fields=('items',),
         result_formatter=inspection_result_view,
         params_schema={'type':'object','properties':{'scope':{'type':'string','enum':['workspace','current','selection']},

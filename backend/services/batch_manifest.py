@@ -423,7 +423,7 @@ def import_manifest(*, data: Optional[bytes] = None, text: Optional[str] = None,
                     sources: Optional[list[dict]] = None, strategy: str = "automatic",
                     detection_method: str = "absdiff", smart_options: Optional[dict] = None,
                     tone_weight: bool = False, skip_completed: bool = False,
-                    mask_draw_strategy: str = "fine") -> dict:
+                    mask_draw_strategy: str = "fine", workbench_ssim: bool = False) -> dict:
     """Freeze a QC TXT import; no Goal is created here."""
     if data is not None:
         raw = bytes(data)
@@ -527,6 +527,9 @@ def import_manifest(*, data: Optional[bytes] = None, text: Optional[str] = None,
                 "max_edge":2048,"min_area_px":64,"margin":"standard","version":"shared-difference.v1"}
             if detection_method != "absdiff":
                 item["config"]["detection"]["method"] = detection_method
+            if workbench_ssim and detection_method == "ssim":
+                from backend.services.batch_difference import WORKBENCH_SSIM
+                item["config"]["detection"]["version"] = WORKBENCH_SSIM
             item['config']['detection']['tone_weight']=tone_weight
             item['config']['detection']['mask_draw_strategy']=mask_draw_strategy
             if detection_method == "smart":

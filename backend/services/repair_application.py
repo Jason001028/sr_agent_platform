@@ -483,6 +483,7 @@ def prepare_repair(
     tone_weight: bool = False,
     skip_completed: bool = False,
     raster_runner=None,
+    workbench_ssim: bool = False,
 ) -> dict:
     """Validate targets and persist a confirmable repair plan.  No SR side effect."""
     mode = str(mode or "demo").strip().lower()
@@ -600,7 +601,7 @@ def prepare_repair(
                 text="", mode=mode, sources=sources, strategy=strategy,
                 detection_method=import_detection,
                 smart_options=smart_options,tone_weight=tone_weight,skip_completed=skip_completed,
-                mask_draw_strategy=mask_draw_strategy)
+                mask_draw_strategy=mask_draw_strategy, workbench_ssim=workbench_ssim)
         except batch_manifest.ManifestError as exc:
             raise RepairError(str(exc)) from exc
         try:

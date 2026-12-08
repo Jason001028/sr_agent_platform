@@ -13,6 +13,7 @@ from backend.services import (
     scene_resolve, scene_search, slurm,
 )
 from backend.services.repair_workspace import item_summary, safe
+from backend.services.goal_runtime import TERMINAL as TERMINAL_GOAL_STATUSES
 from backend.services.spatial_identity import resource_identity
 from backend.tools.contract import Tool, ok
 from SR_code.variants import repair_sr, verify_sr_run
@@ -166,7 +167,7 @@ def _history(store, session_id, scene, body, nosr, backup_names, mask, mask_path
                           or row['checkpoint'].get('unknown_checks'))
                          and row['status'] not in batch_snapshot.CONVERGED), None)
     attention = next((row for row in items if row['status'] in {'AWAITING_REVIEW', 'REVIEW_REJECTED', 'BLOCKED'}
-                      or (row['status'] in _ITEM_ACTIVE and row['goal_status'] != 'CANCELLED')), None)
+                      or (row['status'] in _ITEM_ACTIVE and row['goal_status'] not in TERMINAL_GOAL_STATUSES)), None)
     item = unknown_item or attention or (items[0] if items else None)
     if item:
         summary = item_summary(store, item)
@@ -174,6 +175,8 @@ def _history(store, session_id, scene, body, nosr, backup_names, mask, mask_path
         result.update(goal_id=item['goal_id'], item_id=item['item_id'], item_status=item['status'],
                       item_reason=summary['error'], review_status=summary['review_status'],
                       review_evidence='recorded_not_revalidated')
+        result['active_batch'] = (item['status'] in _ITEM_ACTIVE
+                                  and item['goal_status'] not in TERMINAL_GOAL_STATUSES)
         if result['job_status'] is None:
             result['job_status'] = summary['job_status']
         if checkpoint.get('mask') and checkpoint['mask'].get('sha256'):
@@ -323,7 +326,14 @@ def inspect_gf_repair_context(current, store, session_id, preferences, *, raster
         return finish(history_status, 'reconcile_repair_history', 'unresolved_history',
                       '修复锁、备份、作业或历史记录存在未决状态，请核对原作业及发布回执')
     if history_status == 'active_work':
-        return finish(history_status, 'query_existing_repair', 'repair_in_progress', '本景已有进行中修复，请查询或等待')
+        if history.get('active_batch') and history.get('goal_id'):
+            return finish(history_status, 'query_existing_repair', 'repair_in_progress',
+                          '本景已有当前会话的修复批次，可查询批次进度')
+        if history.get('active_job') and history.get('job_id') is not None:
+            return finish(history_status, 'query_existing_job', 'repair_in_progress',
+                          '本景已有当前会话可读取的 SR Job，可查询作业状态')
+        return finish(history_status, 'wait_for_existing_repair', 'repair_in_progress',
+                      '本景已有进行中修复，当前会话没有可查询的批次或作业，请等待原修复结束')
     if history_status == 'blocked':
         reason = {'AWAITING_REVIEW': '本景等待人工质量审核',
                   'REVIEW_REJECTED': '本景人工审核已驳回，请核对审核意见',
@@ -385,5 +395,6 @@ def bound_tool(snapshot, store, session_id, preferences, *, raster_runner=None):
     return Tool(TOOL_NAME,
                 '只读体检本条消息当前绑定的 GF 影像。检查或修复当前 GF、核对生产阶段/PAN/NOSR/掩码/历史作业和准入时优先用。'
                 '返回可准备的计划类型及下一步。默认自动生成掩码，只在盘阵有合规掩码时报告复用选项。'
+                '按 next_action 和当前会话返回的标识查询；plan_id 不能用于查询批次。'
                 '不分析缺陷像素，不搜索场景库，不创建计划，不提交 SR，不作人工验收。',
                 {'type': 'object', 'properties': {}, 'additionalProperties': False}, inspect)

@@ -138,6 +138,11 @@ def enqueue(store,goal,item,lease,task,verification, *, binding=None, effect=Non
         binding = make_binding(item, task, verification)
     rid=_hash({"goal":goal["goal_id"],"item":item["item_id"],"binding":binding})
     regions=[{"region_id":c["candidate_id"],"decision":"pending","reason":"","reviewer":""} for c in binding["regions"]]
+    events = [("quality_review_ready", {"item_id": item["item_id"], "review_id": rid,
+                                        "job_id": binding["job_id"], "regions": len(regions)})]
+    closure = item["checkpoint"].get("quality_closure") or {}
+    if closure.get("publication_version") == "tuned":
+        events.append(("repair_quality_rechecked", {"item_id": item["item_id"], "job_id": binding["job_id"]}))
     with store.worker_transaction() as db:
         now=time.time()
         db.execute("INSERT OR IGNORE INTO batch_quality_reviews(review_id,goal_id,item_id,job_id,binding,regions,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
@@ -148,7 +153,7 @@ def enqueue(store,goal,item,lease,task,verification, *, binding=None, effect=Non
         updated=store.transition_goal_item(goal["goal_id"],step_id=item["step_id"],expected_version=item["version"],
             status="AWAITING_REVIEW",lease_token=lease.token,checkpoint=cp,verification=verification,
             capacity_reserved=0,next_wake_at=None,error=None,
-            extra_events=[("quality_review_ready",{"item_id":item["item_id"],"review_id":rid,"job_id":binding["job_id"],"regions":len(regions)})])
+            extra_events=events)
         if updated is None:
             raise ReviewConflict("Item changed before review enqueue")
     return updated

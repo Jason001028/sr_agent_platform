@@ -130,6 +130,9 @@ export interface TaskElapsed {
 }
 
 export function taskElapsed(t: QueueTask, nowSec: number): TaskElapsed | null {
+  if (t.sr_elapsed_seconds !== undefined) {
+    return t.sr_elapsed_seconds === null ? null : { seconds: Math.round(t.sr_elapsed_seconds), running: false };
+  }
   const start = Number(t.started_at);
   if (!Number.isFinite(start) || start <= 0) return null;
   const running = isActiveState(String(t.state));

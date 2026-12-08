@@ -403,7 +403,7 @@ def repair_report_ready(goal, items):
 def repair_report(items, goal=None):
     rows = []
     finished = []
-    totals = {"total": len(items), "qualified": 0, "manual": 0, "processing": 0}
+    totals = {"total": len(items), "qualified": 0, "no_repair": 0, "manual": 0, "processing": 0}
     for item in items:
         cp = _cp(item)
         qc = cp.get("quality_closure") or {}
@@ -413,16 +413,22 @@ def repair_report(items, goal=None):
         evidence = qc.get("evidence") or {}
         status, bucket = "处理中", "processing"
         reason = qc.get("reason")
-        if state in {"SUCCEEDED", "NO_ISSUE"} and verification_ok(item):
+        recheck = (qc.get("qc2") or {}).get("verdict")
+        base_sr_retained = qc.get("state") == "unresolved" and qc.get("publication_version") == "base_sr"
+        if state == "NO_ISSUE" and verification_ok(item):
+            status, bucket = "无需修复", "no_repair"
+            reason = "本景检测未发现需要修复的区域。"
+        elif state == "SUCCEEDED" and verification_ok(item):
             status, bucket = "已验收通过", "qualified"
-            reason = "未检出需修复区域，已完成整景验收。" if state == "NO_ISSUE" else "已完成必要验收。"
+            reason = "已完成必要验收。"
         elif state == "AWAITING_REVIEW" and qc.get("state") == "passed":
             status, reason = "质检通过·待验收", "自动质检已通过，等待人工验收。"
         elif state == "AWAITING_REVIEW":
             reason = "等待人工质检。"
         elif state in {"FAILED", "BLOCKED", "REVIEW_REJECTED", "SKIPPED"}:
             status, bucket = "需要人工处理", "manual"
-            if (qc.get("qc2") or {}).get("verdict") == "FAILED" and qc.get("restore") in {"unchanged", "restored"}:
+            if ((recheck in {"FAILED", "INCONCLUSIVE"} and base_sr_retained)
+                    or (recheck == "FAILED" and qc.get("restore") in {"unchanged", "restored"})):
                 status = "尝试修复且失败"
             reason = reason or (
                 "人工验收未通过。" if state == "REVIEW_REJECTED" else
@@ -434,8 +440,11 @@ def repair_report(items, goal=None):
             candidate_label = (
                 "版本待确认" if qc.get("restore") == "blocked" else
                 "正式原版本" if evidence.get("kind") == "baseline" else
+                "未采用的微调候选" if base_sr_retained and evidence.get("version") == "tuned" else
+                "本轮 SR 结果" if base_sr_retained else
                 "已撤销候选" if qc.get("restore") == "restored" else "未发布候选")
         rows.append({"item_id": item["item_id"], "name": item["name"], "status": status,
+                     "no_repair": bucket == "no_repair",
                      "reason": reason, "region_id": evidence.get("region_id"), "bbox": evidence.get("bbox"),
                      "candidate_label": candidate_label,
                      "has_images": bool(evidence.get("images")),

@@ -3,7 +3,7 @@ import { expect, it, vi } from 'vitest';
 import { createApp, h, nextTick, reactive } from 'vue';
 
 const stores = vi.hoisted(() => ({
-  batch: { snapshot: null as { goal: { status: string; phase: string };
+  batch: { snapshot: null as { goal: { status: string; phase: string; finished_at?: number | null; updated_at?: number };
     counts?: { eligible: number; detected: number; submitted: number; verified: number } } | null, isDone: false },
   queue: { tasks: [] as { state: string; job_id: number; updated_at?: number; finished_at?: number | null }[],
     error: null, serverNowSeconds: () => Date.now() / 1000 },
@@ -19,6 +19,75 @@ vi.mock('../../lib/gpuTelemetry', async importOriginal => ({
   fetchGpuTelemetry: stores.fetchGpu,
 }));
 import ComputePulse from '../ComputePulse.vue';
+
+it('clears a settled batch after 30 seconds even when the snapshot stays attached', async () => {
+  vi.useFakeTimers();
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+  stores.batch = reactive({ snapshot: { goal: { status: 'RUNNING', phase: 'monitoring' },
+    counts: { eligible: 1, detected: 1, submitted: 1, verified: 0 } }, isDone: false });
+  stores.queue = reactive({ ...stores.queue, tasks: [], error: null });
+  const host = document.createElement('div');
+  const app = createApp({ render: () => h(ComputePulse, { visible: true }) });
+  app.mount(host);
+  const status = () => host.querySelector('.pulse-toggle-status')?.textContent?.trim();
+  try {
+    expect(status()).toBe('运行中');
+    const finished = {
+      goal: { status: 'COMPLETED', phase: 'done', finished_at: Date.now() / 1000 },
+      counts: { eligible: 1, detected: 1, submitted: 1, verified: 1 },
+    };
+    stores.batch.snapshot = finished;
+    stores.batch.isDone = true;
+    await nextTick();
+    expect(status()).toBe('已完成');
+    expect(host.querySelector('.pulse-tracks')).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(status()).toBe('已完成');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(status()).toBe('空闲');
+    expect(host.querySelector('.pulse-tracks')).toBeNull();
+    stores.batch.snapshot = { ...finished, goal: { ...finished.goal, updated_at: Date.now() / 1000 } };
+    await nextTick();
+    expect(status()).toBe('空闲');
+    expect(stores.batch.snapshot.goal.status).toBe('COMPLETED');
+  } finally {
+    app.unmount();
+    hidden.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it('shows a recently completed single SR job until the next job takes priority', async () => {
+  vi.useFakeTimers();
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+  stores.batch = reactive({ snapshot: null, isDone: false });
+  const first = { state: 'COMPLETED', job_id: 42, finished_at: Date.now() / 1000 };
+  stores.queue = reactive({ ...stores.queue, tasks: [first], error: null });
+  const host = document.createElement('div');
+  const app = createApp({ render: () => h(ComputePulse, { visible: true }) });
+  app.mount(host);
+  const status = () => host.querySelector('.pulse-toggle-status')?.textContent?.trim();
+  try {
+    expect(status()).toBe('已完成');
+    expect(host.querySelector('.pulse-job')?.textContent).toContain('Job #42');
+    await vi.advanceTimersByTimeAsync(5000);
+    stores.queue.tasks = [first, { state: 'PENDING', job_id: 43 }];
+    await nextTick();
+    expect(status()).toBe('排队中');
+    expect(host.querySelector('.pulse-job')?.textContent).toContain('Job #43');
+    await vi.advanceTimersByTimeAsync(1000);
+    stores.queue.tasks[1] = { state: 'COMPLETED', job_id: 43, finished_at: Date.now() / 1000 };
+    await nextTick();
+    expect(status()).toBe('已完成');
+    expect(host.querySelector('.pulse-job')?.textContent).toContain('Job #43');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(status()).toBe('空闲');
+  } finally {
+    app.unmount();
+    hidden.mockRestore();
+    vi.useRealTimers();
+  }
+});
 
 it('filters blocked history while following active SR jobs and batches', async () => {
   const historical = { goal: { status: 'BLOCKED', phase: 'blocked' } };

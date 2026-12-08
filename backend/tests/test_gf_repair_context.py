@@ -226,7 +226,10 @@ def test_task_ownership_active_and_unknown_and_backup(setup):
     data = inspect(bind(setup))
     assert data['status'] == 'active_work'
     assert data['repair_history']['active_job'] and data['repair_history'].get('job_id') is None
-    assert inspect(bind(setup, session_id=other))['repair_history']['job_id'] == 412
+    assert data['execution']['next_action'] == 'wait_for_existing_repair'
+    own = inspect(bind(setup, session_id=other))
+    assert own['repair_history']['job_id'] == 412
+    assert own['execution']['next_action'] == 'query_existing_job'
     store.put_sr_task('running', params, session_id=other, status='FAILED', job_id=412)
     store.put_sr_task('unknown', params, session_id=sid, status='new')
     data = inspect(bind(setup))
@@ -286,6 +289,17 @@ def test_scene_item_review_is_scoped_to_its_session(setup, state, decision):
     other = inspect(bind(setup, session_id=store.create_session()))
     assert other['repair_history']['review_status'] is None
     assert 'goal_id' not in other['repair_history']
+
+
+def test_current_session_active_batch_supplies_a_queryable_goal(setup):
+    store, sid, scene, _, _ = setup
+    goal = store.create_batch_goal(title='active', request_key='active', content_sha256='hash',
+        checkpoint={'workflow': 'batch', 'mode': 'production'}, session_id=sid,
+        items=[{'item_id': 'i1', 'ordinal': 1, 'name': scene.name, 'status': 'PENDING',
+                'checkpoint': {'scene_ref': scene.as_posix()}}])
+    data = inspect(bind(setup))
+    assert data['execution']['next_action'] == 'query_existing_repair'
+    assert data['repair_history']['goal_id'] == goal['goal_id']
 
 
 def test_existing_plan_is_reported_without_mutation(setup):

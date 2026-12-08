@@ -16,6 +16,16 @@ function mount(states: ActivityState[]) {
   app=createApp(()=>h(AgentActivityTimeline,state)); app.mount(el); return state;
 }
 afterEach(()=>{app?.unmount();el?.remove();activityDisclosure.clear();});
+it('limits the summary to 32 characters and preserves the full text in details', async () => {
+  const state = mount(['success']);
+  const summary = '遥感影像操作结果'.repeat(8);
+  state.group.steps[0].summary = summary;
+  await nextTick();
+  const label = el.querySelector('.step-label')!;
+  expect(Array.from(label.textContent!)).toHaveLength(32);
+  expect(label.textContent).toMatch(/…$/);
+  expect(el.querySelector('.step-details')?.textContent).toContain(summary);
+});
 it('collapses successful groups and expands exact steps on demand', async()=>{
   mount(['success','success']); await flush();
   expect(el.textContent).toContain('已完成 2 项操作'); expect(el.querySelectorAll('li:not([hidden])')).toHaveLength(0);

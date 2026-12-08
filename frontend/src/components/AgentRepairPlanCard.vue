@@ -31,8 +31,6 @@ import { batchDisplayProgress, displayPercent } from '../lib/batchDisplayProgres
 import { repairPlanData } from '../lib/repairPlan';
 import { agentRepairSettings } from '../lib/agentRepairSettings';
 import AgentRepairToolCalls from './AgentRepairTrajectory.vue';
-import type { RepairToolStep } from '../lib/repairTrajectory';
-import { toolPayload } from '../lib/agentActivity';
 import { requestQualityReview, requestMaskReview } from '../lib/batchDock';
 import router from '../router';
 import { goalStatusLabel, itemStatusLabel } from '../lib/batchUi';
@@ -41,7 +39,6 @@ import type { MissionItem } from '../lib/batchMission';
 
 const props = defineProps<{ data: unknown; autoStart?: boolean; developerMode?: boolean }>();
 const emit = defineEmits<{ planRevised: [plan: RepairPlan]; toolCallsUpdated: [] }>();
-const executionBody = ref<HTMLElement | null>(null);
 const developerMode = computed(() => props.developerMode ?? isDeveloperMode());
 const chat = useChatStore();
 const batch = useBatchGoalStore();
@@ -102,7 +99,6 @@ const counts = computed(() => linkedSnapshot.value?.counts ?? status.value?.coun
 const progress = computed(() => linkedSnapshot.value?.progress ?? status.value?.progress ?? null);
 const quality = computed(() => linkedSnapshot.value?.quality ?? status.value?.quality);
 const items = computed<RepairStatusItem[]>(() => status.value?.items ?? []);
-const itemsById = computed(() => new Map(items.value.map(item => [item.item_id, item])));
 const showToolRecords = computed(() => {
   const owner = status.value?.goal?.execution_owner;
   return !!goalId.value && (!owner || owner === 'local_agent');
@@ -191,6 +187,19 @@ const resultReady = computed(() => {
 });
 const stage = computed<'plan' | 'running' | 'done'>(() =>
   !started.value ? 'plan' : resultReady.value ? 'done' : 'running');
+const hasInlineResult = computed(() => stage.value === 'done'
+  && !!(linkedSnapshot.value?.report?.repair_quality || status.value?.report?.repair_quality));
+const closingMessage = computed(() => {
+  if (stage.value !== 'done' || plan.value?.mode !== 'production') return '';
+  const reference = '具体请查看上方修复结果卡片。';
+  if (goalStatus.value === 'CANCELLED') return '本轮修复已取消，已处理影像和中止记录' + reference;
+  if (goalStatus.value === 'FAILED' || goalStatus.value === 'BLOCKED') {
+    return '本轮修复已停止，失败或受阻的影像' + reference;
+  }
+  if (!settled.value) return '本轮自动修复已结束，待审核影像' + reference;
+  return '本轮修复处理已结束，逐景结果和质检记录请查看上方修复结果卡片。';
+});
+watch(closingMessage, text => { if (text) emit('toolCallsUpdated'); });
 
 const modeLabel = computed(() => plan.value?.mode === 'production' ? '真实 SR' : '历史演示 / Fake SR');
 const confirmed = computed(() => plan.value?.status === 'CONFIRMED' || plan.value?.status === 'STARTED');
@@ -255,14 +264,12 @@ const blockedReason = computed(() => {
   if (!p.execution?.allowed) return p.execution?.reason || '当前执行环境不允许启动修复';
   return '';
 });
-const detailsOpen = ref(false), conflictsOpen = ref(false), preparing = ref(false);
+const preparing = ref(false);
 const conflicts = computed(() => plan.value?.blocking ?? []);
 const firstConflict = computed(() => conflicts.value.find(r => r.code === 'pan_backup_exists') ?? conflicts.value[0]);
 const landBlock = computed(() => conflicts.value.find(row => row.code === 'land_constraint_unavailable'));
 const otherConflicts = computed(() => conflicts.value.filter(r => r !== firstConflict.value));
 const firstConflictLabel = computed(() => [firstConflict.value?.name, firstConflict.value?.filename].filter(Boolean).join(' · '));
-const historical = computed(() => ['EXPIRED', 'SUPERSEDED'].includes(planStatus.value) || plan.value?.mode !== 'production');
-const historyExpanded = ref(false);
 const canExclude = computed(() => conflicts.value.some(r => r.code === 'pan_backup_exists' && r.scene_ref && Number.isInteger(r.line)));
 const copyNotice = ref('');
 const primaryFeedback = computed(() => preparing.value ? '正在重新准备…'
@@ -272,7 +279,7 @@ const primaryFeedback = computed(() => preparing.value ? '正在重新准备…'
   : canExclude.value && planStatus.value === 'BLOCKED' ? '排除冲突项并重新准备' : '确认并启动');
 async function copyConflictPath() {
   try { await navigator.clipboard.writeText(firstConflict.value?.conflict_path || firstConflict.value?.scene_ref || ''); copyNotice.value = '已复制路径'; }
-  catch { copyNotice.value = '复制失败，请在详情中复制'; detailsOpen.value = true; }
+  catch { copyNotice.value = '复制失败，请手动选择路径复制'; }
 }
 async function excludeConflicts() {
   const p = plan.value;
@@ -289,7 +296,6 @@ async function excludeConflicts() {
     autoStartRequested = true;
     resetTargets(); plan.value = next; status.value = null; synchronized.value = false;
     emit('planRevised', next);
-    detailsOpen.value = false; conflictsOpen.value = false;
     await refreshStatus();
   } catch (e) { error.value = e instanceof Error ? e.message : String(e); }
   finally { preparing.value = false; }
@@ -308,12 +314,24 @@ const stateLabel = computed(() => {
     if (planStatus.value === 'SKIPPED') return '已跳过';
     if (planStatus.value === 'EXPIRED' || planStatus.value === 'SUPERSEDED') return '已失效';
     if (!plan.value?.execution?.allowed) return '暂不可执行';
+    if (props.autoStart && !confirmed.value) return '计划已就绪';
     return confirmed.value ? '已确认' : '待确认';
   }
   if (goalStatus.value) {
     if (terminalMission(goalStatus.value) && !settled.value) return '收尾中';
     if (phase.value === 'waiting_quality_review') return '等待人工验收';
     if (phase.value === 'waiting_review') return '等待掩码复核';
+    if (['RUNNING', 'WAITING_EXTERNAL', 'VERIFYING'].includes(goalStatus.value)) {
+      const rows = linkedSnapshot.value?.todos ?? items.value;
+      if (rows.some(row => row.status === 'DETECTING' && ['MASK_PENDING', 'BUILDING_MASK'].includes(row.phase ?? ''))) return '生成掩码';
+      if (rows.some(row => row.status === 'DETECTING' || row.status === 'OPENING')) return '检测中';
+      if (rows.some(row => row.status === 'VERIFYING')) return '回检中';
+      if (rows.some(row => row.status === 'SUBMITTING')) return '提交超分';
+      if (rows.some(row => row.status === 'WAITING_SR' && row.job_id != null)) {
+        return plan.value?.mode === 'production' ? '等待外部超分' : '等待演示结果';
+      }
+      if (goalStatus.value === 'WAITING_EXTERNAL') return '等待后台处理';
+    }
     if (goalStatus.value === 'COMPLETED' && plan.value?.mode !== 'production') {
       return '演示完成';
     }
@@ -324,18 +342,11 @@ const stateLabel = computed(() => {
 const stateTone = computed(() => {
   if (['FAILED', 'BLOCKED'].includes(goalStatus.value) || ['BLOCKED'].includes(planStatus.value)) return 'error';
   if (goalStatus.value === 'CANCELLED' || goalStatus.value === 'PAUSED') return 'quiet';
-  if (stage.value === 'done') {
-    // Computation being over is not human acceptance.  Keep a waiting/rejected
-    // production review visually distinct from a finished, approved result.
-    if (rejectedReviews.value) return 'error';
-    if (plan.value?.mode === 'production' && pendingReviews.value > 0) return 'active';
-    return 'done';
-  }
   return 'active';
 });
 /* Rotation indicates an ongoing workflow, including mask review and external
  * execution; it does not assert that a GPU is busy or quality has passed. */
-const stateIcon = computed<'running' | 'paused' | 'waiting' | 'done' | 'failed' | 'idle'>(() => {
+const stateIcon = computed<'running' | 'paused' | 'waiting' | 'failed' | 'idle'>(() => {
   if (['FAILED', 'BLOCKED'].includes(goalStatus.value) || planStatus.value === 'BLOCKED'
     || rejectedReviews.value > 0) return 'failed';
   if (['PAUSED', 'CANCELLED'].includes(goalStatus.value)) return 'paused';
@@ -346,10 +357,6 @@ const stateIcon = computed<'running' | 'paused' | 'waiting' | 'done' | 'failed' 
   if (['QUEUED', 'RETRY_WAIT', 'WAITING_USER'].includes(goalStatus.value)
     || phase.value === 'waiting_review' || phase.value === 'waiting_quality_review'
     || (terminalMission(goalStatus.value) && !settled.value)) return 'waiting';
-  if (stage.value === 'done') {
-    if (plan.value?.mode === 'production' && pendingReviews.value > 0) return 'waiting';
-    return 'done';
-  }
   return 'idle';
 });
 const currentItem = computed(() => {
@@ -395,10 +402,6 @@ const productReviews = computed(() => {
   const row = status.value?.quality_products;
   return row ? row.approved + row.rejected + row.pending : 0;
 });
-const productPending = computed(() => status.value?.quality_products?.pending ?? 0);
-const noCandidatePending = computed(() => Math.max(0, pendingReviews.value - productPending.value));
-/** Backend-owned acceptance verdict; never inferred from a green status. */
-const qualityPassed = computed(() => status.value?.acceptance?.quality_passed === true);
 /** Only a scene with a bound quality review that still needs a decision is
  *  auditable.  A pre-submit ``MASK_READY`` mask review is a different gate;
  *  a session already rejected as a whole is historical, not pending work. */
@@ -429,57 +432,6 @@ const productCount = computed(() => {
  *  falling back to the original PAN. */
 const resultItem = computed<RepairStatusItem | null>(() =>
   items.value.find(item => !!item.output_path) ?? null);
-const outcomeWord = computed(() => {
-  if (goalStatus.value === 'CANCELLED') return '已取消';
-  if (goalStatus.value === 'FAILED') return '失败';
-  if (goalStatus.value === 'BLOCKED') return '受阻';
-  return '计算已结束';
-});
-const summary = computed(() => {
-  const c = counts.value;
-  if (!resultReady.value || !c || !plan.value) return '';
-  const demo = plan.value.mode !== 'production';
-  const success = demo ? '通过演示契约验证' : '生成修复产物并完成文件契约验证';
-  let text = `本批次 ${c.total} 景影像的${demo ? '演示 / Fake SR' : '超分'} ${outcomeWord.value}，`;
-  text += `${productCount.value} 景${success}`;
-  if (c.no_issue) text += `，${c.no_issue} 景无需修复`;
-  if (c.failed + c.blocked) text += `，${c.failed + c.blocked} 景失败或受阻`;
-  if (c.excluded) text += `，${c.excluded} 景按清单排除`;
-  text += '。';
-  if (demo) {
-    text += '演示 / Fake SR 不产生真实 SR 产物，结果只证明契约链路，'
-      + '不代表真实 SR 质量验收。';
-    return text;
-  }
-  if (pendingReviews.value) {
-    text += `${pendingReviews.value} 景等待人工质量复核`;
-    if (regionCounts.value?.pending) {
-      text += `（${regionCounts.value.pending} 个区域待审）`;
-    }
-    text += '。';
-  }
-  if (noCandidatePending.value) {
-    text += `${noCandidatePending.value} 景未检出候选，等待整景人工确认（不生成 SR 产物）。`;
-  }
-  if (rejectedReviews.value) {
-    text += `${rejectedReviews.value} 景人工审核驳回，需人工处理。`;
-  }
-  const reviewed = approvedReviews.value + pendingReviews.value + rejectedReviews.value;
-  if (qualityPassed.value && productReviews.value) {
-    text += '全部必要区域已通过人工质量审核，修复质量验收完成。';
-  } else if (qualityPassed.value) {
-    text += reviewed
-      ? '未检出候选的场景已完成整景人工确认，本批次没有需要修复的产物。'
-      : '本批次没有需要人工质量验收的修复产物。';
-  } else if (reviewed && approvedReviews.value === reviewed) {
-    text += '已审核区域均已通过，但批次仍有未完成的修复或失败项，不能宣告最终验收。';
-  } else if (reviewed) {
-    text += 'SR 计算完成不等于质量审核通过，请以逐区域人工验收为准。';
-  } else {
-    text += '本批次没有需要人工质量验收的修复产物。';
-  }
-  return text;
-});
 
 function scheduleStatusRefresh(delay = 800): void {
   if (disposed || refreshTimer != null) return;
@@ -545,23 +497,6 @@ async function startPlan(automatic = false): Promise<void> {
       error.value = (automatic ? '自动启动失败：' : '') + (e instanceof Error ? e.message : String(e));
     }
   } finally { launchRequestedHere = false; }
-}
-async function focusProgress(): Promise<void> {
-  const gid = goalId.value;
-  if (!gid) return;
-  if (batch.goalId !== gid) {
-    const ok = await batch.selectGoal(gid);
-    if (!ok) { error.value = '无法打开该任务，请稍后重试。'; return; }
-  }
-  if (disposed || goalId.value !== gid) return;
-  await nextTick();
-  const target = executionBody.value;
-  if (target) {
-    const details = target.querySelector<HTMLDetailsElement>('.execution-details');
-    if (details) details.open = true;
-  }
-  target?.focus({ preventScroll: true });
-  target?.scrollIntoView?.({ block: 'start' });
 }
 async function openMaskReview(itemId?: string): Promise<void> {
   const canOpen = () => itemId ? needsItemMaskReview(itemId) : needsMaskReview.value;
@@ -658,49 +593,6 @@ async function startReview(itemId = reviewTarget.value?.item_id, regionId?: stri
   if (effect) requestQualityReview(itemId, regionId, gid, undefined, true);
   else requestQualityReview(itemId, regionId, gid);
 }
-async function locateToolScene(item: RepairStatusItem): Promise<void> {
-  const gid = goalId.value;
-  const path = item.image_path;
-  if (!gid || !path) return;
-  try {
-    if (batch.goalId !== gid && !await batch.selectGoal(gid)) throw new Error('无法打开该任务，请稍后重试。');
-    if (disposed || goalId.value !== gid || batch.goalId !== gid) return;
-    const problem = await batch.openItem({ item_id: item.item_id, image_path: path, overlay_ready: item.overlay_ready });
-    if (disposed || goalId.value !== gid) return;
-    if (problem) error.value = problem;
-    else await router.push('/viewer');
-  } catch (e) { if (!disposed && goalId.value === gid) error.value = e instanceof Error ? e.message : String(e); }
-}
-function toolAction(step: RepairToolStep) {
-  if (step.name === 'submit_repair_item' && step.state === 'success') {
-    const job = toolPayload(step.result)?.job_id;
-    if ((typeof job === 'number' || typeof job === 'string') && /^\d+$/.test(String(job))) {
-      return { label: '查看作业', run: () => router.push({ name: 'queue', hash: `#queue-job-${job}` }) };
-    }
-  }
-  const item = itemsById.value.get(step.itemId);
-  if (step.state === 'success' && item) {
-    switch (step.name) {
-      case 'detect_repair_item':
-        if (toolPayload(step.result)?.kind === 'no-candidate' && item.quality_review_id) {
-          return { label: '前往复核', run: () => startReview(item.item_id) };
-        }
-        if (item.image_path) return { label: '定位本景', run: () => locateToolScene(item) };
-        break;
-      case 'build_repair_mask':
-        if (needsItemMaskReview(item.item_id)) return { label: '复核掩码', run: () => openMaskReview(item.item_id) };
-        if (item.image_path && item.overlay_ready) return { label: '查看掩码', run: () => locateToolScene(item) };
-        break;
-      case 'verify_repair_output':
-        if (item.output_path) return { label: '查看成果', run: () => openResult(item) };
-        break;
-      case 'assess_repair_effect':
-        if (item.quality_review_id) return { label: '前往验收', run: () => startReview(item.item_id) };
-        break;
-    }
-  }
-  return { label: '查看进度', run: focusProgress };
-}
 function onVisibility(): void {
   if (document.visibilityState === 'visible') scheduleStatusRefresh(0);
 }
@@ -751,14 +643,13 @@ onBeforeUnmount(() => {
     data-e2e="agent-repair-task" :data-stage="stage">
     <header class="task-head">
       <span class="task-title"><AppIcon v-if="stage !== 'plan'" name="layers" :size="18" tint /><strong>{{ stage === 'done' ? '修复结果' : stage === 'running' ? '自动修复' : '修复计划' }} · {{ targetCount }} 景</strong></span>
-      <span class="task-state">
+      <span v-if="stage !== 'done'" class="task-state">
         <span class="state-ring" :class="stateIcon" :data-state-icon="stateIcon" data-e2e="repair-state-ring" aria-hidden="true">
           <svg viewBox="0 0 20 20">
             <circle v-if="stateIcon === 'running'" class="loading-arc" cx="10" cy="10" r="8" pathLength="100" stroke-dasharray="75 25" />
             <circle v-else class="ring" cx="10" cy="10" r="8" />
             <path v-if="stateIcon === 'paused'" class="glyph" d="M8 6.5v7M12 6.5v7" />
             <path v-else-if="stateIcon === 'waiting'" class="glyph" d="M10 5.5V10l3 2.2" />
-            <path v-else-if="stateIcon === 'done'" class="glyph" d="m6.2 10.2 2.6 2.6 5-5.4" />
             <path v-else-if="stateIcon === 'failed'" class="glyph" d="m7.2 7.2 5.6 5.6m0-5.6-5.6 5.6" />
             <circle v-else-if="stateIcon === 'idle'" class="glyph-dot" cx="10" cy="10" r="1.5" />
           </svg>
@@ -771,9 +662,7 @@ onBeforeUnmount(() => {
     <section v-if="stage === 'plan'" :key="planId" class="plan-body">
       <p class="plan-meta">{{ scopeLabel }} · {{ detectionLabel }} · {{ plan.strategy.mask === 'existing' ? '已有掩码' : '自动掩码' }}{{ maskDrawLabel ? ' · ' + maskDrawLabel : '' }}</p>
       <p v-if="plan.skipped_completed?.length" class="plan-meta">已跳过 {{ plan.skipped_completed.length }} 景已有 PAN 备份的影像</p>
-      <button v-if="historical" class="list-link" :aria-expanded="historyExpanded" @click="historyExpanded = !historyExpanded">{{ historyExpanded ? '收起历史计划' : '查看历史计划' }}</button>
-      <template v-if="!historical || historyExpanded">
-      <RepairLandSummary v-if="plan.land_constraint" :plan="plan" />
+      <RepairLandSummary v-if="plan.land_constraint" :plan="plan" embedded />
       <div v-if="blockedReason" class="conflict-section">
         <strong class="conflict-title">{{ firstConflict?.code === 'pan_backup_exists' ? '检测到已有 PAN 备份' : landBlock ? '生产自动修复受阻' : '计划待处理' }}</strong>
         <template v-if="landBlock">
@@ -786,12 +675,19 @@ onBeforeUnmount(() => {
           <button v-if="firstConflict?.conflict_path || firstConflict?.scene_ref" @click="copyConflictPath">复制路径</button>
         </div>
         <p v-if="copyNotice" role="status">{{ copyNotice }}</p>
-        <button class="list-link detail-link" :aria-expanded="detailsOpen" @click="detailsOpen = !detailsOpen">{{ detailsOpen ? '收起详情' : '查看详情' }}<span class="chevron" :class="{ expanded: detailsOpen }" aria-hidden="true">›</span></button>
-        <Transition name="repair-stage"><div v-if="detailsOpen" class="conflict-details"><p>{{ firstConflict?.conflict_path }}</p><p>{{ firstConflict?.message || blockedReason }}</p></div></Transition>
-        <button v-if="conflicts.length > 1" class="list-link" :aria-expanded="conflictsOpen" @click="conflictsOpen = !conflictsOpen">{{ conflictsOpen ? '收起冲突列表' : `查看全部 ${conflicts.length} 项冲突` }}<span class="chevron" :class="{ expanded: conflictsOpen }" aria-hidden="true">›</span></button>
-        <Transition name="repair-stage"><ul v-if="conflictsOpen" class="conflict-details"><li v-for="(row, index) in otherConflicts" :key="index"><p class="conflict-name" :title="[row.name, row.filename].filter(Boolean).join(' · ')">{{ row.name }} · {{ row.filename || '待处理冲突' }}</p><details><summary>查看详情</summary><p>{{ row.conflict_path }}</p><p>{{ row.message }}</p></details></li></ul></Transition>
+        <div class="conflict-details">
+          <p v-if="firstConflict?.conflict_path">{{ firstConflict.conflict_path }}</p>
+          <p v-if="!landBlock">{{ firstConflict?.message || blockedReason }}</p>
+        </div>
+        <ul v-if="otherConflicts.length" class="conflict-details">
+          <li v-for="(row, index) in otherConflicts" :key="index">
+            <p class="conflict-name" :title="[row.name, row.filename].filter(Boolean).join(' · ')">{{ row.name }} · {{ row.filename || '待处理冲突' }}</p>
+            <p v-if="row.conflict_path">{{ row.conflict_path }}</p>
+            <p v-if="row.message">{{ row.message }}</p>
+          </li>
+        </ul>
       </div>
-      <div class="plan-footer"><button class="list-link" data-e2e="repair-targets-open" :aria-expanded="drawerOpen" @click="openTargets">查看目标清单 · {{ plan.targets.total }} 景 <span class="chevron" :class="{ expanded: drawerOpen }" aria-hidden="true">›</span></button></div>
+      <div class="plan-footer"><button class="list-link" data-e2e="repair-targets-open" aria-haspopup="dialog" @click="openTargets">查看目标清单 · {{ plan.targets.total }} 景</button></div>
       <div v-if="canExclude && planStatus === 'BLOCKED'" class="actions plan-actions"><button class="primary" data-e2e="repair-plan-exclude" :aria-busy="preparing" :disabled="preparing || !synchronized" @click="excludeConflicts"><Transition name="button-label" mode="out-in"><span :key="primaryFeedback">{{ primaryFeedback }}</span></Transition></button></div>
       <p v-if="error || launchFailure" class="warn action-error" role="alert">{{ error || launchFailure }}</p>
       <div v-if="canAct" class="actions plan-actions">
@@ -801,11 +697,15 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <button v-if="!synchronized && error" class="list-link" @click="refreshStatus">重新读取计划</button>
-      <details v-if="developerMode" class="developer-details"><summary>开发者详情</summary><pre>{{ plan }}</pre></details>
-      </template>
+      <div v-if="developerMode" class="developer-details"><pre>{{ plan }}</pre></div>
     </section>
 
-    <section v-else key="execution" ref="executionBody" class="execution-body" tabindex="-1" aria-label="修复进度">
+    <section v-else key="execution" class="execution-body"
+      :aria-label="stage === 'done' ? '修复结果' : '修复进度'">
+      <BatchResultReport v-if="hasInlineResult" :key="goalId" :snapshot="linkedSnapshot"
+        :repair-goal-id="goalId" :version="linkedSnapshot?.goal.last_seq ?? status?.goal?.version"
+        embedded @ready="emit('toolCallsUpdated')" />
+      <template v-else>
       <RepairLandSummary v-if="plan.land_constraint" :plan="plan" />
       <p v-if="plan.mode !== 'production'" class="mode-note">Demo / Fake SR · 不产生真实修复成果</p>
       <p v-if="presentation || currentItem" class="current"
@@ -820,8 +720,14 @@ onBeforeUnmount(() => {
       <p v-if="effectCounts.measured || effectCounts.blocked || effectCounts.waiting" class="overall-summary">
         效果回检 · {{ effectCounts.measured }} 景已测量 · {{ effectCounts.blocked }} 景受阻 · {{ effectCounts.waiting }} 景待完成
       </p>
-      <details class="execution-details" v-if="counts || linkedSnapshot?.todos">
-        <summary>逐景进度</summary>
+      </template>
+      <RepairLandSummary v-if="hasInlineResult && plan.land_constraint" :plan="plan" embedded />
+      <div v-if="stage === 'done' && regionCounts?.total" class="counts review-regions" data-e2e="repair-region-counts">
+        <span>待审区域 <b>{{ regionCounts.pending }}</b></span>
+        <span>区域通过 <b>{{ regionCounts.approved }}</b></span>
+        <span v-if="regionCounts.rejected" class="bad">区域驳回 <b>{{ regionCounts.rejected }}</b></span>
+      </div>
+      <section v-if="stage === 'running' && (counts || linkedSnapshot?.todos?.length)" class="execution-details" aria-label="逐景进度">
       <AgentTodoList v-if="linkedSnapshot?.todos" :rows="linkedSnapshot.todos"
         :label="todoLabel" :describe="describeTodo" :group="todoGroup">
         <template #default="{ row }">
@@ -836,14 +742,8 @@ onBeforeUnmount(() => {
         </template>
       </AgentTodoList>
       <BatchProgressTracks :counts="counts" :demo="plan.mode !== 'production'" />
-      </details>
-      <div v-if="stage === 'done' && regionCounts?.total" class="counts review-regions" data-e2e="repair-region-counts">
-        <span>待审区域 <b>{{ regionCounts.pending }}</b></span>
-        <span>区域通过 <b>{{ regionCounts.approved }}</b></span>
-        <span v-if="regionCounts.rejected" class="bad">区域驳回 <b>{{ regionCounts.rejected }}</b></span>
-      </div>
-      <template v-if="stage === 'done'">
-        <p class="summary" data-e2e="repair-result-summary">{{ summary }}</p>
+      </section>
+      <template v-if="stage === 'done' && !hasInlineResult">
         <dl class="result-counts">
           <div><dt>{{ plan.mode === 'production' ? '修复产物' : '演示验证' }}</dt><dd>{{ productCount }}</dd></div>
           <div><dt>无需修复</dt><dd>{{ counts?.no_issue ?? 0 }}</dd></div>
@@ -858,8 +758,8 @@ onBeforeUnmount(() => {
       </p>
       <p v-if="error" class="warn">{{ error }}</p>
       <p v-if="controlNotice" class="note" role="status">{{ controlNotice }}</p>
-      <div v-if="goalId || resultItem || reviewTarget" class="actions" data-e2e="repair-task-actions">
-        <button v-if="goalId" class="primary" @click="focusProgress">查看进度</button>
+      <div v-if="canTogglePause || canStop || needsMaskReview || stage === 'done' && (resultItem || reviewTarget)"
+        class="actions" data-e2e="repair-task-actions">
         <button v-if="canTogglePause" class="pause-task" :disabled="!!pausePending || cancelBusy || batch.controlBusy" @click="togglePause">
           {{ pauseLabel }}
         </button>
@@ -877,26 +777,20 @@ onBeforeUnmount(() => {
       <RepairTargetDrawer v-if="drawerOpen" :rows="targetRows" :total="plan.targets.total" :loading="drawerLoading" :error="drawerError" @close="drawerOpen = false" />
     </Transition></Teleport>
   </div>
-  <BatchResultReport v-if="linkedSnapshot?.report?.repair_quality || status?.report?.repair_quality"
-    :key="goalId" :snapshot="linkedSnapshot" :repair-goal-id="goalId"
-    :version="linkedSnapshot?.goal.last_seq ?? status?.goal?.version" />
   <div v-if="showToolRecords" class="repair-tool-record" data-e2e="repair-tool-record">
     <AgentRepairToolCalls :key="goalId" :goal-id="goalId" :live-events="batch.events ?? []"
       :following="batch.goalId === goalId && batch.syncState === 'live'" :settled="settled" :developer-mode="developerMode"
       :session-key="chat.sessionId" :rows="linkedSnapshot?.todos ?? items" :presentation="presentation"
-      @updated="emit('toolCallsUpdated')">
-      <template #action="{ step }">
-        <button type="button" class="repair-tool-action" @click="toolAction(step).run()">{{ toolAction(step).label }}</button>
-      </template>
-    </AgentRepairToolCalls>
+      @updated="emit('toolCallsUpdated')" />
   </div>
+  <slot v-if="closingMessage" name="closing" :text="closingMessage">
+    <div class="bubble assistant" data-e2e="repair-closing-message" role="status">{{ closingMessage }}</div>
+  </slot>
 </template>
 <style scoped>
-.repair-tool-action { padding:0 4px; margin-left:4px; font:inherit; color:var(--tb-primary); background:none; border:0; text-decoration:underline; cursor:pointer; }
 .repair-task { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; margin:6px 0; padding:12px; border:1px solid var(--tb-border); border-radius:12px; font-size:12px; background:var(--tb-bg); color:var(--tb-fg); min-width:0; width:100%; max-width:100%; box-sizing:border-box; overflow:hidden; }
 .plan-body, .execution-body { min-width:0; display:grid; gap:10px; }
-.execution-details > summary { color:var(--tb-muted); cursor:pointer; width:fit-content; }
-.execution-details[open] > summary { margin-bottom:6px; }
+.execution-details { display:grid; gap:6px; min-width:0; }
 .plan-facts { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px 16px; margin:0; }
 .plan-facts div { min-width:0; } .plan-facts dt { font-size:10px; color:var(--tb-muted); margin-bottom:3px; }
 .plan-facts dd { margin:0; font-weight:500; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .plan-facts dd.demo { color:var(--tb-active-fg); }
@@ -920,14 +814,12 @@ button.list-link { justify-self:start; border:0; padding:0; min-height:24px; bac
 .state-ring .glyph-dot { fill: currentColor; stroke: none; }
 .state-ring.paused { color: #7d8d85; }
 .state-ring.waiting { color: #8a6a2f; }
-.state-ring.done { color: #245b50; }
 .state-ring.failed { color: #9b5145; }
 .state-ring.running svg { animation: state-ring-spin 1200ms linear infinite; transform-origin:50% 50%; filter:blur(.35px); }
 @keyframes state-ring-spin { to { transform:rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .state-ring.running svg { animation:none; } }
 .state { font-size: 10px; line-height: 15px; padding: 0 7px; border-radius: 999px; background: #edf4ef; color: var(--accent-deep); white-space: nowrap; }
 .state.active { background: #edf4ef; color: #285b50; }
-.state.done { background: #e8f3ec; color: #245b50; }
 .state.quiet { background: var(--surface); color: var(--ink-sub); }
 .state.error { background: #f8eeeb; color: #9b5145; }
 p { margin: 0; line-height: 1.55; color: var(--ink-sub); overflow-wrap: anywhere; }
@@ -939,7 +831,6 @@ p { margin: 0; line-height: 1.55; color: var(--ink-sub); overflow-wrap: anywhere
 .counts b { color: var(--ink); font-variant-numeric: tabular-nums; }
 .counts .bad, .counts .bad b { color: #9b5145; }
 .counts .wait, .counts .wait b { color: #8a6a2f; }
-.summary { color: var(--ink); background: #f0f6f2; border-radius: 7px; padding: 7px 8px; }
 .result-counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(56px, 1fr)); gap: 4px; margin: 0; }
 .result-counts div { min-width: 0; }
 .result-counts dt { font-size: 9px; color: var(--ink-sub); white-space: nowrap; }
@@ -971,16 +862,12 @@ button:disabled { opacity: .55; cursor: default; }
 .folder-action{display:inline-flex;min-width:0}.plan-footer{display:flex;gap:8px;padding-top:2px}.plan-footer button.list-link{color:var(--tb-muted);font-size:11px}
 .conflict-section .actions{gap:7px}
 .conflict-section .actions>button,.folder-action :deep(button.explorer-open){position:static;display:inline-flex;align-items:center;justify-content:center;gap:5px;width:auto;height:32px;min-height:32px;padding:0 9px;border:1px solid var(--tb-border);border-radius:7px;background:#fff;color:var(--tb-fg);font:inherit;font-size:11px}
-.conflict-section button.list-link{color:var(--tb-muted);font-size:10px;min-height:18px}
 .plan-actions button.primary{height:38px;border-radius:10px;background:var(--nav-bg,#173f3b);border-color:var(--nav-bg,#173f3b);color:#fff;font-weight:600;box-shadow:0 1px 2px rgb(23 63 59 / 12%);transition:background-color 120ms ease,opacity 180ms ease}
 .plan-actions button.primary:hover:enabled{background:#24544e;border-color:#24544e}
-.chevron{display:inline-block;margin-left:4px;line-height:1;transition:transform 180ms ease;transform:rotate(0deg)}
-.chevron.expanded{transform:rotate(90deg)}
 .button-label-enter-active,.button-label-leave-active{transition:opacity 90ms ease,transform 90ms ease}
 .button-label-enter-from{opacity:0;transform:translateY(2px)}
 .button-label-leave-to{opacity:0;transform:translateY(-2px)}
 .plan-actions button.primary>span{display:inline-block}
-.conflict-section .repair-stage-enter-active,.conflict-section .repair-stage-leave-active{transition:opacity 180ms ease,transform 180ms ease}
 .repair-task[data-stage="plan"]{gap:9px;background:var(--tb-bg);border-color:var(--tb-border)}
 .repair-task[data-stage="plan"] .state{padding:0;background:transparent;color:var(--tb-muted);font-size:10px}
 .repair-task[data-stage="plan"] .state.error{color:#a36b50}

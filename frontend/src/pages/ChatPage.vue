@@ -18,6 +18,7 @@ import type { ChatMsg } from '../stores/chat.js';
 import type { ChatSession } from '../lib/api.js';
 import TokenUsagePanel from '../components/TokenUsagePanel.vue';
 import AgentAssistantText from '../components/AgentAssistantText.vue';
+import { isRepairPlanCommentary } from '../lib/repairPlan';
 import UserMessageText from '../components/UserMessageText.vue';
 import ReasoningBlock from '../components/ReasoningBlock.vue';
 import { phaseLabel } from '../lib/executionOverview.js';
@@ -306,6 +307,7 @@ onMounted(() => {
             <div v-if="m.isError" class="bubble assistant err">{{ m.content }}</div>
             <template v-else>
               <ReasoningBlock v-if="m.reasoning && reasoningView(i)"
+                              :expanded-by-default="reasoningView(i)?.expandedByDefault"
                               :text="reasoningView(i)?.text ?? m.reasoning"
                               :streaming="reasoningView(i)?.streaming ?? false"
                               :phase="reasoningView(i)?.phase ?? null"
@@ -315,7 +317,8 @@ onMounted(() => {
                               :merged-count="reasoningView(i)?.merged ? reasoningView(i)?.count : undefined"
                               :merged-seconds="reasoningView(i)?.merged ? reasoningView(i)?.seconds : undefined"
                               @timing="onReasoningTiming(i, $event)" />
-              <AgentAssistantText v-if="m.content" :message="m" :developer-mode="developerMode" />
+              <AgentAssistantText v-if="m.content" :message="m" :developer-mode="developerMode"
+                :repair-plan-commentary="isRepairPlanCommentary(chat.messages, i)" />
               <div v-else-if="chat.sending && !m.toolCalls?.length && ((m.streaming && !m.reasoning) || m.phase === 'tool_call')"
                    class="bubble assistant tools">
                 <ThinkingIndicator :label="waitLabel(m)" show-elapsed />

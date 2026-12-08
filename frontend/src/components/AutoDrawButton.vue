@@ -124,10 +124,10 @@ function run() {
   height: 32px;
   box-sizing: border-box;
   padding: 0 9px 0 9px;
-  border: 1px solid #147a71;
+  border: 1px solid var(--tb-primary);
   border-radius: 8px;
-  background: #147a71;
-  color: #fff;
+  background: var(--tb-primary);
+  color: var(--tb-primary-fg);
   font: inherit;
   font-size: 12px;
   font-weight: 500;
@@ -137,15 +137,16 @@ function run() {
   transition: background-color var(--motion-live) var(--ease-enter),
     color var(--motion-live) var(--ease-enter), border-color var(--motion-live) var(--ease-enter);
 }
-.auto-mask-draw:hover { background: #10695f; border-color: #10695f; }
+.auto-mask-draw:not([aria-disabled="true"]):hover {
+  background: var(--tb-primary-hover);
+  border-color: var(--tb-primary-hover);
+}
 .auto-draw-icon {
   flex: none;
 }
 .auto-mask-draw[aria-disabled="true"] {
   width: 106px;
   padding-right: 24px;
-  background: #166c67;
-  border-color: #166c67;
   cursor: default;
 }
 .auto-draw-cancel, .auto-draw-hint button {
@@ -163,8 +164,8 @@ function run() {
   line-height: 1;
   cursor: pointer;
 }
-.auto-draw-cancel { position: absolute; top: 5px; right: 4px; color: #fff; }
-.auto-draw-cancel:hover { background: #ffffff26; }
+.auto-draw-cancel { position: absolute; top: 5px; right: 4px; color: var(--tb-primary-fg); }
+.auto-draw-cancel:hover { background: color-mix(in srgb, var(--tb-primary-fg) 15%, transparent); }
 .auto-draw-hint button:hover { background: var(--tb-hover); color: var(--tb-fg); }
 button:focus-visible { outline: 2px solid var(--tb-focus); outline-offset: 2px; }
 .auto-draw-hint {

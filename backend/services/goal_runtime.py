@@ -286,9 +286,13 @@ def batch_report(goal_id: str, request: Request):
 
         for row in report["items"]:
             path = row.pop("target_path")
+            has_images = row.pop("has_images")
             if path:
-                row["scene_url"] = f"/api/scenes/{scene_id_abs(path)}/preview"
-            if row.pop("has_images"):
+                scene_id = quote(scene_id_abs(path), safe='')
+                row["scene_url"] = f"/api/scenes/{scene_id}/preview"
+                if row["no_repair"]:
+                    row["scene_thumbnail"] = f"{row['scene_url']}?div=32"
+            if has_images and not row["no_repair"]:
                 prefix = f"/api/goals/{quote(goal_id, safe='')}/batch-report/evidence/{quote(row['item_id'], safe='')}"
                 row["images"] = {role: f"{prefix}/{role}" for role in ("pan", "nosr")}
         return report

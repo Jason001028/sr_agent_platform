@@ -6,10 +6,11 @@ export const MASK_DRAW_STRATEGIES: readonly MaskDrawStrategy[] = ['fine', 'balan
 export const MASK_DRAW_LABELS: Record<MaskDrawStrategy, string> = {
   fine: '精细', balanced: '均衡', efficient: '效率',
 };
+export const MASK_DRAW_LIMITS = { balanced: 5, efficient: 3 } as const;
 export const MASK_DRAW_NOTES: Record<MaskDrawStrategy, string> = {
-  fine: '绘制全部检测区域，适合完整复核。',
-  balanced: '按面积与差异综合排序取前 3 个区域，提交后再合并一次重叠区域。',
-  efficient: '按面积与差异综合排序只绘制最高区域，最快完成。',
+  fine: '绘制全部候选，最后合并重叠区域。',
+  balanced: `按面积与差异综合排序取前 ${MASK_DRAW_LIMITS.balanced} 个区域，最后合并重叠区域。`,
+  efficient: `按面积与差异综合排序取前 ${MASK_DRAW_LIMITS.efficient} 个区域，最后合并重叠区域。`,
 };
 
 export interface AgentRepairSettings {

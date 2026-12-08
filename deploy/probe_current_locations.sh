@@ -197,7 +197,7 @@ if [ -d "$BUNDLE" ]; then
     kv "production script" "<absent: SR_SR_SCRIPT points at the variant>"
   fi
   show_file "$BUNDLE/code_0817_prod_slurm.py" "platform variant" "041bea73b36f6e3c8289d4e4c029c5fe492cbd09502a178c5f1d9798287474a9"
-  show_file "$BUNDLE/verify_sr_run.py" "bundle verifier" "e3eb2fc560489117e3f9ed8980973f059eec07d757e0194a17b539bdc095aa4a"
+  show_file "$BUNDLE/verify_sr_run.py" "bundle verifier" "9d63c8145eb8cc6090fadc5c6ff853106fcfdd99635b027fd4c405ae5d9aac06"
   for f in sfsr_confgig_test_espan2_cuda1.xml sfsr_config_espan2_cuda1.xml; do
     [ -e "$BUNDLE/$f" ] && kv "suffix config" "$BUNDLE/$f"
   done
@@ -207,8 +207,8 @@ if [ -d "$BUNDLE" ]; then
 fi
 
 if [ -n "$APP" ]; then
-  show_file "$APP/SR_code/variants/repair_sr.py" "repair adapter" "f301d2341d4863c9b1924f305796342fde1cbe99493b829e109979de2079fd35"
-  show_file "$APP/SR_code/variants/verify_sr_run.py" "app verifier" "e3eb2fc560489117e3f9ed8980973f059eec07d757e0194a17b539bdc095aa4a"
+  show_file "$APP/SR_code/variants/repair_sr.py" "repair adapter" "291e779c3a4d147e022e9a95d62c207a34b5a2e29474ea05f0b1a8fe3ee8547b"
+  show_file "$APP/SR_code/variants/verify_sr_run.py" "app verifier" "9d63c8145eb8cc6090fadc5c6ff853106fcfdd99635b027fd4c405ae5d9aac06"
   if [ -f "$APP/SR_code/variants/code_0817_prod_slurm.py" ]; then
     show_file "$APP/SR_code/variants/code_0817_prod_slurm.py" "app variant copy" "041bea73b36f6e3c8289d4e4c029c5fe492cbd09502a178c5f1d9798287474a9"
   else

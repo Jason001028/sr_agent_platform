@@ -17,10 +17,10 @@ export interface BatchAgentHandoff {
   isCurrent?: () => boolean;
 }
 
-export function requestAgentRepair(isCurrent?: () => boolean): void {
+export function requestAgentRepair(isCurrent?: () => boolean, all = false): void {
   const repairSettings = { ...agentRepairSettings.value };
   window.dispatchEvent(new CustomEvent('batch-agent-handoff', { detail: {
-    text: buildAgentRepairPrompt(repairSettings),
+    text: buildAgentRepairPrompt(repairSettings, all),
     autoSend: true,
     repairSettings,
     isCurrent,

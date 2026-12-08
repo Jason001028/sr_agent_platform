@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { compactRepairTools, hasRepairPlanInTurn } from '../repairPlan';
+import { compactRepairTools, hasRepairPlanInTurn, isRepairPlanCommentary } from '../repairPlan';
 import { msgFromHistory } from '../../stores/chat';
 import type { ChatMsg } from '../../stores/chat';
 
@@ -8,7 +8,7 @@ it('folds prose only when the same user turn contains a real plan', () => {
     {seq:1,role:'user',content:'prepare'},
     {seq:2,role:'assistant',content:'plan_id in a markdown table'},
     {seq:3,role:'tool',toolName:'prepare_repair',content:'',data:{kind:'repair_plan.v1',plan_id:'p'}},
-    {seq:4,role:'assistant',content:'long narrative'},
+    {seq:4,role:'assistant',content:'**修复计划已就绪**，处理完成后汇报。'},
     {seq:5,role:'user',content:'explain a different topic'},
     {seq:6,role:'assistant',content:'normal answer'},
   ];
@@ -16,6 +16,9 @@ it('folds prose only when the same user turn contains a real plan', () => {
   expect(hasRepairPlanInTurn(messages,3)).toBe(true);
   expect(hasRepairPlanInTurn(messages,5)).toBe(false);
   expect(hasRepairPlanInTurn(messages.slice(0,2),1)).toBe(false);
+  expect(isRepairPlanCommentary(messages,1)).toBe(false);
+  expect(isRepairPlanCommentary(messages,3)).toBe(true);
+  expect(isRepairPlanCommentary([messages[3]],0)).toBe(false);
 });
 
 it('coalesces result reads within one turn without merging different turns', () => {

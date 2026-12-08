@@ -765,7 +765,8 @@ def cleanup_render_inputs(debug, work_name=None):
     private = work / debug.parent.name
     if work.is_symlink() or private.is_symlink():
         raise ValueError('Unsafe repair work directory: ' + str(work))
-    for path in (work / (Path(body).stem + '_repaired.tif'), work / 'nosr-input.tif',
+    for path in (work / (Path(body).stem + '_repaired.tif'), work / (Path(body).stem + '_tuned.tif'),
+                 work / 'nosr-input.tif',
                  private / 'PAN.tif', private / (debug.parent.name + '.tif')):
         try:
             path.unlink()
@@ -885,6 +886,7 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None, warm_idle=0):
     aliases = []
     local_copy = None
     copy_pool = None
+    tuned_candidate = None
     try:
         work = lifetime.enter_context(repair_run_directory(debug, body))
         candidate = work / (body_stem + '_repaired.tif')
@@ -998,6 +1000,7 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None, warm_idle=0):
         copy_pool = ThreadPoolExecutor(max_workers=1)
         pending_candidate = copy_pool.submit(build_pan_candidate, body, body_identity, candidate)
         started = time.monotonic()
+        sr_started = started
         try:
             script = Path(sr_script).resolve()
             if not (warm_idle and execute is None
@@ -1037,30 +1040,30 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None, warm_idle=0):
                                sharpness_pct=sharpness_pct, contrast_pct=contrast_pct,
                                candidate_ready=True, **({'quality_pivot': True,
                                    'quality_mask_samples': not quality['regions']} if quality is not None else {}))
+        publish_candidate = candidate
         if quality is not None:
+            quality['sr_elapsed_seconds'] = round(time.monotonic() - sr_started, 3)
             initial_pivot = compensation['quality_contrast_pivot']
 
             def recompose(params):
-                # Rewrite only the authorized mask on the same private candidate.
-                # The compositor repeats its production contract verification.
-                return compose(gdal, body, nosr, full_mask, verdict.output, candidate, work,
-                               constrained=proof is not None, brightness_dn=params[0],
-                               sharpness_pct=params[1], contrast_pct=params[2], candidate_ready=True,
-                               quality_pivot=True, verified_pivot=initial_pivot)
+                nonlocal tuned_candidate
+                tuned_candidate = work / (body_stem + '_tuned.tif')
+                copy_candidate(candidate, tuned_candidate)
+                adjusted = compose(gdal, body, nosr, full_mask, verdict.output, tuned_candidate, work,
+                                   constrained=proof is not None, brightness_dn=params[0],
+                                   sharpness_pct=params[1], contrast_pct=params[2], candidate_ready=True,
+                                   quality_pivot=True, verified_pivot=initial_pivot)
+                return tuned_candidate, adjusted
 
-            passed, compensation = sr_quality.assess_candidate(
+            passed, assessed_compensation = sr_quality.assess_candidate(
                 gdal, quality_path, quality, body, nosr, full_mask, verdict.output,
                 candidate, compensation, recompose)
-            if not passed:
-                restore_started = time.monotonic()
-                candidate.unlink()
-                blocked = (pan_identity(body) != body_identity
-                           or any(path.exists() for path in (backup,) + legacy_backups))
-                quality.update(state='restore_blocked' if blocked else 'finalized',
-                               restore='blocked' if blocked else 'unchanged',
-                               restore_ms=round((time.monotonic() - restore_started) * 1000, 2))
-                sr_quality.save(quality_path, quality)
-                raise ValueError('Automatic quality check did not qualify this candidate')
+            if passed:
+                compensation = assessed_compensation
+                if tuned_candidate is not None:
+                    publish_candidate = tuned_candidate
+            quality['publication_version'] = 'base_sr' if publish_candidate == candidate else 'tuned'
+            sr_quality.save(quality_path, quality)
         started = time.monotonic()
         if (pan_identity(body) != body_identity or pan_identity(mask) != mask_identity
                 or [signature(body), signature(nosr), signature(mask)] != [body_sig, nosr_sig, mask_sig]
@@ -1081,7 +1084,7 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None, warm_idle=0):
         started = time.monotonic()
         os.link(str(body), str(backup))
         try:
-            os.replace(str(candidate), str(body))
+            os.replace(str(publish_candidate), str(body))
         except BaseException:
             backup.unlink()
             raise
@@ -1095,7 +1098,8 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None, warm_idle=0):
                    'size_bytes': body_sig[0]}
         receipt['publication_mask'] = {'path': str(mask), 'identity': mask_identity}
         if quality is not None:
-            receipt['quality_verdict'] = 'PASSED'
+            receipt.update(quality_verdict='PASSED' if passed else 'NOT_PASSED',
+                           publication_version=quality['publication_version'])
         receipt.update(compensation)
         if proof is not None:
             receipt['land_constraint'] = proof
@@ -1120,9 +1124,13 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None, warm_idle=0):
         try:
             if copy_pool is not None:
                 copy_pool.shutdown(wait=True)
-                if candidate.exists():
+                for unused in (candidate, tuned_candidate):
+                    if unused is None:
+                        continue
                     try:
-                        candidate.unlink()
+                        unused.unlink()
+                    except FileNotFoundError:
+                        pass
                     except OSError as exc:
                         print('Cannot remove unused PAN candidate: ' + str(exc), file=sys.stderr)
             for path in aliases + ([local_copy] if local_copy else []):

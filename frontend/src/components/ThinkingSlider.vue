@@ -6,7 +6,7 @@ const props = defineProps<{ modelValue: Profile; status?: string; disabled?: boo
 const emit = defineEmits<{ 'update:modelValue': [value: Profile] }>();
 const profiles: Profile[] = ['fast', 'low', 'balanced', 'deep'];
 const labels = ['极速', '快速', '均衡', '深度'];
-const descriptions = ['轻量思考，适合简单问答', '简短推敲，适合明确指令', '兼顾效率与思考，适合日常任务', '充分推敲，适合复杂分析'];
+const descriptions = ['轻量思考，适合日常基础修图', '简短推敲，适合明确指令', '兼顾效率与思考，适合复杂任务', '充分思考，适合逻辑思考'];
 const clamp = (value: number) => Math.min(3, Math.max(0, value));
 const index = computed(() => profiles.indexOf(props.modelValue));
 const position = ref(index.value);

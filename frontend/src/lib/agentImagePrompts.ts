@@ -48,6 +48,15 @@ export function agentImagePrompts(active: PromptImage, ordered: readonly PromptI
   if (type === 'mask' || type === 'cloud' || /^(?:cloud|thumb|mask)$/i.test(active.stageLabel ?? '')) return [];
 
   const activeDir = directory(active);
+  const gf07 = [active.card?.row.satellite, pathLeafOf(activeDir), active.verifiedFileName ?? active.name]
+    .some(value => /^(?:JX)?GF07[A-Z0-9]*(?:[_\s.]|$)/i.test(value ?? ''));
+  if (type === 'input' && gf07 && band(active) === 'PAN' && active.sceneId) {
+    return [{
+      label: '修复并质检',
+      text: '请你开始修复这张GF07图像，最后质检一下修复效果。',
+    }];
+  }
+
   const first = ordered[0];
   const peers = first && activeDir && activeDir === directory(first)
     ? ordered.filter(image => directory(image) === activeDir && canCompare(active, image)).map(imageType)
@@ -76,11 +85,8 @@ export function agentImagePrompts(active: PromptImage, ordered: readonly PromptI
 
   const comparison = hasSr ? 'SR 结果' : hasNosr ? 'NOSR' : hasOld ? '历史 SR 结果' : '';
   if (type === 'input' && comparison) {
-    const gf07 = [active.card?.row.satellite, pathLeafOf(activeDir), active.verifiedFileName ?? active.name]
-      .some(value => /^(?:JX)?GF07[A-Z0-9]*(?:[_\s.]|$)/i.test(value ?? ''));
-    const subject = gf07 && band(active) === 'PAN' ? '当前 GF07 PAN 影像' : '当前影像';
     return [
-      { label: '检查局部模糊', text: `检查${subject}是否存在局部模糊，结合同组 ${comparison}复核差异，优先保障修复前后 DN 一致性，并给出质量验收意见。${dn}` },
+      { label: '检查局部模糊', text: `检查当前影像是否存在局部模糊，结合同组 ${comparison}复核差异，优先保障修复前后 DN 一致性，并给出质量验收意见。${dn}` },
       { label: 'DN 一致性', text: `对齐当前影像与同组 ${comparison}，检查对应区域的局部 DN 偏移。${dn}` },
       { label: hasSr || hasOld ? '复核修复伪影' : '复核纹理差异', text: `对比当前影像与同组 ${comparison}的对应区域，检查边界和纹理差异，指出需要人工复核的区域。` },
     ];

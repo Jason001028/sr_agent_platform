@@ -52,6 +52,28 @@ def test_http_legacy_contract_is_unchanged(client):
         assert 'algorithmVersion' not in response.json()
 
 
+def test_http_workbench_ssim_geometry_and_revision(client, tmp_path):
+    from backend.api.paths import scene_id_abs
+    from backend.tests.test_batch_difference import refs
+
+    target, reference, _ = refs(tmp_path)
+    specs = [
+        {"id": i, "sceneId": scene_id_abs(ref["path"]),
+         "sourceWidth": ref["width"], "sourceHeight": ref["height"],
+         "sourceRevision": ref["revision"], "pixelKey": f"viewer-{i}"}
+        for i, ref in enumerate((target, reference), 1)
+    ]
+    body = {"method": "ssim", "precision": "workbench-ssim",
+            "image_a": specs[0], "image_b": specs[1]}
+    response = client.post("/api/diff/analyze", json=body)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["regions"]
+    assert result["autoMask"]["sources"][0]["pixel_key"] == "viewer-1"
+    specs[0]["sourceRevision"] = "changed"
+    assert client.post("/api/diff/analyze", json=body).status_code == 400
+
+
 def test_queue_timeout_is_explicit(client,pair):
     from unittest.mock import AsyncMock
     import asyncio

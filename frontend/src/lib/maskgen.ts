@@ -154,6 +154,37 @@ export function rowIntervals(polygons: Poly[], r: number, adaptive?: ReadonlySet
   return merged;
 }
 
+/** Compare integer pixel unions before replacing editable outlines. */
+export async function sameMaskCoverage(
+  width: number, height: number, original: Poly[], merged: Poly[], adaptive?: ReadonlySet<number>,
+): Promise<boolean> {
+  function spans(polys: Poly[], row: number, adaptivePolys?: ReadonlySet<number>) {
+    const result: [number, number][] = [];
+    for (const [left, right] of rowIntervals(polys, row, adaptivePolys)) {
+      const start = Math.max(0, Math.ceil(left - EPS));
+      const end = Math.min(width - 1, Math.floor(right + EPS));
+      if (start > end) continue;
+      const last = result.at(-1);
+      if (last && start <= last[1] + 1) last[1] = Math.max(last[1], end);
+      else result.push([start, end]);
+    }
+    return JSON.stringify(result);
+  }
+  let first = height, last = -1;
+  for (const polygon of [...original, ...merged]) {
+    for (const [, y] of polygon) {
+      first = Math.min(first, Math.ceil(y));
+      last = Math.max(last, Math.floor(y));
+    }
+  }
+  for (let row = Math.max(0, first); row <= Math.min(height - 1, last); row++) {
+    const next = spans(merged, row);
+    if (next !== spans(original, row) || adaptive?.size && next !== spans(original, row, adaptive)) return false;
+    if ((row + 1) % 128 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+  }
+  return true;
+}
+
 /* 逐行扫描线栅格化：行 r 填充整数列 c ∈ [ceil(a), floor(b)]（a,b 来自 rowIntervals）。
    可选 opts.feed(chunk, rowCount)：以批次喂给下游；返回 Promise 时每批让出主线程。
    opts.batch 默认 128 行/批；opts.onProgress(f) 每批回调。 */
@@ -604,9 +635,17 @@ export function* mergeConnectedGen(polys: Poly[], w: number, h: number): Generat
       if (cy > 0) { const u = i - pw; if (!m[u] && !out[u]) { out[u] = 1; stack.push(u); } }
       if (cy < ph - 1) { const dn = i + pw; if (!m[dn] && !out[dn]) { out[dn] = 1; stack.push(dn); } }
     }
-    yield { phase: '洞填充', progress: 0.25 + 0.25 * Math.min(1, visited / n) };
+    yield { phase: '识别外部背景', progress: 0.25 + 0.125 * (visited / n) };
   }
-  for (let p = 0; p < n; p++) if (!m[p] && !out[p]) m[p] = 1;
+  let foreground = 0;
+  for (let start = 0; start < n; start += OPS) {
+    const end = Math.min(start + OPS, n);
+    for (let p = start; p < end; p++) {
+      if (!m[p] && !out[p]) m[p] = 1;
+      foreground += m[p];
+    }
+    yield { phase: '洞填充', progress: 0.375 + 0.125 * (end / n) };
+  }
 
   /* 阶段 3：连通域（行扫描 + BFS，每 OPS 让出）——记像素表 + bbox，m 就地清零当 work */
   const comps: { list: number[]; box: [number, number, number, number] }[] = [];
@@ -641,7 +680,8 @@ export function* mergeConnectedGen(polys: Poly[], w: number, h: number): Generat
         else col++;
       }
     }
-    yield { phase: '连通域', progress: 0.5 + 0.25 * Math.min(1, (scanned + flood) / (2 * n)) };
+    const complete = scanDone ? 1 : Math.min(1, (scanned + flood) / (n + foreground));
+    yield { phase: '连通域', progress: 0.5 + 0.25 * complete };
   }
 
   /* 阶段 4：逐连通域在 bbox 子图（+1px 背景）重追踪轮廓 + 简化；子图填充每 OPS 让出 */
@@ -660,7 +700,7 @@ export function* mergeConnectedGen(polys: Poly[], w: number, h: number): Generat
         const gx = gi % pw, gy = (gi / pw) | 0;
         sub[(gy - cm.box[1] + 1) * sw2 + (gx - cm.box[0] + 1)] = 1;
       }
-      yield { phase: '轮廓提取', progress: 0.75 + 0.25 * ((c + li / l2.length) / comps.length) };
+      yield { phase: '轮廓提取', progress: 0.75 + 0.25 * ((c + 0.75 * li / l2.length) / comps.length) };
     }
     let poly = traceContour(sub, sw2, sh2);
     if (poly.length) {
@@ -670,7 +710,9 @@ export function* mergeConnectedGen(polys: Poly[], w: number, h: number): Generat
       poly = simplifyPoly(pts, 0.5);
       if (poly.length >= 3) outPts.push(poly);
     }
+    yield { phase: '轮廓整理', progress: 0.75 + 0.25 * ((c + 1) / comps.length) };
   }
+  if (!comps.length) yield { phase: '轮廓整理', progress: 1 };
   return outPts;
 }
 
@@ -706,6 +748,21 @@ export function mergeConnectedAsync(polys: Poly[], w: number, h: number, opts?: 
       setTimeout(step, 0);
     })();
   });
+}
+
+export async function mergeOverlappingMasks(polys: Poly[], width: number, height: number): Promise<Poly[]> {
+  const bounds = polys.map(poly => poly.reduce(([left, top, right, bottom], [x, y]) =>
+    [Math.min(left, x), Math.min(top, y), Math.max(right, x), Math.max(bottom, y)],
+  [Infinity, Infinity, -Infinity, -Infinity]));
+  if (!bounds.some(([left, top, right, bottom], index) => bounds.slice(index + 1).some(([l, t, r, b]) =>
+    left <= r + 1 && l <= right + 1 && top <= b + 1 && t <= bottom + 1))) return polys;
+  const x = Math.max(0, Math.floor(Math.min(...bounds.map(box => box[0]))));
+  const y = Math.max(0, Math.floor(Math.min(...bounds.map(box => box[1]))));
+  const right = Math.min(width - 1, Math.ceil(Math.max(...bounds.map(box => box[2]))));
+  const bottom = Math.min(height - 1, Math.ceil(Math.max(...bounds.map(box => box[3]))));
+  const local = polys.map(poly => poly.map(([px, py]): Pt => [px - x, py - y]));
+  const merged = await mergeConnectedAsync(local, right - x + 1, bottom - y + 1);
+  return merged.map(poly => poly.map(([px, py]): Pt => [px + x, py + y]));
 }
 
 /* ---------------- 默认导出（对齐 maskgen.js 的 UMD 返回对象，接口不变） ---------------- */

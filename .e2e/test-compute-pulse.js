@@ -260,13 +260,21 @@ async function run() {
     batchEnabled = false;
     queueTasks = [{ task_id: 42, job_id: 75, state: 'RUNNING', params: {},
       started_at: Date.now() / 1000 - 42, finished_at: null }];
-    await page.evaluate(() => localStorage.clear());
+    await page.evaluate(() => {
+      localStorage.clear();
+      sessionStorage.removeItem('sr.batch.lastGoal');
+    });
     await page.goto(base + '/viewer');
     await page.waitForSelector('.pulse-toggle', { visible: true });
     await page.click('.pulse-toggle');
     await page.waitForFunction(() => document.querySelector('.pulse-job')?.textContent.includes('已运行'));
     assert.match(await page.$eval('.pulse-job', el => el.textContent), /Job #75/);
     assert.equal(await page.$('.pulse-tracks'), null);
+    queueTasks = [{ ...queueTasks[0], state: 'COMPLETED', finished_at: Date.now() / 1000 - 27 }];
+    await page.reload();
+    await page.waitForFunction(() => document.querySelector('.pulse-toggle-status')?.textContent.trim() === '已完成');
+    await page.waitForFunction(() => document.querySelector('.pulse-toggle-status')?.textContent.trim() === '空闲',
+      { timeout: 5000 });
     if (liveApi) {
       live = true;
       queueTasks = [];

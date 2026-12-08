@@ -7,7 +7,7 @@
  * 轮廓+简化、魔棒自适应生长/边缘屏障、buildTiff 产物结构。
  */
 import { describe, it, expect } from 'vitest';
-import MaskGen from '../maskgen.js';
+import MaskGen, { mergeConnectedGen } from '../maskgen.js';
 import type { Poly } from '../maskgen.js';
 import pako from '../../vendor/pako.min.js';
 
@@ -87,6 +87,12 @@ describe('填充约定', () => {
 });
 
 describe('mergeConnected', () => {
+  it('reports monotonic phase completion even when most of the image is empty', () => {
+    const progress = [...mergeConnectedGen([[[2, 2], [6, 2], [6, 6], [2, 6]]], 512, 384)];
+    expect(progress.map(sample => sample.progress)).toEqual(progress.map(sample => sample.progress).sort((a, b) => a - b));
+    expect(progress).toContainEqual({ phase: '连通域', progress: 0.75 });
+    expect(progress.filter(sample => sample.progress === 1)).toEqual([{ phase: '轮廓整理', progress: 1 }]);
+  });
   it('重叠→1 区', () => {
     const out = MaskGen.mergeConnected([[[2, 2], [6, 2], [6, 6], [2, 6]], [[4, 4], [8, 4], [8, 8], [4, 8]]], 12, 12);
     expect(out.length).toBe(1);

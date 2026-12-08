@@ -146,18 +146,19 @@ it('retries busy and failed PAN prebuilds without repeating a ready revision', a
   }
 });
 
-it('commits sixteen automatic polygons as one history step, retaining manual ROIs and redo', () => {
+it('commits sixteen disjoint automatic polygons as one history step, retaining manual ROIs and redo', async () => {
   triangle(); store.closePolygon();
   const hand = JSON.stringify(store.getRois());
   const polygons: OwnedPoly[] = Array.from({ length: 16 }, (_, i) => {
-    const p: OwnedPoly = [[1+i, 1], [5+i, 1], [5+i, 5]];
+    const left = 1 + i * 8;
+    const p: OwnedPoly = [[left, 1], [left + 4, 1], [left + 4, 5]];
     p.autoDiff = { source:'auto_diff', analysis_id:'analysis', image_id:1, group_id:'group',
       region_id:'r'+i, parameter_version:'v1', initial_points:JSON.stringify(p), needs_review:false };
     return p;
   });
-  expect(store.addMaskPolygonBatch(1, polygons, 'analysis')).toBe(true);
+  expect(await store.addMaskPolygonBatch(1, polygons, 'analysis')).toBe(true);
   expect(store.getRois()).toHaveLength(17);
-  expect(store.addMaskPolygonBatch(1, polygons, 'analysis')).toBe(true);
+  expect(await store.addMaskPolygonBatch(1, polygons, 'analysis')).toBe(true);
   expect(store.getRois()).toHaveLength(17);
   store.undoRoi();
   expect(JSON.stringify(store.getRois())).toBe(hand);
@@ -167,13 +168,55 @@ it('commits sixteen automatic polygons as one history step, retaining manual ROI
   store.undoRoi(); expect(store.getRois()).toHaveLength(17);
 });
 
-it('refuses a batch while a hand-drawn draft is open or the target is not active', () => {
+it('merges overlapping auto and manual regions in one undo step', async () => {
+  store.addMaskPolygon(1, [[10,10],[20,10],[20,20],[10,20]]);
+  const hand = store.buildMaskJson();
+  const automatic: OwnedPoly = [[15,10],[25,10],[25,20],[15,20]];
+  automatic.autoDiff = { source:'auto_diff', analysis_id:'a', image_id:1, group_id:'g',
+    region_id:'r', parameter_version:'v1', initial_points:JSON.stringify(automatic), needs_review:false };
+  expect(await store.addMaskPolygonBatch(1, [automatic], 'a')).toBe(true);
+  expect(store.getRois()).toHaveLength(1);
+  store.undoRoi();
+  expect(store.buildMaskJson()).toEqual(hand);
+  store.redoRoi();
+  expect(store.getRois()).toHaveLength(1);
+});
+
+it('keeps a hole in the mask when the merged outline would fill it', async () => {
+  store.addMaskPolygon(1, [[10,10],[30,10],[30,15],[10,15]]);
+  store.addMaskPolygon(1, [[10,10],[15,10],[15,30],[10,30]]);
+  store.addMaskPolygon(1, [[25,10],[30,10],[30,30],[25,30]]);
+  const automatic: OwnedPoly = [[10,25],[30,25],[30,30],[10,30]];
+  automatic.autoDiff = { source:'auto_diff', analysis_id:'a', image_id:1, group_id:'g',
+    region_id:'r', parameter_version:'v1', initial_points:JSON.stringify(automatic), needs_review:false };
+  expect(await store.addMaskPolygonBatch(1, [automatic], 'a')).toBe(true);
+  expect(store.getRois()).toHaveLength(4);
+});
+
+it('shows 100 percent after applying a manual merge and before closing the overlay', async () => {
+  vi.useFakeTimers();
+  try {
+    store.addMaskPolygon(1, [[10,10],[20,10],[20,20],[10,20]]);
+    store.addMaskPolygon(1, [[15,10],[25,10],[25,20],[15,20]]);
+    const merging = store.mergeRois();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(store.getRois()).toHaveLength(1);
+    expect(store.overlay).toMatchObject({ visible: true, progress: 100, sub: '合并完成' });
+    await vi.advanceTimersByTimeAsync(240);
+    await merging;
+    expect(store.overlay.visible).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('refuses a batch while a hand-drawn draft is open or the target is not active', async () => {
   triangle();
   const p: OwnedPoly = [[1,1],[6,1],[6,6]];
-  expect(store.addMaskPolygonBatch(1, [p], 'a')).toBe(false);
+  expect(await store.addMaskPolygonBatch(1, [p], 'a')).toBe(false);
   expect(store.getRois()).toHaveLength(0);
   store.pendingPts = null; store.activeId = 99;
-  expect(store.addMaskPolygonBatch(1, [p], 'a')).toBe(false);
+  expect(await store.addMaskPolygonBatch(1, [p], 'a')).toBe(false);
 });
 it.each([0,1])('pans with Space-left or middle without changing anchors (button %s)', async button => {
   triangle(); const points=JSON.stringify(store.pendingPts);

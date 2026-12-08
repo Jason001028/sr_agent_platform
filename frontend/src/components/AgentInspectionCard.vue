@@ -8,20 +8,27 @@ interface InspectionRow {
   name: string;
   status: string;
   candidate_count?: number;
+  draw_count?: number;
+  draw_truncated?: boolean;
+  source_revisions?: [string, string];
   reason?: string;
   candidate_label?: string;
   region_id?: string;
   bbox?: [number, number, number, number];
   scene_url?: string;
+  no_repair?: boolean;
+  scene_thumbnail?: string;
   images?: Partial<Record<'pan' | 'nosr' | 'difference', string>>;
 }
 
-const props = defineProps<{ data?: Record<string, unknown> }>();
+const props = defineProps<{ data?: Record<string, unknown>; embedded?: boolean }>();
 const rows = computed(() => (props.data?.items ?? []) as InspectionRow[]);
 const repair = computed(() => props.data?.kind === 'repair_quality');
 const repairTotals = computed(() => props.data?.totals as {
-  total: number; qualified: number; manual: number; processing: number;
+  total: number; qualified: number; no_repair?: number; manual: number; processing: number;
 } | undefined);
+const inlineRepair = computed(() => repair.value && props.embedded === true);
+const multipleInlineRows = computed(() => inlineRepair.value && rows.value.length > 1);
 const page = ref(0);
 const pageSize = 5;
 const pageCount = computed(() => Math.max(1, Math.ceil(rows.value.length / pageSize)));
@@ -49,7 +56,7 @@ const cardRoot = ref<HTMLElement | null>(null);
 let disposePress: (() => void) | undefined;
 onMounted(() => {
   if (cardRoot.value && typeof window.matchMedia === 'function') {
-    disposePress = installButtonPress(cardRoot.value, '.jump-scene');
+    disposePress = installButtonPress(cardRoot.value, '.jump-scene, .result-table-button');
   }
 });
 onBeforeUnmount(() => disposePress?.());
@@ -64,7 +71,8 @@ async function onJump(row: InspectionRow) {
     // 只是渲染结果不该带上它。
     const { jumpToInspectionScene } = await import('../lib/inspectionJump');
     const settings = repair.value ? { repair: true, bounds: row.bbox }
-      : { method: props.data?.detection_method, toneWeight: props.data?.tone_weight };
+      : { method: props.data?.detection_method, toneWeight: props.data?.tone_weight,
+        revisions: row.source_revisions, drawStrategy: props.data?.mask_draw_strategy };
     await jumpToInspectionScene(row.name, row.scene_url ?? row.images?.pan ?? row.images?.nosr, settings);
   } finally {
     jumping.value = null;
@@ -77,19 +85,29 @@ const inspectionColumns = [
 ] as const;
 const repairColumns = [{ role: 'pan', label: '修复前' }, { role: 'nosr', label: '修复后' }] as const;
 const imageColumns = computed(() => repair.value ? repairColumns : inspectionColumns);
+const unavailableThumbnails = ref(new Set<string>());
 </script>
 
 <template>
-  <section ref="cardRoot" class="inspection-card">
+  <section ref="cardRoot" class="inspection-card" :class="{ 'inline-repair': inlineRepair }">
     <template v-if="repair && repairTotals">
+      <p v-if="inlineRepair" class="inline-repair-summary">
+        <strong>通过 {{ repairTotals.qualified + (repairTotals.no_repair ?? 0) }} 景</strong>
+        <span v-if="multipleInlineRows && repairTotals.no_repair">其中 {{ repairTotals.no_repair }} 景无需修复</span>
+        <span v-if="repairTotals.manual" class="needs-attention">{{ repairTotals.manual }} 景需人工处理</span>
+        <span v-if="repairTotals.processing">{{ repairTotals.processing }} 景待审核或处理</span>
+        <button v-if="rows.length" type="button" class="result-table-button" aria-haspopup="dialog"
+          @click="openFullTable">查看整表</button>
+      </p>
+      <template v-else>
       <header><strong>修复结果</strong></header>
       <dl class="repair-totals">
         <div><dt>影像总数</dt><dd>{{ repairTotals.total }}</dd></div>
-        <div><dt>修复合格</dt><dd>{{ repairTotals.qualified }}</dd></div>
+        <div><dt>通过</dt><dd>{{ repairTotals.qualified + (repairTotals.no_repair ?? 0) }}</dd></div>
         <div><dt>需要人工处理</dt><dd>{{ repairTotals.manual }}</dd></div>
         <div><dt>仍在处理中</dt><dd>{{ repairTotals.processing }}</dd></div>
       </dl>
-      <p>自动处理已收尾<span v-if="repairTotals.processing">，{{ repairTotals.processing }} 景仍待审核</span>。</p>
+      </template>
     </template>
     <template v-else>
     <header><strong>质检结果 · 请求 {{ coverage.requested }} 景</strong><span>{{ partial ? `已返回 ${rows.length}/${total} 景` : '本轮结果已返回' }}</span></header>
@@ -110,20 +128,26 @@ const imageColumns = computed(() => repair.value ? repairColumns : inspectionCol
       </ul>
     </details>
     </template>
-    <button v-if="rows.length" class="expand-table" type="button" @click="openFullTable">{{ repair ? '展开修复记录' : '展开检测记录' }} · {{ rows.length }} 景</button>
-    <dialog ref="dialog" :aria-label="repair ? '完整修复表格' : '完整质检表格'" @close="expanded = false">
+    <div>
+    <button v-if="rows.length && !inlineRepair" class="expand-table" type="button"
+      @click="openFullTable">{{ (repair ? '展开修复记录' : '展开检测记录') + ' · ' + rows.length + ' 景' }}</button>
+    <dialog v-if="rows.length" ref="dialog" :aria-label="repair ? '完整修复表格' : '完整质检表格'" @close="expanded = false">
       <header><strong>{{ repair ? '修复结果' : '质检结果' }} · {{ rows.length }} 景</strong><button class="dialog-close" type="button" autofocus @click="dialog?.close()">关闭</button></header>
       <div ref="fullTable"></div>
     </dialog>
     <Teleport :to="fullTable ?? 'body'" :disabled="!expanded">
     <div v-if="rows.length" class="table-scroll" :class="{ 'repair-table': repair }" tabindex="0" role="region" :aria-label="repair ? '修复结果表格' : '质检结果表格'">
     <table>
-      <thead><tr><th v-if="!repair" scope="col">景名 / 结果</th><th v-for="column in imageColumns" :key="column.role" scope="col">{{ column.label }}</th><th v-if="repair" scope="col">修复状态</th></tr></thead>
+      <thead><tr>
+        <th v-if="!repair" scope="col">景名 / 结果</th>
+        <th v-for="column in imageColumns" :key="column.role" scope="col">{{ column.label }}</th>
+        <th v-if="repair" class="centered-heading" scope="col">修复状态</th>
+      </tr></thead>
       <tbody>
         <tr v-for="row in visibleRows" :key="row.item_id">
           <td v-if="!repair">
             <span class="scene-name" :title="row.name">{{ row.name }}</span>
-            <span>{{ row.status === 'failed' ? (row.reason || '检测失败') : row.candidate_count ? row.candidate_count + ' 处候选' : '未检出候选' }}</span>
+            <span>{{ row.status === 'failed' ? (row.reason || '检测失败') : row.candidate_count ? row.candidate_count + ' 处候选' : '未检出候选' }}<template v-if="row.draw_count != null && row.status !== 'failed'"> · {{ row.draw_count }} 处入选绘制<template v-if="row.draw_truncated">（达到绘制上限）</template></template></span>
             <button
               type="button"
               class="jump-scene"
@@ -136,14 +160,24 @@ const imageColumns = computed(() => repair.value ? repairColumns : inspectionCol
             >{{ jumping === row.item_id ? '跳转中…' : '跳转至对应景' }}</button>
           </td>
           <td v-for="column in imageColumns" :key="column.role">
-            <img v-if="row.images?.[column.role]" :src="row.images[column.role]" :alt="column.label" loading="lazy" />
-            <span v-else>{{ repair ? '暂无可信 ROI' : '—' }}</span>
-            <small v-if="repair && column.role === 'nosr' && row.candidate_label">{{ row.candidate_label }}</small>
+            <template v-if="repair && row.no_repair">
+              <img v-if="row.scene_thumbnail && !unavailableThumbnails.has(row.scene_thumbnail)"
+                :src="row.scene_thumbnail" :alt="`${row.name} · ${column.label}`" loading="lazy"
+                @error="unavailableThumbnails.add(row.scene_thumbnail)" />
+              <span v-else>整景预览暂不可用</span>
+            </template>
+            <template v-else>
+              <img v-if="row.images?.[column.role]" :src="row.images[column.role]" :alt="column.label" loading="lazy" />
+              <span v-else>{{ repair ? '暂无可信 ROI' : '—' }}</span>
+              <small v-if="repair && column.role === 'nosr' && row.candidate_label && row.candidate_label !== '未采用的微调候选'">
+                {{ row.candidate_label }}
+              </small>
+            </template>
           </td>
           <td v-if="repair">
-            <strong class="repair-state" :aria-label="`${row.name} · ${row.status}`">{{ row.status }}</strong>
+            <strong class="repair-state" :aria-label="`${row.name} · ${row.no_repair ? '无需修复' : row.status}`">{{ row.no_repair ? '无需修复' : row.status }}</strong>
+            <span v-if="expanded || inlineRepair" class="scene-name" :title="row.name">{{ row.name }}</span>
             <template v-if="expanded">
-              <span class="scene-name" :title="row.name">{{ row.name }}</span>
               <small v-if="row.region_id">区域 {{ row.region_id }}</small>
               <p v-if="row.reason">{{ row.reason }}</p>
               <button v-if="row.scene_url" type="button" class="jump-scene" :disabled="!!jumping" @click="onJump(row)">{{ jumping === row.item_id ? '跳转中…' : '跳转至对应景' }}</button>
@@ -159,6 +193,7 @@ const imageColumns = computed(() => repair.value ? repairColumns : inspectionCol
       <button type="button" class="dialog-close" :disabled="page + 1 === pageCount" @click="page++">下一页</button>
     </nav>
     </Teleport>
+    </div>
     <small v-if="!repair">候选需人工判断，仅检测，不提交修复。</small>
   </section>
 </template>
@@ -176,6 +211,10 @@ const imageColumns = computed(() => repair.value ? repairColumns : inspectionCol
 .inspection-omissions { max-height:200px; overflow:auto; margin:6px 0; padding-inline-start:20px; overflow-wrap:anywhere; }
 .inspection-omissions span { display:block; }
 .inspection-card{min-width:0;padding:12px;border:1px solid var(--tb-border);border-radius:12px;background:var(--tb-bg);color:var(--tb-fg);font-size:12px}
+.inline-repair{padding:0;border:0;border-radius:0;background:transparent}
+.inline-repair-summary{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;margin:0;color:var(--tb-muted)}
+.inline-repair-summary strong{color:var(--tb-fg);font-size:12px}
+.inline-repair-summary .needs-attention{color:var(--err)}
 header{display:flex;justify-content:space-between;gap:8px}
 header span,p,small{color:var(--tb-muted);font-size:11px}
 small{display:block;margin-top:8px}
@@ -183,6 +222,10 @@ button{font:inherit;cursor:pointer}
 .expand-table{margin-top:10px;padding:7px 14px;border:1px solid transparent;border-radius:8px;background:var(--tb-primary);color:var(--tb-primary-fg);font-size:12px;font-weight:600;transition:background var(--motion-hover) var(--ease-standard)}
 .expand-table:hover{background:var(--tb-primary-hover)}
 .expand-table:focus-visible{outline:2px solid var(--tb-focus);outline-offset:2px}
+.result-table-button{min-height:28px;padding:4px 10px;border:1px solid var(--tb-border);border-radius:8px;background:var(--tb-bg);color:#111;white-space:nowrap;font-size:12px;font-weight:600}
+.result-table-button:hover{background:var(--tb-hover)}
+.result-table-button:active{filter:brightness(.9)}
+.result-table-button:focus-visible{outline:2px solid var(--tb-focus);outline-offset:2px}
 /* 与工具栏「绘制掩码」同款（.outbtn 默认态）：白底、1px 描边、8px 圆角。 */
 .dialog-close{display:inline-flex;align-items:center;justify-content:center;flex:none;height:32px;padding:0 10px;border:1px solid var(--tb-border);border-radius:8px;background:var(--tb-surface);color:var(--tb-fg);font-family:inherit;font-size:13px;font-weight:500;line-height:1;white-space:nowrap;cursor:pointer;transition:background var(--motion-hover) var(--ease-standard),border-color var(--motion-hover) var(--ease-standard)}
 .dialog-close:hover{background:var(--tb-hover)}
@@ -198,6 +241,7 @@ dialog table{font-size:13px}
 dialog td img{height:140px}
 th,td{padding:5px 3px;text-align:left;vertical-align:top;border-bottom:1px solid var(--tb-border);overflow-wrap:anywhere}
 th:first-child{width:31%}
+.centered-heading{text-align:center}
 .scene-name{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
 /* 行内入口：白底描边，按压回弹由 lib/buttonPress 统一驱动（这里只给常态阴影，
    按下时动画自己把阴影收到 none，松手用同一条弹簧弹回）。 */

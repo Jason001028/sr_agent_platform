@@ -1,0 +1,128 @@
+/* 草色帘青沿用 style.css 的默认色。其他方案只覆盖界面颜色，画布与状态色独立。 */
+:root[data-ui-theme="celadon"] {
+  --bg-mint: #EDECE3;
+  --chrome: #EDECE3;
+  --surface: #FFFEFA;
+  --surface-2: #F4F2EB;
+  --line: #E5E2D8;
+
+  --nav-bg: #23332F;
+  --nav-fg: #F7F6EE;
+  --nav-muted: #D5DFD8;
+  --nav-indicator: #9AB8AA;
+
+  --tb-bg: #F7F5ED;
+  --tb-surface: #FFFEFA;
+  --tb-border: #D7DED4;
+  --tb-divider: #DEDFD5;
+  --tb-fg: #293E36;
+  --tb-muted: #52675E;
+  --tb-hover: #EBEFE7;
+  --tb-active-bg: #E3EEE6;
+  --tb-active-fg: #2D5447;
+  --tb-active-border: #9AB3A5;
+  --tb-primary: #3F6859;
+  --tb-primary-hover: #31574A;
+  --tb-focus: #487C69;
+
+  --accent-1: #A7C1B3;
+  --accent-2: #78A091;
+  --accent-3: #588474;
+  --accent-grad: linear-gradient(135deg, #83A998, #4D7466);
+  --accent-soft: #E6EEE7;
+  --accent-deep: #385D50;
+  --accent-ink: #426A5C;
+
+  --compare-trigger-bg: #E3EEE6;
+  --compare-trigger-border: #D2E0D6;
+  --compare-trigger-fg: #32594B;
+  --compare-trigger-hover: #D8E7DD;
+  --compare-trigger-active: #CDDCD2;
+  --compare-trigger-divider: #C3D5CA;
+}
+
+:root[data-ui-theme="dunhuang"] {
+  --bg-mint: #E8DFD2;
+  --chrome: #E8DFD2;
+  --surface: #FFFBF5;
+  --surface-2: #F2EBE0;
+  --line: #E8DED1;
+
+  --nav-bg: #214843;
+  --nav-fg: #FFFAF2;
+  --nav-muted: #E0EBE2;
+  --nav-indicator: #B3CDBD;
+
+  --tb-bg: #F3EDE3;
+  --tb-surface: #FFFCF6;
+  --tb-border: #D7D1C4;
+  --tb-divider: #DDD4C5;
+  --tb-fg: #293F36;
+  --tb-muted: #52655A;
+  --tb-hover: #ECE7DB;
+  --tb-active-bg: #E2ECE5;
+  --tb-active-fg: #2D5548;
+  --tb-active-border: #A3BAAC;
+  --tb-primary: #305E50;
+  --tb-primary-hover: #254D42;
+  --tb-focus: #487C69;
+
+  --accent-1: #8EB5A4;
+  --accent-2: #67917E;
+  --accent-3: #497A66;
+  --accent-grad: linear-gradient(135deg, #779E8A, #3C6757);
+  --accent-soft: #E6EEE7;
+  --accent-deep: #315A4B;
+  --accent-ink: #406B5C;
+
+  --compare-trigger-bg: #864D37;
+  --compare-trigger-border: #864D37;
+  --compare-trigger-fg: #FFF9EF;
+  --compare-trigger-hover: #70402D;
+  --compare-trigger-active: #653322;
+  --compare-trigger-divider: #F3D5BC66;
+  --compare-trigger-focus: #FFF9EF;
+}
+
+:root[data-ui-theme="indigo"] {
+  --bg-mint: #E8EBED;
+  --chrome: #E8EBED;
+  --surface: #FBFCFD;
+  --surface-2: #F0F3F5;
+  --line: #DCE3E8;
+
+  --nav-bg: #22262E;
+  --nav-fg: #F7F8FA;
+  --nav-muted: #D4DCE4;
+  --nav-indicator: #A6BFCE;
+
+  --tb-bg: #F2F4F6;
+  --tb-surface: #FBFCFD;
+  --tb-border: #CCD7DF;
+  --tb-divider: #DAE1E7;
+  --tb-fg: #253744;
+  --tb-muted: #536674;
+  --tb-hover: #E8EEF2;
+  --tb-active-bg: #DFE9F0;
+  --tb-active-fg: #2E4E64;
+  --tb-active-border: #A0B5C4;
+  --tb-primary: #3B596E;
+  --tb-primary-hover: #2E485B;
+  --tb-focus: #4D718B;
+
+  --accent-1: #A3B9CA;
+  --accent-2: #6E8EA4;
+  --accent-3: #55778E;
+  --accent-grad: linear-gradient(135deg, #7798AB, #3D5B70);
+  --accent-soft: #E3EBF1;
+  --accent-deep: #34536A;
+  --accent-ink: #41637B;
+
+  --compare-trigger-bg: #456477;
+  --compare-trigger-border: #456477;
+  --compare-trigger-fg: #F9FCFF;
+  --compare-trigger-hover: #385568;
+  --compare-trigger-active: #2C475A;
+  --compare-trigger-divider: #BFD2DE80;
+  --compare-trigger-focus: #F9FCFF;
+}

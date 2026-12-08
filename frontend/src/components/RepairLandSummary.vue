@@ -5,7 +5,7 @@ import router from '../router';
 import { useScenesStore } from '../stores/scenes';
 import { useViewerStore } from '../stores/viewer';
 
-defineProps<{ plan: RepairPlan }>();
+defineProps<{ plan: RepairPlan; embedded?: boolean }>();
 const viewer = useViewerStore();
 const scenes = useScenesStore();
 const busy = ref(false);
@@ -42,11 +42,11 @@ async function review(item: RepairLandItem) {
 </script>
 
 <template>
-  <details v-if="plan.land_constraint" class="land-summary">
-    <summary data-e2e="repair-land-counts">
+  <component :is="embedded ? 'section' : 'details'" v-if="plan.land_constraint" class="land-summary">
+    <component :is="embedded ? 'div' : 'summary'" data-e2e="repair-land-counts">
       候选 {{ plan.land_constraint.candidates }} · 完全排除 {{ plan.land_constraint.excluded }} ·
       部分裁剪 {{ plan.land_constraint.clipped }} · 可执行 {{ plan.land_constraint.executable }}
-    </summary>
+    </component>
     <ul>
       <li v-for="item in plan.land_constraint.items" :key="item.item_id">
         <span>{{ plan.targets.items.find(row => row.item_id === item.item_id)?.name || item.item_id }}</span>
@@ -55,7 +55,7 @@ async function review(item: RepairLandItem) {
       </li>
     </ul>
     <p v-if="error" role="status">{{ error }}</p>
-  </details>
+  </component>
 </template>
 
 <style scoped>

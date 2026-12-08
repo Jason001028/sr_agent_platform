@@ -34,7 +34,7 @@ import { analysisPairReason, analysisPairNote, precisePairReason } from '../lib/
 import { registerViewerObservation } from '../lib/viewerContext';
 import { visibleThumbRect, sourceToMaskThumb, thumbToOrig } from '../lib/viewMath';
 import type { OwnedPoly } from '../lib/maskHistory';
-import { agentRepairSettings, MASK_DRAW_LABELS, type MaskDrawStrategy } from '../lib/agentRepairSettings';
+import { agentRepairSettings, MASK_DRAW_LABELS, MASK_DRAW_LIMITS, type MaskDrawStrategy } from '../lib/agentRepairSettings';
 import type { AutoMaskPolygon } from '../lib/diffLocate';
 import type { ViewerRec } from './viewer';
 
@@ -814,9 +814,10 @@ export const useDiffStore = defineStore('diff', () => {
     // Explicit region choices (quick add / smart candidate checkboxes) are
     // never narrowed; the strategy governs the whole-image「自动绘制」action.
     const explicit = !!regionIds || (res.method === 'smart' && selectedRegionIds.value.length > 0);
-    const strategy: MaskDrawStrategy = explicit ? 'fine' : agentRepairSettings.value.mask_draw_strategy;
+    const strategy: MaskDrawStrategy = explicit ? 'fine'
+      : inspectionDrawStrategy.value ?? agentRepairSettings.value.mask_draw_strategy;
     const polygons = strategy === 'fine' ? candidates
-      : rankedAutoCandidates(candidates, auto.polygons).slice(0, strategy === 'efficient' ? 1 : 3);
+      : rankedAutoCandidates(candidates, auto.polygons).slice(0, MASK_DRAW_LIMITS[strategy]);
     const strategySkipped = candidates.length - polygons.length;
     autoPreparing.value = true;
     error.value = ''; notice.value = '';
@@ -880,10 +881,12 @@ export const useDiffStore = defineStore('diff', () => {
           }
           return false;
         }
+        const canCommit = () => epoch === autoEpoch && viewer.activeId === target.id
+          && result.value === res && !stale.value && currentKey() === key
+          && pixelKey(target.id) === pixels && viewer.drawMode
+          && !viewer.pendingPts?.length && !viewer.pendingRect && JSON.stringify(target.maskRois ?? []) === before;
         if (epoch !== autoEpoch) return false;
-        if (viewer.activeId !== target.id || result.value !== res || stale.value
-          || currentKey() !== key || pixelKey(target.id) !== pixels || !viewer.drawMode
-          || viewer.pendingPts?.length || viewer.pendingRect || JSON.stringify(target.maskRois ?? []) !== before) {
+        if (!canCommit()) {
           cancelAutoDraw(); return false;
         }
         const accepted = polygons.filter(p => !requireReview || autoDrawing.value?.decisions[p.autoDiff!.region_id] === 'approved').map(p => {
@@ -891,7 +894,14 @@ export const useDiffStore = defineStore('diff', () => {
           copy.autoDiff = { ...p.autoDiff!, reviewed: true, needs_review: false };
           return copy;
         });
-        const ok = !accepted.length || viewer.addMaskPolygonBatch(target.id, accepted, auto.analysis_id);
+        let ok: boolean;
+        try {
+          ok = !accepted.length || await viewer.addMaskPolygonBatch(target.id, accepted, auto.analysis_id, canCommit);
+        } catch (e) {
+          if (epoch === autoEpoch) { reportAutoDrawError(e); cancelAutoDraw(); }
+          return false;
+        }
+        if (epoch !== autoEpoch) return false;
         const skipped = res.method === 'smart' ? 0 : auto.polygons.length - candidates.length;
         if (ok) {
           resultVisible.value = false;
@@ -907,11 +917,6 @@ export const useDiffStore = defineStore('diff', () => {
           reportAutoDrawError(new Error('本批掩码未能写入，请重新开始自动绘制'));
         }
         autoDrawing.value = null; autoPreparing.value = false; autoTimer = null; finishReview = null;
-        // Balanced mode adds one overlap merge after the batch is committed.
-        if (ok && strategy === 'balanced' && !explicit
-            && accepted.length && viewer.activeId === target.id && (viewer.getRois?.().length ?? 0) >= 2) {
-          await viewer.mergeRois();
-        }
         return ok;
       };
       const beginReview = async () => {
@@ -1253,7 +1258,9 @@ export const useDiffStore = defineStore('diff', () => {
   }
 
   /* ---------------- 开始分析 ---------------- */
-  async function analyze(): Promise<boolean> {
+  const inspectionDrawStrategy = ref<MaskDrawStrategy>();
+
+  async function analyze(options?: { inspectionDrawStrategy?: MaskDrawStrategy }): Promise<boolean> {
     if (busy.value) return false;
     const selectedA = aRec.value, selectedB = bRec.value;
     if (selectedA && selectedB && selectedA.id !== selectedB.id) {
@@ -1324,6 +1331,21 @@ export const useDiffStore = defineStore('diff', () => {
       error.value = '影像预览尚未就绪，请先在左侧打开这两张图';
       return false;
     }
+    inspectionDrawStrategy.value = undefined;
+    const body = (r: ViewerRec) => r.stageKind === 'input' && (!r.tourIdentity || r.tourIdentity.role === 'pan');
+    const nosr = (r: ViewerRec) => (r.tourIdentity?.role ?? roleOf(r)) === 'nosr';
+    const productionPair = (target: ViewerRec, reference: ViewerRec) =>
+      body(target) && nosr(reference) && target.W >= reference.W && target.H >= reference.H
+      && (target.W > reference.W || target.H > reference.H);
+    const workbench = method.value === 'ssim' && scope.value === 'common'
+      && !!(a.sceneId && b.sceneId && a.srcRev && b.srcRev)
+      && !!sceneKeyOf(a) && sceneKeyOf(a) === sceneKeyOf(b)
+      && (productionPair(a, b) || productionPair(b, a));
+    if (workbench && nosr(a)) {
+      [a, b] = [b, a];
+    }
+    const thumbA = a.thumb, thumbB = b.thumb;
+    if (!thumbA || !thumbB) return false;
     const plan = commonGrid(a.W, a.H, b.W, b.H);
     if (plan.refusal) {
       error.value = plan.refusal;
@@ -1350,28 +1372,29 @@ export const useDiffStore = defineStore('diff', () => {
       const ca = cropGrid(ga, scopeRect, plan.width, plan.height);
       const cb = cropGrid(gb, scopeRect, plan.width, plan.height);
       const { lo, hi, hasData } = jointRange([ca, cb]);
-      if (!hasData) {
+      if (!workbench && !hasData) {
         error.value = '两张影像没有共同有效像素（NoData），无法形成差异';
         return false;
       }
-      if (hi - lo < 1e-6) {
+      if (!workbench && hi - lo < 1e-6) {
         error.value = '两张影像在共同有效区的灰度几乎相同，无法形成差异';
         return false;
       }
-      const pngA = rgbaToPng(quantizeToRgba(ca.gray, ca.valid, lo, hi), scopeRect.w, scopeRect.h);
-      const pngB = rgbaToPng(quantizeToRgba(cb.gray, cb.valid, lo, hi), scopeRect.w, scopeRect.h);
+      const pngA = workbench ? undefined : rgbaToPng(quantizeToRgba(ca.gray, ca.valid, lo, hi), scopeRect.w, scopeRect.h);
+      const pngB = workbench ? undefined : rgbaToPng(quantizeToRgba(cb.gray, cb.valid, lo, hi), scopeRect.w, scopeRect.h);
 
       const specA: DiffImageInput = {
         id: a.id, name: a.name, sourceWidth: a.W, sourceHeight: a.H,
-        thumbWidth: a.thumb.width, thumbHeight: a.thumb.height,
+        thumbWidth: thumbA.width, thumbHeight: thumbA.height,
         grayPng: pngA, sceneId: a.sceneId, sourceRevision: a.srcRev, pixelKey: pixelKey(a.id),
       };
       const specB: DiffImageInput = {
         id: b.id, name: b.name, sourceWidth: b.W, sourceHeight: b.H,
-        thumbWidth: b.thumb.width, thumbHeight: b.thumb.height,
+        thumbWidth: thumbB.width, thumbHeight: thumbB.height,
         grayPng: pngB, sceneId: b.sceneId, sourceRevision: b.srcRev, pixelKey: pixelKey(b.id),
       };
       const req: DiffRequest = {
+        precision: workbench ? 'workbench-ssim' : undefined,
         autoMask: true,
         autoMaskGeometryPolicy: 'adaptive-4to6-v1',
         autoMaskGrid: { width: plan.width, height: plan.height, x: scopeRect.x, y: scopeRect.y },
@@ -1415,6 +1438,7 @@ export const useDiffStore = defineStore('diff', () => {
       // 归因输入与结果一起落盘（压成字节）；逐像素权重等开关真正打开时再算。
       toneSource.value = previewToneSource(ca, cb, scopeRect.w, scopeRect.h);
       toneMap.value = null;
+      inspectionDrawStrategy.value = options?.inspectionDrawStrategy;
       applyResult(res, key, { w: plan.width, h: plan.height }, scopeRect);
       installLayers(layers);
       return true;

@@ -34,6 +34,7 @@ import asyncio
 import contextlib
 from dataclasses import replace
 import json
+import math
 import re
 import os
 import stat
@@ -252,12 +253,32 @@ def _task_view(task: dict) -> dict:
         # （整段运行期间 sr-api 不在场，或这一行是加这两列之前建的）—— 客户端显示
         # 「—」，不拿 created_at 顶替：那个值是**行**的生日，复用行会退化成行龄。
         "started_at": task["started_at"], "finished_at": task["finished_at"],
+        **({"sr_elapsed_seconds": _quality_sr_elapsed(task)} if p.get("repair_quality") else {}),
         # 产物预览的服务端急生成进度（api-contract §4.x）。null = 没生成过；
         # running / done / skipped / failed 见 `preview_note` 里那句人话。
         # 与 `state` 无关：作业跑完了、预览也可能因为沙箱/产物缺失/目录不可写而没生成。
         "preview_state": task.get("preview_state"),
         "preview_note": task.get("preview_note"),
     }
+
+
+def _quality_sr_elapsed(task: dict) -> Optional[float]:
+    from SR_code.variants import repair_quality
+
+    config = task.get("config_xml")
+    if not config:
+        return None
+    try:
+        record = json.loads(repair_quality.journal_path(config).read_text(encoding="utf-8"))
+        spec = task["params"]["repair_quality"]
+        if any(record.get(key) != spec.get(key) for key in ("item_id", "version", "baseline")):
+            return None
+        duration = record.get("sr_elapsed_seconds")
+        if type(duration) in (int, float) and math.isfinite(duration) and duration >= 0:
+            return duration
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
 
 
 # --------------------------------------------------------------------------

@@ -180,16 +180,20 @@ function selectImage(option: ImageOption) {
 }
 .compare-split-button {
   display: flex; height: 32px;
-  border: 1px solid #e1eee5; border-radius: 9px; background: #e1f0e7;
+  border: 1px solid var(--compare-trigger-border, #e1eee5);
+  border-radius: 9px;
+  background: var(--compare-trigger-bg, #e1f0e7);
 }
 .compare-split-button button {
   display: grid; place-items: center; height: 30px;
   padding: 0 10px; border: 0; background: transparent;
-  color: #1c6047; font: inherit; font-size: 13px; white-space: nowrap;
+  color: var(--compare-trigger-fg, #1c6047); font: inherit; font-size: 13px; white-space: nowrap;
   cursor: pointer; transition: background-color var(--motion-hover) var(--ease-standard);
 }
-.compare-split-button button:hover { background: #d7eade; }
-.compare-split-button button:focus-visible { outline: 2px solid var(--tb-focus); outline-offset: -2px; }
+.compare-split-button button:hover { background: var(--compare-trigger-hover, #d7eade); }
+.compare-split-button button:focus-visible {
+  outline: 2px solid var(--compare-trigger-focus, var(--tb-focus)); outline-offset: -2px;
+}
 .compare-split-button .compare-primary {
   display: flex; align-items: center; gap: 5px; padding-inline: 20px; border-radius: 8px 0 0 8px;
   font-weight: 600;
@@ -197,10 +201,13 @@ function selectImage(option: ImageOption) {
 .compare-split-button .compare-arrow {
   position: relative; width: 28px; padding: 0; border-radius: 0 8px 8px 0;
 }
-.compare-arrow::before { content: ''; position: absolute; left: 0; top: 4px; bottom: 4px; border-left: 1px solid #c8dfd1; }
-.compare-split-button .compare-primary[aria-pressed="true"] { background: #dceee3; }
+.compare-arrow::before {
+  content: ''; position: absolute; left: 0; top: 4px; bottom: 4px;
+  border-left: 1px solid var(--compare-trigger-divider, #c8dfd1);
+}
+.compare-split-button .compare-primary[aria-pressed="true"] { background: var(--compare-trigger-active, #dceee3); }
 .compare-split-button .compare-arrow:is([aria-expanded="true"], .alternate-active) {
-  background: #d5eade;
+  background: var(--compare-trigger-active, #d5eade);
 }
 .compare-arrow span {
   width: 5px; height: 5px; margin-top: -2px;

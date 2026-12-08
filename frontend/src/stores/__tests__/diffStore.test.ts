@@ -361,7 +361,6 @@ async function readyAuto() {
   v.showToast = vi.fn();
   v.addMaskPolygonBatch = vi.fn(() => true);
   v.getRois = vi.fn(() => []);
-  v.mergeRois = vi.fn(async () => {});
   mocks.siblings.mockImplementation(async () => ({ items: v.recs.map((r: any) => ({
     id:r.sceneId, exists:true, srcRev:r.srcRev, W:r.W, H:r.H, kind:r.stageKind, tourIdentity:r.tourIdentity,
   })) }));
@@ -459,35 +458,29 @@ describe('automatic polygon staging and identity isolation', () => {
     expect(p.autoDiff.source).toBe('auto_diff');
     expect(p.autoDiff).toMatchObject({ reviewed: true, needs_review: false });
   });
-  it('applies the mask drawing strategy by rank and merges once in balanced mode', async () => {
+  it('applies the mask drawing strategy by rank before committing all modes through the same finalizer', async () => {
     const d = await readyAuto();
     const v = mocks.viewer;
     const base = (d.result as any).autoMask.polygons[0];
-    (d.result as any).autoMask.polygons = [5, 3, 1, 4, 2].map(rank => ({
+    (d.result as any).autoMask.polygons = [7, 5, 3, 1, 6, 4, 2].map(rank => ({
       ...base, region_id: `region${rank}`, rank,
     }));
     vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
-    v.getRois = vi.fn(() => [[], [], []]);
-    v.mergeRois = vi.fn(async () => {});
-
     agentRepairSettings.value.mask_draw_strategy = 'balanced';
     expect(await d.autoDraw()).toBe(true);
     expect((v.addMaskPolygonBatch.mock.calls[0][1] as any[]).map(p => p.autoDiff.region_id))
-      .toEqual(['region1', 'region2', 'region3']);
-    expect(v.mergeRois).toHaveBeenCalledTimes(1);
+      .toEqual(['region1', 'region2', 'region3', 'region4', 'region5']);
 
-    v.addMaskPolygonBatch.mockClear(); v.mergeRois.mockClear();
+    v.addMaskPolygonBatch.mockClear();
     agentRepairSettings.value.mask_draw_strategy = 'efficient';
     expect(await d.autoDraw()).toBe(true);
     expect((v.addMaskPolygonBatch.mock.calls[0][1] as any[]).map(p => p.autoDiff.region_id))
-      .toEqual(['region1']);
-    expect(v.mergeRois).not.toHaveBeenCalled();
+      .toEqual(['region1', 'region2', 'region3']);
 
     v.addMaskPolygonBatch.mockClear();
     agentRepairSettings.value.mask_draw_strategy = 'fine';
     expect(await d.autoDraw()).toBe(true);
-    expect((v.addMaskPolygonBatch.mock.calls[0][1] as any[])).toHaveLength(5);
-    expect(v.mergeRois).not.toHaveBeenCalled();
+    expect((v.addMaskPolygonBatch.mock.calls[0][1] as any[])).toHaveLength(7);
   });
   it('persists the approval preference for a new store instance', () => {
     const storage = new Map<string, string>();
@@ -1096,6 +1089,8 @@ describe('diff store — 延续到下一景', () => {
 
   it('按当前 A/B 角色落到下一景，并直接重新分析', async () => {
     const { v, pan1, nosr1, nosr2, pan2 } = twoSceneViewer();
+    pan2.tourIdentity.role = 'pan';
+    pan2.W = pan2.H = pan2.tourIdentity.width = pan2.tourIdentity.height = 64;
     const diff = useDiffStore();
     // 当前 A/B 故意反着填：A=NOSR、B=PAN，下一景也必须维持这个角色。
     diff.aId = nosr1.id; diff.bId = pan1.id;
@@ -1110,6 +1105,11 @@ describe('diff store — 延续到下一景', () => {
     expect(diff.aId).toBe(nosr2.id);
     expect(diff.bId).toBe(pan2.id);
     expect(mocks.api).toHaveBeenCalledTimes(2);
+    expect(mocks.api.mock.calls[1][1]).toMatchObject({
+      precision: 'workbench-ssim',
+      image_a: { id: pan2.id, grayPng: undefined },
+      image_b: { id: nosr2.id, grayPng: undefined },
+    });
   });
 
   it('下一景只开了本体时，向只读同景候选补齐缺的角色', async () => {

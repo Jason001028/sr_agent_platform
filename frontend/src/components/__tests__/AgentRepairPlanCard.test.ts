@@ -28,13 +28,14 @@ vi.mock('../../lib/api', () => {
     apiPrepareRepair: vi.fn(),
     apiStartRepair: vi.fn(),
     apiRepairStatus: vi.fn(), apiRepairTargets: vi.fn(), apiBatchEvents: vi.fn(),
+    apiRepairQualityReport: vi.fn(), loadSrConfig: vi.fn(),
   };
 });
 vi.mock('../../lib/batchDock', () => ({ requestQualityReview: vi.fn(), requestMaskReview: vi.fn() }));
 vi.mock('../../router', () => ({ default: { push: vi.fn().mockResolvedValue(undefined) } }));
 
 import AgentRepairPlanCard from '../AgentRepairPlanCard.vue';
-import { apiPrepareRepair, apiConfirmRepair, apiRepairStatus, apiStartRepair, apiRepairTargets, apiBatchEvents, HttpError } from '../../lib/api';
+import { apiPrepareRepair, apiConfirmRepair, apiRepairStatus, apiStartRepair, apiRepairTargets, apiBatchEvents, apiRepairQualityReport, HttpError } from '../../lib/api';
 import { requestQualityReview, requestMaskReview } from '../../lib/batchDock';
 import router from '../../router';
 
@@ -120,6 +121,7 @@ it('shows land clipping counts and opens the matching frozen PAN in Viewer', asy
   const summary = root.querySelector('[data-e2e=repair-land-counts]');
   expect(summary?.textContent).toContain('完全排除 1');
   expect(summary?.textContent).toContain('部分裁剪 1');
+  expect(summary?.closest('details')).toBeNull();
   const button = [...root.querySelectorAll('button')].find(b => b.textContent === '在 Viewer 核对')!;
   button.click();
   await flush();
@@ -128,7 +130,7 @@ it('shows land clipping counts and opens the matching frozen PAN in Viewer', asy
   expect(router.push).toHaveBeenCalledWith('/viewer');
 });
 
-it('keeps conflict paths collapsed and prepares a new manifest plan without starting SR', async () => {
+it('shows conflict paths inline and prepares a new manifest plan without starting SR', async () => {
   const blocking = [1, 2].map(line => ({ code: 'pan_backup_exists', line, name: `PMS0${line}`,
     scene_ref: `/DiskArray/PMS0${line}`, filename: 'PAN_old_latest.tif',
     conflict_path: `/DiskArray/PMS0${line}/PAN_old_latest.tif`, message: `raw backup error ${line}` }));
@@ -136,13 +138,11 @@ it('keeps conflict paths collapsed and prepares a new manifest plan without star
   vi.mocked(apiRepairStatus).mockResolvedValue(status({plan:p}) as never);
   await mount(p);
   expect(root.textContent).toContain('2 项冲突');
-  expect(root.textContent).not.toContain('raw backup error');
-  expect(root.textContent).not.toContain('PMS02');
+  expect(root.textContent).toContain('raw backup error');
+  expect(root.textContent).toContain('PMS02');
   expect(root.querySelector('.conflict-name')?.getAttribute('title')).toBe('PMS01 · PAN_old_latest.tif');
   expect(root.querySelector('[data-e2e=repair-plan-start]')).toBeNull();
-  const expand = Array.from(root.querySelectorAll('button')).find(b => b.textContent?.includes('查看全部 2 项冲突'))!;
-  expand.click(); await flush();
-  expect(root.textContent).toContain('PMS02');
+  expect(root.querySelector('.conflict-section details, .conflict-section [aria-expanded]')).toBeNull();
   expect(root.querySelector('.conflict-details .conflict-name')?.getAttribute('title')).toBe('PMS02 · PAN_old_latest.tif');
   const next = plan({plan_id:'plan_' + 'b'.repeat(24)});
   vi.mocked(apiPrepareRepair).mockResolvedValue(next as never);
@@ -276,12 +276,8 @@ it('restores an already-started server plan without presenting a start button', 
     goal:{goal_id:'g',status:'RUNNING',phase:'dispatching',monitoring_done:false}, counts: counts()}) as never);
   await mount(plan());
   expect(root.textContent).toContain('已启动');
-  expect(root.textContent).toContain('查看进度');
-  const progressButton = Array.from(root.querySelectorAll('button')).find(button => button.textContent === '查看进度');
-  progressButton?.click();
-  await flush();
-  expect(document.activeElement).toBe(root.querySelector('.execution-body'));
-  expect(root.querySelector('.execution-details')?.hasAttribute('open')).toBe(true);
+  expect(root.textContent).not.toContain('查看进度');
+  expect(root.querySelector('section.execution-details')).not.toBeNull();
   expect(root.querySelector('[data-e2e=repair-plan-start]')).toBeNull();
   expect(apiConfirmRepair).not.toHaveBeenCalled();
 });
@@ -297,7 +293,7 @@ it('shows real repair calls next to the task card using the regular tool record 
   const trace = root.querySelector('[data-e2e=repair-tool-record]')!;
   expect(trace.nextElementSibling).toBe(root.querySelector('.test-plan-reply'));
   expect(trace.querySelector('.activity-timeline')).toBeNull();
-  expect(card.querySelector('details.execution-details')?.hasAttribute('open')).toBe(false);
+  expect(card.querySelector('section.execution-details')).not.toBeNull();
   state.batch.events = [
     { goal_id: 'other', seq: 1, event_type: 'agent_action_selected', payload: { item_id: 'wrong', action: 'build_repair_mask' } },
     { goal_id: goal.goal_id, seq: 2, event_type: 'agent_action_selected', step_ordinal: 4,
@@ -328,9 +324,8 @@ it('shows real repair calls next to the task card using the regular tool record 
   await nextTick();
   expect(trace.textContent).toContain('提交 SR · 已收到作业回执 · Job 15 · 排队中');
   const viewJob = [...trace.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '查看作业');
-  expect(viewJob).toBeDefined();
-  viewJob!.click();
-  expect(router.push).toHaveBeenCalledWith({ name: 'queue', hash: '#queue-job-15' });
+  expect(viewJob).toBeUndefined();
+  expect(trace.querySelectorAll('a, button:not(.group-toggle), [role="link"]')).toHaveLength(0);
   expect(trace.querySelectorAll('.activity-step')).toHaveLength(2);
 });
 
@@ -360,11 +355,8 @@ it('follows the displayed scene and phase even when backend tool events lead or 
   ];
   await nextTick();
   expect(visibleTool()?.textContent).toContain('检测差异 · 第 1 景');
-  expect(visibleTool()?.textContent).not.toContain('第 2 景');
-  expect(visibleTool()?.textContent).not.toContain('生成掩码');
-  const history = trace.querySelector<HTMLDetailsElement>('details.tool-record-history')!;
-  expect(history.open).toBe(false);
-  expect(history.textContent).toContain('检测差异 · 第 2 景');
+  expect(visibleTool()?.textContent).toContain('检测差异 · 第 2 景');
+  expect(visibleTool()?.textContent).toContain('生成掩码 · 第 1 景');
 
   state.playback.presentation = { ...shown, phase: 'drawing', label: '绘制掩码' };
   await nextTick();
@@ -374,7 +366,7 @@ it('follows the displayed scene and phase even when backend tool events lead or 
   state.playback.presentation = { ...shown, itemId: 'b', name: '场景二', ordinal: 2, phase: 'loading', label: '加载影像' };
   await nextTick();
   expect(root.querySelector('.current')?.textContent).toContain('场景二 · 加载影像');
-  expect(visibleTool()).toBeNull();
+  expect(visibleTool()?.textContent).toContain('检测差异 · 第 1 景');
   state.playback.presentation.phase = 'detecting';
   state.playback.presentation.label = '识别区域';
   await nextTick();
@@ -387,7 +379,7 @@ it('follows the displayed scene and phase even when backend tool events lead or 
   expect(trace.querySelector('details.tool-record-history')).toBeNull();
 });
 
-it('shows calls before status hydration and updates the same row with its result and next action', async () => {
+it('shows calls before status hydration and updates the same row without a detection location action', async () => {
   const gid = 'early-goal';
   const current = plan({ status: 'STARTED', goal_id: gid });
   let finishStatus!: (value: never) => void;
@@ -409,13 +401,48 @@ it('shows calls before status hydration and updates the same row with its result
   await flush();
   expect(trace.querySelector('[data-state=success]')).toBe(row);
   expect(row.textContent).toContain('检出 2 个候选区域');
-  const locate = row.querySelector<HTMLButtonElement>('.repair-tool-action')!;
-  expect(locate.textContent).toBe('定位本景');
-  locate.click();
+  expect(row.querySelector('a, button, [role="link"]')).toBeNull();
+});
+
+it('clears recovered timeline alerts and keeps the original failed steps visible', async () => {
+  const gid = 'recovery-goal';
+  const current = plan({ status: 'STARTED', goal_id: gid });
+  const goal = { goal_id: gid, status: 'RUNNING', phase: 'dispatching', execution_owner: 'local_agent' };
+  state.batch = reactive({ ...state.batch, goalId: gid, syncState: 'live', events: [] });
+  vi.mocked(apiRepairStatus).mockResolvedValue(status({ plan: current, goal, counts: counts() }) as never);
+  await mount(current);
+  const event = (seq: number, event_type: string, payload: Record<string, unknown>) =>
+    ({ goal_id: gid, seq, event_type, payload });
+  const call = (seq: number, item_id: string) =>
+    event(seq, 'agent_action_selected', { item_id, action: 'detect_repair_item' });
+  const dot = () => root.querySelector('.repair-tool-record .group-toggle .trace-node');
+  state.batch.events = [
+    call(1, 'a'),
+    event(2, 'item_state_changed', { item_id: 'a', to: 'RETRY_WAIT' }),
+    call(3, 'a'),
+  ];
   await nextTick();
-  expect(state.batch.openItem).toHaveBeenCalledWith(expect.objectContaining({
-    item_id: 'scene-a', image_path: '/test/input.tif',
-  }));
+  expect(dot()?.classList.contains('issue')).toBe(true);
+  state.batch.events.push(event(4, 'repair_detection_ready', { item_id: 'a', candidate_count: 2 }));
+  await nextTick();
+  expect(dot()?.classList.contains('issue')).toBe(false);
+  expect(root.querySelector('.repair-tool-record [data-state=failed]')?.textContent).toContain('等待重试');
+
+  state.batch.events.push(
+    event(5, 'repair_quality_unresolved', { item_id: 'b', job_id: 12, recheck: true }),
+    event(6, 'repair_quality_rechecked', { item_id: 'a', job_id: 12 }),
+    event(7, 'repair_quality_rechecked', { item_id: 'b', job_id: 13 }),
+  );
+  await nextTick();
+  expect(dot()?.classList.contains('issue')).toBe(true);
+  state.batch.events.push(event(8, 'repair_quality_rechecked', { item_id: 'b', job_id: 12 }));
+  await nextTick();
+  expect(dot()?.classList.contains('issue')).toBe(false);
+
+  state.batch.events.push(call(9, 'b'), call(10, 'b'));
+  await nextTick();
+  expect(dot()?.classList.contains('issue')).toBe(true);
+  expect(root.querySelector('.repair-tool-record [data-state=interrupted]')?.textContent).toContain('结果未确认');
 });
 
 it('lists every Agent tool step instead of keeping only the latest five', async () => {
@@ -476,7 +503,7 @@ it('exposes the blocked reason when hovering the blocked step summary', async ()
   expect(summary?.getAttribute('title')).toBe('差异候选未全部处理，禁止部分掩码自动提交');
 });
 
-it('shows a three-quarter loading arc during execution and keeps paused and terminal states static', async () => {
+it('shows progress and pause icons during execution and clears the status from result headers', async () => {
   // Snapshot swaps must reach the card's computed goal, so this test's store
   // needs the same reactive wrapper Pinia provides in the app.
   state.batch = reactive({ ...state.batch });
@@ -499,19 +526,27 @@ it('shows a three-quarter loading arc during execution and keeps paused and term
   expect(ring().classList.contains('running')).toBe(true);
   expect(ring().querySelector('.loading-arc')?.getAttribute('stroke-dasharray')).toBe('75 25');
   expect(ring().querySelector('.ring')).toBeNull();
-  const detail = root.querySelector<HTMLDetailsElement>('.execution-details')!;
-  detail.open = true;
-  const disclosure = detail.querySelector('summary')!;
-  disclosure.focus();
+  expect(root.querySelector('section.execution-details')).not.toBeNull();
 
   for (const [status, phase] of [['WAITING_USER', 'waiting_review'], ['WAITING_EXTERNAL', 'monitoring'], ['VERIFYING', 'verifying']]) {
     state.batch.snapshot = { ...snapshot, goal: { ...snapshot.goal, status, phase } } as never;
     await flush();
     expect(ring().getAttribute('data-state-icon')).toBe('running');
   }
+  for (const [itemStatus, jobId, label] of [
+    ['DETECTING', null, '检测中'], ['WAITING_SR', 123, '等待外部超分'],
+  ]) {
+    state.batch.snapshot = {
+      ...snapshot, goal: { ...snapshot.goal, status: 'WAITING_EXTERNAL', phase: 'draining' },
+      todos: [{ item_id: 'a', ordinal: 1, name: '场景一', status: itemStatus, job_id: jobId }],
+    } as never;
+    await flush();
+    expect(root.querySelector('.task-state')?.textContent).toContain(label);
+  }
   state.batch.snapshot = { ...snapshot, goal: { ...snapshot.goal, status: 'RUNNING', phase: 'waiting_quality_review' } } as never;
   await flush();
-  expect(ring().getAttribute('data-state-icon')).toBe('waiting');
+  expect(root.querySelector('[data-stage=done] .task-head')).not.toBeNull();
+  expect(root.querySelector('.task-state')).toBeNull();
   state.batch.snapshot = { ...snapshot, goal: { ...snapshot.goal, status: 'PAUSED', phase: 'waiting_review' } } as never;
   await flush();
   expect(ring().getAttribute('data-state-icon')).toBe('paused');
@@ -529,18 +564,15 @@ it('shows a three-quarter loading arc during execution and keeps paused and term
     goal: { ...snapshot.goal, status: 'COMPLETED', phase: 'done', monitoring_done: true },
   } as never;
   await flush();
-  expect(ring().getAttribute('data-state-icon')).toBe('done');
-  expect(root.querySelector('.execution-details')).toBe(detail);
-  expect(detail.open).toBe(true);
-  expect(document.activeElement).toBe(disclosure);
+  expect(root.querySelector('.task-state')).toBeNull();
+  expect(root.querySelector('.execution-details')).toBeNull();
 
   state.batch.snapshot = {
     ...snapshot,
     goal: { ...snapshot.goal, status: 'FAILED', phase: 'done', monitoring_done: true },
   } as never;
   await flush();
-  expect(ring().getAttribute('data-state-icon')).toBe('failed');
-  expect(ring().classList.contains('running')).toBe(false);
+  expect(root.querySelector('.task-state')).toBeNull();
 });
 
 it('shows the plan stage and confirms/starts on the same card', async () => {
@@ -602,12 +634,8 @@ it('keeps unstarted historical Demo plans truthful and refuses to run them', asy
   vi.mocked(apiRepairStatus).mockResolvedValue(status({plan:old}) as never);
   await mount(old);
   expect(root.textContent).toContain('历史演示计划');
-  expect(root.textContent).not.toContain('重新准备自动修复');
-  root.querySelector<HTMLButtonElement>('.plan-body > .list-link')!.click();
-  await flush();
-  root.querySelector<HTMLButtonElement>('.detail-link')!.click();
-  await flush();
   expect(root.textContent).toContain('重新准备自动修复');
+  expect(root.querySelector('.plan-body details, .plan-body [aria-expanded]')).toBeNull();
   expect(root.querySelector('[data-e2e=repair-plan-start]')).toBeNull();
   expect(apiStartRepair).not.toHaveBeenCalled();
 });
@@ -617,8 +645,6 @@ it('labels a prepared plan with unavailable execution clearly', async () => {
   vi.mocked(apiRepairStatus).mockResolvedValue(status({ plan: unavailable }) as never);
   await mount(unavailable);
   expect(root.textContent).toContain('暂不可执行');
-  root.querySelector<HTMLButtonElement>('.detail-link')!.click();
-  await flush();
   expect(root.textContent).toContain('演示工作目录不可写');
   expect(root.textContent).not.toContain('待确认');
   expect(root.querySelector('[data-e2e=repair-plan-start]')).toBeNull();
@@ -666,11 +692,11 @@ it('switches to a deterministic demo summary and does not fake a result artifact
   await mount(plan({ status: 'STARTED', mode: 'demo' }));
   const text = root.textContent ?? '';
   expect(text).toContain('修复结果');
-  expect(text).toContain('本批次 12 景影像的演示 / Fake SR 计算已结束');
-  expect(text).toContain('10 景通过演示契约验证');
-  expect(text).toContain('2 景失败或受阻');
-  expect(text).toContain('不产生真实 SR 产物');
-  expect(text).toContain('不代表真实 SR 质量验收');
+  expect(text).not.toContain('本批次 12 景影像的演示 / Fake SR 计算已结束');
+  expect(text).not.toContain('通过演示契约验证');
+  expect(root.querySelector('.result-counts')?.textContent).toContain('演示验证10');
+  expect(root.querySelector('.result-counts')?.textContent).toContain('失败 / 受阻2');
+  expect(text).toContain('不产生真实修复成果');
   // Demo has no passed artifacts layer, so the original PAN must not be
   // offered as a repair result, and there is nothing to quality-review.
   expect(root.querySelector('[data-e2e=repair-view-result]')).toBeNull();
@@ -687,6 +713,7 @@ it('does not treat a missing monitoring_done marker as convergence', async () =>
   }) as never);
   await mount(plan({ status: 'STARTED' }));
   expect(root.querySelector('[data-e2e=repair-result-summary]')).toBeNull();
+  expect(root.querySelector('[data-e2e=repair-closing-message]')).toBeNull();
   expect(root.querySelector('[data-e2e=agent-repair-task]')!.getAttribute('data-stage'))
     .toBe('running');
 });
@@ -712,8 +739,8 @@ it('shows the verified SR output and opens the existing review block directly', 
   }) as never);
   await mount(plan({ status: 'STARTED', mode: 'production' }));
   const text = root.textContent ?? '';
-  expect(text).toContain('等待人工质量复核');
-  expect(text).toContain('2 个区域待审');
+  expect(text).not.toContain('等待人工质量复核');
+  expect(text).toContain('待审区域 2');
   expect(text).toContain('区域通过 1');
   expect(root.querySelector('[data-e2e=repair-start-review]')).not.toBeNull();
 
@@ -752,11 +779,55 @@ it('marks a fully approved production result as quality accepted', async () => {
   }) as never);
   await mount(plan({ status: 'STARTED', mode: 'production' }));
   const text = root.textContent ?? '';
-  expect(text).toContain('全部必要区域已通过人工质量审核');
-  expect(text).toContain('修复质量验收完成');
+  expect(text).not.toContain('全部必要区域已通过人工质量审核');
+  expect(text).toContain('已通过景2');
+  expect(root.querySelector('[data-e2e=repair-closing-message]')?.textContent)
+    .toBe('本轮修复处理已结束，逐景结果和质检记录请查看上方修复结果卡片。');
   expect(text).not.toContain('请以逐区域人工验收为准');
   const stateEl = root.querySelector('[data-e2e=agent-repair-task] .state');
-  expect(stateEl?.className).toContain('done');
+  expect(stateEl).toBeNull();
+});
+
+it('embeds single-scene evidence in the completed card and retains the separate tool timeline', async () => {
+  const current = plan({ status: 'STARTED', goal_id: 'g1', targets: { total: 1, applicable: 1, excluded: 0, items: [] } });
+  vi.mocked(apiRepairStatus).mockResolvedValue(status({
+    plan: current, goal: { goal_id: 'g1', status: 'COMPLETED', phase: 'done', monitoring_done: true },
+    counts: counts({ total: 1, verified: 0, no_issue: 1 }),
+    report: { available: true, repair_quality: true },
+  }) as never);
+  vi.mocked(apiRepairQualityReport).mockResolvedValue({
+    kind: 'repair_quality', totals: { total: 1, qualified: 0, no_repair: 1, manual: 0, processing: 0 },
+    items: [{ item_id: 'i1', name: 'PAN.tif', status: '无需修复', no_repair: true, scene_thumbnail: '/overview.jpg' }],
+  } as never);
+  await mount(current);
+  const resultCard = root.querySelector('[data-e2e=agent-repair-task]')!;
+  const report = resultCard.querySelector('[data-e2e=batch-result]')!;
+  expect(report.querySelector('.inspection-card > header')).toBeNull();
+  expect(report.querySelector('.inspection-card')?.classList.contains('inline-repair')).toBe(true);
+  expect([...report.querySelectorAll('th')].map(cell => cell.textContent)).toEqual(['修复前', '修复后', '修复状态']);
+  expect([...report.querySelectorAll('img')].map(img => img.getAttribute('src'))).toEqual(['/overview.jpg', '/overview.jpg']);
+  expect(report.querySelector('.repair-state')?.textContent).toBe('无需修复');
+  const table = report.querySelector('table')!;
+  const summary = resultCard.querySelector('.inline-repair-summary')!;
+  expect(summary.textContent).toContain('通过 1 景');
+  const button = summary.querySelector<HTMLButtonElement>('.result-table-button')!;
+  expect(summary.lastElementChild).toBe(button);
+  expect(resultCard.querySelector('.task-head .result-table-button')).toBeNull();
+  expect(button.textContent).toBe('查看整表');
+  expect(resultCard.querySelector('.task-state')).toBeNull();
+  expect(report.querySelector('.expand-table')).toBeNull();
+  const dialog = report.querySelector('dialog')!;
+  dialog.showModal = vi.fn();
+  button.click();
+  await nextTick();
+  expect(dialog.showModal).toHaveBeenCalledOnce();
+  expect(dialog.querySelector('table')).toBe(table);
+  expect(report.closest('details')).toBeNull();
+  expect(resultCard.querySelector('.result-counts')).toBeNull();
+  expect(resultCard.querySelector('details, summary')).toBeNull();
+  expect(resultCard.textContent).not.toContain('处理记录');
+  expect(root.querySelector('[data-e2e=repair-tool-record]')?.previousElementSibling).toBe(resultCard);
+  expect(resultCard.querySelector('[data-e2e=repair-result-summary]')).toBeNull();
 });
 
 
@@ -803,6 +874,11 @@ it('updates local Todos in place and links the reported region to a before-after
   region.click();
   await flush();
   expect(requestQualityReview).toHaveBeenCalledWith('a', 'r1', 'g', undefined, true);
+  state.batch.snapshot.goal = { ...goal, status: 'COMPLETED', phase: 'done', monitoring_done: true };
+  await flush();
+  const results = root.querySelector('[data-stage=done]')!;
+  expect(results.querySelector('[aria-label=执行待办]')).toBeNull();
+  expect(results.querySelector('[data-e2e=repair-start-review]')).not.toBeNull();
 });
 
 it('shows the inline sequence and focuses each completed Todo before advancing', async () => {

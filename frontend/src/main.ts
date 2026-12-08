@@ -5,10 +5,13 @@ import App from './App.vue';
 import router from './router';
 import { apiGetSettings, loadSrConfig } from './lib/api';
 import { applyPreviewTrueMaxEdge } from './lib/previewLevel';
+import { applyUiTheme } from './lib/uiTheme';
 // 离线 vendor 接线：pako → utif（补丁版）→ geotiff，固定顺序打进产物（自包含无 CDN）
 import './vendor/vendor';
 import './style.css';
+import './uiThemes.css';
 
+applyUiTheme();
 createApp(App).use(createPinia()).use(router).mount('#app');
 
 /** 平台级设置（真分辨率长边上限）存在服务端，所有页面共用一份。

@@ -74,6 +74,11 @@ describe('draftToForm（「以这行参数再提交」整组带回）', () => {
 });
 
 describe('isActiveState / taskElapsed（耗时列）', () => {
+  it('uses only the recorded SR duration for jobs with automatic quality checks', () => {
+    const t = task({ state: 'COMPLETED', started_at: 1000, finished_at: 1200, sr_elapsed_seconds: 28.4 });
+    expect(taskElapsed(t, 99999)).toEqual({ seconds: 28, running: false });
+    expect(taskElapsed({ ...t, sr_elapsed_seconds: null }, 99999)).toBeNull();
+  });
   it('未终结态 = SUBMITTING / PENDING / RUNNING', () => {
     for (const s of ['SUBMITTING', 'PENDING', 'RUNNING']) expect(isActiveState(s)).toBe(true);
     for (const s of ['COMPLETED', 'FAILED', 'UNKNOWN', '']) expect(isActiveState(s)).toBe(false);

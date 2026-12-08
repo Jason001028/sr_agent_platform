@@ -306,7 +306,7 @@ def _detection_provenance_gate(detection, mode):
     if mode == "production":
         accounting=detection.get("candidate_accounting") or {}
         strategy_skipped=accounting.get("strategy_skipped",0)
-        if (detection.get("detector_name")!="shared-difference" or detection.get("analysis",{}).get("source")!="real-dn-grid"
+        if (detection.get("detector_name")!="shared-difference" or detection.get("analysis",{}).get("source") not in {"real-dn-grid", "workbench-ssim.v1"}
             or any(isinstance(accounting.get(k),bool) or not isinstance(accounting.get(k),int) or accounting[k]<0 for k in ("total","processed","unprocessed"))
             or isinstance(strategy_skipped,bool) or not isinstance(strategy_skipped,int) or strategy_skipped<0
             or accounting["processed"]+accounting["unprocessed"]+strategy_skipped!=accounting["total"]
@@ -1779,12 +1779,23 @@ def _verify_quality_job(state, goal, item, lease, task, job_id, cp, verification
                 or loaded.get("baseline") != spec["baseline"] or Path(loaded["body"]) != body):
             raise ValueError("质检记录与当前任务身份不一致")
         record = loaded
+        checks = record.get("qc2") or record.get("qc1") or {}
+        finding = (checks.get("findings") or [{}])[0].get("type")
+        cause = {
+            "radiometric_bias": "DN 亮度偏差", "radiometric_error": "DN 残差偏大",
+            "contrast_mismatch": "对比度偏差", "clipping": "DN 裁剪",
+            "seam_artifact": "掩码接缝异常", "structure_loss": "结构细节丢失",
+            "coverage_gap": "掩码覆盖不足", "blur_regression": "锐度下降",
+            "oversharpening": "边缘振铃", "flat_noise": "噪声增长",
+        }.get(finding)
+        prefix = f"{cause}，" if cause else ""
         published = all(verification["layers"][name]["status"] == LAYER_PASSED
                         for name in ("terminal", "contract", "artifacts"))
         if record["state"] == "quality_passed" and published:
             binding = batch_quality.make_binding(item, task, verification)
             receipt = json.loads(Path(binding["receipt"]["path"]).read_text(encoding="utf-8"))
             if (receipt.get("quality_verdict") != "PASSED"
+                    or receipt.get("publication_version") != record.get("publication_version")
                     or (record.get("qc2") or record.get("qc1") or {}).get("verdict") != "PASSED"):
                 raise ValueError("合格候选的正式发布尚未确认")
             cp["quality_closure"] = {**record, "state": "passed", "job_id": str(job_id), "handling_finalized": True,
@@ -1792,6 +1803,35 @@ def _verify_quality_job(state, goal, item, lease, task, job_id, cp, verification
             cp.pop("effect_review", None)
             return batch_quality.enqueue(state.store, goal, {**item, "checkpoint": cp},
                                          lease, task, verification, binding=binding)
+        if record.get("publication_version"):
+            if not published or record["state"] != "quality_rejected":
+                raise ValueError("本轮 SR 产物发布尚未通过校验")
+            receipt = json.loads(sr_quality.repair_sr.receipt_path(config).read_text(encoding="utf-8"))
+            if (record["publication_version"], receipt.get("publication_version"),
+                    receipt.get("quality_verdict")) != ("base_sr", "base_sr", "NOT_PASSED"):
+                raise ValueError("质检记录与 SR 发布回执不一致")
+            recheck = (record.get("qc2") or {}).get("verdict")
+            reason = prefix + ("自动微调后复检未通过，已保留微调前的 SR 结果。"
+                      if recheck else "自动质检未通过，已保留本轮 SR 结果，请人工检查。")
+            cp["quality_closure"] = {**record, "state": "unresolved",
+                                     "reason": reason, "job_id": str(job_id), "handling_finalized": True,
+                                     "automatic_finished_at": time.time()}
+            cp["phase"] = "FAILED"
+            verification["ok"] = False
+            verification["layers"]["quality"] = {"status": LAYER_FAILED, "reason": reason}
+            verification["failed_layers"] = ["quality"]
+            verification["reasons"] = [reason]
+            cp.pop("effect_review", None)
+            return state.store.transition_goal_item(
+                goal["goal_id"], step_id=item["step_id"], expected_version=item["version"],
+                status="FAILED", lease_token=lease.token, checkpoint=cp,
+                verification=verification, error=reason, capacity_reserved=0,
+                event_payload={"sr_output_verified": True},
+                extra_events=[
+                    ("repair_output_verified", {"item_id": item["item_id"], "job_id": job_id}),
+                    ("repair_quality_unresolved", {"item_id": item["item_id"], "job_id": job_id,
+                                                  "recheck": recheck, "reason": reason}),
+                ])
         unchanged = (sr_quality.repair_sr.pan_identity(body)[1:] == spec["baseline"]
                      and not any(p.exists() for p in _backup_paths(body.parent, body)))
         recovery_intent = cp.get("quality_restore_intent")
@@ -1806,16 +1846,6 @@ def _verify_quality_job(state, goal, item, lease, task, job_id, cp, verification
             restored = not record["recovery"].get("blocked")
         if restored or (unchanged and not recovery_intent and record["state"] != "restore_blocked"):
             blocked = False
-            checks = record.get("qc2") or record.get("qc1") or {}
-            finding = (checks.get("findings") or [{}])[0].get("type")
-            cause = {
-                "radiometric_bias": "DN 亮度偏差", "radiometric_error": "DN 残差偏大",
-                "contrast_mismatch": "对比度偏差", "clipping": "DN 裁剪",
-                "seam_artifact": "掩码接缝异常", "structure_loss": "结构细节丢失",
-                "coverage_gap": "掩码覆盖不足", "blur_regression": "锐度下降",
-                "oversharpening": "边缘振铃", "flat_noise": "噪声增长",
-            }.get(finding)
-            prefix = f"{cause}，" if cause else ""
             if record["state"] == "quality_passed":
                 reason = "候选通过质检，正式发布未完成，原版本保持不变。"
             elif record.get("qc2"):

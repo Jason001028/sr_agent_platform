@@ -4,7 +4,7 @@
  * ------------------------------------------------------------------
  * 只服务当前回合：思考内容不落库，刷新 / 切会话后自然消失（见 api-contract §3.2）。
  *
- * 运行中显示「深度思考中…」与三点呼吸；`phase` 离开 `thinking` → streaming
+ * 运行中显示「深度思考中」与三点呼吸；`phase` 离开 `thinking` → streaming
  * 结束即为一个思考阶段，上报真实耗时。完成后自动收起为低对比度灰绿色标题，
  * 用户可手动展开查看已有推理；连续短阶段由 `reasoningTrace.ts` 合并成
  * 「已完成 N 段思考 · 累计 X 秒」。原始推理不再只限开发者模式。
@@ -15,6 +15,7 @@ import type { ReasoningTiming } from '../lib/reasoningTrace.js';
 
 const props = defineProps<{
   text: string;
+  expandedByDefault?: boolean;
   activity?: string;
   streaming?: boolean;
   phase?: ChatPhase | null;
@@ -28,7 +29,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ timing: [value: ReasoningTiming] }>();
 
-const open = ref(false);
+const open = ref(!!props.expandedByDefault);
 const bodyEl = ref<HTMLElement | null>(null);
 /** 用户手动点过之后，定稿时不再自动收起。 */
 let userToggled = false;
@@ -80,7 +81,7 @@ function formatSeconds(value: number): string {
 }
 
 const title = computed(() => {
-  if (thinkingActive.value) return '深度思考中…';
+  if (thinkingActive.value) return '深度思考中';
   const seconds = effectiveSeconds.value;
   if (effectiveCount.value > 1) {
     return seconds == null
@@ -103,7 +104,10 @@ watch(() => props.text, async () => {
 });
 
 watch(thinkingActive, (now, before) => {
-  if (before && !now && !userToggled) open.value = false;
+  if (before && !now && !userToggled && !props.expandedByDefault) open.value = false;
+});
+watch(() => props.expandedByDefault, expanded => {
+  if (expanded && !userToggled) open.value = true;
 });
 
 function toggle(): void {
@@ -116,7 +120,7 @@ function toggle(): void {
   <div class="reason agent-trace" :class="thinkingActive ? 'running' : 'done'">
     <button type="button" class="reason-toggle" :aria-expanded="open"
             :title="thinkingActive && activity ? activity : undefined" @click="toggle">
-      <span class="trace-node" :class="{active:thinkingActive}" aria-hidden="true"></span>
+      <span class="trace-node" :class="{active:thinkingActive, 'completed-thought': !thinkingActive}" aria-hidden="true"></span>
       <span class="reason-title">{{ title }}</span>
       <Transition name="reason-dots">
         <span v-if="thinkingActive" class="dots" role="status" aria-label="深度思考中">
@@ -170,6 +174,7 @@ function toggle(): void {
   transition: color var(--motion-hover) var(--ease-standard);
 }
 .reason.running .reason-title { color: var(--accent-deep); }
+.completed-thought::after { background: var(--ink-faint, #999); box-shadow: none; }
 .reason-body {
   margin: 0;
   padding: 4px 10px 7px 18px;

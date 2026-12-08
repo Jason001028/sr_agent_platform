@@ -8,6 +8,7 @@ import playIcon from '../../icon/play.svg?url';
 import squareIcon from '../../icon/square.svg?url';
 import type AgentRepairPlanCard from './AgentRepairPlanCard.vue';
 import { useAgentPlanRevisions } from '../lib/agentPlanRevisions';
+import { isRepairPlanCommentary } from '../lib/repairPlan';
 /**
  * AgentChatTab.vue — 上下文侧舱 [Agent] tab（阶段6 L2）
  * ------------------------------------------------------------------
@@ -56,7 +57,9 @@ import { roiOrigGeom } from '../lib/roiStats.js';
 import AgentToolPresentation from './AgentToolPresentation.vue';
 import { useChatScroll } from '../lib/chatScroll';
 import { projectAgentActivity } from '../lib/agentActivity';
-import type { BatchAgentHandoff } from '../lib/batchHandoff';
+import { ACTIVITY_LINE_LIMIT } from '../lib/activityDisplay';
+import { requestAgentRepair, type BatchAgentHandoff } from '../lib/batchHandoff';
+import { agentRepairSettings } from '../lib/agentRepairSettings';
 
 const viewer = useViewerStore();
 const chat = useChatStore();
@@ -142,6 +145,14 @@ const rec = computed(() => viewer.activeRec);
 const enabled = computed(() => Boolean(rec.value?.thumb && rec.value.W > 0 && rec.value.H > 0));
 const imagePrompts = computed(() =>
   enabled.value && rec.value ? agentImagePrompts(rec.value, viewer.recsOrdered) : []);
+const hasRepairList = computed(() => viewer.recsOrdered.length > 0);
+const hasRecommendations = computed(() => hasRepairList.value || imagePrompts.value.length > 0);
+
+function repairAll() {
+  if (!hasRepairList.value || agentRepairSettings.value.inspection_only || chat.sending || creating.value) return;
+  const version = viewer.workspaceVersion;
+  requestAgentRepair(() => hasRepairList.value && viewer.workspaceVersion === version, true);
+}
 
 async function insertImagePrompt(text: string) {
   if (chat.sending || creating.value || !enabled.value) return;
@@ -422,6 +433,7 @@ watch(scrollEl, (el, _, cleanup) => {
         </HoldConfirmButton>
         <AgentRepairSettings />
       </div>
+      <span class="at-record-limit">操作摘要每条最多 {{ ACTIVITY_LINE_LIMIT }} 字符</span>
     </div>
 
     <!-- 会话菜单（下拉）+ 点外部关闭的透明捕手 -->
@@ -486,6 +498,7 @@ watch(scrollEl, (el, _, cleanup) => {
             <div v-if="m.isError" class="bubble assistant err">{{ m.content }}</div>
             <template v-else>
               <ReasoningBlock v-if="m.reasoning && reasoningView(i)"
+                              :expanded-by-default="reasoningView(i)?.expandedByDefault"
                               :text="reasoningView(i)?.text ?? m.reasoning"
                               :streaming="reasoningView(i)?.streaming ?? false"
                               :phase="reasoningView(i)?.phase ?? null"
@@ -495,7 +508,8 @@ watch(scrollEl, (el, _, cleanup) => {
                               :merged-count="reasoningView(i)?.merged ? reasoningView(i)?.count : undefined"
                               :merged-seconds="reasoningView(i)?.merged ? reasoningView(i)?.seconds : undefined"
                               @timing="onReasoningTiming(i, $event)" />
-              <AgentAssistantText v-if="m.content" :message="m" :developer-mode="developerMode" />
+              <AgentAssistantText v-if="m.content" :message="m" :developer-mode="developerMode"
+                :repair-plan-commentary="isRepairPlanCommentary(chat.messages, i)" />
               <div v-else-if="chat.sending && !m.toolCalls?.length && ((m.streaming && !m.reasoning) || m.phase === 'tool_call')"
                    class="bubble assistant tools">
                 <ThinkingIndicator :label="waitLabel(m)" show-elapsed />
@@ -515,20 +529,24 @@ watch(scrollEl, (el, _, cleanup) => {
       </div>
 
       <button v-if="hasNewActivity" type="button" class="chat-new-activity" @click="scrollBottom">有新活动 ↓</button>
-      <div class="at-foot" :class="{ locked: !taskControl && !composerEnabled }">
+      <div class="at-foot" :class="{ locked: !taskControl && !composerEnabled && !hasRepairList }">
         <div :inert="!composerEnabled">
         <p v-if="batchHint" class="at-desc">已携带批次上下文，可补充问题后发送。</p>
 
         <div v-if="viewer.questionRegion" class="roi-reference"><button @click="viewer.activeRec?.id===viewer.questionRegion.recId && viewer.focusSourceBounds(viewer.activeSide,viewer.questionRegion.bounds)">{{ viewer.questionRegion.name }} · 源影像区域 {{ viewer.questionRegion.bounds.join(', ') }}</button><button @click="viewer.questionRegion=null">移除</button><small>手动发送消息时附上区域预览截图。</small></div>
         <ChatAttachTray :items="chat.pendingImages" @remove="chat.removePendingImage" />
         </div>
-        <div class="at-composer" :class="{ 'with-prompts': imagePrompts.length }" :inert="!taskControl && !composerEnabled">
+        <div class="at-composer" :class="{ 'with-prompts': hasRecommendations }" :inert="!taskControl && !composerEnabled && !hasRepairList">
           <Transition name="at-prompts">
-            <div v-if="imagePrompts.length" class="at-prompts" :class="{ editing: draft.trim() }" role="group" aria-label="推荐处理">
+            <div v-if="hasRecommendations" class="at-prompts" :class="{ editing: draft.trim() }" role="group" aria-label="推荐处理">
               <span class="at-prompts-label" aria-hidden="true">推荐处理</span>
               <button v-for="prompt in imagePrompts" :key="prompt.label" type="button" class="at-prompt"
                 data-press="agent-prompt" :title="prompt.text" :disabled="chat.sending || creating"
                 @click="insertImagePrompt(prompt.text)"><span>{{ prompt.label }}</span></button>
+              <button v-if="hasRepairList" type="button" class="at-prompt" data-press="agent-prompt"
+                :title="agentRepairSettings.inspection_only ? '关闭仅质检后可修复全部' : '逐景修复左侧列表的全部影像'"
+                :disabled="chat.sending || creating || agentRepairSettings.inspection_only"
+                @click="repairAll"><span>修复全部</span></button>
             </div>
           </Transition>
           <div class="at-inputbar">
@@ -556,7 +574,7 @@ watch(scrollEl, (el, _, cleanup) => {
             </button>
           </div>
         </div>
-        <div v-if="!taskControl && !composerEnabled" class="at-input-lock" role="status" aria-live="polite">
+        <div v-if="!taskControl && !composerEnabled && !hasRepairList" class="at-input-lock" role="status" aria-live="polite">
           <p class="at-desc">Agent 支持本地、上传及服务器影像</p>
           <p class="at-reason">{{ reason }}</p>
         </div>
@@ -587,6 +605,7 @@ watch(scrollEl, (el, _, cleanup) => {
   background: var(--surface);
 }
 .at-sess-tools { display: flex; align-items: center; gap: 2px; }
+.at-record-limit { color: var(--ink-sub); font-size: 11px; white-space: nowrap; }
 /* 设置键并进左侧三键一组：外壳与 .at-hbtn 同为 24×24，四颗图标中心与右边界齐平
    （AgentRepairSettings 默认 28×28，只在这个头部里收一档）。 */
 .at-sess-tools :deep(.settings-trigger) {
@@ -705,7 +724,7 @@ watch(scrollEl, (el, _, cleanup) => {
 .at-scroll {
   flex: 1; min-height: 0; overflow: auto;
   padding: 10px;
-  display: flex; flex-direction: column; gap: 8px;
+  display: flex; flex-direction: column; gap: 10px;
   background: var(--surface);
 }
 .at-empty { color: var(--ink-sub); font-size: 12px; line-height: 1.7; text-align: left; }

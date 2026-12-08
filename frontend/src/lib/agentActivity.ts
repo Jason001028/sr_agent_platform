@@ -3,7 +3,7 @@ import type { ChatMsg } from '../stores/chat';
 import type { InspectionProgress } from './api';
 import { itemStatusLabel } from './batchUi';
 import { toolActionLabel, toolReceiptLabel, toolRunningLabel } from './chatActivity';
-import { repairPlanData, repairPlanId } from './repairPlan';
+import { isRepairTraceTurn, repairPlanData, repairPlanId } from './repairPlan';
 import { fineTuneDraftData } from './fineTune';
 
 export type ActivityState = 'running' | 'success' | 'failed' | 'interrupted' | 'deferred';
@@ -18,9 +18,8 @@ export interface ActivityStep {
   startedAt?: number;
   attention?: string;
   target?: string;
-  resultLink?: { key: string; label: string };
 }
-export interface ActivityGroup { key: string; steps: ActivityStep[] }
+export interface ActivityGroup { key: string; steps: ActivityStep[]; expandedByDefault?: boolean; hasIssue?: boolean }
 export interface AgentActivityProjection {
   steps: ActivityStep[];
   groups: Map<number, ActivityGroup[]>;
@@ -144,7 +143,6 @@ function resultAttention(step: ActivityStep): string | undefined {
   if (step.name === 'prepare_repair') {
     const plan = repairPlanData(step.result?.data);
     if (plan?.status === 'BLOCKED' || plan?.execution?.allowed === false && plan.status === 'READY') return '计划受阻';
-    if (plan?.status === 'READY' && plan.confirmation_required && !step.result?.autoStartRepair) return '需要用户确认';
   }
   if (step.name === 'sr_job_status' && (jobIssues.has(String(data?.state).toUpperCase()) || data?.active === null)) return '作业状态需关注';
   if (step.name === 'query_batch_repair') {
@@ -235,6 +233,9 @@ export function toolDetails(step: ActivityStep): { label: string; value: string 
     }
   }
   add('作业编号', data?.job_id);
+  if (step.name === 'repair_quality_unresolved' && data?.recheck) {
+    add('复检结果', '微调后复检未通过');
+  }
   const items = step.name === 'query_batch_repair' ? record(data?.quality)?.items : data?.items;
   if (Array.isArray(items)) for (const value of items) {
     const item = record(value);
@@ -327,8 +328,7 @@ function stepSummary(step: ActivityStep): string {
     if (plan?.status === 'BLOCKED') return '计划受阻';
     if (plan?.status === 'SKIPPED') return '无待修复影像';
     const count = plan?.targets?.applicable;
-    const state = plan?.status === 'READY' && plan.execution?.allowed === false ? '计划暂不可执行'
-      : step.attention === '需要用户确认' ? '计划已就绪，等待确认' : '计划已就绪';
+    const state = plan?.status === 'READY' && plan.execution?.allowed === false ? '计划暂不可执行' : '计划已就绪';
     return typeof count === 'number' ? `${state} · ${count} 景` : '计划已返回';
   }
   if (step.name === 'search_scenes' && typeof data?.count === 'number') return `找到 ${data.count} 个匹配场景`;
@@ -411,7 +411,6 @@ function collectInspectionReports(segment: ActivityStep[], active: boolean) {
       ...run.data, partial: !complete,
       items: [...run.rows].sort(([a], [b]) => a - b).map(([, row]) => row),
     };
-    for (const page of run.pages) page.resultLink = { key: anchor.key, label: complete ? '查看质检结果' : '查看已返回结果' };
   }
 }
 
@@ -485,26 +484,23 @@ export function projectAgentActivity(messages: ChatMsg[], sending: boolean): Age
       plans.set(plan.plan_id, { anchor: previous?.anchor ?? step, latest: step, autoStart });
     }
   }
-  const resultLabels = { plan: '查看计划', scenes: '查看场景', receipt: '查看修复清单', 'fine-tune': '查看微调草稿' };
   for (const segment of segments) {
     collectInspectionReports(segment, sending && segment[0].callIndex > latestUser);
-    let previousPlan: ActivityStep['resultLink'];
     let pending: ActivityGroup | null = null, anchor = -1;
     const flush = () => { if (pending) groups.set(anchor,[...(groups.get(anchor) ?? []),pending]); pending = null; };
     let previousIndex = -1;
+    const repairTurn = isRepairTraceTurn(messages, segment[0].callIndex);
     for (const step of segment) {
       const proseBoundary = messages.slice(previousIndex + 1,step.callIndex).some(m => m.role === 'assistant' && !!m.content)
         || previousIndex >= 0 && previousIndex !== step.callIndex && messages[step.callIndex].role === 'assistant' && !!messages[step.callIndex].content;
-      if (proseBoundary) flush();
+      const thinkingBoundary = repairTurn && step.callIndex > previousIndex
+        && messages.slice(previousIndex + 1, step.callIndex + 1).some(m => !!m.reasoning);
+      if (proseBoundary || thinkingBoundary) flush();
       previousIndex = step.callIndex;
-      if (!pending) { anchor = step.callIndex; pending = {key:step.key,steps:[]}; }
+      if (!pending) { anchor = step.callIndex; pending = {key:step.key,steps:[],expandedByDefault:repairTurn}; }
       pending.steps.push(step);
       if (step.business) {
         const plan = step.business === 'plan' ? plans.get(repairPlanId(step.result?.data)!) : undefined;
-        if (step.business === 'plan' || step.business === 'scenes' || step.business === 'receipt' || step.business === 'fine-tune') {
-          step.resultLink = { key: plan?.anchor.key ?? step.key, label: resultLabels[step.business] };
-          if (plan) previousPlan = step.resultLink;
-        }
         if (!plan || plan.anchor === step) {
           const at = step.resultIndex!;
           const presented = plan ? { ...plan.latest, key: step.key } : step;
@@ -513,14 +509,6 @@ export function projectAgentActivity(messages: ChatMsg[], sending: boolean): Age
           }
           business.set(at,[...(business.get(at) ?? []),presented]);
         }
-      }
-      if (step.name === 'read_tool_result' && step.state === 'failed' && previousPlan) {
-        step.resultLink = { ...previousPlan, label: '查看本轮计划' };
-      }
-      if (step.name === 'start_repair' && step.state === 'success') {
-        const planId = toolPayload(step.result)?.plan_id;
-        const plan = typeof planId === 'string' ? plans.get(planId) : undefined;
-        if (plan) step.resultLink = { key: plan.anchor.key, label: '查看任务' };
       }
     }
     flush();
