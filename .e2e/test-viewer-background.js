@@ -8,15 +8,31 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
  await new Promise(r=>server.listen(0,'127.0.0.1',r));const browser=await launchBrowser();
  try{
   const page=await browser.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));
-  await page.setRequestInterception(true);page.on('request',r=>new URL(r.url()).pathname.startsWith('/api/')?r.respond({status:200,contentType:r.url().endsWith('/events')?'text/event-stream':'application/json',body:r.url().endsWith('/events')?'':'{}'}):r.continue());
+  await page.setRequestInterception(true);
+  page.on('request', request => {
+   const pathname = new URL(request.url()).pathname;
+   if (!pathname.startsWith('/api/')) return request.continue();
+   if (pathname.endsWith('/events')) return request.respond({status:200,contentType:'text/event-stream',body:''});
+   const body = pathname === '/api/queue' ? {tasks:[]} : {};
+   return request.respond({status:200,contentType:'application/json',body:JSON.stringify(body)});
+  });
   await page.setViewport({width:1600,height:900});await page.goto(`http://127.0.0.1:${server.address().port}/viewer`);await page.waitForFunction(()=>!!window.__viewer);
   const modes=['grid','dots','studio','graphite'];
   const background=()=>page.$eval('.viewer-backdrop',e=>e.dataset.background);
   assert.equal(await background(),'grid');
+  await page.evaluate(()=>window.__viewer.setSettingsOpen(true));
+  const selectedBackground = '[data-e2e="set-canvas-background"] [aria-checked="true"]';
+  await page.focus(selectedBackground);
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await background(),'studio');
+  await page.keyboard.press('ArrowLeft');
+  assert.equal(await background(),'grid');
+  await page.keyboard.press('Escape');
   for(const mode of modes){
    await page.evaluate(()=>window.__viewer.setSettingsOpen(true));
-   await page.click(`[data-background-option="${mode}"]`);assert.equal(await background(),mode);
-   assert.equal(await page.$eval(`[data-background-option="${mode}"]`,e=>e.getAttribute('aria-pressed')),'true');
+   const option = `[data-e2e="set-canvas-background"] [data-value="${mode}"]`;
+   await page.click(option);assert.equal(await background(),mode);
+   assert.equal(await page.$eval(option,e=>e.getAttribute('aria-checked')),'true');
    if(mode==='grid')await page.screenshot({path:path.join(out,'settings.png')});
    await page.evaluate(()=>window.__viewer.setSettingsOpen(false));await sleep(240);
    await page.screenshot({path:path.join(out,`empty-${mode}.png`)});

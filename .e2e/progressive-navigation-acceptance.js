@@ -10,7 +10,7 @@
   const canvas=document.querySelector('.view-canvas'),r=canvas.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2;
   const scale=f.store.view.scale;
   canvas.dispatchEvent(new WheelEvent('wheel',{deltaY:-100,clientX:x,clientY:y,bubbles:true,cancelable:true}));
-  if(!(f.store.view.scale>scale))throw Error('overview zoom failed');
+  await until(()=>Math.abs(f.store.view.scale-scale*1.2)<1e-8);
   const ox=f.store.view.ox,oy=f.store.view.oy;
   canvas.dispatchEvent(new MouseEvent('mousedown',{button:0,clientX:x,clientY:y,bubbles:true,cancelable:true}));
   window.dispatchEvent(new MouseEvent('mousemove',{buttons:1,clientX:x+20,clientY:y+10,bubbles:true}));

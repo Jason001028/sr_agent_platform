@@ -16,6 +16,7 @@ import { DIFF_THRESHOLD_PRESETS } from '../lib/diffLocate';
 import DiffColorLegend from './DiffColorLegend.vue';
 import AppIcon from './AppIcon.vue';
 import HoldConfirmButton from './HoldConfirmButton.vue';
+import LayerSwitch from './LayerSwitch.vue';
 import { isDeveloperMode } from '../lib/developerMode';
 import { differenceSourceLabel } from '../lib/smartCompareLabels';
 
@@ -26,10 +27,12 @@ const viewer = useViewerStore();
 const entry = ref<HTMLElement | null>(null);
 const panel = ref<HTMLElement | null>(null);
 const panelRight = ref(0);
+const panelMaxHeight = ref<number>();
 
 function positionPanel() {
   if (!panel.value || !entry.value) return;
   panelRight.value = Math.min(0, entry.value.getBoundingClientRect().right - panel.value.offsetWidth - 12);
+  panelMaxHeight.value = Math.max(0, document.documentElement.clientHeight - panel.value.getBoundingClientRect().top - 12);
 }
 watch(() => diff.open, positionPanel, { flush: 'post' });
 
@@ -74,6 +77,11 @@ const optionsFor = (slot: 'a' | 'b') => {
   }));
 };
 
+function selectedPairLabel(id: number | null): string | undefined {
+  const image = diff.pairOptions.find((option) => option.id === id);
+  if (image) return image.stage ? `${image.name} · ${image.stage}` : image.name;
+}
+
 const summary = computed(() => {
   const r = diff.result;
   if (!r) return null;
@@ -86,7 +94,7 @@ const summary = computed(() => {
     ms: r.elapsedMs,
     threshold: r.parameters.threshold,
     source: differenceSourceLabel(r.source),
-    method: r.method === 'smart' ? 'LTD' : r.method === 'ssim' ? '结构差异' : '像素差分',
+    method: r.method === 'smart' ? 'LTD' : r.method === 'ssim' ? '结构差异 SSIM' : '像素差分',
   };
 });
 
@@ -139,13 +147,12 @@ onBeforeUnmount(() => {
       <span>差异定位</span>
     </button>
 
-    <div v-if="diff.open" ref="panel" class="diff-popover" :style="{ right: panelRight + 'px' }" role="dialog" aria-label="差异定位设置">
+    <div v-if="diff.open" ref="panel" class="diff-popover"
+      :style="{ right: panelRight + 'px', maxHeight: panelMaxHeight === undefined ? undefined : panelMaxHeight + 'px' }"
+      role="dialog" aria-label="差异定位设置">
       <header class="diff-heading">
         <span class="heading-icon"><AppIcon name="scan-search" :size="16" tint /></span>
-        <div>
-          <strong>智能差异定位</strong>
-
-        </div>
+        <strong>智能差异定位</strong>
         <button class="diff-close" type="button" aria-label="关闭差异定位设置" title="关闭设置"
           @click="diff.closePanel">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m5 5 6 6M11 5l-6 6" /></svg>
@@ -156,18 +163,18 @@ onBeforeUnmount(() => {
         <section class="diff-section" aria-label="影像组合">
           <div class="diff-section-title">影像与分析参数</div>
           <div class="diff-grid">
-            <label class="diff-field">
-              <span>影像 A</span>
-              <select v-model.number="diff.aId" aria-label="影像 A" :disabled="diff.busy">
+            <label class="diff-slot">
+              <span aria-hidden="true">A</span>
+              <select v-model.number="diff.aId" aria-label="影像 A" :title="selectedPairLabel(diff.aId)" :disabled="diff.busy">
                 <option :value="null">请选择</option>
                 <option v-for="o in optionsFor('a')" :key="o.id" :value="o.id" :disabled="o.disabled">
                   {{ o.name }}<template v-if="o.stage"> · {{ o.stage }}</template>
                 </option>
               </select>
             </label>
-            <label class="diff-field">
-              <span>影像 B</span>
-              <select v-model.number="diff.bId" aria-label="影像 B" :disabled="diff.busy">
+            <label class="diff-slot">
+              <span aria-hidden="true">B</span>
+              <select v-model.number="diff.bId" aria-label="影像 B" :title="selectedPairLabel(diff.bId)" :disabled="diff.busy">
                 <option :value="null">请选择</option>
                 <option v-for="o in optionsFor('b')" :key="o.id" :value="o.id" :disabled="o.disabled">
                   {{ o.name }}<template v-if="o.stage"> · {{ o.stage }}</template>
@@ -256,7 +263,11 @@ onBeforeUnmount(() => {
             <span>异常显示阈值</span><input v-model.number="diff.displayThreshold" type="range" min="0" max="1" step="0.01" aria-label="异常显示阈值" />
             <em>{{ diff.displayThreshold.toFixed(2) }}</em>
           </label>
-          <label class="diff-toggle"><span>显示异常边界</span><input v-model="diff.boundariesVisible" type="checkbox" aria-label="显示异常边界" /></label>
+          <label class="diff-toggle">
+            <span>显示异常边界</span>
+            <input v-model="diff.boundariesVisible" class="diff-switch" type="checkbox" role="switch" aria-label="显示异常边界" />
+            <LayerSwitch :selected="diff.boundariesVisible" />
+          </label>
         </section>
 
         <section v-if="diff.method !== 'smart'" class="diff-section" aria-label="候选复核">
@@ -265,6 +276,7 @@ onBeforeUnmount(() => {
             <span>亮度归因权重（非线性）</span>
             <input v-model="diff.toneWeight" class="diff-switch" type="checkbox" role="switch"
               aria-label="亮度归因权重" data-e2e="diff-tone-weight" />
+            <LayerSwitch :selected="diff.toneWeight" />
           </label>
           <p class="diff-note">
             开启后按原始灰度带、提亮方向与平坦度逐像素连续调权：热力图强度乘以局部权重
@@ -282,13 +294,25 @@ onBeforeUnmount(() => {
             <label class="diff-field"><span>固定校准尺度（可选）</span><input :value="diff.smartOptions.calibrationScale ?? ''" type="number" min="0.01" step="0.1" aria-label="固定校准尺度" @change="diff.smartOptions.calibrationScale = ($event.target as HTMLInputElement).value ? Number(($event.target as HTMLInputElement).value) : undefined" /></label>
           </div>
           <template v-if="diff.method === 'smart'">
-            <label class="diff-toggle"><span>场景掩码降权（可用时）</span><input v-model="diff.smartOptions.sceneSuppression" type="checkbox" aria-label="场景掩码降权" /></label>
-            <label class="diff-toggle"><span>频域复核（实验性）</span><input v-model="diff.smartOptions.frequencyReview" type="checkbox" aria-label="频域复核" /></label>
+            <label class="diff-toggle">
+              <span>场景掩码降权（可用时）</span>
+              <input v-model="diff.smartOptions.sceneSuppression" class="diff-switch" type="checkbox" role="switch" aria-label="场景掩码降权" />
+              <LayerSwitch :selected="diff.smartOptions.sceneSuppression" />
+            </label>
+            <label class="diff-toggle">
+              <span>频域复核（实验性）</span>
+              <input v-model="diff.smartOptions.frequencyReview" class="diff-switch" type="checkbox" role="switch" aria-label="频域复核" />
+              <LayerSwitch :selected="diff.smartOptions.frequencyReview" />
+            </label>
             <button type="button" :disabled="diff.busy || !!diff.nativeRefineReason" :title="diff.nativeRefineReason" @click="diff.scanNativeVisible()">当前视野原始尺度补扫</button>
             <p class="diff-note">补扫保留细小异常，每次最多 64 个 512² 块；范围过大时请放大视野。补扫概览仍需原图精检后才能加入掩码。</p>
             <p class="diff-note">当前参数未完成生产校准；缺少云水阴影掩码时会明确标为未验证。窗口单位为分析网格像素。</p>
           </template>
-          <label v-if="isDeveloperMode()" class="diff-toggle"><span>三算法并行对照（共享读取）</span><input v-model="diff.parallelCompare" type="checkbox" aria-label="三算法对照" /></label>
+          <label v-if="isDeveloperMode()" class="diff-toggle">
+            <span>三算法并行对照（共享读取）</span>
+            <input v-model="diff.parallelCompare" class="diff-switch" type="checkbox" role="switch" aria-label="三算法对照" />
+            <LayerSwitch :selected="diff.parallelCompare" />
+          </label>
           <div class="diff-grid">
             <label class="diff-field">
               <span>开运算核</span>
@@ -326,11 +350,13 @@ onBeforeUnmount(() => {
             <span>轻度高斯平滑（3×3）</span>
             <input v-model="diff.advanced.blur" class="diff-switch" type="checkbox" role="switch"
               aria-label="轻度高斯平滑" :disabled="diff.method === 'smart' && !diff.parallelCompare" />
+            <LayerSwitch :selected="diff.advanced.blur" />
           </label>
-          <label class="diff-toggle" :class="{ muted: diff.method !== 'ssim' && !diff.parallelCompare }">
+          <label class="diff-toggle">
             <span>SSIM 使用高斯权重</span>
             <input v-model="diff.advanced.ssimGaussian" class="diff-switch" type="checkbox" role="switch"
               aria-label="SSIM 使用高斯权重" :disabled="diff.method !== 'ssim' && !diff.parallelCompare" />
+            <LayerSwitch :selected="diff.advanced.ssimGaussian" />
           </label>
           <p class="diff-note">阈值留空 = 按灵敏度自动取值（当前 {{ autoThreshold.toFixed(2) }}）。</p>
         </details>
@@ -351,14 +377,6 @@ onBeforeUnmount(() => {
           <p v-for="pair in diff.comparison.overlaps" :key="pair.methods.join('/')">{{ pair.methods.map(methodLabel).join(' / ') }} IoU {{ pair.iou == null ? '不可用' : pair.iou.toFixed(3) }}</p>
           <p>LTD 独有候选像素 {{ diff.comparison.smartUniquePixels ?? '不可用（对照不完整）' }}</p>
         </details>
-        <p v-else-if="diff.stale" class="diff-notice" role="status">
-          参数已修改，当前仍显示上一次结果；重新分析后生效。
-        </p>
-        <p v-if="summary" class="diff-summary" role="status">
-          {{ summary.method }} · {{ summary.source }} {{ summary.grid }} ·
-          {{ summary.count }} 个候选<template v-if="summary.truncated">（已截断）</template> ·
-          阈值 {{ summary.threshold }} · {{ summary.ms }} ms · 有效 {{ summary.coverage }}%
-        </p>
         <details v-if="diff.lastWarnings.length" class="diff-warnings">
           <summary>分析口径说明（{{ diff.lastWarnings.length }}）</summary>
           <p v-for="(w, i) in diff.lastWarnings" :key="i">{{ w }}</p>
@@ -366,6 +384,18 @@ onBeforeUnmount(() => {
       </div>
 
       <footer class="diff-footer">
+        <div v-if="summary || diff.stale" class="diff-result">
+          <p v-if="diff.stale" class="diff-notice" role="status">
+            参数已修改，当前仍显示上一次结果；重新分析后生效。
+          </p>
+          <div v-if="summary" class="diff-summary" role="status">
+            <div class="diff-summary-main">
+              <span>{{ summary.method }} · {{ summary.source }} {{ summary.grid }}</span>
+              <strong>{{ summary.count }} 个候选<template v-if="summary.truncated">（已截断）</template></strong>
+            </div>
+            <span>阈值 {{ summary.threshold }} · {{ summary.ms }} ms · 有效 {{ summary.coverage }}%</span>
+          </div>
+        </div>
         <HoldConfirmButton v-if="diff.busy" class="diff-start" data-e2e="diff-cancel"
           label="取消分析" @confirm="diff.cancelAnalysis()">分析中 · 长按取消</HoldConfirmButton>
         <button v-else class="diff-start" type="button" :disabled="!diff.aRec || !diff.bRec || diff.aId === diff.bId || !!diff.precisionReason"
@@ -387,36 +417,40 @@ onBeforeUnmount(() => {
 .diff-button{display:inline-flex;align-items:center;justify-content:center;gap:6px;flex:none;width:100px;height:32px;padding:0 10px;box-sizing:border-box;white-space:nowrap;font-family:inherit;font-size:13px;font-weight:500;border:1px solid var(--tb-border);border-radius:8px;background:var(--tb-surface);color:var(--tb-fg);cursor:pointer;transition:background var(--motion-hover),color var(--motion-hover)}
 .diff-button:hover,.diff-button.on{background:var(--tb-active-bg);color:var(--tb-primary)}
 .diff-button:focus-visible{outline:2px solid var(--tb-focus)}
-.diff-popover{position:absolute;top:calc(100% + 8px);right:0;width:336px;max-width:calc(100vw - 24px);max-height:calc(100vh - 116px);max-height:calc(100dvh - 116px);overflow:auto;box-sizing:border-box;z-index:40;background:var(--surface);border:1px solid var(--tb-border);border-radius:12px;box-shadow:0 1px 2px #173e3110,0 4px 12px #173e3114,0 12px 32px #173e3114;font-size:12px;color:var(--ink);scrollbar-width:thin}
-.diff-heading{display:flex;align-items:center;gap:8px;padding:10px 13px;border-bottom:1px solid var(--tb-divider)}
-.heading-icon{display:grid;place-items:center;width:29px;height:29px;border:1px solid var(--tb-border);border-color:color-mix(in srgb,var(--tb-primary) 15%,var(--tb-border));border-radius:8px;background:var(--tb-active-bg);color:var(--tb-primary)}
-.diff-heading strong{display:block;font-size:12px;line-height:17px;font-weight:650;letter-spacing:.03em}
-.heading-caption{display:block;font-size:12px;line-height:15px;color:var(--ink-sub)}
-.diff-close{margin-left:auto;align-self:flex-start;border:0;background:transparent;display:grid;place-items:center;width:24px;height:24px;border-radius:5px;color:var(--ink-sub);cursor:pointer}
+.diff-popover{position:absolute;top:calc(100% + 8px);right:0;width:336px;max-width:calc(100vw - 24px);max-height:calc(100vh - 116px);max-height:calc(100dvh - 116px);display:flex;flex-direction:column;overflow:hidden;box-sizing:border-box;z-index:40;background:var(--surface);border:1px solid var(--tb-border);border-radius:12px;box-shadow:0 2px 6px #173e3114,0 12px 24px #173e3124;font-size:12px;color:var(--ink)}
+.diff-heading{display:flex;flex:none;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--tb-divider)}
+.heading-icon{display:grid;place-items:center;width:28px;height:28px;border-radius:7px;background:var(--tb-active-bg);color:var(--tb-primary)}
+.diff-heading strong{font-size:14px;line-height:20px;font-weight:600}
+.diff-close{margin-left:auto;border:0;background:transparent;display:grid;place-items:center;width:28px;height:28px;border-radius:6px;color:var(--ink-sub);cursor:pointer}
 .diff-close svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.2;stroke-linecap:round}
 .diff-close:hover{background:var(--tb-active-bg);color:var(--ink)}
-.diff-body{padding:11px 13px 4px}
-.diff-section{margin-bottom:9px}
-.diff-section-title{display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--ink-sub);line-height:14px;margin-bottom:6px}
+.diff-body{min-height:0;overflow:auto;scrollbar-width:thin;padding:12px 14px 10px}
+.diff-section{margin-bottom:12px}
+.diff-section-title{display:flex;justify-content:space-between;gap:8px;font-size:12px;font-weight:600;color:var(--ink-sub);line-height:16px;margin-bottom:6px}
 .diff-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.diff-slot{display:grid;grid-template-columns:28px minmax(0,1fr);align-items:center;min-width:0;min-height:32px;border:1px solid var(--tb-border);border-radius:7px;background:var(--tb-surface)}
+.diff-slot>span{border-inline-end:1px solid var(--tb-border);text-align:center;line-height:18px;font-size:11px;font-weight:600;color:var(--tb-primary)}
+.diff-slot select{width:100%;min-width:0;height:32px;padding:0 6px;border:0;border-radius:0 6px 6px 0;background:transparent;color:var(--ink);font:inherit;font-weight:600;text-overflow:ellipsis;cursor:pointer}
+.diff-slot:focus-within{outline:2px solid var(--tb-focus);outline-offset:2px}
+.diff-slot select:focus-visible{outline:none}
 .diff-field{display:flex;flex-direction:column;gap:5px;min-width:0}
 .diff-field>span{font-size:12px;color:var(--ink-sub);line-height:14px}
-.diff-field select,.diff-field input{width:100%;min-width:0;height:30px;box-sizing:border-box;border:1px solid var(--tb-border);border-radius:6px;background:var(--tb-surface);padding:0 7px;color:var(--ink);font:inherit;font-size:12px;cursor:pointer}
+.diff-field select,.diff-field input{width:100%;min-width:0;height:32px;box-sizing:border-box;border:1px solid var(--tb-border);border-radius:6px;background:var(--tb-surface);padding:0 7px;color:var(--ink);font:inherit;font-size:12px;cursor:pointer}
 .diff-field input{cursor:text}
 .diff-inline{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:7px;margin-top:8px}
 .diff-inline>span{font-size:12px;color:var(--ink-sub);white-space:nowrap}
-.diff-inline em{font-style:normal;font-size:9px;color:var(--ink-sub);white-space:nowrap}
-.pair-actions{display:flex;gap:5px;margin-top:8px}
-.pair-actions button{flex:1;min-width:0;height:30px;box-sizing:border-box;font:inherit;font-size:12px;border:1px solid var(--tb-border);border-radius:5px;background:var(--tb-surface);color:var(--ink-sub);padding:0 5px;cursor:pointer;transition:background var(--motion-hover) var(--ease-standard)}
+.diff-inline em{min-width:4ch;text-align:right;font-style:normal;font-size:11px;font-variant-numeric:tabular-nums;color:var(--ink-sub);white-space:nowrap}
+.pair-actions{display:flex;align-items:center;flex-wrap:wrap;gap:2px 4px;margin-top:6px}
+.pair-actions button{min-height:28px;box-sizing:border-box;font:inherit;font-size:12px;border:0;border-radius:5px;background:transparent;color:var(--ink-sub);padding:3px 6px;cursor:pointer;transition:background var(--motion-hover) var(--ease-standard)}
+.pair-actions button:first-child{margin-inline-end:auto}
 .pair-actions button:hover:enabled{background:var(--tb-active-bg);color:var(--tb-primary)}
-.seg{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:0;border:1px solid var(--tb-border);border-radius:6px;overflow:hidden;background:var(--tb-surface)}
-.seg button{height:30px;border:0;border-right:1px solid var(--tb-border);background:transparent;color:var(--ink-sub);font:inherit;font-size:12px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:0 4px}
-.seg button:last-child{border-right:0}
+.seg{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr) minmax(0,1fr);gap:2px;padding:2px;border:1px solid var(--tb-border);border-radius:7px;background:var(--tb-surface)}
+.seg button{min-height:28px;border:0;border-radius:4px;background:transparent;color:var(--ink-sub);font:inherit;font-size:12px;cursor:pointer;padding:3px 2px}
 .seg button:hover{background:var(--tb-active-bg)}
-.seg button.on{background:var(--tb-active-bg);color:var(--tb-primary);font-weight:600;box-shadow:inset 0 -2px 0 var(--tb-primary)}
-.diff-note{margin:7px 0 0;font-size:9.5px;line-height:14px;color:var(--ink-sub);overflow-wrap:anywhere}
-.diff-display-section{border-top:1px solid var(--tb-divider);padding-top:9px}
-.diff-display-section.ready{padding:9px;border:1px solid var(--tb-border);border-color:color-mix(in srgb,var(--tb-primary) 30%,var(--tb-border));border-radius:8px;background:color-mix(in srgb,var(--tb-active-bg) 35%,var(--surface))}
+.seg button.on{background:var(--tb-active-bg);color:var(--tb-primary);font-weight:600}
+.diff-note{margin:6px 0 0;font-size:11px;line-height:16px;color:var(--ink-sub);overflow-wrap:anywhere}
+.diff-display-section{border-top:1px solid var(--tb-divider);padding-top:10px}
+.diff-display-section.ready{padding:9px;border:1px solid var(--tb-border);border-radius:8px;background:color-mix(in srgb,var(--tb-active-bg) 48%,var(--surface))}
 .diff-section-title span{font-size:11px;font-weight:400;color:var(--tb-primary)}
 .panel-legend{margin-top:8px}
 .diff-field input[type="range"]{padding:0;accent-color:var(--tb-primary);border:0;background:transparent}
@@ -424,19 +458,21 @@ onBeforeUnmount(() => {
 .diff-advanced summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--ink);margin-bottom:8px;list-style:none}
 .diff-advanced summary::before{content:'▸';display:inline-block;width:12px;color:var(--ink-sub);transition:transform var(--motion-hover) var(--ease-standard)}
 .diff-advanced[open] summary::before{transform:rotate(90deg)}
-.diff-toggle{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:25px;cursor:pointer;margin-top:4px}
-.diff-toggle.muted{opacity:.55}
-.diff-switch{appearance:none;-webkit-appearance:none;flex:none;position:relative;width:28px;height:16px;border:1px solid var(--tb-border);border-radius:20px;margin:0;background:var(--tb-divider);background:color-mix(in srgb,var(--ink-sub) 18%,var(--surface));cursor:pointer;transition:background var(--motion-hover) var(--ease-standard),border-color var(--motion-hover) var(--ease-standard)}
-.diff-switch::after{content:'';position:absolute;left:2px;top:2px;width:10px;height:10px;border-radius:50%;background:var(--surface);box-shadow:0 1px 2px #173e3129;transition:transform var(--motion-hover) var(--ease-standard)}
-.diff-switch:checked{background:var(--tb-primary);border-color:var(--tb-primary)}
-.diff-switch:checked::after{transform:translateX(12px)}
+.diff-toggle{position:relative;display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:25px;cursor:pointer;margin-top:4px}
+.diff-toggle .diff-switch{position:absolute;inset-inline-end:0;z-index:1;width:36px;height:20px;margin:0;opacity:0;cursor:inherit}
+.diff-switch:focus-visible + .layer-switch{outline:2px solid var(--tb-focus);outline-offset:2px}
+.diff-switch:disabled + .layer-switch{opacity:.45;cursor:default}
 .diff-error{margin:6px 0;padding:6px 7px;border-radius:5px;background:#fbe9e6;color:#9d3b2f;font-size:12px;line-height:15px;overflow-wrap:anywhere}
 .diff-notice{margin:6px 0;padding:6px 7px;border-radius:5px;background:#fdf3e3;color:#8a5a1f;font-size:12px;line-height:15px}
-.diff-summary{margin:6px 0;font-size:12px;line-height:15px;color:var(--ink-sub);overflow-wrap:anywhere}
+.diff-result{grid-column:1/-1}
+.diff-result .diff-notice{margin-top:0}
+.diff-summary{display:grid;gap:3px;font-size:11px;line-height:16px;color:var(--ink-sub);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.diff-summary-main{display:flex;flex-wrap:wrap;justify-content:space-between;gap:3px 8px}
+.diff-summary-main strong{font-weight:600;color:var(--ink)}
 .diff-warnings{margin:6px 0 0;font-size:12px;line-height:15px;color:var(--ink-sub)}
 .diff-warnings summary{cursor:pointer;color:var(--ink-sub)}
 .diff-warnings p{margin:4px 0 0}
-.diff-footer{display:grid;grid-template-columns:1fr auto;gap:7px;padding:9px 13px 10px;border-top:1px solid var(--tb-divider);background:var(--tb-bg);background:color-mix(in srgb,var(--tb-bg) 45%,var(--surface));border-radius:0 0 12px 12px}
+.diff-footer{display:grid;flex:none;grid-template-columns:1fr auto;gap:8px;padding:9px 14px 10px;border-top:1px solid var(--tb-divider);background:var(--surface)}
 .diff-start{display:flex;align-items:center;justify-content:center;min-height:31px;padding:6px;border:1px solid transparent;border-radius:7px;background:var(--tb-primary);color:white;font:inherit;font-size:12px;font-weight:600;cursor:pointer;transition:background var(--motion-hover) var(--ease-standard)}
 .diff-start:hover:enabled{background:color-mix(in srgb,var(--tb-primary) 88%,black)}
 .diff-clear{min-height:31px;padding:6px 11px;border:1px solid var(--tb-border);border-radius:7px;background:var(--tb-surface);color:var(--ink-sub);font:inherit;font-size:12px;cursor:pointer;transition:background var(--motion-hover) var(--ease-standard)}

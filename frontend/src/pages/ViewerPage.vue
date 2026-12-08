@@ -13,6 +13,7 @@
  * 「盘阵场景」路径栏已移除（使用频率低、视觉冗余）。
  */
 import { onMounted, onUnmounted, provide, ref } from 'vue';
+import Lenis from 'lenis';
 import { installButtonPress } from '../lib/buttonPress';
 import { mountE2EHooks } from '../viewer/e2eHooks';
 import EvidenceComparisonBridge from '../components/EvidenceComparisonBridge.vue';
@@ -46,6 +47,7 @@ provide(sidebarMotionCount, ref(0));
 const pageRoot = ref<HTMLElement | null>(null);
 const contextPanel = ref<InstanceType<typeof ContextPanel> | null>(null);
 let disposePress: (() => void) | undefined;
+let wheelScroll: Lenis | undefined;
 onMounted(() => { if (pageRoot.value) disposePress = installButtonPress(pageRoot.value); });
 onUnmounted(() => disposePress?.());
 const diff = useDiffStore();
@@ -65,6 +67,17 @@ function syncPlatformSettings() {
 }
 
 onMounted(() => {
+  // The Viewer owns this instance, including dialogs teleported to the document body.
+  // Keep the app's full-height layout and let Lenis find the actual scrollable panes.
+  wheelScroll = new Lenis({
+    allowNestedScroll: 'smooth',
+    autoRaf: true,
+    autoResize: false,
+    naiveDimensions: true,
+    lerp: 0.2,
+    virtualScroll: ({ event }) => !event.defaultPrevented,
+    prevent: node => node.matches('input, select, textarea, [contenteditable]:not([contenteditable="false"])'),
+  });
   mountE2EHooks();      // window.__viewer（浏览器回归 + 真机验收）
   void viewer.loadPlatformSettings();
   void viewer.restoreWorkspace();
@@ -73,6 +86,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  wheelScroll?.destroy();
   document.removeEventListener('visibilitychange', onVisibility);
   window.removeEventListener('focus', syncPlatformSettings);
   viewer.flickerStop();            // 组件卸载 / 换页：不留计时器

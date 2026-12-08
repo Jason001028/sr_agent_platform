@@ -7,6 +7,34 @@ import { useDiffStore } from '../../stores/diff';
 
 vi.mock('../../router/index.js', () => ({ default: {} }));
 
+it('keeps the boundary and tone switches in sync with their settings', async () => {
+  const pinia = createPinia();
+  const diff = useDiffStore(pinia);
+  const app = createApp(DiffLocateButton).use(pinia);
+  const root = document.createElement('div');
+  document.body.append(root);
+  try {
+    diff.open = true;
+    app.mount(root);
+    const boundary = root.querySelector<HTMLInputElement>('[role="switch"][aria-label="显示异常边界"]')!;
+    const tone = root.querySelector<HTMLInputElement>('[data-e2e="diff-tone-weight"]')!;
+    for (const control of [boundary, tone]) {
+      const initial = control.checked;
+      const thumb = control.nextElementSibling!;
+      expect(thumb.classList.contains('selected')).toBe(initial);
+      control.closest('label')!.click();
+      await nextTick();
+      expect(control.checked).toBe(!initial);
+      expect(thumb.classList.contains('selected')).toBe(!initial);
+    }
+    expect(diff.boundariesVisible).toBe(boundary.checked);
+    expect(diff.toneWeight).toBe(tone.checked);
+  } finally {
+    app.unmount();
+    root.remove();
+  }
+});
+
 it('replaces the analysis action in place and cancels only after a full hold', async () => {
   vi.useFakeTimers();
   const pinia = createPinia();

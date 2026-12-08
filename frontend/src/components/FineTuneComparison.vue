@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useWheelZoomMotion } from '../lib/wheelZoomMotion';
 
 const props = defineProps<{
   width: number; height: number; before: Uint8ClampedArray | null; after: Uint8ClampedArray | null; contour: string;
@@ -15,6 +16,7 @@ const views = ref([{ zoom: 0, x: 0, y: 0 }, { zoom: 0, x: 0, y: 0 }]);
 const sides = ['当前结果', '微调预览'];
 let observer: ResizeObserver | undefined;
 let drag: { side: number; pointer: number; x: number; y: number } | undefined;
+const wheelMotion = useWheelZoomMotion();
 
 function rememberFrame(el: unknown, index: number) { if (el instanceof HTMLElement) frames.value[index] = el; }
 function rememberCanvas(el: unknown, index: number) { if (el instanceof HTMLCanvasElement) canvases.value[index] = el; }
@@ -45,8 +47,8 @@ function draw(index: number, rgba: Uint8ClampedArray | null) {
 }
 watch(() => props.before, async () => { await nextTick(); draw(0, props.before); }, { immediate: true });
 watch(() => props.after, async () => { await nextTick(); draw(1, props.after); }, { immediate: true });
-watch(layout, async () => { await nextTick(); measure(); });
-watch(linked, enabled => { if (!enabled) views.value[1] = { ...views.value[0] }; });
+watch(layout, async () => { wheelMotion.cancel(); await nextTick(); measure(); });
+watch(linked, enabled => { wheelMotion.cancel(); if (!enabled) views.value[1] = { ...views.value[0] }; });
 onMounted(() => {
   measure();
   if (typeof ResizeObserver !== 'undefined') {
@@ -60,12 +62,14 @@ onBeforeUnmount(() => observer?.disconnect());
 
 function wheel(e: WheelEvent, side: number) {
   const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-  const view = camera(side), before = scale(side);
-  const next = Math.max(.04, Math.min(12, before * (e.deltaY < 0 ? 1.2 : 1 / 1.2)));
   const x = e.clientX - rect.left - rect.width / 2, y = e.clientY - rect.top - rect.height / 2;
-  view.x = x - (x - view.x) * next / before;
-  view.y = y - (y - view.y) * next / before;
-  view.zoom = next;
+  wheelMotion.push(e, factor => {
+    const view = camera(side), before = scale(side);
+    const next = Math.max(.04, Math.min(12, before * factor));
+    view.x = x - (x - view.x) * next / before;
+    view.y = y - (y - view.y) * next / before;
+    view.zoom = next;
+  }, linked.value || layout.value === 'split' ? '' : String(side));
 }
 function pan(e: PointerEvent, side: number) {
   if (e.button !== 0) return;
@@ -91,7 +95,7 @@ function splitDown(e: PointerEvent) {
   (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   splitAt(e);
 }
-function zoomTo(zoom: number) { views.value = [{ zoom, x: 0, y: 0 }, { zoom, x: 0, y: 0 }]; }
+function zoomTo(zoom: number) { wheelMotion.cancel(); views.value = [{ zoom, x: 0, y: 0 }, { zoom, x: 0, y: 0 }]; }
 </script>
 
 <template>

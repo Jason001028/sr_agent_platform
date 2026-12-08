@@ -125,7 +125,11 @@ it('retries busy and failed PAN prebuilds without repeating a ready revision', a
       .mockResolvedValueOnce({ ok: true, json: async () => ({ status: 'busy' }) })
       .mockRejectedValueOnce(new Error('offline'))
       .mockResolvedValueOnce({ ok: true, json: async () => ({ status: 'ready' }) });
-    vi.stubGlobal('fetch', request);
+    vi.stubGlobal('fetch', (url: string, options?: RequestInit) =>
+      url === '/api/scenes/scene/prepare-pan?revision=v1'
+        ? request(url, options)
+        : Promise.resolve(new Response(null, { status: 404 })),
+    );
     Object.assign(store.recs[0], { sceneId: 'scene', srcRev: 'v1', lqPath: '/array/scene' });
     triangle();
     store.closePolygon();
@@ -184,8 +188,16 @@ it.each([0,1])('pans with Space-left or middle without changing anchors (button 
 });
 it('zooms around the cursor during drawing and recomputes preview without moving vertices', async () => {
   triangle(); const points=JSON.stringify(store.pendingPts);
+  let frame: FrameRequestCallback | undefined;
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frame = callback; return 1; });
   canvas.dispatchEvent(new WheelEvent('wheel',{clientX:320,clientY:330,deltaY:-100,bubbles:true,cancelable:true}));
-  await nextTick(); expect(store.view.scale).toBe(1.2);
+  const start = performance.now();
+  frame?.(start + 40);
+  expect(store.view.scale).toBeGreaterThan(1);
+  expect(store.view.scale).toBeLessThan(1.2);
+  expect(store.hoverPt![0]*store.view.scale+store.view.ox).toBeCloseTo(300);
+  frame?.(start + 130);
+  await nextTick(); expect(store.view.scale).toBeCloseTo(1.2);
   expect(store.hoverPt![0]*1.2+store.view.ox).toBeCloseTo(300);
   expect(JSON.stringify(store.pendingPts)).toBe(points); expect(store.getRois()).toHaveLength(0);
 });

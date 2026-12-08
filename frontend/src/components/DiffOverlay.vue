@@ -22,6 +22,14 @@ const emit = defineEmits<{ wheel: [event: WheelEvent] }>();
 const viewer = useViewerStore();
 const diff = useDiffStore();
 
+function wheelOnDetails(event: WheelEvent) {
+  const details = event.currentTarget as HTMLElement;
+  if (details.scrollHeight > details.clientHeight) return;
+  event.preventDefault();
+  event.stopPropagation();
+  emit('wheel', event);
+}
+
 interface Marker {
   id: string;
   rank: number;
@@ -190,7 +198,7 @@ onBeforeUnmount(() => window.removeEventListener('pointerdown', outside));
       class="diff-popover-card diff-interactive"
       :style="{ left: popoverLeft(p.selected, p.rect.w) + 'px', top: popoverTop(p.selected, p.rect.h) + 'px' }"
       @pointerdown.stop
-      @wheel.prevent.stop="emit('wheel', $event)"
+      @wheel="wheelOnDetails"
     >
       <header>
         <strong>#{{ String(p.selected.rank).padStart(2, '0') }} 差异区域</strong>
@@ -225,7 +233,7 @@ onBeforeUnmount(() => window.removeEventListener('pointerdown', outside));
 .diff-marker:hover,.diff-marker.hot{filter:brightness(1.08);background:#c74a26}
 .diff-marker.on{background:var(--accent-deep);box-shadow:0 0 0 3px #1e7b784d,0 1px 4px #0003}
 .diff-marker:focus-visible{outline:2px solid var(--accent-deep);outline-offset:2px}
-.diff-popover-card{position:absolute;box-sizing:border-box;width:232px;max-height:160px;overflow:auto;background:var(--surface);border:1px solid #e2cfc8;border-radius:10px;padding:10px 11px;box-shadow:0 4px 16px #0002;color:var(--ink);font-size:11px;pointer-events:auto}
+.diff-popover-card{position:absolute;box-sizing:border-box;width:232px;max-height:160px;overflow:auto;overscroll-behavior:contain;background:var(--surface);border:1px solid #e2cfc8;border-radius:10px;padding:10px 11px;box-shadow:0 4px 16px #0002;color:var(--ink);font-size:11px;pointer-events:auto}
 .diff-popover-card header{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .diff-popover-card strong{font-size:12px;font-weight:650}
 .diff-popover-card header button{border:0;background:transparent;color:var(--ink-sub);font-size:16px;line-height:1;cursor:pointer;padding:0 2px}

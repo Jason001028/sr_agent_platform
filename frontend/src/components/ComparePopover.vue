@@ -86,7 +86,7 @@ watch([open, root], ([visible], _, cleanup) => {
     <slot name="trigger" :toggle="toggle" :close="close" />
     <Transition name="compare-popover">
       <div v-show="open" :id="id" ref="panel" class="compare-popover" role="group" :aria-label="label"
-        :style="position" :inert="!open" @mousedown.stop @dblclick.stop @wheel.stop>
+        :style="position" :inert="!open" @mousedown.stop @dblclick.stop>
         <slot :close="close" />
       </div>
     </Transition>
