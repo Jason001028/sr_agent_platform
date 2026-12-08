@@ -63,7 +63,7 @@ const lineParts = computed(() => {
 </template>
 <style scoped>
 .activity-step { position:relative; min-width:0; list-style:none; font-size:12px; color:var(--ink-sub); }
-.step-line { display:flex; align-items:center; gap:8px; min-height:28px; min-width:0; list-style:none; }
+.step-line { display:flex; align-items:center; gap:8px; min-height:36px; min-width:0; list-style:none; }
 .step-line::-webkit-details-marker { display:none; }
 .step-line:focus-visible { outline:2px solid var(--tb-focus); outline-offset:2px; border-radius:3px; }
 .step-chevron { flex:none; color:var(--ink-faint); font-size:16px; line-height:1; }

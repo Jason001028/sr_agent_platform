@@ -724,7 +724,7 @@ watch(scrollEl, (el, _, cleanup) => {
 .at-scroll {
   flex: 1; min-height: 0; overflow: auto;
   padding: 10px;
-  display: flex; flex-direction: column; gap: 10px;
+  display: flex; flex-direction: column; gap: 14px;
   background: var(--surface);
 }
 .at-empty { color: var(--ink-sub); font-size: 12px; line-height: 1.7; text-align: left; }
