@@ -1517,14 +1517,24 @@ class Store:
 
     def list_completed_sr_tasks_for_scene(self, scene: Path) -> list[dict]:
         """Find the scene's receipts without depending on the global queue cutoff."""
+        return self.list_sr_tasks_for_scene(scene, completed_only=True)
+
+    def list_sr_tasks_for_scene(self, scene: Path, *, completed_only=False) -> list[dict]:
+        completed = "AND status='COMPLETED' AND config_xml IS NOT NULL " if completed_only else ""
         rows = self._db().execute(
             f"SELECT {self._SR_TASK_COLS} FROM sr_tasks "
-            "WHERE status='COMPLETED' AND config_xml IS NOT NULL "
-            "AND (CASE WHEN json_valid(params) THEN rtrim(json_extract(params, '$.lq_path'), '/\\') END) IN (?, ?) "
+            "WHERE (CASE WHEN json_valid(params) THEN rtrim(json_extract(params, '$.lq_path'), '/\\') END) IN (?, ?) "
+            f"{completed}"
             "ORDER BY updated_at DESC, id DESC",
             (scene.as_posix(), str(scene)),
         ).fetchall()
         return [self._sr_task_row(row) for row in rows]
+
+    def batch_resource_active(self, image_key: str) -> bool:
+        return self._db().execute(
+            "SELECT 1 FROM batch_resource_locks WHERE resource_key=? AND status='ACTIVE'",
+            (image_key,),
+        ).fetchone() is not None
 
     def active_sr_job_ids(self) -> frozenset[int]:
         rows = self._db().execute(
@@ -2304,6 +2314,17 @@ class Store:
         return [self._repair_plan_row(row) for row in
                 self._db().execute(q, args).fetchall()]
 
+    def list_scene_repair_plans(self, scene: Path, *, session_id: str) -> list[dict]:
+        rows = self._db().execute(
+            f"SELECT {self._REPAIR_PLAN_COLS} FROM repair_plans "
+            "WHERE session_id=? AND mode='production' AND EXISTS ("
+            "SELECT 1 FROM json_each(targets_json, '$.items') AS target "
+            "WHERE json_extract(target.value, '$.scene_ref') IN (?, ?) "
+            "AND json_extract(target.value, '$.status') != 'SKIPPED') ORDER BY updated_at DESC",
+            (session_id, scene.as_posix(), str(scene)),
+        ).fetchall()
+        return [self._repair_plan_row(row) for row in rows]
+
     def upsert_repair_plan(self, plan: dict) -> dict:
         """Persist a prepared plan; re-preparing the same binding is idempotent.
 
@@ -2535,6 +2556,8 @@ class Store:
                           if owner_goal is not None else None)
             if owner_goal is None or owner_item is None:
                 return takeover()
+            if ((owner_item.get("checkpoint") or {}).get("quality_closure") or {}).get("state") == "restore_blocked":
+                return False
             if status == "RELEASED":
                 return takeover()
 
@@ -2907,6 +2930,18 @@ class Store:
             (goal_id, item_id)).fetchone()
         return self._step_row(row) if row else None
 
+    def list_scene_repair_items(self, scene: Path, *, session_id: str) -> list[dict]:
+        rows = self._db().execute(
+            f"SELECT {self._STEP_COLS}, (SELECT g.status FROM agent_goals g "
+            "WHERE g.goal_id=agent_goal_steps.goal_id) FROM agent_goal_steps "
+            "WHERE kind='batch_item' AND goal_id IN ("
+            "SELECT goal_id FROM agent_goals WHERE session_id=? "
+            "AND COALESCE(json_extract(checkpoint, '$.mode'), 'production')='production') "
+            "AND json_extract(checkpoint, '$.scene_ref') IN (?, ?) ORDER BY updated_at DESC",
+            (session_id, scene.as_posix(), str(scene)),
+        ).fetchall()
+        return [{**self._step_row(row), 'goal_status': row[-1]} for row in rows]
+
     def list_due_goal_items(self, goal_id, *, statuses, due_before=None,
                             after_ordinal=0, limit=100):
         """Items in the given states whose wake time has arrived.
@@ -3130,7 +3165,8 @@ class Store:
                         "WHERE resource_key=? AND goal_id=? AND item_id=?",
                         (now, now, resource_key, goal_id, item["item_id"]))
                 elif (status in {"FAILED", "SKIPPED", "MASK_READY"}
-                      or (status == "BLOCKED" and not reserved)):
+                      or (status == "BLOCKED" and not reserved
+                          and (cp.get("quality_closure") or {}).get("state") != "restore_blocked")):
                     db.execute(
                         "UPDATE batch_resource_locks SET status='RELEASED',"
                         "settled_at=NULL,updated_at=? "

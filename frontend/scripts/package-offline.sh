@@ -31,7 +31,14 @@ fi
 [ -d dist ] || { echo "❌ 没有 dist/。先 npm run build，或 npm run package:offline -- build"; exit 1; }
 [ -d ../backend/api ] || { echo "❌ 缺 ../backend/api"; exit 1; }
 [ -f ../deploy/requirements-api.txt ] || { echo "❌ 缺 ../deploy/requirements-api.txt"; exit 1; }
-SR_FILES=(SR_code/variants/repair_sr.py SR_code/variants/verify_sr_run.py)
+SR_FILES=(
+  SR_code/variants/repair_sr.py
+  SR_code/variants/verify_sr_run.py
+  SR_code/variants/repair_samples.py
+  SR_code/variants/repair_tuning.py
+  SR_code/variants/repair_effect_metrics.py
+  SR_code/variants/repair_quality.py
+)
 for source in "${SR_FILES[@]}"; do
   [[ -f "../$source" && ! -L "../$source" && -s "../$source" ]] ||
     { echo "❌ 缺少非空 SR 普通文件: $source" >&2; exit 1; }

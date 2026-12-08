@@ -10,7 +10,7 @@ const sr: Image = { ...pan, id: 3, name: 'PAN_sr.tif', sceneId: 'sr', stageKind:
 it('asks to verify GF07 PAN quality and DN with verified peers in the first displayed group', () => {
   const prompts = agentImagePrompts(pan, [pan, nosr, sr]);
   expect(prompts).toHaveLength(3);
-  expect(prompts[0].text).toMatch(/检查当前 GF07 PAN 影像是否存在条带/);
+  expect(prompts[0].text).toMatch(/检查当前 GF07 PAN 影像是否存在局部模糊/);
   expect(prompts[0].text).toContain('同组 SR 结果');
   expect(prompts[0].text).not.toContain(dir);
 });
@@ -21,7 +21,7 @@ it('counts an identified unopened SR card but ignores pending, unverified, and i
     { ...sr, sceneId: null }, { ...sr, pending: true }, { ...sr, pendingError: '读取失败' },
     { ...sr, name: 'MSS_sr.tif' }, { ...sr, stageKind: undefined }, { ...sr, sceneDir: '/other' },
   ]) {
-    expect(agentImagePrompts(nosr, [nosr, excluded])[0].label).toBe('检查条带与模糊');
+    expect(agentImagePrompts(nosr, [nosr, excluded])[0].label).toBe('检查局部模糊');
   }
 });
 

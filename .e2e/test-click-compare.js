@@ -108,7 +108,8 @@ const imagePanel = '#click-compare-images';
     });
     const settled = selector => page.waitForFunction(selector => {
       const el = document.querySelector(selector);
-      if (!el || el.getAnimations().some(animation => animation.playState === 'running')) return false;
+      if (!el || el.hasAttribute('data-sidebar-moving')
+        || el.getAnimations().some(animation => animation.playState === 'running')) return false;
       if (el.classList.contains('compare-popover')) {
         const style = getComputedStyle(el);
         return style.opacity === '1' && style.transform === 'none';

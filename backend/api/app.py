@@ -87,6 +87,7 @@ from backend.services import run_sr as run_sr_svc
 from backend.services import goal_runtime, goal_worker, batch_worker, evidence_worker, repair_agent
 from backend.api import repair as repair_api
 from backend.api.fine_tune import fine_tune_router
+from backend.api.repair_restore import repair_restore_router
 from backend.api.gpu_telemetry import TelemetryCache, router as gpu_telemetry_router
 from backend.services import scene_search, store as store_mod
 from backend.services.preview_jpg import (PREVIEW_DIVISORS, PREVIEW_JPG_QUALITY,
@@ -1583,6 +1584,7 @@ def create_app() -> FastAPI:
     # Unified repair entry shared by the tool panel and the Agent tools.
     app.include_router(repair_api.router)
     app.include_router(fine_tune_router(lambda scene_id: _diff_source_path(scene_id, root)))
+    app.include_router(repair_restore_router(lambda scene_id: _diff_source_path(scene_id, root)))
     app.state.gpu_telemetry = TelemetryCache()
     app.include_router(gpu_telemetry_router)
 

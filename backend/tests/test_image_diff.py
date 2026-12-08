@@ -86,6 +86,19 @@ class ArrayAnalysisTest(unittest.TestCase):
         self.assertLessEqual(abs(cy - 72), 4)
         self.assertGreaterEqual(reg["areaPx"], 64)
 
+    def test_default_threshold_filters_weaker_difference(self):
+        a = np.full((96, 128), 0.25, dtype=np.float32)
+        b = a.copy()
+        b[10:30, 10:30] += 0.18
+        b[50:70, 60:80] += 0.35
+
+        out = image_diff.analyze_arrays(a, b, blur=False)
+        self.assertEqual(out["parameters"]["threshold"], 0.24)
+        self.assertEqual([r["bbox"] for r in out["regions"]], [[60, 50, 20, 20]])
+
+        explicit = image_diff.analyze_arrays(a, b, blur=False, threshold=0.12)
+        self.assertEqual(len(explicit["regions"]), 2)
+
     def test_threshold_override_can_empty_result(self):
         a = gradient()
         b = a.copy()

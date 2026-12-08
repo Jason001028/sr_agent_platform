@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"
-     fill="none" stroke="currentColor" stroke-width="1.5"
+     fill="none" stroke="#fff" stroke-width="1.5"
      stroke-linecap="round" stroke-linejoin="round" role="img" aria-labelledby="icon-title">
   <title id="icon-title">自动绘制已就绪</title>
   <style>
     /* Self-contained SVG: suitable for both &lt;img&gt; and inline SVG. */
-    svg { color: #267C62; overflow: visible; }
+    svg { overflow: visible; }
     .line { stroke-dasharray: 32; }
     .line-1 { animation: draw-1 5.2s linear infinite; }
     .line-2 { animation: draw-2 5.2s linear infinite; }

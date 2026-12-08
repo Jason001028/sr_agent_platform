@@ -265,42 +265,54 @@ it.each(['strip', undefined])('uses the selected bounded JPEG overview for a lar
   expect(store.activeRec?.layout).toContain('整图概览档位 1/16');
   expect(store.activeRec?.layout).toContain('实际约 1/16');
 });
-it('replaces a byte-budgeted whole-image tile with the automatic preview JPEG', async () => {
+it('answers a cold preview cache with the coarser JPG instead of a whole-image tile', async () => {
   const W = 61_440, H = 59_360;
   const source = { ...asset(), name: 'PAN.tif', W, H };
-  const tile = { rasterVersion: 'raster', sourceWidth: W, sourceHeight: H, width: 60, height: 58,
-    displayKey: 'equal', stretchVersion: 'tone' };
   const fetcher = vi.fn(async (url: string) => {
     if (url.includes('/tiles?')) return Response.json({ width: W, height: H, tileSize: 512, maxLevel: 16,
       band: 1, band_count: 1, sourceVersion: 'rev', rasterVersion: 'raster', stretchVersion: 'tone',
       displayProfiles: true, layout: 'strip', overviews: [], cacheOnlyPreview: true });
-    if (url.includes('/tiles/10/0/0?')) return new Response('png', { headers: { 'Content-Type': 'image/png',
-      'X-SR-Tile': JSON.stringify(tile) } });
     return new Response(null, { status: 404 });
   });
   vi.stubGlobal('fetch', fetcher);
   let release!: () => void;
   const generated = new Promise<void>(resolve => { release = resolve; });
-  vi.mocked(fetchPreviewAsset).mockImplementation(async (_asset, _div, _signal, _phase, cacheOnly) => {
+  vi.mocked(fetchPreviewAsset).mockImplementation(async (_asset, div, _signal, _phase, cacheOnly) => {
     if (cacheOnly) throw new ImageOpenError('该档位尚无已生成的预览', 404);
     await generated;
-    return { blob: new Blob(['jpeg'], { type: 'image/jpeg' }), width: 3840, height: 3710 };
+    const width = div === 32 ? 1920 : 3840;
+    const height = Math.round(width * H / W);
+    const blob = new Blob(['jpeg'], { type: 'image/jpeg' });
+    jpegPlans.set(blob, {
+      source: { width: W, height: H, identity: 'pan', version: 'rev', serverWindowRead: false, localFile: false },
+      requestedDiv: div, width, height, scaleX: width / W, scaleY: height / H,
+      pixels: width * height, decodedBytes: width * height * 4, dnBytes: width * height * 4,
+      mode: 'whole-jpeg', limits: [],
+    });
+    return { blob, width, height };
   });
   const store = useViewerStore();
-  await store.openPreviewAsset(source);
-  const rec = store.activeRec!;
-  expect(rec.previewPlan?.mode).toBe('tiles');
-  expect(rec.tileOverviewKey).toBe(rec.tileSource?.key);
-  expect(rec.layout).toContain('服务端 PNG');
-  expect(rec.layout).toContain('实际约 1/1024');
-  // Probe the automatic tier, not the coarser tile-overview divisor (1/32).
-  expect(fetchPreviewAsset).toHaveBeenCalledWith(source, 16, expect.any(AbortSignal), undefined, true);
+  const opening = store.openPreviewAsset(source);
+  // Probe the baked tier first, then its coarser neighbour, both cache-only.
+  await vi.waitFor(() => expect(fetchPreviewAsset)
+    .toHaveBeenCalledWith(source, 16, expect.any(AbortSignal), undefined, true));
+  await vi.waitFor(() => expect(fetchPreviewAsset)
+    .toHaveBeenCalledWith(source, 32, expect.any(AbortSignal), undefined, true));
+  // Cold cache: generate 1/32 rather than sampling a 1/1024 whole-image tile.
+  await vi.waitFor(() => expect(fetchPreviewAsset)
+    .toHaveBeenCalledWith(source, 32, expect.any(AbortSignal), undefined));
+  expect(fetcher.mock.calls.some(([url]) => /\/tiles\/\d+\//.test(url))).toBe(false);
 
   release();
-  await vi.waitFor(() => expect(rec.previewPlan?.mode).toBe('whole-jpeg'));
+  await opening;
+  const rec = store.activeRec!;
+  expect(rec.previewPlan?.mode).toBe('whole-jpeg');
   expect(rec.tileOverviewKey).toBeUndefined();
+  // The 1/32 JPG is only the first frame: it still upgrades to the baked tier.
+  await vi.waitFor(() => expect(rec.layout).toContain('概览 1/16'));
   expect(fetchPreviewAsset).toHaveBeenLastCalledWith(source, 16, expect.any(AbortSignal));
-  expect(rec.layout).toContain('概览 1/16');
+  expect(rec.detailDiv).toBe(32);
+  expect(rec.layout).not.toContain('1/1024');
 });
 
 it('reopening a Tile scene replaces the source revision without replacing its card or view', async () => {

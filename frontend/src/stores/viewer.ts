@@ -3088,19 +3088,45 @@ export const useViewerStore = defineStore('viewer', () => {
     return { blob, width: tile.width, height: tile.height };
   }
 
+  /** First cached tier among `divs`; never starts generation. */
+  async function cachedAssetOverview(source: TileSource, divs: number[], signal: AbortSignal) {
+    for (const div of divs) {
+      try {
+        return await fetchPreviewAsset(source.asset, div, signal, undefined, true);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        if (error instanceof ImageOpenError && error.status === 404) continue;
+        if (retryableTileRead(error)) continue;
+        throw error;
+      }
+    }
+    throw new ImageOpenError('该档位尚无已生成的预览', 404);
+  }
+
   async function coarseAssetOverview(source: TileSource, div: number, signal?: AbortSignal,
     phase?: (text: string) => void, previewDiv = div) {
     if (source.info.cacheOnlyPreview && source.display !== 'binary') {
+      // Probe the same tier the rest of the platform bakes (automatic preview
+      // div), then one coarser tier. Either cached JPEG is preferable to the
+      // byte-budgeted whole-image tile below. Never generate finer than the
+      // display-bounded overview div.
+      const fallbackDiv = Math.min(32, Math.max(div, previewDiv * 2));
+      const divs = [...new Set([previewDiv, fallbackDiv])];
       phase?.('正在核对服务端 JPG 缓存…');
       try {
-        // Probe the same tier the rest of the platform bakes (automatic preview
-        // div). The tile overview div can be coarser by design; probing it
-        // would miss a perfectly good JPEG cache entry.
         return await withRequestDeadline(2500, requestSignal =>
-          fetchPreviewAsset(source.asset, previewDiv, requestSignal, undefined, true), signal);
+          cachedAssetOverview(source, divs, requestSignal), signal);
       } catch (error) {
         if (signal?.aborted || (!retryableTileRead(error)
           && !(error instanceof ImageOpenError && error.status === 404))) throw error;
+      }
+      // Cold cache: generate the coarser tier instead of sampling a whole-image
+      // raw tile. It halves the read work and leaves a reusable JPEG behind.
+      phase?.('正在生成服务端 JPG 概览…');
+      try {
+        return await fetchPreviewAsset(source.asset, fallbackDiv, signal, phase);
+      } catch (error) {
+        if (signal?.aborted || !unavailableTiles(error)) throw error;
       }
     }
     phase?.('正在读取整图瓦片概览…');
@@ -3117,8 +3143,8 @@ export const useViewerStore = defineStore('viewer', () => {
   async function readAssetOverview(asset: PreviewAsset, source: TileSource | null, div: number,
     signal?: AbortSignal, phase?: (text: string) => void, previewDiv = div) {
     const edge = Math.max(asset.W, asset.H);
-    // A coarse whole-image tile keeps the first read bounded for very large strip TIFFs,
-    // even when the JPEG fallback divisor already meets the display-size budget.
+    // Very large strip TIFFs normally answer from the JPEG cache or generate a
+    // coarser tier; the whole-image tile is only a final fallback.
     const largeStrip = source?.info.layout === 'strip' && edge > 4 * TILE_OVERVIEW_EDGE;
     if (source && (source.display === 'binary' || largeStrip || edge / div > TILE_OVERVIEW_EDGE)) {
       try {
@@ -3178,7 +3204,8 @@ export const useViewerStore = defineStore('viewer', () => {
     if(!recs.value.includes(rec)||previewDivOverride.value!==selected)return;
     const note=previewResolutionNote(asset.W,asset.H,result.width,result.height,jpegPlans.get(result.blob)?.limits);
     const format = result.blob.type === 'image/png' ? '服务端 PNG' : '服务端缓存 JPG';
-    const layout=`${format} · ${source ? '整图概览档位' : '概览请求'} ${previewDivLabel(div)}${note?' · '+note:''} · 缓存定期清理`;
+    const servedDiv=jpegPlans.get(result.blob)?.requestedDiv??div;
+    const layout=`${format} · ${source ? '整图概览档位' : '概览请求'} ${previewDivLabel(servedDiv)}${note?' · '+note:''} · 缓存定期清理`;
     const applied=await applySceneJpgToRec(rec,{
       name:rec.name,W:asset.W,H:asset.H,sceneId:rec.sceneId!,lqPath:rec.lqPath,
       sceneDir:rec.sceneDir,serverMaskPath:rec.serverMaskPath,stageKind:rec.stageKind,
@@ -3396,7 +3423,8 @@ export const useViewerStore = defineStore('viewer', () => {
    *  预览 JPG 就绪前粗瓦片继续显示，取不到时也保留它。 */
   const coarseUpgrades = new WeakMap<ViewerRec, { generation: number; abort: AbortController }>();
 
-  function upgradeCoarseOverview(rec: ViewerRec, meta: SceneOpenMeta, tiles: TileSource) {
+  function upgradeCoarseOverview(rec: ViewerRec, meta: SceneOpenMeta, tiles: TileSource,
+                                 fromCoarseJpeg = false) {
     if (rec.tileDisplay === 'binary') return;
     const previous = coarseUpgrades.get(rec);
     previous?.abort.abort();
@@ -3415,7 +3443,8 @@ export const useViewerStore = defineStore('viewer', () => {
       try {
         // One request: the server returns the cached JPEG or generates it.
         const result = await fetchPreviewAsset(asset, div, abort.signal);
-        if (!current() || previewMode() !== 'tiles') return;
+        if (!current() || (previewMode() !== 'tiles'
+          && !(fromCoarseJpeg && previewMode() === 'whole-jpeg'))) return;
         const note = previewResolutionNote(asset.W, asset.H, result.width, result.height,
           jpegPlans.get(result.blob)?.limits);
         const layout = `盘阵 JPG（概览 ${previewDivLabel(div)} + 直方图均衡，服务端已生成）`
@@ -3481,6 +3510,12 @@ export const useViewerStore = defineStore('viewer', () => {
       version: meta.srcRev ?? null, serverWindowRead: false, localFile: blob === rec.file,
     };
     const coarseTile = !!tiles && blob.type === 'image/png';
+    // A cold-cache fallback is served as JPEG one tier coarser than the normal
+    // preview. Keep that first frame, but still upgrade to the baked tier so
+    // later readers (diff, fine-tune, status) see the same preview as before.
+    const servedDiv = plan?.requestedDiv;
+    const coarseJpeg = !!tiles && blob.type === 'image/jpeg' && typeof servedDiv === 'number'
+      && servedDiv > previewRequestDiv(rec, rec.stageKind, rec.previewPanSize);
     recordPreview(rec, source, effectivePreviewDiv(rec), tw, th, coarseTile ? 'tiles' : 'whole-jpeg', decodeMs, plan);
     rec.sceneId = meta.sceneId ?? null;
     rec.lqPath = meta.lqPath ?? null;
@@ -3525,7 +3560,7 @@ export const useViewerStore = defineStore('viewer', () => {
       else paintStretch(rec, mode);
       afterPixels(rec, previousSize);
     }
-    if (coarseTile && tiles) upgradeCoarseOverview(rec, meta, tiles);
+    if ((coarseTile || coarseJpeg) && tiles) upgradeCoarseOverview(rec, meta, tiles, coarseJpeg);
     return true;
   }
 
@@ -3856,7 +3891,8 @@ export const useViewerStore = defineStore('viewer', () => {
           phase('正在解码并装载影像概览…');intent.token++;
           const note=previewResolutionNote(asset.W,asset.H,result.width,result.height,jpegPlans.get(result.blob)?.limits);
           const format = result.blob.type === 'image/png' ? '服务端 PNG' : '服务端缓存 JPG';
-          const layout=`${format} · ${source ? '整图概览档位' : '概览请求'} ${previewDivLabel(div)}${note?' · '+note:''} · 缓存定期清理`;
+          const servedDiv=jpegPlans.get(result.blob)?.requestedDiv??div;
+          const layout=`${format} · ${source ? '整图概览档位' : '概览请求'} ${previewDivLabel(servedDiv)}${note?' · '+note:''} · 缓存定期清理`;
           const meta = { ...card.meta, W: asset.W, H: asset.H, srcRev: asset.sourceRev };
           if (rec.discoveredTiff) {
             meta.lqPath = null;

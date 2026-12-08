@@ -815,6 +815,7 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
             "present_spatial_annotations", "prepare_batch_repair",
             "query_batch_repair", "prepare_repair", "start_repair",
             "get_repair_workspace", "list_repair_items", "get_repair_item", "inspect_repair_workspace",
+            "inspect_gf_repair_context",
             "prepare_sr_fine_tune", "auto_tune_sr_result"}
         if durable:
             allowed_names.add(CLARIFY)
@@ -1150,7 +1151,11 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
                 # Defer the remaining declarations explicitly. They have never
                 # been executed; closing them keeps provider history valid.
                 for pending in tool_calls[tool_calls.index(tc):]:
-                    commit({"role":"tool", "tool_call_id":pending["id"], "content":json.dumps({"ok":False,"data":None,"error":"not executed: round budget; request again next round"})})
+                    deferred = {"ok": False, "data": None, "error_class": "not_executed",
+                                "error": "not executed: round budget; request again next round"}
+                    commit({"role": "tool", "tool_call_id": pending["id"], "content": json.dumps(deferred)})
+                    if on_step is not None:
+                        on_step({"type": "tool_result", "id": pending["id"], "name": pending["name"], **deferred})
                 return yielded(RoundOutcome.BUDGET_YIELD, turn)
             tool_started = time.time()
             tool_event = None
@@ -1178,8 +1183,8 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
                     "present_spatial_annotations", "prepare_batch_repair",
                     "query_batch_repair", "prepare_repair", "start_repair",
                     "get_repair_workspace", "list_repair_items",
-                    "get_repair_item", "sr_job_status", "inspect_repair_workspace",
-                    "prepare_sr_fine_tune", "auto_tune_sr_result"}:
+                    "get_repair_item", "sr_job_status", "inspect_repair_workspace", "inspect_gf_repair_context",
+                    "prepare_sr_fine_tune", "auto_tune_sr_result", "restore_repair"}:
                 # Preserve the two-argument seam used by existing callers/tests.
                 if allowed_names is None:
                     result = call_tool(tc["name"], tc["arguments"])
@@ -1216,6 +1221,7 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
             if on_step is not None:
                 on_step({"type": "tool_result", "id": tc["id"], "name": tc["name"],
                          "ok": bool(result["ok"]), "data": result["data"],
+                         **({"error_class": result["error_class"]} if result.get("error_class") else {}),
                          "error": result["error"], "duration_ms": max(0, int((time.time() - tool_started) * 1000))})
             if tc["name"] != "present_spatial_annotations":
                 commit({"role": "tool", "tool_call_id": tc["id"],

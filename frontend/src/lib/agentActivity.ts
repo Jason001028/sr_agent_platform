@@ -2,11 +2,11 @@
 import type { ChatMsg } from '../stores/chat';
 import type { InspectionProgress } from './api';
 import { itemStatusLabel } from './batchUi';
-import { toolActionLabel } from './chatActivity';
+import { toolActionLabel, toolReceiptLabel, toolRunningLabel } from './chatActivity';
 import { repairPlanData, repairPlanId } from './repairPlan';
 import { fineTuneDraftData } from './fineTune';
 
-export type ActivityState = 'running' | 'success' | 'failed' | 'interrupted';
+export type ActivityState = 'running' | 'success' | 'failed' | 'interrupted' | 'deferred';
 export type BusinessKind = 'inspection' | 'plan' | 'scenes' | 'receipt' | 'annotation' | 'confirmation' | 'fine-tune';
 export interface ActivityStep {
   key: string; name: string; label: string; args: unknown; callId?: string;
@@ -55,6 +55,39 @@ function sceneLabel(data: Record<string, unknown>): string | undefined {
 
 const scopeLabels: Record<string, string> = { workspace: '当前工作区', current: '当前影像', selection: '已选影像' };
 const detectionLabels: Record<string, string> = { ssim: 'SSIM', smart: 'LTD', absdiff: '绝对差异' };
+const gfStatuses: Record<string, string> = {
+  ready_for_plan: '可准备修复计划', needs_image: '请先打开影像',
+  needs_backend_binding: '需要绑定盘阵影像', needs_input: '缺少修复条件',
+  blocked: '修复条件受阻', active_work: '已有修复任务进行中',
+  needs_reconciliation: '需核对修复历史', not_applicable: '当前影像不适用 GF 体检',
+};
+const jobStatuses: Record<string, string> = {
+  QUEUED: '排队中', PENDING: '等待执行', CONFIGURING: '正在准备执行资源', RUNNING: '执行中',
+  COMPLETING: '正在收尾', SUSPENDED: '执行已暂停', COMPLETED: '作业已结束',
+  FAILED: '作业失败', CANCELLED: '作业已取消', TIMEOUT: '作业超时',
+  OUT_OF_MEMORY: '作业内存不足', NODE_FAIL: '执行节点故障', PREEMPTED: '作业被抢占',
+  UNKNOWN: '作业状态未确认',
+};
+const jobIssues = new Set(['FAILED', 'CANCELLED', 'TIMEOUT', 'OUT_OF_MEMORY', 'NODE_FAIL', 'PREEMPTED', 'UNKNOWN']);
+
+function executionCode(result?: ChatMsg) {
+  return result?.errorClass ?? record(result?.data)?.error_class
+    ?? (result?.detail === 'not executed: round budget; request again next round' ? 'not_executed' : undefined);
+}
+
+function failureDetail(result?: ChatMsg) {
+  const error = record(result?.data)?.error;
+  const detail = typeof error === 'string' ? error : result?.detail;
+  return detail && !/^[\s]*[{[]/.test(detail) ? detail.replace(/\s+/g, ' ').trim() : '';
+}
+export function effectConclusionLabel(value: unknown): string | undefined {
+  switch (value) {
+    case 'improved': return '有改善';
+    case 'regressed': return '有退化风险';
+    case 'mixed': return '有改善也有退化风险';
+    case 'inconclusive': return '证据不足';
+  }
+}
 
 export function inspectionCoverage(data?: Record<string, unknown>) {
   const eligible = typeof data?.total === 'number' ? data.total : 0;
@@ -84,13 +117,15 @@ function callTarget(step: ActivityStep): string | undefined {
     const limit = typeof args?.limit === 'number' ? args.limit : 5;
     return [scope, method, step.state === 'running' && `从第 ${cursor + 1} 景起，最多 ${limit} 景`].filter(Boolean).join(' · ');
   }
-  if (step.name === 'get_current_image_info') return '当前影像';
+  if (step.name === 'inspect_gf_repair_context') return '当前影像';
   if (step.name === 'prepare_repair') return scopeLabels[String(args?.scope ?? 'workspace')];
-  if (step.name === 'get_repair_workspace') return '当前工作区';
   if (step.name === 'query_batch_repair') return '修复批次';
   if (step.name === 'run_sr' && typeof args?.lq_path === 'string') return args.lq_path.split(/[\\/]/).filter(Boolean).at(-1);
   if (step.name === 'sr_job_status' && step.state === 'running' && args?.job_id != null) return `Job ${args.job_id}`;
   if (step.name === 'get_repair_item' && step.state === 'running' && typeof args?.ordinal === 'number') return `第 ${args.ordinal} 景`;
+  if (step.name === 'fix_bad_lines' && step.state === 'running' && typeof args?.input_path === 'string') {
+    return args.input_path.split(/[\\/]/).filter(Boolean).at(-1);
+  }
   if (step.name === 'search_scenes') {
     const criteria = [args?.query ?? args?.q, args?.satellite, args?.sensor].filter(value => typeof value === 'string' && value);
     return criteria.length ? criteria.join(' · ') : undefined;
@@ -100,12 +135,18 @@ function callTarget(step: ActivityStep): string | undefined {
 function resultAttention(step: ActivityStep): string | undefined {
   if (step.state !== 'success') return;
   const data = toolPayload(step.result);
+  if (step.name === 'restore_repair' && typeof data?.available === 'boolean') {
+    return data.available ? '待用户确认恢复' : '恢复条件需关注';
+  }
+  if (step.name === 'auto_tune_sr_result' && data?.improved === false) return '调参收益不足';
+  if (step.name === 'inspect_gf_repair_context' && Array.isArray(data?.blocking) && data.blocking.length) return '修复条件需关注';
+  if (step.name === 'get_repair_item' && record(data?.effect_summary)?.current_binding_verified === false) return '回检记录已失效';
   if (step.name === 'prepare_repair') {
     const plan = repairPlanData(step.result?.data);
     if (plan?.status === 'BLOCKED' || plan?.execution?.allowed === false && plan.status === 'READY') return '计划受阻';
     if (plan?.status === 'READY' && plan.confirmation_required && !step.result?.autoStartRepair) return '需要用户确认';
   }
-  if (step.name === 'sr_job_status' && ['FAILED', 'CANCELLED', 'UNKNOWN'].includes(String(data?.state).toUpperCase())) return '作业状态需关注';
+  if (step.name === 'sr_job_status' && (jobIssues.has(String(data?.state).toUpperCase()) || data?.active === null)) return '作业状态需关注';
   if (step.name === 'query_batch_repair') {
     const counts = record(data?.counts);
     const waiting = record(data?.quality)?.waiting_scenes ?? counts?.awaiting_review;
@@ -153,9 +194,45 @@ export function toolDetails(step: ActivityStep): { label: string; value: string 
     add('本次返回', `第 ${data.cursor + 1}–${data.cursor + data.items.length} 景`);
   }
   if (step.name === 'list_repair_items') add('状态筛选', args?.status);
+  if (step.state === 'deferred') add('原因', '本轮执行预算已用完');
+  if (step.state === 'failed' || step.state === 'interrupted' && executionCode(step.result) === 'external_unknown') {
+    add('原因', failureDetail(step.result).slice(0, 500));
+  }
+  if (step.name === 'restore_repair') {
+    add('当前本体', data?.body);
+    add('修复前备份', data?.backup);
+    add('恢复条件', data?.reason);
+  }
+  if (step.name === 'read_skill' || step.name === 'read_skill_resource') {
+    add('操作指引', data?.name ?? args?.name);
+    if (step.name === 'read_skill_resource') add('附件', data?.resource ?? args?.resource);
+  }
+  if (step.name === 'auto_tune_sr_result') add('样本窗口', data?.windows);
+  if (step.name === 'sr_job_status') add('退出码', data?.exit_code);
+  if (step.name === 'inspect_gf_repair_context') {
+    const scene = record(data?.scene);
+    add('当前影像', scene?.name);
+    add('生产阶段', scene?.production_stage);
+    const pan = record(data?.repair_target), nosr = record(data?.nosr);
+    if (pan?.available === true) add('修复本体', pan.name);
+    if (nosr?.available === true) add('NOSR', nosr.name);
+    if (Array.isArray(data?.blocking)) {
+      for (const entry of data.blocking) add('阻塞原因', record(entry)?.message);
+    }
+    if (Array.isArray(data?.warnings)) {
+      for (const warning of data.warnings) add('注意事项', warning);
+    }
+  }
   if (step.name === 'get_repair_item' && typeof data?.review_valid === 'boolean') {
     add('复核记录校验', data.review_valid ? '有效' : '失效');
     if (!data.review_valid) add('原因', data.review_invalid_reason);
+  }
+  if (step.name === 'get_repair_item') {
+    const effect = record(data?.effect_summary);
+    if (effect?.current_binding_verified !== false) {
+      add('效果回检', effectConclusionLabel(effect?.conclusion));
+      if (typeof effect?.evaluated_regions === 'number') add('已评价区域', effect.evaluated_regions);
+    }
   }
   add('作业编号', data?.job_id);
   const items = step.name === 'query_batch_repair' ? record(data?.quality)?.items : data?.items;
@@ -175,7 +252,7 @@ function businessKind(step: ActivityStep): BusinessKind | null {
   if (repairPlanId(step.result?.data)) return 'plan';
   if ((step.name === 'prepare_sr_fine_tune' || step.name === 'auto_tune_sr_result')
       && fineTuneDraftData(data)) return 'fine-tune';
-  if (step.name === 'search_scenes' && data && (Array.isArray(data.results) || typeof data.count === 'number')) return 'scenes';
+  if (step.name === 'search_scenes' && data && (Array.isArray(data.results) || data.count === 0)) return 'scenes';
   if (data?.kind === 'batch_repair_draft.v1' && Array.isArray(data.candidates) && data.candidates.length) return 'receipt';
   if (step.name === 'present_spatial_annotations') return 'annotation';
   if (step.name === 'request_clarification') return 'confirmation';
@@ -186,20 +263,34 @@ function stepSummary(step: ActivityStep): string {
   if (step.state === 'running') {
     if (step.liveInspection?.phase === 'resolving_inspection') return '正在核对影像与 NOSR 配对';
     if (step.liveInspection?.phase === 'detecting_scene') return '正在读取 PAN / NOSR 并检测';
-    return '等待工具返回';
+    if (step.name === 'inspect_gf_repair_context') return '正在核对 PAN / NOSR、掩码和修复历史';
+    if (step.name === 'get_repair_item') return '正在读取本景状态与回检记录';
+    return toolRunningLabel(step.name);
   }
-  if (step.state === 'interrupted') return '结果未确认';
+  if (step.state === 'deferred') return '本轮未执行';
+  if (step.state === 'interrupted') return executionCode(step.result) === 'external_unknown'
+    ? '作业提交状态未确认，待外部对账' : '结果未确认';
   if (step.state === 'failed') {
-    const error = record(step.result?.data)?.error;
-    const detail = typeof error === 'string' ? error : step.result?.detail;
-    const readable = detail && !/^[\s]*[{[]/.test(detail)
-      ? detail.replace(/\s+/g,' ').trim() : '';
+    const detail = failureDetail(step.result);
+    const readable = detail.length > 96 ? `${detail.slice(0, 96)}…` : detail;
     if (step.name === 'read_tool_result') {
       return readable
         ? `结果读取失败：${readable}` : '结果读取失败';
     }
     return readable || '工具调用失败';
   }
+  if (step.name === 'restore_repair' && typeof data?.available === 'boolean') {
+    return data.available ? '已有可恢复备份，待用户确认'
+      : '当前不可恢复';
+  }
+  if (step.name === 'fix_bad_lines' && typeof data?.count === 'number') {
+    if (!data.count) return '未检出坏线';
+    const unit = data.axis === 'column' ? '列' : '行';
+    return data.output_path || data.output_written
+      ? `已处理 ${data.count} ${unit}坏线 · 结果已写出`
+      : `检出 ${data.count} ${unit}坏线`;
+  }
+  if (step.name === 'auto_tune_sr_result' && data?.improved === false) return '未找到更优参数，待预览确认';
   if (step.name === 'read_tool_result') return typeof data?.shown === 'number'
     ? `本次返回 ${data.shown} 项${data.has_more ? ' · 还有更多' : ''}` : '已读取保存结果';
   if (step.name === 'query_batch_repair') return querySummary(data);
@@ -213,7 +304,18 @@ function stepSummary(step: ActivityStep): string {
     return `本次读取 ${data.items.length} 景${data.has_more ? ' · 还有更多' : ''}`;
   }
   if (step.name === 'get_repair_item' && data) {
-    return [sceneLabel(data), sceneStatus(data.status)].filter(Boolean).join(' · ') || '已读取本景状态';
+    const effect = record(data.effect_summary);
+    const conclusion = effect?.current_binding_verified === false ? '回检记录已失效'
+      : effectConclusionLabel(effect?.conclusion);
+    return [sceneLabel(data), sceneStatus(data.status), conclusion].filter(Boolean).join(' · ') || '已读取本景状态';
+  }
+  if (step.name === 'inspect_gf_repair_context') {
+    const action = record(data?.execution)?.next_action;
+    if (action === 'query_existing_plan') return '已有可核对的修复计划';
+    if (data?.status === 'ready_for_plan' && action === 'check_automatic_mask_prerequisites') {
+      return '自动掩码条件待核对';
+    }
+    return gfStatuses[String(data?.status)] ?? '已返回 GF 体检结果';
   }
   if (step.name === 'get_current_image_info') {
     const image = record(data?.image);
@@ -238,14 +340,12 @@ function stepSummary(step: ActivityStep): string {
       const reused = data?.reused === true || data?.idempotent === true || String(data?.status).startsWith('RESUMED_');
       return [reused ? '已复用作业' : '已返回提交回执', job].filter(Boolean).join(' · ');
     }
-    const states: Record<string, string> = { QUEUED: '排队中', PENDING: '等待执行', RUNNING: '执行中',
-      COMPLETED: '作业已结束', FAILED: '作业失败', CANCELLED: '作业已取消', UNKNOWN: '状态待核对' };
-    const status = typeof data?.state === 'string' ? states[data.state.toUpperCase()] : undefined;
+    const status = typeof data?.state === 'string' ? jobStatuses[data.state.toUpperCase()] : undefined;
+    if (!status && data?.active === null) return [job, jobStatuses.UNKNOWN].filter(Boolean).join(' · ');
     return [job, status || '已读取作业状态'].filter(Boolean).join(' · ');
   }
   if (step.name === 'present_spatial_annotations') return '已返回影像批注';
-  if (step.business === 'fine-tune') return '已准备微调草稿，等待预览确认';
-  if (step.name === 'request_clarification') return '已发出确认请求';
+  if (typeof data?.draft_count === 'number' && step.name === 'prepare_batch_repair') return `草稿包含 ${data.draft_count} 景`;
   if (data?.kind === 'batch_repair_draft.v1' && Array.isArray(data.candidates)) return `草稿包含 ${data.candidates.length} 景`;
   // 质检分页：total 是整批景数，不是本页条数。每页只报“已到第几景”，
   // 末页不带省略号；27 景按 5 景一页即显示 5/27 景…
@@ -260,7 +360,7 @@ function stepSummary(step: ActivityStep): string {
       candidates ? `${candidates} 景有候选` : '', failed ? `${failed} 景检测失败` : ''].filter(Boolean).join(' · ');
   }
   if (typeof data?.total === 'number') return `已读取 ${data.total} 项`;
-  return '执行完成';
+  return toolReceiptLabel(step.name);
 }
 
 function collectInspectionReports(segment: ActivityStep[], active: boolean) {
@@ -365,10 +465,12 @@ export function projectAgentActivity(messages: ChatMsg[], sending: boolean): Age
   const plans = new Map<string, { anchor: ActivityStep; latest: ActivityStep; autoStart: boolean }>();
   for (const step of steps) {
     const outcome = toolOutcome(step.result);
+    const code = executionCode(step.result);
     // Only unresolved calls in the active assistant phase are still running.
     const endedAfterCall = messages.slice(step.callIndex + 1).some(m => m.role === 'user' || m.isError
       || m.role === 'assistant' && !!m.content && !m.streaming);
-    step.state = outcome === false ? 'failed' : outcome === true ? 'success'
+    step.state = code === 'not_executed' ? 'deferred' : code === 'external_unknown' ? 'interrupted'
+      : outcome === false ? 'failed' : outcome === true ? 'success'
       : !step.result && sending && step.callIndex > latestUser && !endedAfterCall ? 'running' : 'interrupted';
     step.attention = resultAttention(step);
     step.business = businessKind(step); step.summary = stepSummary(step);

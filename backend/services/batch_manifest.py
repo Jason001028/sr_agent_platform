@@ -235,6 +235,20 @@ def _image(path: Path, role: Optional[str] = None) -> dict:
     }
 
 
+def validate_repair_pair(pan_info: dict, nosr_info: dict) -> None:
+    if pan_info["spp"] != 1 or nosr_info["spp"] != 1:
+        raise scene_resolve.SceneLookupError("PAN 与 NOSR 必须是单波段")
+    if pan_info["compression"] != 1:
+        raise scene_resolve.SceneLookupError("PAN 必须是无压缩 TIFF")
+    if (pan_info["bits"], pan_info["sample_format"]) != (
+            nosr_info["bits"], nosr_info["sample_format"]):
+        raise scene_resolve.SceneLookupError("PAN 与 NOSR 样本类型不一致")
+    if not (pan_info["W"] >= nosr_info["W"]
+            and pan_info["H"] >= nosr_info["H"]
+            and (pan_info["W"], pan_info["H"]) != (nosr_info["W"], nosr_info["H"])):
+        raise scene_resolve.SceneLookupError("NOSR 分辨率必须低于 PAN")
+
+
 def _resolve_item(row: dict, *, date: Optional[str], product: Optional[str]) -> dict:
     if row.get("explicit_path"):
         hinted = Path(row["explicit_path"])
@@ -277,17 +291,7 @@ def _resolve_item(row: dict, *, date: Optional[str], product: Optional[str]) -> 
             raise error
     pan_info = preview_jpg.probe_tiff(pan)
     nosr_info = preview_jpg.probe_tiff(nosr)
-    if pan_info["spp"] != 1 or nosr_info["spp"] != 1:
-        raise scene_resolve.SceneLookupError("PAN 与 NOSR 必须是单波段")
-    if pan_info["compression"] != 1:
-        raise scene_resolve.SceneLookupError("PAN 必须是无压缩 TIFF")
-    if (pan_info["bits"], pan_info["sample_format"]) != (
-            nosr_info["bits"], nosr_info["sample_format"]):
-        raise scene_resolve.SceneLookupError("PAN 与 NOSR 样本类型不一致")
-    if not (pan_info["W"] >= nosr_info["W"]
-            and pan_info["H"] >= nosr_info["H"]
-            and (pan_info["W"], pan_info["H"]) != (nosr_info["W"], nosr_info["H"])):
-        raise scene_resolve.SceneLookupError("NOSR 分辨率必须低于 PAN")
+    validate_repair_pair(pan_info, nosr_info)
     target = _image(pan, "pan")
     reference = _image(nosr, "nosr")
     scene_ref = directory.as_posix()

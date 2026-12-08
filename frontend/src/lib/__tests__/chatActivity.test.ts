@@ -2,6 +2,16 @@ import { describe, expect, it } from 'vitest';
 import { advanceActivity, startActivity } from '../chatActivity';
 
 describe('execution activity', () => {
+  it.each([
+    ['inspect_gf_repair_context', '正在核对 GF 修复条件', '正在整理 GF 体检结果'],
+    ['get_repair_item', '正在读取修复项与回检记录', '正在整理本景修复结果'],
+  ])('uses dedicated activity feedback for %s', (name, running, complete) => {
+    const state = advanceActivity(startActivity(), { type: 'tool_call', name, args: {} });
+    expect(state.label).toBe(running);
+    expect(advanceActivity(state, { type: 'tool_result', name, ok: true, data: {}, error: null }).label)
+      .toBe(complete);
+  });
+
   it('distinguishes model resource admission from waiting for the provider', () => {
     const queued = advanceActivity(startActivity(), { type: 'model_wait', phase: 'queued' });
     expect(queued.label).toBe('等待模型资源');
@@ -38,7 +48,7 @@ describe('execution activity', () => {
   });
   it('does not describe an unfinished SR operation as successful', () => {
     let s = advanceActivity(startActivity(), { type: 'tool_call', name: 'run_sr', args: {} });
-    expect(s.label).toBe('正在提交超分任务');
+    expect(s.label).toBe('正在向执行器提交作业');
     s = advanceActivity(s, { type: 'turn_done', content: '', error: 'disconnected' });
     expect(s.label).toBe('本次处理异常中止');
     expect(s.pending).toEqual([]);

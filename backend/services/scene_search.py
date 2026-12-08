@@ -115,14 +115,18 @@ def input_candidates(dir_path) -> list[Path]:
             for ext in _RASTER_EXT_ORDER]
 
 
+def is_gf07_scene(dir_path) -> bool:
+    return bool(_GF07_SCENE_RE.match(Path(dir_path).name))
+
+
 def gf07_pan_body(dir_path) -> Optional[Path]:
     d = Path(dir_path)
     pan = d / "PAN.tif"
-    return pan if _GF07_SCENE_RE.match(d.name) and pan.is_file() else None
+    return pan if is_gf07_scene(d) and pan.is_file() else None
 
 
 def gf07_tiff_stage(directory: Path, source: Path, body: Path) -> Optional[tuple[str, str]]:
-    if not _GF07_SCENE_RE.match(directory.name):
+    if not is_gf07_scene(directory):
         return None
     if source.name.lower() == _GF07_NOSR_NAME.lower():
         return "nosr", ""
@@ -219,7 +223,7 @@ def repair_nosr_path(dir_path) -> Path:
     directory = Path(dir_path)
     normal = directory / (directory.name + "_NOSR.tif")
     alias = directory / _GF07_NOSR_NAME
-    if _GF07_SCENE_RE.match(directory.name) and not normal.is_file() and alias.is_file():
+    if is_gf07_scene(directory) and not normal.is_file() and alias.is_file():
         return alias
     return normal
 

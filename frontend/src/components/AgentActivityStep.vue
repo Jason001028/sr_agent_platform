@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue';
 import { toolDetails, type ActivityStep } from '../lib/agentActivity';
 const props = defineProps<{ step: ActivityStep; developerMode?: boolean }>();
 const details = computed(() => toolDetails(props.step));
-const stateLabels = {running:'执行中',success:'已完成',failed:'失败',interrupted:'结果未确认'};
+const stateLabels = {running:'执行中',success:'已完成',failed:'失败',interrupted:'结果未确认',deferred:'本轮未执行'};
 const now = ref(Date.now());
 watch(() => props.step.state === 'running' ? props.step.startedAt : undefined, (startedAt, _, onCleanup) => {
   if (startedAt === undefined) return;
@@ -25,7 +25,7 @@ const duration = computed(() => {
   <li class="activity-step" :data-state="step.state" :data-attention="!!step.attention">
     <details class="step-disclosure">
       <summary class="step-line">
-        <span class="trace-node" :class="{active:step.state === 'running',issue:step.state === 'failed' || step.state === 'interrupted' || step.attention}" :aria-label="step.attention || stateLabels[step.state]" role="img"></span>
+        <span class="trace-node" :class="{active:step.state === 'running',issue:step.state === 'failed' || step.state === 'interrupted' || step.state === 'deferred' || step.attention}" :aria-label="step.attention || stateLabels[step.state]" role="img"></span>
         <span class="step-label">{{ step.label }}<span v-if="step.target"> · {{ step.target }}</span><span class="step-summary" :title="step.summaryTitle"> · {{ step.summary }}</span><span v-if="duration" class="step-duration"> · {{ duration }}</span></span>
         <span class="step-chevron" aria-hidden="true">›</span>
       </summary>
@@ -48,6 +48,7 @@ const duration = computed(() => {
 .activity-step { position:relative; min-width:0; list-style:none; font-size:12px; color:var(--ink-sub); }
 .step-line { display:flex; align-items:center; gap:8px; min-height:28px; min-width:0; list-style:none; }
 .step-line::-webkit-details-marker { display:none; }
+.step-line:focus-visible { outline:2px solid var(--tb-focus); outline-offset:2px; border-radius:3px; }
 .step-chevron { color:var(--ink-faint); font-size:16px; line-height:1; }
 .step-disclosure[open] .step-chevron { transform:rotate(90deg); }
 .step-label { min-width:0; overflow-wrap:anywhere; }

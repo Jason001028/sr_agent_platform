@@ -51,7 +51,7 @@ PID 应填 NVML 看到的宿主机 PID。实际使用 GPU 的常是模型服务�
 如需核对平台 API 进程读到的配置，在平台主机执行以下命令。输出只含指定节点、远端节点名、模型 URL 主机及令牌是否已设置。
 
 ```bash
-api_pid=$(systemctl show sr-api.service -p MainPID --value); [ "$api_pid" -gt 0 ] && sudo python3 -c 'import json,sys; from pathlib import Path; from urllib.parse import urlsplit; e=dict(x.split(b"=",1) for x in Path(sys.argv[1]).read_bytes().split(b"\0") if b"=" in x); print("agent_node",e.get(b"SR_GPU_AGENT_NODE",b"").decode()); print("model_host",urlsplit(e.get(b"SR_LLM_BASE_URL",b"https://api.openai.com/v1").decode()).hostname); print("remote_nodes",list(json.loads(e.get(b"SR_GPU_REMOTE_NODES",b"{}")))); print("token_set",bool(e.get(b"SR_GPU_NODE_TOKEN"))); print("llm_mock",e.get(b"SR_LLM_MOCK")==b"1")' "/proc/$api_pid/environ"
+api_pid=$(systemctl show -p MainPID sr-api.service | cut -d= -f2); [ "$api_pid" -gt 0 ] && sudo python3 -c 'import json,sys; from pathlib import Path; from urllib.parse import urlsplit; e=dict(x.split(b"=",1) for x in Path(sys.argv[1]).read_bytes().split(b"\0") if b"=" in x); print("agent_node",e.get(b"SR_GPU_AGENT_NODE",b"").decode()); print("agent_cgroups",e.get(b"SR_GPU_AGENT_CGROUPS",b"").decode()); print("model_host",urlsplit(e.get(b"SR_LLM_BASE_URL",b"https://api.openai.com/v1").decode()).hostname); print("remote_nodes",list(json.loads(e.get(b"SR_GPU_REMOTE_NODES",b"{}")))); print("token_set",bool(e.get(b"SR_GPU_NODE_TOKEN"))); print("llm_mock",e.get(b"SR_LLM_MOCK")==b"1")' "/proc/$api_pid/environ"
 ```
 
 需要单独部署远端采样服务时，使用部署说明中的启动命令。以下步骤针对已经运行的采样服务。 [算力面板部署说明](../../deploy/README.md#服务器算力面板)

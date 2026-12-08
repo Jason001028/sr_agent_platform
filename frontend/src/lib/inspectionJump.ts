@@ -59,6 +59,7 @@ export function sceneRefFromPreviewUrl(url?: string | null): InspectionSceneRef 
  */
 export async function jumpToInspectionScene(name: string, imageUrl?: string | null, settings?: {
   method?: unknown; toneWeight?: unknown;
+  repair?: boolean; bounds?: [number, number, number, number];
 }): Promise<string> {
   const trimmed = String(name ?? '').trim();
   if (!trimmed) return '景名为空，无法跳转';
@@ -93,6 +94,10 @@ export async function jumpToInspectionScene(name: string, imageUrl?: string | nu
   }
 
   const rec = viewer.activeRec;
+  if (settings?.repair && rec?.sceneId) {
+    if (settings.bounds) viewer.focusSourceBounds(viewer.activeSide, settings.bounds);
+    return '';
+  }
   if (!rec?.sceneId) {
     const msg = '「' + trimmed + '」未绑定可读取的盘阵场景，无法定位原图与 NOSR';
     viewer.showErr(msg);

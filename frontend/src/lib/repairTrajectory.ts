@@ -1,6 +1,6 @@
 import type { BatchEvent } from './api';
-import type { ActivityStep, ActivityState } from './agentActivity';
-import { toolActionLabel } from './chatActivity';
+import { effectConclusionLabel, type ActivityStep, type ActivityState } from './agentActivity';
+import { toolActionLabel, toolRunningLabel } from './chatActivity';
 
 type Outcome = [ActivityState, string, string?];
 export type RepairToolStep = ActivityStep & { itemId: string };
@@ -23,6 +23,13 @@ function actionOutcome(action: string, event: BatchEvent): Outcome | undefined {
   const { event_type: type, payload } = event;
   if (type === 'item_state_changed') {
     const reason = itemReason(event) || undefined;
+    if (action === 'assess_repair_effect' && payload.to === 'AWAITING_REVIEW') {
+      const todo = payload.todo as { effect_review?: { status?: string; summary?: { conclusion?: string } } } | undefined;
+      const effect = todo?.effect_review;
+      if (effect?.status === 'blocked') return ['success', '回检证据不足 · 待人工验收'];
+      const conclusion = effectConclusionLabel(effect?.summary?.conclusion);
+      if (conclusion) return ['success', `回检已完成 · ${conclusion} · 待人工验收`];
+    }
     switch (payload.to) {
       case 'FAILED': return ['failed', '执行失败', reason];
       case 'BLOCKED': return ['failed', '执行受阻', reason];
@@ -52,6 +59,7 @@ function actionOutcome(action: string, event: BatchEvent): Outcome | undefined {
       break;
     case 'verify_repair_output':
       if (type === 'repair_output_verified') return ['success', '产物校验通过'];
+      if (type === 'quality_review_ready') return ['success', '产物已校验 · 待人工验收'];
       if (type === 'item_verified' && typeof payload.ok === 'boolean') {
         return payload.ok ? ['success', '产物校验通过'] : ['failed', '产物校验未通过'];
       }
@@ -85,7 +93,9 @@ export function projectRepairToolCalls(events: BatchEvent[], settled: boolean, o
         label: [toolActionLabel(action), ordinal && `第 ${ordinal} 景`].filter(Boolean).join(' · '),
         callId: typeof payload.call_id === 'string' ? payload.call_id : undefined,
         args: { item_id: id, ...(payload.reason ? { reason: payload.reason } : {}) },
-        callIndex: event.seq, state: 'running', summary: '正在执行', business: null,
+        callIndex: event.seq, state: 'running',
+        summary: toolRunningLabel(action),
+        business: null,
       };
       steps.push(step);
       open.set(id, step);

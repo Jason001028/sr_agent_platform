@@ -11,6 +11,7 @@ const attention = computed(() => props.group.steps.filter(s => !!s.attention));
 const completed = computed(() => props.group.steps.filter(s => s.state === 'success' && !s.inspectionProgress && !s.attention).length);
 const failed = computed(() => props.group.steps.filter(s => s.state === 'failed').length);
 const interrupted = computed(() => props.group.steps.filter(s => s.state === 'interrupted').length);
+const deferred = computed(() => props.group.steps.filter(s => s.state === 'deferred').length);
 const single = computed(() => props.group.steps.length === 1);
 const preference = computed(() => activityDisclosure.get(identity.value));
 const expanded = computed(() => preference.value ?? (!inspection.value && running.value.length > 0));
@@ -20,6 +21,7 @@ const heading = computed(() => [
   failed.value && `${failed.value} 项失败`,
   attention.value.filter(step => !step.inspectionProgress).length > 0 && '有结果需关注',
   interrupted.value && `${interrupted.value} 项结果未确认`,
+  deferred.value && `${deferred.value} 项本轮未执行`,
   running.value.length && `${running.value.length} 项执行中`,
 ].filter(Boolean).join(' · '));
 function toggle() { setActivityDisclosure(identity.value,!expanded.value); }
@@ -28,7 +30,7 @@ function toggle() { setActivityDisclosure(identity.value,!expanded.value); }
   <section class="activity-timeline agent-trace" aria-label="工具调用记录" :data-group="group.key">
     <div v-if="!single" class="group-header">
       <button type="button" class="group-toggle" :aria-expanded="expanded" @click="toggle">
-        <span class="trace-node" :class="{ active: running.length > 0, issue: failed || interrupted || attention.length }" aria-hidden="true"></span><span>{{ heading }}</span>
+        <span class="trace-node" :class="{ active: running.length > 0, issue: failed || interrupted || deferred || attention.length }" aria-hidden="true"></span><span>{{ heading }}</span>
         <span class="chevron" :class="{ expanded }" aria-hidden="true">›</span>
       </button>
       <slot v-if="!expanded && inspection" name="action" :step="inspection" />

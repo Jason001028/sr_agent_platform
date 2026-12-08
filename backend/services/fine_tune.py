@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 from SR_code.variants import repair_sr
+from SR_code.variants.repair_samples import VALID, MASK, SELECTED, FineTuneConflict, array, sharpen_detail
 from backend.pathguard import ensure_allowed, is_preview_only
 from backend.services import scene_search
 from backend.services.mask import rasterize_polygons
@@ -27,11 +28,6 @@ MAX_REGION_PIXELS = MAX_REGION_EDGE ** 2
 MAX_MASK_WINDOW_EDGE = 4096
 CONTEXT = 96
 BLOCK = 1024
-VALID, MASK, SELECTED = 1, 2, 4
-
-
-class FineTuneConflict(ValueError):
-    pass
 
 
 def published_body(source):
@@ -178,14 +174,6 @@ def properties(ds):
         'color': band.GetColorInterpretation(), 'band': fields, 'dataset': ds.GetMetadata(),
         'overviews': levels,
     }
-
-
-def array(band, box):
-    x, y, w, h = box
-    values = band.ReadAsArray(x, y, w, h)
-    if values is None or values.shape != (h, w):
-        raise ValueError('无法完整读取原生 TIFF 窗口')
-    return values
 
 
 def native_mask(mask, box, size):
@@ -363,21 +351,6 @@ def frozen_window(binding, center, polygon):
         'mask_complete': complete,
         'brightness_step': max(16, min(512, int((white - black) * .18))),
     }
-
-
-def sharpen_detail(pixels, flags, target):
-    original = pixels[target]
-    h, w = pixels.shape
-    data = np.pad(pixels, 1)
-    available = np.pad((flags & (MASK | VALID)) == (MASK | VALID), 1)
-    detail = np.zeros(original.shape, dtype=np.float64)
-    neighbors = np.zeros(original.shape, dtype=np.uint8)
-    for dx, dy in ((0, 1), (2, 1), (1, 0), (1, 2)):
-        use = available[dy:dy + h, dx:dx + w][target]
-        other = data[dy:dy + h, dx:dx + w][target]
-        detail[use] += original[use].astype(np.int32) - other[use]
-        neighbors += use
-    return detail / np.maximum(neighbors, 1)
 
 
 def adjust(pixels, flags, meta, params):

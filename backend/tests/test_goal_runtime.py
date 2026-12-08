@@ -318,6 +318,7 @@ class LoopContinuationTests(unittest.TestCase):
 
     def test_tool_budget_closes_deferred_calls_without_executing_them(self):
         count = []
+        events = []
         registry = ToolRegistry(
             [Tool("read", "read", {}, lambda: count.append(1) or ok({}))]
         )
@@ -326,6 +327,7 @@ class LoopContinuationTests(unittest.TestCase):
             "x",
             durable=True,
             max_tool_calls=1,
+            on_step=events.append,
             registry=registry,
             chat=lambda m, t: {
                 "finish_reason": "tool_calls", "content": None,
@@ -336,6 +338,8 @@ class LoopContinuationTests(unittest.TestCase):
         )
         self.assertEqual(result["outcome"], "BUDGET_YIELD")
         self.assertEqual(len(count), 1)
+        self.assertEqual([event["id"] for event in events if event.get("error_class") == "not_executed"],
+                         ["1", "2"])
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):

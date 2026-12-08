@@ -1,9 +1,86 @@
 import { expect, it } from 'vitest';
 import type { ChatMsg } from '../../stores/chat';
-import { projectAgentActivity } from '../agentActivity';
+import { projectAgentActivity, toolDetails } from '../agentActivity';
+import { msgFromHistory, reduceChatSse } from '../../stores/chat';
+import { projectRepairToolCalls } from '../repairTrajectory';
 const user: ChatMsg = {seq:1,role:'user',content:'work'};
 const calls = (...ids: string[]): ChatMsg => ({seq:2,role:'assistant',content:'',toolCalls:ids.map(id=>({id,name:'read_tool_result',args:{path:id}}))});
 const result = (id: string, ok = true): ChatMsg => ({seq:null,role:'tool',content:'',toolName:'read_tool_result',toolCallId:id,ok,detail:ok?'done':'bad pointer'});
+
+it.each([
+  ['restore_repair', { available: false, reason: '缺少备份' }, '当前不可恢复', '恢复条件需关注'],
+  ['restore_repair', { available: true }, '已有可恢复备份，待用户确认', '待用户确认恢复'],
+  ['fix_bad_lines', { count: 3, axis: 'column' }, '检出 3 列坏线', undefined],
+  ['fix_bad_lines', { count: 3, axis: 'column', output_written: true }, '已处理 3 列坏线 · 结果已写出', undefined],
+  ['sr_job_status', { job_id: 7, state: 'TIMEOUT' }, 'Job 7 · 作业超时', '作业状态需关注'],
+  ['auto_tune_sr_result', { improved: false }, '未找到更优参数，待预览确认', '调参收益不足'],
+])('keeps the business outcome for %s in live and restored records', (name, data, summary, attention) => {
+  const opened = reduceChatSse([user], { type: 'tool_call', id: 'test', name, args: {} });
+  const live = reduceChatSse(opened, { type: 'tool_result', id: 'test', name, ok: true, data, error: null });
+  const history = msgFromHistory({ seq: 3, role: 'tool', tool_name: name, tool_call_id: 'test', ok: true, data });
+  for (const messages of [live, [...opened, history]]) {
+    const [step] = projectAgentActivity(messages, false).steps;
+    expect(step).toMatchObject({ state: 'success', summary, attention });
+  }
+});
+
+it('keeps delayed calls and uncertain submissions distinct from failures', () => {
+  const deferred = msgFromHistory({ seq: 3, role: 'tool', tool_name: 'list_repair_items',
+    tool_call_id: 'later', ok: false, error_class: 'not_executed' });
+  const live = reduceChatSse([user], { type: 'tool_call', id: 'sr', name: 'run_sr', args: {} });
+  const unknown = reduceChatSse(live, { type: 'tool_result', id: 'sr', name: 'run_sr', ok: false,
+    data: null, error: 'Receipt unavailable', error_class: 'external_unknown' });
+  const steps = projectAgentActivity([...unknown, deferred], false).steps;
+  expect(steps.map(({ state, summary }) => [state, summary])).toEqual([
+    ['interrupted', '作业提交状态未确认，待外部对账'], ['deferred', '本轮未执行'],
+  ]);
+  expect(toolDetails(steps[0])).toContainEqual({ label: '原因', value: 'Receipt unavailable' });
+});
+
+it('explains a successful GF diagnostic that found a blocked repair', () => {
+  const name = 'inspect_gf_repair_context';
+  const call: ChatMsg = { ...calls('gf'), toolCalls: [{ id: 'gf', name, args: {} }] };
+  expect(projectAgentActivity([user, call], true).steps[0]).toMatchObject({
+    label: 'GF 修复前体检', summary: '正在核对 PAN / NOSR、掩码和修复历史',
+  });
+  const done = { ...result('gf'), toolName: name, data: {
+    status: 'needs_input', scene: { name: 'PAN.tif', production_stage: 'RC' },
+    blocking: [{ message: '缺少可读取的 NOSR 修复输入' }],
+  } };
+  const [step] = projectAgentActivity([user, call, done], false).steps;
+  expect(step).toMatchObject({ state: 'success', summary: '缺少修复条件', attention: '修复条件需关注' });
+  expect(toolDetails(step)).toContainEqual({ label: '阻塞原因', value: '缺少可读取的 NOSR 修复输入' });
+});
+
+it('reports a repair item’s quality conclusion only while its report is current', () => {
+  const name = 'get_repair_item';
+  const call: ChatMsg = { ...calls('item'), toolCalls: [{ id: 'item', name, args: {} }] };
+  const data = { ordinal: 1, status: 'AWAITING_REVIEW', effect_summary: {
+    conclusion: 'mixed', current_binding_verified: true, evaluated_regions: 3,
+  } };
+  const done = { ...result('item'), toolName: name, data };
+  const read = (msg: ChatMsg) => projectAgentActivity([user, call, msg], false).steps[0];
+  expect(read(done).summary).toContain('有改善也有退化风险');
+  expect(toolDetails(read(done))).toContainEqual({ label: '已评价区域', value: '3' });
+  const stale = read({ ...done, data: { ...data, effect_summary: { ...data.effect_summary, current_binding_verified: false } } });
+  expect(stale.summary).toContain('回检记录已失效');
+  expect(stale.summary).not.toContain('有改善');
+});
+
+it('reports the DN recheck result and leaves the item awaiting human acceptance', () => {
+  const call = { goal_id: 'g', seq: 1, created_at: 0, event_type: 'agent_action_selected',
+    payload: { item_id: 'i', action: 'assess_repair_effect' } };
+  const project = (...events: Parameters<typeof projectRepairToolCalls>[0]) =>
+    projectRepairToolCalls(events, false, new Map())[0];
+  expect(project(call).summary).toBe('正在比较修复前后的原生 DN');
+  const done = { ...call, seq: 2, event_type: 'item_state_changed',
+    payload: { item_id: 'i', to: 'AWAITING_REVIEW', todo: {
+      effect_review: { status: 'measured', summary: { conclusion: 'regressed' } },
+    } } };
+  expect(project(call, done).summary).toBe('回检已完成 · 有退化风险 · 待人工验收');
+  expect(project(call, { ...done, payload: { ...done.payload, todo: { effect_review: { status: 'blocked' } } } }).summary)
+    .toBe('回检证据不足 · 待人工验收');
+});
 
 it('associates repeated names and concurrent outcomes by ID, not name or order', () => {
   const rows = [user,calls('a','b','c'),result('b',false),result('a')];
@@ -100,7 +177,7 @@ it('projects only the registered fine-tune tools as actionable drafts', () => {
   const messages = [user, ready, { ...result('other'), data }];
   const projection = projectAgentActivity(messages, false);
   expect(projection.business.get(1)?.[0].business).toBe('fine-tune');
-  expect(projection.steps[0].summary).toBe('已准备微调草稿，等待预览确认');
+  expect(projection.steps[0].summary).toBe('调参建议已就绪，待预览确认');
   expect(projection.business.has(2)).toBe(false);
 });
 it('reports inspection progress by scene position instead of the batch total', () => {

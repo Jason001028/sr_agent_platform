@@ -47,7 +47,7 @@ const qualityCount = computed(() => (snap.value?.quality?.waiting_scenes ?? 0) +
     </section>
     <button v-else-if="snap.counts.total > 0 && !terminalMission(snap.goal.status)" class="link standalone" @click="openAll">查看任务列表 ↗</button>
     <details v-if="qualityCount > 0 || qualityOpen" :open="qualityOpen" class="quality-entry" @toggle="qualityOpen = ($event.target as HTMLDetailsElement).open"><summary>人工质量验收 · {{ qualityCount }} 景</summary><BatchQualityPanel v-if="qualityOpen" /></details>
-    <BatchResultReport v-if="snap.report.available && snap.goal.status === 'COMPLETED'" />
+    <BatchResultReport v-if="snap.report.available && (snap.report.repair_quality || snap.goal.status === 'COMPLETED')" />
     <p v-if="batch.followNote" class="notice" role="status">{{ batch.followNote }}</p>
     <p v-if="batch.followError" class="error" role="alert">{{ batch.followError }}</p>
   </div>

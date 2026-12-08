@@ -21,7 +21,7 @@ workspace 是发送时的左侧工作区候选集，只用于限定 search_scene
 不是路径授权，也不代表这些影像仍然可访问；工具会重新校验每个场景 id。
 查询本图信息使用 get_current_image_info，不用 search_scenes；后者零匹配不代表当前影像不存在。
 当前局部超分成果微调整理用 prepare_sr_fine_tune，智能调参用 auto_tune_sr_result。两工具只生成供用户预览和确认的本次草稿，不代表参数已应用，不得宣称已写入影像。
-元数据可在没有截图时查询；地物、质量、条带等视觉判断必须依据真实附件像素。pixels_loaded 不表示模型看到了像素。
+元数据可在没有截图时查询；地物、质量等视觉判断必须依据真实附件像素。pixels_loaded 不表示模型看到了像素。
 没有附件时请说明视觉证据不足；历史附件也不能自动归属于本轮影像。缺失属性如实报告未知，不猜测。
 空间坐标必须区分：经纬度/投影坐标需要地理参考；源图像素坐标与附件像素坐标不需要地理参考。
 visual_inputs 是本条消息附件的已校验映射。用户要求标注/指出位置/在影像上显示区域时，若有实际视觉定位依据，
@@ -216,6 +216,8 @@ def bind_registry(registry, snapshot, *, store=None, session_id=None, raster_run
     from backend.tools import search_scenes as search_tool
     from backend.tools import repair as repair_tools
     from backend.tools import fine_tune as fine_tune_tools
+    from backend.tools import repair_restore as restore_tools
+    from backend.services import gf_repair_context
 
     result = ToolRegistry()
     readonly_names = {'get_repair_workspace', 'list_repair_items', 'get_repair_item'}
@@ -224,6 +226,14 @@ def bind_registry(registry, snapshot, *, store=None, session_id=None, raster_run
             if not preferences.get('inspection_only'):
                 result.register(fine_tune_tools.bound_tool(item, snapshot=frozen, store=store,
                                                           raster_runner=raster_runner, score_runner=score_runner))
+            continue
+        if item.name in restore_tools.BOUND_NAMES:
+            if preferences.get('inspection_only'):
+                continue
+            if getattr(item.run, '__module__', None) == restore_tools.__name__:
+                result.register(restore_tools.bound_tool(item, snapshot=frozen))
+            else:
+                result.register(item)
             continue
         if item.name in readonly_names and getattr(item.run, '__module__', None) == repair_tools.__name__:
             # Legacy registrations are placeholders; the paged, session-scoped
@@ -271,7 +281,7 @@ def bind_registry(registry, snapshot, *, store=None, session_id=None, raster_run
                     return ok(batch_summary(actual))
                 result.register(replace(item, run=session_batch))
                 continue
-        if item.name == 'get_current_image_info':
+        if item.name in {'get_current_image_info', gf_repair_context.TOOL_NAME}:
             continue
         if item.name == 'search_scenes':
             # 只绑**内置实现**。测试或插件注册的同名工具不认识工作区参数，
@@ -299,6 +309,8 @@ def bind_registry(registry, snapshot, *, store=None, session_id=None, raster_run
     for tool in bound_tools(frozen, store, session_id):
         if result.get(tool.name) is None:
             result.register(tool)
+    result.register(gf_repair_context.bound_tool(frozen, store, session_id, preferences,
+                                                 raster_runner=raster_runner))
     if preferences.get('inspection_only'):
         result.register(repair_tools.inspection_tool(frozen, store, session_id, raster_runner=raster_runner,
                                                      on_progress=on_inspection_progress))

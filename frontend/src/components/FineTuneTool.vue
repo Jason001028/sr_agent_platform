@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch }
 import { useViewerStore } from '../stores/viewer';
 import { checkFineTuneReference, fineTuneEligible, openFineTune, suggestFineTune, type FineTuneDraft, type FineTuneMeta, type FineTuneParams } from '../lib/fineTune';
 import FineTuneComparison from './FineTuneComparison.vue';
+import RestoreRepairButton from './RestoreRepairButton.vue';
 
 const viewer = useViewerStore();
 const dialog = ref<HTMLDialogElement>();
@@ -296,6 +297,7 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
   <div class="fine-entry">
     <button v-if="canUndo" type="button" class="outbtn" :disabled="busy" @click="publish(true)">撤销微调</button>
     <span v-if="!active && viewer.fineTunePublication.error" role="alert">{{ viewer.fineTunePublication.error }}</span>
+    <RestoreRepairButton />
     <button type="button" class="outbtn" :disabled="!canOpen || busy" data-e2e="fine-tune"
       :title="viewer.drawMode ? '请先退出掩码绘制' : checking ? '正在核对超分结果' : canOpen ? '打开原超分掩码范围进行微调' : '仅已核验的局部超分产物可微调'"
       @click="open()">超分结果微调</button>

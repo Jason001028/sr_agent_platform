@@ -171,3 +171,7 @@ Preflight printed only an ID for a persisted batch that blocked deployment. Prin
 ## 2026-12-02 Fine-tune eligibility fixture on Windows
 
 The array path guard interprets drive letters through `SR_DRIVE_MAP`. Map the temporary fixture drive to itself when testing real path checks on Windows, so the receipt checks receive the same paths on Windows and Linux.
+
+## [ERR-20261207-SR-TAR] 恢复包的文件时间戳触发真机 tar 提示
+
+生成单独的恢复包时使用了默认的零时间戳。真机上的 tar 会报告不可信的旧时间戳。以后保留文件修改时间，并用 tar -tvf 检查成员元数据。对于已传输的旧包，可通过 tar -m 解压并使用当前时间。

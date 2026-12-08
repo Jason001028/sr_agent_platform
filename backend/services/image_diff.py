@@ -65,7 +65,7 @@ MAX_EDGE = 4096
 #: 灵敏度越高 → 阈值越低 → 保留更多候选。
 #: 前端 ``lib/diffLocate.ts`` 有一份同值副本，只用于高级参数的占位提示。
 THRESHOLD_PRESETS = {
-    "absdiff": {"low": 0.20, "standard": 0.12, "high": 0.07},
+    "absdiff": {"low": 0.32, "standard": 0.24, "high": 0.07},
     "ssim": {"low": 0.36, "standard": 0.25, "high": 0.18},
     "smart": {"low": 0.7, "standard": 0.5, "high": 0.3},
 }

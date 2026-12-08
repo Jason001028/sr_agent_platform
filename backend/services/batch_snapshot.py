@@ -374,11 +374,87 @@ def build_snapshot(
         },
         "server_time": now,
     }
+    if repair_report_ready(goal, items):
+        snapshot["report"].update(available=True, repair_quality=True)
     if goal.get("execution_owner") == "local_agent":
         snapshot["goal"]["execution_owner"] = "local_agent"
         snapshot["goal"]["pipeline"] = cp.get("pipeline", "repair")
         snapshot["todos"] = [item_todo(item) for item in items]
     return snapshot
+
+
+def gf_pan_path(item):
+    path = str((_cp(item).get("target_image") or {}).get("path") or "")
+    names = path.replace("\\", "/").rsplit("/", 2)
+    if len(names) < 2 or not names[-2].upper().startswith(("GF", "JXGF")):
+        return None
+    return path if names[-1].lower() in {"pan.tif", names[-2].lower() + ".tif"} else None
+
+
+def repair_report_ready(goal, items):
+    cp = goal.get("checkpoint") or {}
+    settled = {"AWAITING_REVIEW", "SUCCEEDED", "NO_ISSUE", "FAILED", "BLOCKED",
+               "REVIEW_REJECTED", "SKIPPED"}
+    return (cp.get("mode") == "production" and cp.get("pipeline", "repair") == "repair"
+            and any(gf_pan_path(item) for item in items)
+            and all(item["status"] in settled for item in items))
+
+
+def repair_report(items, goal=None):
+    rows = []
+    finished = []
+    totals = {"total": len(items), "qualified": 0, "manual": 0, "processing": 0}
+    for item in items:
+        cp = _cp(item)
+        qc = cp.get("quality_closure") or {}
+        if timestamp := qc.get("automatic_finished_at") or item.get("updated_at"):
+            finished.append(timestamp)
+        state = item["status"]
+        evidence = qc.get("evidence") or {}
+        status, bucket = "处理中", "processing"
+        reason = qc.get("reason")
+        if state in {"SUCCEEDED", "NO_ISSUE"} and verification_ok(item):
+            status, bucket = "已验收通过", "qualified"
+            reason = "未检出需修复区域，已完成整景验收。" if state == "NO_ISSUE" else "已完成必要验收。"
+        elif state == "AWAITING_REVIEW" and qc.get("state") == "passed":
+            status, reason = "质检通过·待验收", "自动质检已通过，等待人工验收。"
+        elif state == "AWAITING_REVIEW":
+            reason = "等待人工质检。"
+        elif state in {"FAILED", "BLOCKED", "REVIEW_REJECTED", "SKIPPED"}:
+            status, bucket = "需要人工处理", "manual"
+            if (qc.get("qc2") or {}).get("verdict") == "FAILED" and qc.get("restore") in {"unchanged", "restored"}:
+                status = "尝试修复且失败"
+            reason = reason or (
+                "人工验收未通过。" if state == "REVIEW_REJECTED" else
+                "外部作业状态尚未确认，需人工核对。" if cp.get("sr_status") == "UNKNOWN" else
+                "本项未形成可验收结果，请检查任务记录。")
+        totals[bucket] += 1
+        candidate_label = None
+        if evidence.get("images") and qc.get("state") != "passed":
+            candidate_label = (
+                "版本待确认" if qc.get("restore") == "blocked" else
+                "正式原版本" if evidence.get("kind") == "baseline" else
+                "已撤销候选" if qc.get("restore") == "restored" else "未发布候选")
+        rows.append({"item_id": item["item_id"], "name": item["name"], "status": status,
+                     "reason": reason, "region_id": evidence.get("region_id"), "bbox": evidence.get("bbox"),
+                     "candidate_label": candidate_label,
+                     "has_images": bool(evidence.get("images")),
+                     "target_path": (cp.get("target_image") or {}).get("path")})
+    created = (goal or {}).get("created_at")
+    elapsed = round(max(0, max(finished) - created), 2) if created and finished else None
+    return {"kind": "repair_quality", "totals": totals, "items": rows,
+            "automatic_elapsed_seconds": elapsed}
+
+
+def current_effect_review(item: dict):
+    cp = _cp(item)
+    report = cp.get("effect_review")
+    if report and report.get("version") == "paired-dn.v3" and (
+            str(item_job_id(item)) != str(report.get("job_id"))
+            or cp.get("sr_fingerprint") != report.get("fingerprint")
+            or (cp.get("mask") or {}).get("sha256") != report.get("mask_sha256")):
+        return None
+    return report
 
 
 def item_todo(item: dict) -> dict:
@@ -392,7 +468,7 @@ def item_todo(item: dict) -> dict:
         "phase": _cp(item).get("phase"),
         "job_id": item_job_id(item),
         "error": item.get("error"),
-        "effect_review": _cp(item).get("effect_review"),
+        "effect_review": current_effect_review(item),
         "inspection": _cp(item).get("inspection"),
     }
 
@@ -402,9 +478,12 @@ def quality_summary(items):
     for item in items:
         cp=_cp(item)
         if cp.get("quality_review_id"):
+            effect = (current_effect_review(item) or {}).get("summary") or {}
             rows.append({"item_id":item["item_id"],"name":item["name"],"ordinal":item["ordinal"],
                 "item_version":item["version"],
                 "status":item["status"],"review_id":cp["quality_review_id"],"job_id":item_job_id(item),
-                "region_count":len(cp.get("detection",{}).get("candidates",[]))})
+                "region_count":len(cp.get("detection",{}).get("candidates",[])),
+                **({"effect_conclusion": effect["conclusion"],
+                    "effect_findings": effect.get("primary_findings", [])[:3]} if effect else {})})
     return {"waiting_scenes":sum(r["status"]=="AWAITING_REVIEW" for r in rows),
             "rejected_scenes":sum(r["status"]=="REVIEW_REJECTED" for r in rows),"items":rows}

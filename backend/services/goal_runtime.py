@@ -13,7 +13,7 @@ from pathlib import Path
 import time
 from urllib.parse import quote
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from backend.services import batch_manifest, batch_snapshot
 from backend.services import batch_quality
@@ -266,7 +266,8 @@ def batch_snapshot_view(goal_id: str, request: Request):
     snapshot = request.app.state.store.batch_snapshot(goal_id)
     if snapshot is None:
         raise HTTPException(404, "batch goal not found")
-    snapshot["report"] = _batch_report_info(goal_id)
+    if not snapshot["report"].get("repair_quality"):
+        snapshot["report"] = _batch_report_info(goal_id)
     return snapshot
 
 
@@ -274,9 +275,23 @@ def batch_snapshot_view(goal_id: str, request: Request):
 def batch_report(goal_id: str, request: Request):
     """Controlled read-only full report.  Rejects non-batch Goals and never
     accepts a client-provided path."""
-    goal = request.app.state.store.get_goal(goal_id)
+    store = request.app.state.store
+    goal = store.get_goal(goal_id)
     if not goal or goal.get("kind") != "batch":
         raise HTTPException(404, "batch goal not found")
+    items = store.list_goal_items(goal_id)
+    if batch_snapshot.repair_report_ready(goal, items):
+        report = batch_snapshot.repair_report(items, goal)
+        from backend.api.paths import scene_id_abs
+
+        for row in report["items"]:
+            path = row.pop("target_path")
+            if path:
+                row["scene_url"] = f"/api/scenes/{scene_id_abs(path)}/preview"
+            if row.pop("has_images"):
+                prefix = f"/api/goals/{quote(goal_id, safe='')}/batch-report/evidence/{quote(row['item_id'], safe='')}"
+                row["images"] = {role: f"{prefix}/{role}" for role in ("pan", "nosr")}
+        return report
     path = _batch_report_path(goal["goal_id"]).resolve()
     root = (batch_manifest.artifact_root() / "reports").resolve()
     if root not in path.parents:
@@ -285,6 +300,17 @@ def batch_report(goal_id: str, request: Request):
         raise HTTPException(404, "batch report is not available yet")
     return FileResponse(path, media_type="application/json",
                         headers={"Cache-Control": "no-cache"})
+
+
+@router.get("/{goal_id}/batch-report/evidence/{item_id}/{role}")
+def batch_report_evidence(goal_id: str, item_id: str, role: str, request: Request):
+    item = request.app.state.store.get_goal_item(goal_id, item_id)
+    qc = ((item or {}).get("checkpoint") or {}).get("quality_closure") or {}
+    value = ((qc.get("evidence") or {}).get("images") or {}).get(role)
+    if role not in {"pan", "nosr"} or not value or not value.startswith("data:image/png;base64,"):
+        raise HTTPException(404, "ROI evidence not available")
+    return Response(base64.b64decode(value.split(",", 1)[1]), media_type="image/png",
+                    headers={"Cache-Control": "private, max-age=3600"})
 
 @router.get("/{goal_id}/events")
 def events(goal_id: str, request: Request, after: Optional[int] = None,
@@ -388,16 +414,18 @@ def quality_reviews(goal_id:str,request:Request):
 @router.get("/{goal_id}/items/{item_id}/quality-review")
 def quality_review(goal_id:str,item_id:str,request:Request,comparison:Optional[str]=None):
     from backend.api import paths
+    from backend.services.batch_snapshot import current_effect_review
     store=request.app.state.store; item=_quality_item(request,goal_id,item_id)
     review=batch_quality.review_for_item(store,item,verify=False)
     if not review: raise HTTPException(404,"quality review not found")
     try: batch_quality.validate_current(store,review)
     except (ValueError,OSError,KeyError) as e: raise HTTPException(409,str(e)) from e
     b=review["binding"]
+    effect = current_effect_review(item)
     images=[]
     pair = (("output", "pan"), ("nosr", "nosr"))
     if comparison == "effect":
-        if not item["checkpoint"].get("effect_review") or not b.get("backup"):
+        if not effect or not b.get("backup"):
             raise HTTPException(404, "paired effect evidence not found")
         pair = (("output", "pan"), ("backup", "pan"))
     for name,role in pair:
@@ -409,6 +437,7 @@ def quality_review(goal_id:str,item_id:str,request:Request,comparison:Optional[s
             "image_key":file["image_key"]})
     audit=store._db().execute("SELECT request_key,payload,created_at FROM batch_quality_events WHERE review_id=? ORDER BY created_at",(review["review_id"],)).fetchall()
     return {**review,"images":images,"scene_path":Path(b["output"]["path"]).parent.as_posix(),
+        **({"effect_review": effect} if effect else {}),
         "audit":[{"request_key":row[0],"payload":json.loads(row[1]),"created_at":row[2]} for row in audit]}
 
 

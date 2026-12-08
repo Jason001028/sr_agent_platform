@@ -72,6 +72,7 @@ def read_window(path, window, *, max_bytes=33554432, cancelled=lambda:False):
     saturation = int(np.iinfo(dtype).max) if np.issubdtype(dtype, np.integer) else None
     return out, valid, {'actual_window':[x0,y0,x1,y1], 'source_size':[W,H],
         'saturation_dn': saturation,
+        'dtype': dtype.name,
         'read_bytes':read_bytes,'metadata_bytes_excluded':True,'photometric':info.get('photometric'),
         'read_ms':(time.monotonic()-started)*1000,'peak_dn_bytes':out.nbytes}
 

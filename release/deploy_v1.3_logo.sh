@@ -27,7 +27,7 @@ fail() { say ERROR "$*" >&2; exit 1; }
 
 STAGE='' BACKUP='' STOPPING=0 CHANGING=0 SR_CHANGING=0
 SR_PATH=SR_code/variants
-SR_NAMES=(repair_sr.py verify_sr_run.py verify_sr_run.py)
+SR_NAMES=(repair_sr.py verify_sr_run.py repair_samples.py repair_tuning.py repair_effect_metrics.py repair_quality.py)
 SR_TARGETS=() SR_TEMPS=() SR_BEFORE=()
 STARTED_AT=$(date '+%Y-%m-%d %H:%M:%S')
 
@@ -126,12 +126,12 @@ say INFO "FastAPI interpreter: $($API_PY --version 2>&1)"
 say INFO "Archives: $(basename "$DIST_TAR") + $(basename "$BACKEND_TAR")"
 
 # Reject archive path traversal, symlinks, hardlinks and device nodes.
-SR_HASHES=$("$API_PY" - "$DIST_TAR" dist "$BACKEND_TAR" backend <<'PY'
+SR_HASHES=$("$API_PY" - "$DIST_TAR" dist "$BACKEND_TAR" backend "${SR_NAMES[@]}" <<'PY'
 import hashlib
 import sys
 import tarfile
 
-expected = ('SR_code/variants/repair_sr.py', 'SR_code/variants/verify_sr_run.py')
+expected = tuple('SR_code/variants/' + name for name in sys.argv[5:])
 hashes = {}
 for path, root in ((sys.argv[1], sys.argv[2]), (sys.argv[3], sys.argv[4])):
     file_count = 0
@@ -172,12 +172,11 @@ STAGE=$(mktemp -d "$APP/.deploy-stage.XXXXXX")
 say INFO 'Unpacking dist/backend into isolated staging directory ...'
 tar --no-same-owner --no-same-permissions -xzf "$DIST_TAR" -C "$STAGE"
 tar --no-same-owner --no-same-permissions -xzf "$BACKEND_TAR" -C "$STAGE"
-for i in 0 1; do
+for i in "${!SR_NAMES[@]}"; do
   source="$STAGE/$SR_PATH/${SR_NAMES[i]}"
   [[ -s "$source" && -f "$source" && ! -L "$source" && "$(sha "$source")" == "${SR_HASH[i]}" ]] ||
     fail "Staged SR file invalid or SHA256 mismatch: $source"
 done
-SR_HASH[2]=${SR_HASH[1]}
 [[ -f "$STAGE/dist/index.html" ]] || fail 'dist/index.html not found in the frontend archive.'
 [[ -f "$STAGE/backend/api/app.py" ]] || fail 'backend/api/app.py not found in the backend archive.'
 
@@ -262,22 +261,30 @@ PY
 
 RUNTIME=$(runtime_paths)
 mapfile -t SR_RUNTIME <<< "$RUNTIME"
-SR_TARGETS=("${SR_RUNTIME[0]}/repair_sr.py" "${SR_RUNTIME[0]}/verify_sr_run.py")
+for name in "${SR_NAMES[@]}"; do
+  SR_TARGETS+=("${SR_RUNTIME[0]}/$name")
+done
 # The bundle can point at the application variants directory on custom setups.
 if [[ "${SR_RUNTIME[1]}" != "${SR_RUNTIME[0]}" ]]; then
   SR_TARGETS+=("${SR_RUNTIME[1]}/verify_sr_run.py")
+  SR_NAMES+=(verify_sr_run.py)
+  SR_HASH+=("${SR_HASH[1]}")
 fi
 
-"${SR_RUNTIME[3]}" -I -S - "$STAGE/$SR_PATH/repair_sr.py" "$STAGE/$SR_PATH/verify_sr_run.py" <<'PY'
+"${SR_RUNTIME[3]}" -I -S - "$STAGE/$SR_PATH" <<'PY'
 import runpy
 import sys
+from pathlib import Path
 
 if sys.version_info[:2] != (3, 6):
     raise SystemExit('Expected production SR_PYTHON 3.6, got ' + sys.version)
-# Import top-level definitions without calling either script's main entry.
-for path in sys.argv[1:]:
-    runpy.run_path(path, run_name='sr_deploy_preflight')
-print('Production Python 3.6 loaded both SR scripts.')
+variants = Path(sys.argv[1])
+for path in variants.glob('*.py'):
+    compile(path.read_bytes(), str(path), 'exec')
+# Check the two entry points without starting SR or requiring GDAL/NumPy in isolated mode.
+for name in ('repair_sr.py', 'verify_sr_run.py'):
+    runpy.run_path(str(variants / name), run_name='sr_deploy_preflight')
+print('Production Python 3.6 compiled the SR modules and loaded both entry points.')
 PY
 
 for i in "${!SR_TARGETS[@]}"; do

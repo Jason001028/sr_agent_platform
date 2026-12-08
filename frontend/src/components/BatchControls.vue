@@ -33,7 +33,7 @@ const canPause = computed(() =>
 const canResume = computed(() =>
   status.value === 'PAUSED' && !batch.controlBusy);
 const canCancel = computed(() => !terminal.value && !batch.controlBusy);
-const reportReady = computed(() => props.snapshot.report.available);
+const reportReady = computed(() => props.snapshot.report.available && !props.snapshot.report.repair_quality);
 
 async function run(action: 'pause' | 'resume' | 'cancel'): Promise<void> {
   confirmingCancel.value = false;

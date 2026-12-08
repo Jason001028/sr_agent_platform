@@ -168,6 +168,8 @@ export interface BatchTodo {
       region_id: string;
       bbox?: number[];
       conclusion?: string;
+      findings?: string[];
+      radiometry?: { median_bias_dn: number };
       evidence_gap?: string;
       metrics?: Record<string, { before: number; after: number; delta: number }>;
       gradient_p98?: { before: number; after: number; delta: number };
@@ -195,7 +197,7 @@ export interface BatchSnapshot {
   active_jobs: BatchJobSummary[];
   /** Active first, then attention, then the recent completion tail. */
   recent_jobs?: BatchJobSummary[];
-  report: { available: boolean; updated_at: number | null };
+  report: { available: boolean; updated_at: number | null; repair_quality?: boolean };
   server_time: number;
 }
 
@@ -250,6 +252,20 @@ export const batchEventsUrl = (cfg: SrConfig, goalId: string): string =>
   apiUrl(cfg, `/api/goals/${encodeURIComponent(goalId)}/events`);
 export const batchReportUrl = (cfg: SrConfig, goalId: string): string =>
   apiUrl(cfg, `/api/goals/${encodeURIComponent(goalId)}/batch-report`);
+export async function apiRepairQualityReport(cfg: SrConfig, goalId: string, signal: AbortSignal) {
+  const report = await timedJson<{
+    kind: 'repair_quality';
+    totals: Record<'total' | 'qualified' | 'manual' | 'processing', number>;
+    items: { images?: Partial<Record<'pan' | 'nosr', string>> }[];
+  }>(batchReportUrl(cfg, goalId), { signal });
+  for (const row of report.items) {
+    for (const role of ['pan', 'nosr'] as const) {
+      const url = row.images?.[role];
+      if (row.images && url) row.images[role] = apiUrl(cfg, url);
+    }
+  }
+  return report;
+}
 export const batchControlUrl = (cfg: SrConfig, goalId: string,
   action: BatchControlAction): string =>
   apiUrl(cfg, `/api/goals/${encodeURIComponent(goalId)}/${action}`);
@@ -448,6 +464,7 @@ export interface HistoryMsg {
   tool_name?: string | null;
   tool_call_id?: string;
   ok?: boolean;
+  error_class?: string;
 }
 
 export interface HistoryResponse {
@@ -473,7 +490,7 @@ export type ChatSseEvent =
   | { type: 'token'; delta: string }
   | { type: 'tool_call'; id?: string; name: string; args: Record<string, unknown> }
   | ({ type: 'tool_progress'; id: string } & InspectionProgress)
-  | { type: 'tool_result'; id?: string; name: string; ok: boolean; data: unknown; error: string | null; duration_ms?: number | null }
+  | { type: 'tool_result'; id?: string; name: string; ok: boolean; data: unknown; error: string | null; error_class?: string; duration_ms?: number | null }
   | { type: 'assistant'; content: string }
   | { type: 'usage'; usage: TokenUsageEvent; aggregate: ChatUsage }
   | { type: 'turn_done'; content: string; error: string | null; usage?: ChatUsage; run_id?: string }
@@ -1999,7 +2016,7 @@ export interface RepairStatus {
   quality_products?: { approved: number; rejected: number; pending: number };
   quality_regions?: { approved: number; rejected: number; pending: number; total: number };
   acceptance?: RepairAcceptance;
-  report: { available: boolean; updated_at: number | null };
+  report: BatchSnapshot['report'];
 }
 export async function apiRepairStatus(planId: string, sessionId: string): Promise<RepairStatus> {
   const query = new URLSearchParams({ session_id: sessionId });

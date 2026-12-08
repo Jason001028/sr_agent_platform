@@ -10,6 +10,7 @@ vi.mock('../SceneSearchResultCard.vue',()=>({default:{props:['data'],emits:['ope
 vi.mock('../AgentBatchReceipt.vue',()=>({default:{render(){return h('section',{'data-business':'receipt'},'任务回执')}}}));
 vi.mock('../AgentAnnotationReference.vue',()=>({default:{render(){return h('section',{'data-business':'annotation'},'空间批注')}}}));
 import AgentToolPresentation from '../AgentToolPresentation.vue';
+import AgentInspectionCard from '../AgentInspectionCard.vue';
 
 it('renders one visible inspection table after all positions have arrived', async () => {
   const name = 'JL1KF02B02_PMS04_20261025120913_200548603_102_0024_001_L1_PAN';
@@ -86,4 +87,39 @@ it('keeps the original call group while showing actionable business results',asy
   expect(open).toHaveBeenCalledWith({name:'candidate'});
   expect(el.querySelector('pre')).toBeNull();
   app.unmount();el.remove();
+});
+
+it('reuses the same report table, with five repair rows and Viewer coordinates in its expanded view', async () => {
+  const rows = Array.from({ length: 6 }, (_, index) => ({
+    item_id: String(index), name: `GF 景 ${index}`, status: index === 5 ? '质检通过·待验收' : '需要人工处理',
+    reason: '详见复检证据', scene_url: '/api/scenes/current/preview', bbox: [1, 2, 30, 40],
+    region_id: 'r1', images: { pan: '/roi/before', nosr: '/roi/after' },
+  }));
+  const el = document.createElement('div');
+  const app = createApp(() => h(AgentInspectionCard, { data: {
+    kind: 'repair_quality', totals: { total: 6, qualified: 0, manual: 5, processing: 1 }, items: rows,
+  } }));
+  app.mount(el);
+  try {
+    const table = el.querySelector('table')!;
+    expect([...table.querySelectorAll('th')].map(cell => cell.textContent)).toEqual(['修复前', '修复后', '修复状态']);
+    expect(table.querySelectorAll('tbody tr')).toHaveLength(5);
+    expect(table.textContent).not.toContain(rows[0]!.reason);
+    el.querySelector<HTMLButtonElement>('.repair-pages button:last-child')!.click();
+    await nextTick();
+    expect(table.querySelectorAll('tbody tr')).toHaveLength(1);
+    expect(table.textContent).toContain('质检通过·待验收');
+    const dialog = el.querySelector('dialog')!;
+    dialog.showModal = vi.fn();
+    el.querySelector<HTMLButtonElement>('.expand-table')!.click();
+    await nextTick();
+    expect(dialog.querySelector('table')).toBe(table);
+    expect(table.textContent).toContain(rows[5]!.reason);
+    table.querySelector<HTMLButtonElement>('.jump-scene')!.click();
+    await vi.waitFor(() => expect(jump).toHaveBeenLastCalledWith(
+      rows[5]!.name, rows[5]!.scene_url, { repair: true, bounds: rows[5]!.bbox },
+    ));
+  } finally {
+    app.unmount();
+  }
 });

@@ -18,6 +18,9 @@ import pytest
 
 from backend import check_runtime
 
+SR_FILES = ('repair_sr.py', 'verify_sr_run.py', 'repair_samples.py', 'repair_tuning.py',
+            'repair_effect_metrics.py', 'repair_quality.py')
+
 REPO = Path(__file__).resolve().parents[2]
 
 
@@ -73,7 +76,7 @@ def test_update_archive_carries_dependencies_without_machine_templates(tmp_path,
     shutil.copyfile(REPO / 'frontend/scripts/package-offline.sh', script)
     (fixture / 'frontend/dist/index.html').write_text('test', encoding='utf-8')
     (fixture / 'backend/api/app.py').write_text('# test', encoding='utf-8')
-    for name in ('repair_sr.py', 'verify_sr_run.py'):
+    for name in SR_FILES:
         (fixture / 'SR_code/variants' / name).write_text('# test', encoding='utf-8')
     (fixture / 'SR_code/variants/unrelated.py').write_text('# excluded', encoding='utf-8')
     manifest = (REPO / 'deploy/requirements-api.txt').read_bytes()
@@ -97,15 +100,15 @@ def test_update_archive_carries_dependencies_without_machine_templates(tmp_path,
         names = archive.getnames()
         assert 'backend/api/app.py' in names
         assert {name for name in names if name.startswith('SR_code/')} == {
-            'SR_code/variants/repair_sr.py', 'SR_code/variants/verify_sr_run.py'
+            'SR_code/variants/' + name for name in SR_FILES
         }
-        for name in ('repair_sr.py', 'verify_sr_run.py'):
+        for name in SR_FILES:
             path = 'SR_code/variants/' + name
             assert archive.extractfile(path).read() == (fixture / path).read_bytes()
         assert not any(name.endswith(('nginx.conf', 'sr-api.service')) for name in names)
 
 
-@pytest.mark.parametrize('case', ['check', 'locked-db-precheck', 'success', 'second-sr-rename',
+@pytest.mark.parametrize('case', ['check', 'missing-sr-module', 'locked-db-precheck', 'success', 'second-sr-rename',
                                   'post-start-failure', 'active-after-stop',
                                   'active-production-batch', 'inspection-precheck', 'control-group-success',
                                   'control-group-child', 'mixed-precheck-child',
@@ -123,7 +126,7 @@ def test_sr_release_switch_and_rollback(tmp_path, case):
         path.mkdir(parents=True, exist_ok=True)
 
     release_paths = ('dist/index.html', 'backend/api/app.py',
-                     'SR_code/variants/repair_sr.py', 'SR_code/variants/verify_sr_run.py')
+                     *('SR_code/variants/' + name for name in SR_FILES))
     for path in release_paths:
         (app / path).write_bytes(b'# old ' + path.encode())
         (new / path).write_bytes(b'# new ' + path.encode())
@@ -131,6 +134,12 @@ def test_sr_release_switch_and_rollback(tmp_path, case):
     (app / 'SR_code/variants/unrelated.py').write_bytes(b'untouched')
     bundle_verifier = bundle / 'verify_sr_run.py'
     old_files = {app / path: (app / path).read_bytes() for path in release_paths}
+    absent_modules = []
+    if case == 'post-start-failure':
+        absent_modules = [app / 'SR_code/variants' / name for name in SR_FILES[2:]]
+        for module in absent_modules:
+            module.unlink()
+            del old_files[module]
     if case != 'post-start-failure':
         bundle_verifier.write_bytes(b'# old bundle verifier')
         old_files[bundle_verifier] = bundle_verifier.read_bytes()
@@ -139,6 +148,8 @@ def test_sr_release_switch_and_rollback(tmp_path, case):
     with tarfile.open(tmp_path / 'backend-fixture.tar.gz', 'w:gz') as archive:
         archive.add(new / 'backend', arcname='backend')
         for path in release_paths[2:]:
+            if case == 'missing-sr-module' and path.endswith('/repair_samples.py'):
+                continue
             archive.add(new / path, arcname=path)
 
     script = (REPO / 'release/deploy_v1.3_logo.sh').read_text(encoding='utf-8')
@@ -284,7 +295,7 @@ mv() {
         for i, path in enumerate((*release_paths[2:], release_paths[3])):
             assert 'after ' + hashlib.sha256((new / path).read_bytes()).hexdigest() in output
             assert next(app.glob(f'.deploy-backups/*/sr-{i}/{Path(path).name}')).read_bytes() == (
-                old_files[app / path] if i < 2 else old_files[bundle_verifier])
+                old_files[app / path] if i < len(SR_FILES) else old_files[bundle_verifier])
         assert service_log.read_text().splitlines() == ['stop', 'start']
     else:
         assert all(path.read_bytes() == contents for path, contents in old_files.items()), output
@@ -296,7 +307,11 @@ mv() {
         assert 'Frontend HTTP check failed' in output
         assert 'Previous application code restored' in output
         assert not bundle_verifier.exists()
+        assert not any(module.exists() for module in absent_modules)
         assert service_log.read_text().splitlines() == ['stop', 'start', 'stop', 'start']
+    elif case == 'missing-sr-module':
+        assert 'Missing SR archive files: SR_code/variants/repair_samples.py' in output
+        assert not service_log.exists()
     elif case == 'active-after-stop':
         assert 'Local SR job 123 is running' in output
         assert service_log.read_text().splitlines() == ['stop', 'start']

@@ -1,5 +1,7 @@
 """Model-visible contracts, actual defaults and dynamic exposure; no live LLM/SR."""
 from copy import deepcopy
+import json
+from pathlib import Path
 import re
 from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
@@ -16,6 +18,8 @@ from backend.services.viewer_context import bind_registry, validate_snapshot
 from backend.tools import build_builtin_registry
 from backend.tools.contract import ok
 from backend.tools.run_sr import run_run_sr
+from backend.tools.clarification import control_tool
+from backend.api.platform import _project_message
 
 
 def without_descriptions(value):
@@ -39,6 +43,33 @@ def full_registry(tmp_path):
     for tool in catalog_at(tmp_path).tools():
         registry.register(tool)
     return ToolResults().registry(bind_registry(registry, None))
+
+
+def test_all_model_tool_names_have_dedicated_frontend_status_copy(tmp_path, monkeypatch):
+    monkeypatch.setenv('SR_SPATIAL_GROUNDING', '1')
+    names = {tool.name for tool in full_registry(tmp_path).list()}
+    conditional = bind_registry(build_builtin_registry(), {
+        'visual_inputs': [{'input_ref': 'a', 'width': 20, 'height': 20}],
+        'agent_repair_settings': {'inspection_only': True},
+    })
+    names.update(tool.name for tool in conditional.list())
+    names.add(control_tool().name)
+    assert {'inspect_repair_workspace', 'present_spatial_annotations'} <= names
+    source = Path(__file__).resolve().parents[2] / 'frontend/src/lib/chatActivity.ts'
+    rows = dict(re.findall(r"^  (\w+): \[('[^']+', '[^']+', '[^']+'[^\n]*)\],$", source.read_text(encoding='utf-8'), re.M))
+    assert names <= rows.keys()
+
+
+def test_history_keeps_readable_tool_facts_without_persisting_full_results_to_the_ui():
+    def history(name, payload):
+        return _project_message(4, {'role': 'tool', 'tool_call_id': 't', 'content': json.dumps(payload)}, {'t': name})
+
+    skill = history('read_skill_resource', {'ok': True, 'data': {'name': 'gf', 'resource': 'guide.md', 'content': 'full text'}})
+    assert skill['data'] == {'name': 'gf', 'resource': 'guide.md'}
+    restore = history('restore_repair', {'ok': True, 'data': {'available': False, 'reason': '缺少备份'}})
+    assert restore['data'] == {'available': False, 'reason': '缺少备份'}
+    unknown = history('run_sr', {'ok': False, 'error_class': 'external_unknown', 'error': 'no receipt'})
+    assert unknown['error_class'] == 'external_unknown'
 
 
 # Execution-relevant schemas are deliberately independent of prose wording.
@@ -79,12 +110,14 @@ SCHEMAS = {
         'window': {'type': 'integer', 'minimum': 1, 'default': 5},
         'threshold': {'type': 'number', 'minimum': 0, 'default': 3.0}}, ['input_path']),
     'get_current_image_info': ({}, None),
+    'inspect_gf_repair_context': ({}, None),
     'prepare_sr_fine_tune': ({
         'brightness': {'type': 'integer', 'minimum': -65535, 'maximum': 65535, 'default': 0},
         'sharpness': {'type': 'integer', 'minimum': -100, 'maximum': 100, 'default': 0},
         'contrast': {'type': 'integer', 'minimum': -100, 'maximum': 100, 'default': 0},
     }, None),
     'auto_tune_sr_result': ({}, None),
+    'restore_repair': ({}, None),
     'get_repair_workspace': ({}, []),
     'list_repair_items': ({'goal_id':{'type':'string','minLength':1,'maxLength':512},
         'status':{'type':'string','maxLength':200},'limit':{'type':'integer','minimum':1,'maximum':50},
@@ -110,9 +143,9 @@ def test_all_model_contracts_keep_schema_and_handlers(tmp_path):
             expected['required'] = required
         if tool.name in {'prepare_batch_repair', 'query_batch_repair',
                          'prepare_repair', 'start_repair',
-                         'prepare_sr_fine_tune', 'auto_tune_sr_result',
+                         'prepare_sr_fine_tune', 'auto_tune_sr_result', 'restore_repair',
                          'get_repair_workspace', 'list_repair_items',
-                         'get_repair_item', 'get_current_image_info',
+                         'get_repair_item', 'get_current_image_info', 'inspect_gf_repair_context',
                          'read_tool_result', 'read_skill',
                          'read_skill_resource'}:
             expected['additionalProperties'] = False
@@ -138,7 +171,7 @@ def test_loop_sends_actual_descriptions_after_dynamic_binding_and_filtering(tmp_
                 'prepare_batch_repair', 'query_batch_repair',
                 'prepare_sr_fine_tune', 'auto_tune_sr_result',
                 'prepare_repair', 'start_repair', 'get_repair_workspace',
-                'list_repair_items', 'get_repair_item'}
+                'list_repair_items', 'get_repair_item', 'inspect_gf_repair_context'}
     expected |= {t.name for t in build_builtin_registry().list()} if allowed is None else allowed
     if skills:
         expected |= {'read_skill', 'read_skill_resource'}

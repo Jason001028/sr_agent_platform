@@ -535,6 +535,19 @@ def _session_or_404(state, session_id: str) -> dict:
     return sess
 
 
+_TOOL_FEEDBACK_FIELDS = {
+    "search_scenes": ("count",),
+    "get_current_image_info": (),
+    "restore_repair": ("available", "reason", "body", "backup"),
+    "sr_job_status": ("job_id", "state", "active", "exit_code"),
+    "fix_bad_lines": ("count", "axis"),
+    "read_skill": ("name",),
+    "read_skill_resource": ("name", "resource"),
+    "inspect_gf_repair_context": ("status",),
+}
+_TOOL_EXECUTION_CODES = ("not_executed", "external_unknown")
+
+
 def _project_message(seq: int, wire: dict, name_of_call: dict) -> dict:
     """Map one wire message onto the frontend GET /messages projection."""
     role = wire["role"]
@@ -566,6 +579,25 @@ def _project_message(seq: int, wire: dict, name_of_call: dict) -> dict:
             'prepare_repair', 'start_repair', 'read_tool_result',
         }
         data = payload.get("data")
+        if tool_name in _TOOL_FEEDBACK_FIELDS and isinstance(data, dict):
+            structured = True
+            facts = {key: data[key] for key in _TOOL_FEEDBACK_FIELDS[tool_name] if key in data}
+            if tool_name == "fix_bad_lines":
+                facts["output_written"] = bool(data.get("output_path"))
+            if tool_name == "get_current_image_info" and isinstance(data.get("image"), dict):
+                facts["image"] = {"name": data["image"].get("name")}
+            if tool_name == "inspect_gf_repair_context":
+                execution = data.get("execution")
+                if isinstance(execution, dict):
+                    facts["execution"] = {"next_action": execution.get("next_action")}
+                if isinstance(data.get("blocking"), list):
+                    facts["blocking"] = [{"message": row["message"][:250]} for row in data["blocking"][:5]
+                                         if isinstance(row, dict) and isinstance(row.get("message"), str)]
+            data = facts
+        if (tool_name == "prepare_batch_repair" and not payload.get("_tool_result_budget")
+                and isinstance(data, dict) and isinstance(data.get("candidates"), list)):
+            structured = True
+            data = {"draft_count": len(data["candidates"])}
         if tool_name == "run_sr" and isinstance(data, dict):
             structured = True
             data = {key: data[key] for key in ("job_id", "status", "state", "reused", "idempotent") if key in data}
@@ -574,6 +606,8 @@ def _project_message(seq: int, wire: dict, name_of_call: dict) -> dict:
                 "tool_call_id": wire.get("tool_call_id"),
                 "content": (json.dumps(payload, ensure_ascii=False) if name_of_call.get(wire.get("tool_call_id")) == "present_spatial_annotations" else payload.get("content") or payload.get("error")),
                 "ok": bool(payload.get("ok")),
+                **({"error_class": payload["error_class"]}
+                   if payload.get("error_class") in _TOOL_EXECUTION_CODES else {}),
                 **({'data': data} if structured else {})}
     return {"seq": seq, "role": role}
 
@@ -651,7 +685,9 @@ def get_messages(session_id: str, request: Request, request_id: Optional[str] = 
     # Older runs may only have persisted a budgeted model view. Recover the
     # original display data from the current session's archive when available.
     for wire in wire_msgs:
-        if wire.get('role') != 'tool' or name_of_call.get(wire.get('tool_call_id')) not in STRUCTURED_HISTORY_TOOLS | {'prepare_repair'}:
+        if wire.get('role') != 'tool' or name_of_call.get(wire.get('tool_call_id')) not in STRUCTURED_HISTORY_TOOLS | {
+            'prepare_repair', 'prepare_batch_repair', 'inspect_gf_repair_context',
+        }:
             continue
         try:
             payload = json.loads(wire['content'])
@@ -899,6 +935,8 @@ def _start_chat_run(request, session_id, run_id, machine_id, prompt, viewer_snap
             out = {"type": "tool_result", "id": ev.get("id"), "name": ev["name"],
                    "ok": ev.get("ok"), "data": ev.get("data"),
                    "error": ev.get("error"), "duration_ms": ev.get("duration_ms")}
+            if ev.get("error_class") in _TOOL_EXECUTION_CODES:
+                out["error_class"] = ev["error_class"]
         elif t in {"tool_progress", "model_wait"}:
             out = ev
         elif t == "assistant":

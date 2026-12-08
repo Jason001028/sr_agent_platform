@@ -106,7 +106,7 @@ it('offers native tiles for a small TIFF opened through the same-scene shortcut'
   await vi.waitFor(() => expect(root.querySelector('[data-e2e="native-zoom"]')).toBeTruthy());
 });
 
-it('keeps a slow large-image bootstrap on bounded tile and cache-only paths', async () => {
+it('answers a cold large-image cache with the coarser JPEG instead of a whole-image tile', async () => {
   const store = await selectTiff();
   const scenes = await apiSceneSiblings({ apiBase: '', staticBase: '' }, 'selected');
   const width = 49475, height = 49454;
@@ -121,13 +121,10 @@ it('keeps a slow large-image bootstrap on bounded tile and cache-only paths', as
         dtype: 'uint16', overviews: [], maxLevel: 16, sourceVersion: 'rev', rasterVersion: 'raster',
         stretchVersion: 'tone', displayProfiles: true, cacheOnlyPreview: true });
     }
-    if (url.includes('/tiles/9/')) return new Response(null, { status: 503 });
     if (url.includes('cache_only=true')) return new Response(null, { status: 404 });
-    if (url.includes('/tiles/10/')) {
-      return new Response('png', { headers: { 'Content-Type': 'image/png', 'X-SR-Tile': JSON.stringify({
-        rasterVersion: 'raster', sourceWidth: width, sourceHeight: height, displayKey: 'equal',
-        stretchVersion: 'tone', width: 49, height: 49,
-      }) } });
+    if (url.includes('/preview?div=32')) {
+      return new Response('jpg', { headers: { 'Content-Type': 'image/jpeg',
+        'X-SR-Preview-W': '1546', 'X-SR-Preview-H': '1545' } });
     }
     if (url.includes('/tiles/stats?')) return new Response(null, { status: 404 });
     throw new Error('Unexpected image request: ' + url);
@@ -137,11 +134,11 @@ it('keeps a slow large-image bootstrap on bounded tile and cache-only paths', as
   expect(await store.openSceneSibling('nosr')).toBe(true);
   const urls = () => fetcher.mock.calls.map(([url]) => url)
     .filter(url => /\/tiles\/\d+\//.test(url) || url.includes('/preview?'));
-  // The coarse tile is installed first; the background upgrade then asks for
-  // the normal preview JPEG at the automatic tier (div 16, not the coarser 32).
-  await vi.waitFor(() => expect(urls()).toContain('/api/image-open/assets/large/preview?div=16'));
-  expect(urls()).toEqual([expect.stringContaining('cache_only=true'), expect.stringContaining('/tiles/9/'),
-    expect.stringContaining('/tiles/10/'), '/api/image-open/assets/large/preview?div=16']);
+  // Both cached tiers miss; the server generates 1/32 instead of a raw tile.
+  expect(urls()).toEqual([expect.stringContaining('/preview?div=16&cache_only=true'),
+    expect.stringContaining('/preview?div=32&cache_only=true'),
+    '/api/image-open/assets/large/preview?div=32']);
+  expect(urls().some(url => /\/tiles\/\d+\//.test(url))).toBe(false);
   expect(fetchSceneJpg).not.toHaveBeenCalled();
 });
 

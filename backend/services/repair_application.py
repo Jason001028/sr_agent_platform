@@ -1482,7 +1482,8 @@ def get_repair_status(store, plan_id: str) -> dict:
         goal_id, review_ids=review_ids)
     result["acceptance"] = _acceptance(
         plan, result["goal"], result["quality_reviews"])
-    result["report"] = _report_info(goal_id)
+    result["report"] = (snapshot["report"] if snapshot and snapshot["report"].get("repair_quality")
+                        else _report_info(goal_id))
     return result
 
 
@@ -1529,7 +1530,11 @@ def get_repair_result(store, plan_id: str) -> dict:
                 "quality_passed": False,
                 "note": "计划尚未启动，没有修复产物"}
     report = None
-    if status["report"]["available"]:
+    if status["report"].get("repair_quality"):
+        items = store.list_goal_items(goal["goal_id"])
+        projection = batch_snapshot.repair_report(items, goal)
+        report = {key: projection[key] for key in ("kind", "totals", "automatic_elapsed_seconds")}
+    elif status["report"]["available"]:
         path = batch_manifest.artifact_root() / "reports" / f"{goal['goal_id']}.json"
         try:
             report = json.loads(path.read_text(encoding="utf-8"))
@@ -1546,6 +1551,7 @@ def get_repair_result(store, plan_id: str) -> dict:
         "counts": status.get("counts"),
         "items": status.get("items") or [],
         "report": report,
+        "automatic_processing_done": bool(status["report"].get("repair_quality") or acceptance.get("computed")),
         "verified_items": verified,
         "failed_items": failed,
         "acceptance": acceptance,

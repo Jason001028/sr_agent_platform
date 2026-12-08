@@ -311,5 +311,26 @@ def test_local_effect_resumes_after_output_verification(quality):
     effect = assessed["checkpoint"]["effect_review"]
     assert effect["todo_id"] == "job-42"
     assert effect["job_id"] == "42"
+    assert effect["version"] == "paired-dn.v3"
     assert effect["regions"][0]["region_id"] == "r1"
     assert review(q)["scene_decision"] == "pending"
+
+
+def test_worker_effect_is_readable_without_replacing_human_review(quality):
+    from backend.services.goal_runtime import quality_review
+    from backend.services.repair_workspace import item_detail
+
+    q = quality
+    item = q.store.get_goal_item(q.goal['goal_id'], 'item')
+    effect = item_detail(q.store, item)
+    assert item['status'] == 'AWAITING_REVIEW'
+    assert effect['review_status'] == 'pending'
+    assert effect['effect_review']['version'] == 'paired-dn.v3'
+    assert effect['effect_summary']['current_binding_verified'] is True
+    assert effect['effect_review']['regions'][0]['region_id'] == 'r1'
+    request = SimpleNamespace(app=SimpleNamespace(state=q.state))
+    assert quality_review(q.goal['goal_id'], 'item', request)['effect_review']['version'] == 'paired-dn.v3'
+    q.case.pan.write_bytes(q.case.pan.read_bytes() + b'changed')
+    stale = item_detail(q.store, item)
+    assert stale['effect_summary']['current_binding_verified'] is False
+    assert 'effect_review' not in stale

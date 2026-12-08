@@ -133,7 +133,10 @@ const server=http.createServer((req,res)=>{
     await page.waitForFunction(() => !!window.autoDrawDiff.autoDrawing);
     assert.equal(await page.$eval(autoDraw, el => el.textContent.trim()), '绘制中…');
     await page.waitForSelector('[aria-label="取消自动绘制"]');
-    assert.deepEqual(await toolbarLayout(), beforeDrawing);
+    const [, , drawingWidth, drawingHeight, drawingOverflow] = await toolbarLayout();
+    assert.ok(drawingWidth > beforeDrawing[2], 'leave room for the cancel button while drawing');
+    assert.equal(drawingHeight, beforeDrawing[3]);
+    assert.equal(drawingOverflow, 0);
     assert.ok(await page.evaluate(selector => {
       const drawing = window.autoDrawDiff.autoDrawing;
       document.querySelector(selector).click();

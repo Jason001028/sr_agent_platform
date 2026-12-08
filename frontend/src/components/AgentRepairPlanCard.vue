@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BatchResultReport from './BatchResultReport.vue';
 import RepairEvidenceEntry from './RepairEvidenceEntry.vue';
 import RepairLandSummary from './RepairLandSummary.vue';
 /**
@@ -136,8 +137,18 @@ const effectCounts = computed(() => {
 });
 const metricLabels: Record<string, string> = {
   edge_width_px: '边缘宽度（像素）', edge_halo_fraction: '过冲比例',
+  split_edge_fraction: '双边缘比例',
   hf_mad_dn: '高频残差 MAD', row_banding_dn: '横向条带',
   column_banding_dn: '纵向条带', mask_boundary_jump_dn: 'Mask 边界亮度跳变',
+};
+const effectLabels: Record<string, string> = {
+  unchanged: '未见变化', improved: '有改善', regressed: '有退化风险',
+  mixed: '有改善也有退化风险', inconclusive: '证据不足',
+};
+const effectFindings: Record<string, string> = {
+  radiometric_bias: 'DN 偏移', contrast_mismatch: '对比度异常', blur_regression: '模糊退化',
+  oversharpening: '过度锐化', seam_artifact: '新增接缝', structure_misalignment: '结构错位风险',
+  edge_duplication: '双边缘风险', residual_banding: '异常条带', coverage_gap: '候选覆盖不足',
 };
 function describeTodo(row: BatchTodo): string {
   const lines = [todoLabel(row)];
@@ -145,7 +156,11 @@ function describeTodo(row: BatchTodo): string {
   if (row.error) lines.push(row.error);
   if (row.effect_review?.evidence_gap) lines.push(row.effect_review.evidence_gap);
   for (const region of row.effect_review?.regions ?? []) {
-    lines.push(`${region.region_id} · ${region.conclusion === 'unchanged' ? '未见变化' : '证据不足'}`);
+    lines.push(`${region.region_id} · ${effectLabels[region.conclusion ?? ''] ?? '证据不足'}`);
+    if (region.findings?.length) lines.push(region.findings.map(key => effectFindings[key] ?? key).join('、'));
+    if (region.radiometry) {
+      lines.push(`相对 NOSR 的中位偏差 ${region.radiometry.median_bias_dn.toFixed(2)} DN`);
+    }
     for (const [key, metric] of Object.entries(region.metrics ?? {})) {
       lines.push(`${metricLabels[key] ?? key} ${metric.before.toFixed(2)} → ${metric.after.toFixed(2)}`);
     }
@@ -862,6 +877,9 @@ onBeforeUnmount(() => {
       <RepairTargetDrawer v-if="drawerOpen" :rows="targetRows" :total="plan.targets.total" :loading="drawerLoading" :error="drawerError" @close="drawerOpen = false" />
     </Transition></Teleport>
   </div>
+  <BatchResultReport v-if="linkedSnapshot?.report?.repair_quality || status?.report?.repair_quality"
+    :key="goalId" :snapshot="linkedSnapshot" :repair-goal-id="goalId"
+    :version="linkedSnapshot?.goal.last_seq ?? status?.goal?.version" />
   <div v-if="showToolRecords" class="repair-tool-record" data-e2e="repair-tool-record">
     <AgentRepairToolCalls :key="goalId" :goal-id="goalId" :live-events="batch.events ?? []"
       :following="batch.goalId === goalId && batch.syncState === 'live'" :settled="settled" :developer-mode="developerMode"

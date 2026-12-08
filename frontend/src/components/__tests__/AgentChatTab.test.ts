@@ -82,7 +82,7 @@ it('uses the visible first group and appends a recommendation without sending or
   state.viewer.recsOrdered = [nosr, unrelated];
   await nextTick();
   const input = root.querySelector<HTMLTextAreaElement>('.at-input')!;
-  expect(root.querySelector('.at-prompt')?.textContent).toBe('检查条带与模糊');
+  expect(root.querySelector('.at-prompt')?.textContent).toBe('检查局部模糊');
   input.value = '优先检查影像左上角。';
   input.dispatchEvent(new Event('input'));
   state.viewer.recsOrdered = [nosr, unrelated, sr];
@@ -99,7 +99,7 @@ it('uses the visible first group and appends a recommendation without sending or
 
   state.viewer.recsOrdered = [unrelated, nosr, sr];
   await nextTick();
-  expect(root.querySelector('.at-prompt')?.textContent).toBe('检查条带与模糊');
+  expect(root.querySelector('.at-prompt')?.textContent).toBe('检查局部模糊');
   expect(input.value).toContain('对比当前 NOSR 与同组 SR');
   input.value += ' 先给出检查计划。';
   input.dispatchEvent(new Event('input'));

@@ -44,8 +44,8 @@ export const ANALYSIS_MAX_EDGE = 2048;
 /** 与后端 `backend/services/image_diff.py::THRESHOLD_PRESETS` 同值；
  *  前端只用它做「自动阈值」的占位提示，真正的判定永远在后端。 */
 export const DIFF_THRESHOLD_PRESETS: Record<DiffMethod, Record<DiffSensitivity, number>> = {
-  absdiff: { low: 0.2, standard: 0.12, high: 0.07 },
-  ssim: { low: 0.26, standard: 0.15, high: 0.08 },
+  absdiff: { low: 0.32, standard: 0.24, high: 0.07 },
+  ssim: { low: 0.36, standard: 0.25, high: 0.18 },
   smart: { low: 0.7, standard: 0.5, high: 0.3 },
 };
 

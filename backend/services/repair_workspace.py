@@ -41,7 +41,7 @@ def _project_regions(review, limit=REGION_DETAIL_LIMIT):
 
 
 def item_summary(store, item, *, detail=False, verify=False):
-    from backend.services.batch_snapshot import item_job_id, is_excluded
+    from backend.services.batch_snapshot import current_effect_review, item_job_id, is_excluded
     from backend.services.batch_quality import review_for_item
     cp = item.get('checkpoint') or {}
     job_id = item_job_id(item)
@@ -70,6 +70,14 @@ def item_summary(store, item, *, detail=False, verify=False):
             except (ValueError, OSError, KeyError) as exc:
                 review_valid = False
                 review_invalid_reason = safe(str(exc))
+        effect = current_effect_review(item)
+        if effect:
+            data['effect_summary'] = {**(effect.get('summary') or {}), 'version': effect.get('version'),
+                                      'current_binding_verified': review_valid}
+            if review_valid is not False:
+                data['effect_review'] = {**effect, 'current_binding_verified': review_valid}
+            else:
+                data['effect_summary'] = {'version': effect.get('version'), 'current_binding_verified': False}
         shown_regions, regions_truncated = _project_regions(review)
         data.update(candidate_count=len(detection.get('candidates') or []),
             detection={k: safe(detection.get(k)) for k in ('method', 'algorithm_version', 'status')},
@@ -180,6 +188,9 @@ def batch_summary(snapshot, *, quality_limit=QUALITY_SUMMARY_LIMIT,
             'items': [{key: safe(row.get(key)) for key in
                        ('item_id', 'ordinal', 'name', 'status', 'review_id',
                         'job_id', 'region_count')}
+                      | ({'effect_conclusion': safe(row['effect_conclusion']),
+                          'effect_findings': [safe(key) for key in row.get('effect_findings', [])]}
+                         if 'effect_conclusion' in row else {})
                       for row in quality_items[:quality_limit]],
             'items_total': len(quality_items),
             'items_truncated': len(quality_items) > quality_limit,
@@ -261,8 +272,11 @@ def bound_tools(snapshot, store, session_id):
                     'limit': {'type':'integer','minimum':1,'maximum':50,'description':'每页数量，最多50；定位原始序号时取1。'},
                     'cursor': {'type':'integer','minimum':0,'description':'排他原始ordinal；初始0，第N景用N-1，后续页用next_cursor。'}},
                    ['goal_id']), items),
-        Tool('get_repair_item', '只读已知Goal/Item的检测、Mask、SR执行、产物契约和人工审核记录；不读取文件。item_id必须来自已知引用或list_repair_items返回，不得由序号拼接；第N景先按从1开始的原始ordinal定位。提交成功不等于执行/验证/人工审核通过。区域详情只列前20条决定，不返回几何或审核人身份。',
+        Tool('get_repair_item', '只读已知Goal/Item的检测、Mask、SR执行、产物契约、DN效果评价和人工审核。'
+            '效果摘要见effect_summary，完整区域指标见effect_review；截断时可用read_tool_result读取/data/effect_review。'
+            '指标改善不等于人工验收通过。item_id来自已知引用或list_repair_items；第N景先按原始ordinal定位。区域审核详情只列前20条决定。',
             schema({'goal_id':goal,'item_id':goal,
                     'verify':{'type':'boolean','default':True,'description':'默认 true：校验审核绑定与文件修订是否仍有效（只读摘要，不执行 SR），结果见 review_valid/review_invalid_reason；false 只读数据库，review_valid 为 null。'}},
-                   ['goal_id','item_id']), item),
+                   ['goal_id','item_id']), item, result_record_fields=('effect_review',),
+            result_protected_fields=('effect_summary',)),
     ]

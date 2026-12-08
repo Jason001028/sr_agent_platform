@@ -979,6 +979,23 @@ def _prepare_submission(snapshot):
     params = _submit_params(item)
     if snapshot["mode"] == "production":
         params["nosr_stage"] = _verified_nosr_stage(snapshot["goal_id"], item)
+        from backend.services import batch_snapshot
+        target = batch_snapshot.gf_pan_path(item)
+        if target:
+            from SR_code.variants import repair_quality as sr_quality
+            land_details = ((cp.get("land_constraint") or {}).get("stats") or {}).get("details") or []
+            land_states = {row["candidate_id"]: row["state"] for row in land_details}
+            regions = []
+            for row in (cp.get("detection") or {}).get("candidates", []):
+                land_state = land_states.get(row.get("candidate_id"))
+                if land_state != "excluded":
+                    regions.append({**{key: row[key] for key in ("candidate_id", "bbox", "points") if key in row},
+                                    "mask_domain": land_state == "clipped"})
+            params["repair_quality"] = {
+                "version": sr_quality.VERSION, "item_id": item["item_id"],
+                "baseline": sr_quality.repair_sr.pan_identity(Path(target))[1:],
+                "regions": regions,
+            }
     inputs = _capture_identities(cp)
     changed = _changed_inputs(before, inputs)
     if changed:
@@ -1664,6 +1681,8 @@ def _verify_item(state, goal, item, lease, cfg, mode, *, defer_effect=False):
     cp.pop("monitor_failures", None)
 
     verification = _verify_layers(status, mode, task, job_id)
+    if mode == "production" and ((task or {}).get("params") or {}).get("repair_quality"):
+        return _verify_quality_job(state, goal, item, lease, task, job_id, cp, verification)
     effect = cp.get("effect_review")
     if (defer_effect and mode == "production" and effect
             and verification["layers"]["artifacts"]["status"] == LAYER_FAILED):
@@ -1703,7 +1722,12 @@ def _verify_item(state, goal, item, lease, cfg, mode, *, defer_effect=False):
                         extra_events=[("repair_output_verified", {
                             "item_id": item["item_id"], "job_id": job_id})])
                 try:
-                    return batch_quality.enqueue(store,goal,item,lease,task,verification)
+                    from backend.services import repair_effect
+
+                    binding = batch_quality.make_binding(item, task, verification)
+                    measured = repair_effect.assess_repair_effect(item["item_id"], job_id, binding)
+                    return batch_quality.enqueue(store, goal, item, lease, task, verification,
+                                                 binding=binding, effect=measured)
                 except (ValueError,OSError,KeyError) as exc:
                     return _block_item(state,goal,item,lease,"人工审核对象建立失败："+str(exc))
             layer=batch_quality.quality_layer(store,item)
@@ -1733,6 +1757,130 @@ def _verify_item(state, goal, item, lease, cfg, mode, *, defer_effect=False):
             "success_scope": verification.get("success_scope"),
             "failed_layers": verification.get("failed_layers"),
             "state": status.get("state"), "job_id": job_id})])
+
+
+def _verify_quality_job(state, goal, item, lease, task, job_id, cp, verification):
+    from backend.services import batch_quality
+    from SR_code.variants import repair_quality as sr_quality
+
+    spec = task["params"]["repair_quality"]
+    record, restored = {}, False
+    reason = "正式影像版本尚未确认，需人工处理。"
+    blocked = True
+    try:
+        config = Path(task["config_xml"])
+        body = Path(cp["target_image"]["path"])
+        journal = sr_quality.journal_path(config)
+        loaded = json.loads(journal.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError("质检记录格式无效")
+        if (verification["layers"]["submit"]["status"] != LAYER_PASSED
+                or loaded.get("item_id") != item["item_id"] or loaded.get("version") != spec["version"]
+                or loaded.get("baseline") != spec["baseline"] or Path(loaded["body"]) != body):
+            raise ValueError("质检记录与当前任务身份不一致")
+        record = loaded
+        published = all(verification["layers"][name]["status"] == LAYER_PASSED
+                        for name in ("terminal", "contract", "artifacts"))
+        if record["state"] == "quality_passed" and published:
+            binding = batch_quality.make_binding(item, task, verification)
+            receipt = json.loads(Path(binding["receipt"]["path"]).read_text(encoding="utf-8"))
+            if (receipt.get("quality_verdict") != "PASSED"
+                    or (record.get("qc2") or record.get("qc1") or {}).get("verdict") != "PASSED"):
+                raise ValueError("合格候选的正式发布尚未确认")
+            cp["quality_closure"] = {**record, "state": "passed", "job_id": str(job_id), "handling_finalized": True,
+                                     "automatic_finished_at": time.time()}
+            cp.pop("effect_review", None)
+            return batch_quality.enqueue(state.store, goal, {**item, "checkpoint": cp},
+                                         lease, task, verification, binding=binding)
+        unchanged = (sr_quality.repair_sr.pan_identity(body)[1:] == spec["baseline"]
+                     and not any(p.exists() for p in _backup_paths(body.parent, body)))
+        recovery_intent = cp.get("quality_restore_intent")
+        if ((not unchanged or recovery_intent)
+                and record["state"] in {"quality_rejected", "restore_blocked", "finalized"}):
+            started = time.monotonic()
+            record["recovery"] = _restore_quality_publication(
+                state.store, goal, item, lease, config, body, spec, cp)
+            record["restore_ms"] = round((time.monotonic() - started) * 1000, 2)
+            item = record["recovery"].pop("item")
+            cp = dict(item["checkpoint"])
+            restored = not record["recovery"].get("blocked")
+        if restored or (unchanged and not recovery_intent and record["state"] != "restore_blocked"):
+            blocked = False
+            checks = record.get("qc2") or record.get("qc1") or {}
+            finding = (checks.get("findings") or [{}])[0].get("type")
+            cause = {
+                "radiometric_bias": "DN 亮度偏差", "radiometric_error": "DN 残差偏大",
+                "contrast_mismatch": "对比度偏差", "clipping": "DN 裁剪",
+                "seam_artifact": "掩码接缝异常", "structure_loss": "结构细节丢失",
+                "coverage_gap": "掩码覆盖不足", "blur_regression": "锐度下降",
+                "oversharpening": "边缘振铃", "flat_noise": "噪声增长",
+            }.get(finding)
+            prefix = f"{cause}，" if cause else ""
+            if record["state"] == "quality_passed":
+                reason = "候选通过质检，正式发布未完成，原版本保持不变。"
+            elif record.get("qc2"):
+                reason = prefix + "自动微调后仍未通过复检，正式影像保持原版本。"
+            elif record.get("qc1"):
+                reason = prefix + "候选未通过质检，正式影像保持原版本，请人工检查。"
+            else:
+                reason = "作业未形成可核验的候选，正式影像保持原版本。"
+            if restored:
+                reason = "候选未通过质检，已恢复本轮修复前的正式影像。"
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        record["verification_error"] = str(exc)
+    cp.pop("effect_review", None)
+    cp["quality_closure"] = {**record, "state": "restore_blocked" if blocked else "unresolved",
+                             "restore": "blocked" if blocked else "restored" if restored else "unchanged",
+                             "reason": reason, "job_id": str(job_id), "handling_finalized": True,
+                             "automatic_finished_at": time.time()}
+    cp["phase"] = "BLOCKED" if blocked else "FAILED"
+    verification["ok"] = False
+    verification["layers"]["quality"] = {"status": LAYER_FAILED, "reason": reason}
+    verification["failed_layers"] = list(dict.fromkeys([*verification["failed_layers"], "quality"]))
+    verification["reasons"] = [reason]
+    return state.store.transition_goal_item(
+        goal["goal_id"], step_id=item["step_id"], expected_version=item["version"],
+        status=cp["phase"], lease_token=lease.token, checkpoint=cp,
+        verification=verification, error=reason, capacity_reserved=0,
+        extra_events=[(EVT_ITEM_VERIFIED, {"item_id": item["item_id"], "ok": False,
+                                         "job_id": job_id, "failed_layers": ["quality"]})])
+
+
+def _restore_quality_publication(store, goal, item, lease, config, body, spec, cp):
+    from backend.services import repair_restore
+    from SR_code.variants import repair_sr
+
+    receipt = repair_sr.receipt_path(config)
+    archive = body.with_name(f"{body.stem}{repair_restore.REJECTED_MARK}{receipt.stem[-16:]}{body.suffix}")
+    inode, size, mtime, _ = spec["baseline"]
+    baseline = [size, mtime, inode]
+    frozen = cp.get("quality_restore_intent")
+    lease.check(store)
+    if frozen and not any(path.exists() for path in _backup_paths(body.parent, body)):
+        if (repair_sr.signature(body) == baseline and archive.is_file() and not archive.is_symlink()
+                and repair_sr.signature(archive) == frozen["output_signature"]):
+            return {"item": item, "archive": archive.name, "recovered": True}
+        raise ValueError("现场与待恢复记录不一致")
+    data = json.loads(receipt.read_text(encoding="utf-8"))
+    if data.get("backup_signature") != baseline or data.get("output_signature") != repair_sr.signature(body):
+        raise ValueError("无法确认发布成果及本轮备份的文件身份")
+    if frozen and frozen["output_signature"] != data["output_signature"]:
+        raise ValueError("正式版本已偏离冻结的恢复记录")
+    if not frozen:
+        cp["quality_restore_intent"] = {"output_signature": data["output_signature"]}
+        item = store.transition_goal_item(
+            goal["goal_id"], step_id=item["step_id"], expected_version=item["version"],
+            status="VERIFYING", lease_token=lease.token, checkpoint=cp, capacity_reserved=0)
+        if item is None:
+            raise LeaseLost("quality restore intent fenced")
+    lease.check(store)
+    try:
+        result = repair_restore.restore_scene(body.parent, expected_receipt=receipt,
+                                              frozen_signature=baseline, expected_archive=archive)
+    except (ValueError, OSError) as exc:
+        # The next worker must use the newly persisted Item version.
+        return {"item": item, "blocked": str(exc)}
+    return {"item": item, **result}
 
 
 def _park_effect(state, goal, item, lease, reason):
@@ -1823,7 +1971,7 @@ def _monitor_item(state, goal, item, lease, cfg, mode):
     cp.update({"phase": "VERIFYING", "job_status": status,
                "sr_status": status.get("state"), "unknown_checks": 0})
     local = goal.get("execution_owner") == "local_agent"
-    if local and _terminal_layer(status)["status"] == LAYER_PASSED:
+    if local and not (task.get("params") or {}).get("repair_quality") and _terminal_layer(status)["status"] == LAYER_PASSED:
         cp["effect_review"] = {
             "todo_id": f'{item["step_id"]}:{_item_attempt(item)}:{job_id}',
             "job_id": str(job_id), "status": "pending",

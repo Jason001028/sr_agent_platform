@@ -12,7 +12,7 @@
  * 文件名反推关联（见 stores/viewer.tryLinkScenes）。此前工具栏下方那条横贯整页的
  * 「盘阵场景」路径栏已移除（使用频率低、视觉冗余）。
  */
-import { onMounted, onUnmounted, ref } from 'vue';
+import { onMounted, onUnmounted, provide, ref } from 'vue';
 import { installButtonPress } from '../lib/buttonPress';
 import { mountE2EHooks } from '../viewer/e2eHooks';
 import EvidenceComparisonBridge from '../components/EvidenceComparisonBridge.vue';
@@ -39,8 +39,10 @@ import StatusBar from '../components/StatusBar.vue';
 import { useViewerStore } from '../stores/viewer.js';
 import { useDiffStore } from '../stores/diff';
 import { useBatchMaskReviewStore } from '../stores/batchMaskReview';
+import { sidebarMotionCount } from '../composables/useSidebarMotion';
 
 const viewer = useViewerStore();
+provide(sidebarMotionCount, ref(0));
 const pageRoot = ref<HTMLElement | null>(null);
 const contextPanel = ref<InstanceType<typeof ContextPanel> | null>(null);
 let disposePress: (() => void) | undefined;
@@ -119,6 +121,7 @@ onUnmounted(() => {
 }
 
 .viewer-body {
+  --viewer-sidebar-width: min(400px, max(0px, (100vw - 104px) / 2));
   display: flex;
   flex: 1;
   min-height: 0;

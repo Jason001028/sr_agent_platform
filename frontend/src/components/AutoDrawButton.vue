@@ -121,10 +121,9 @@ function run() {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  width: 106px;
   height: 32px;
   box-sizing: border-box;
-  padding: 0 24px 0 9px;
+  padding: 0 9px 0 9px;
   border: 1px solid #147a71;
   border-radius: 8px;
   background: #147a71;
@@ -142,21 +141,13 @@ function run() {
 .auto-draw-icon {
   flex: none;
 }
-.auto-mask-draw::after {
-  content: '';
-  position: absolute;
-  right: 13px;
-  top: calc(50% - 3px);
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-  opacity: 0;
-  transition: opacity var(--motion-live) var(--ease-enter);
+.auto-mask-draw[aria-disabled="true"] {
+  width: 106px;
+  padding-right: 24px;
+  background: #166c67;
+  border-color: #166c67;
+  cursor: default;
 }
-.auto-mask-draw.ready::after { opacity: 1; }
-.auto-mask-draw[aria-disabled="true"] { background: #166c67; border-color: #166c67; cursor: default; }
-.auto-mask-draw[aria-disabled="true"]::after { opacity: 0; }
 .auto-draw-cancel, .auto-draw-hint button {
   display: grid;
   place-items: center;

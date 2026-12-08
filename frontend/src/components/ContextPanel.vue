@@ -19,6 +19,7 @@ import BatchTaskDock from './BatchTaskDock.vue';
 import ComputePulse from './ComputePulse.vue';
 import { useChatStore } from '../stores/chat.js';
 import { useBatchGoalStore } from '../stores/batchGoal.js';
+import { useSidebarMotion } from '../composables/useSidebarMotion';
 
 const store = useViewerStore();
 const chat = useChatStore();
@@ -52,6 +53,7 @@ const collapsed = computed({
 });
 const railToggle = ref<HTMLButtonElement>();
 const rail = ref<HTMLElement>();
+useSidebarMotion(rail, () => collapsed.value);
 async function showDiffCandidates(action: 'refine' | 'select') {
   tab.value = 'roi';
   store.setCtxRailOpen(true);
@@ -84,6 +86,7 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
   >{{ toggleGlyph() }}</button>
 
   <aside id="viewer-context-panel" ref="rail" class="ctx-rail" :class="{ collapsed }" :inert="collapsed" aria-label="查看器侧舱">
+    <div class="ctx-rail-content">
     <ComputePulse :visible="!collapsed" />
     <div class="ctx-tabs" role="group" aria-label="侧舱视图">
       <button
@@ -122,6 +125,7 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
       </Transition>
 
     </div>
+    </div>
   </aside>
 </template>
 
@@ -151,22 +155,37 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
   color: var(--accent-deep);
   background: var(--accent-soft);
 }
+.ctx-toggle:focus-visible { outline: 2px solid var(--tb-focus); outline-offset: -2px; }
 
 .ctx-rail {
   --tools-gutter: 16px;
   --tools-line: #dce2e7;
-  width: min(400px, 74vw);
+  --rail-width: var(--viewer-sidebar-width, min(400px, 74vw));
+  width: calc(var(--rail-width) * var(--sidebar-openness, 1));
+  position: relative;
   flex: none;
   background: var(--chrome);
-  border-left: 1px solid var(--tools-line);
+  overflow: clip;
+}
+.ctx-rail::after {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 1px;
+  background: var(--tools-line);
+  pointer-events: none;
+}
+.ctx-rail.collapsed { --sidebar-openness: 0; }
+.ctx-rail-content {
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: 100%;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
-  transition: width var(--motion-fold) var(--ease-linear);
 }
-.ctx-rail.collapsed {
-  width: 0;
-  border-left: none;
+.ctx-rail[data-sidebar-moving] > .ctx-rail-content,
+.ctx-rail.collapsed > .ctx-rail-content {
+  width: var(--rail-width);
 }
 
 .ctx-tabs {
@@ -236,6 +255,6 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
   .ctx-rail { --tools-gutter: 12px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .ctx-rail, .ctx-content-fade-enter-active { transition: none; }
+  .ctx-content-fade-enter-active { transition: none; }
 }
 </style>

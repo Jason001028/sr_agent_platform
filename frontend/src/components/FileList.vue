@@ -4,7 +4,6 @@
  * ------------------------------------------------------------------
  * 每项为横向紧凑布局：左侧 96×96 方形缩略图（contain，浅灰绿底），右侧自上而下
  * 环节标签 / 两行省略的文件名 / W×H·大小·布局 / 状态标签行；× 移除浮在卡片右上角。
- * 收起 toggle 秒出无动画（HTML sideToggle）。
  * （HTML 的「JPG 导出状态 + 重新导出」一栏随浏览器 JPG 导出链路一并删去。）
  *
  * 「点亮」（.lit）：点右侧《待修复清单》里的一行时，同一景的卡片加橘色描边并滚到眼前
@@ -19,6 +18,7 @@ import { useViewerStore } from '../stores/viewer';
 import type { ViewerRec } from '../stores/viewer';
 import { useChatStore } from '../stores/chat.js';
 import { useChatShot } from '../composables/useChatShot.js';
+import { useSidebarMotion } from '../composables/useSidebarMotion';
 import { SHOT_MAX_COUNT } from '../lib/chatShot.js';
 import { isIntermediateStage } from '../lib/stage.js';
 import { cascadeDelay } from '../lib/motion.js';
@@ -221,6 +221,12 @@ onUnmounted(() => window.removeEventListener('keydown', onWindowKey));
 
 const collapseBtn = computed(() => (store.sidebarCollapsed ? '»' : '«'));
 const collapseTitle = computed(() => (store.sidebarCollapsed ? '展开文件列表' : '收起文件列表'));
+const sidebarShell = ref<HTMLElement>();
+const sidebarToggle = ref<HTMLButtonElement>();
+useSidebarMotion(sidebarShell, () => store.sidebarCollapsed);
+watch(() => store.sidebarCollapsed, closed => {
+  if (closed && sidebarShell.value?.contains(document.activeElement)) sidebarToggle.value?.focus();
+});
 
 /* ---------------- 点亮：上色（模板 class）+ 滚到眼前（这里） ---------------- */
 
@@ -272,7 +278,7 @@ function scrollBehavior(): ScrollBehavior {
 /** 每次点亮滚一次：目标是**排在最前的那张**（`lightCards` 把活动卡排在最前，
  *  用户最可能想看的就是它）。
  *
- *  **收起时不滚**：`.sidebar.collapsed` 是 `width: 0; overflow: hidden`，
+ *  **收起时不滚**：侧栏外框裁切内容，
  *  `scrollIntoView` 会把整个页面横向推一下 —— 而收起是用户的显式动作，不该被一次
  *  点行改写。这种情况下只上色（类照样挂，展开后一眼看见）。 */
 watch(() => store.litTick, () => {
@@ -347,7 +353,10 @@ function linkTitle(rec: ViewerRec): string {
 </script>
 
 <template>
-  <aside ref="scrollEl" class="sidebar" :class="{ collapsed: store.sidebarCollapsed }">
+  <div ref="sidebarShell" class="sidebar-shell" :class="{ collapsed: store.sidebarCollapsed }"
+    :inert="store.sidebarCollapsed">
+  <aside id="viewer-file-list" ref="scrollEl" class="sidebar" :class="{ collapsed: store.sidebarCollapsed }"
+    aria-label="影像文件列表">
     <!-- 场景聚焦遮罩的零高度锚点：必须是滚动容器的首个子元素（见组件头注释）。 -->
     <FileListSpotlight :viewport="scrollEl" :list="listEl" :el-for="itemEl" :revision="spotRevision" />
     <FileListTools />
@@ -532,6 +541,7 @@ function linkTitle(rec: ViewerRec): string {
     </template>
     </div>
   </aside>
+  </div>
   <div v-if="linkId !== null" class="source-link-backdrop" @click.self="!linking && (linkId=null)">
     <form class="source-link-dialog" role="dialog" aria-modal="true" aria-labelledby="source-link-title" @submit.prevent="submitLink">
       <h3 id="source-link-title">关联服务端影像</h3>
@@ -547,9 +557,11 @@ function linkTitle(rec: ViewerRec): string {
       <div><button type="button" :disabled="linking" @click="linkId=null">取消</button><button type="submit" :disabled="linking || !linkPath.trim()">{{ linking ? '正在核对…' : '核对并关联' }}</button></div>
     </form>
   </div>
-  <div class="side-toggle" :title="collapseTitle" @click="store.sidebarCollapsed = !store.sidebarCollapsed">
+  <button ref="sidebarToggle" type="button" class="side-toggle" :title="collapseTitle"
+    :aria-label="collapseTitle" :aria-expanded="!store.sidebarCollapsed" aria-controls="viewer-file-list"
+    @click="store.sidebarCollapsed = !store.sidebarCollapsed">
     {{ collapseBtn }}
-  </div>
+  </button>
 </template>
 
 <style scoped>
@@ -561,13 +573,17 @@ function linkTitle(rec: ViewerRec): string {
 /* 侧栏：浅莫兰迪 chrome，白文件卡浮其上；选中青绿描边。
    宽度 400：左侧 96 方块之后仍留出约 270px 给文件名（两行截断）与元信息；
    右侧栏同样是 400，两栏对齐。缩略图的方形尺寸见 FileThumb.vue 的 compact 形态。 */
-.sidebar {
-  width: 400px;
+.sidebar-shell {
   flex: none;
+  width: calc(var(--viewer-sidebar-width, 400px) * var(--sidebar-openness, 1));
   background: var(--chrome);
+  overflow: clip;
+}
+.sidebar-shell.collapsed { --sidebar-openness: 0; }
+.sidebar {
+  width: var(--viewer-sidebar-width, 400px);
+  height: 100%;
   border-right: 1px solid var(--line);
-  /* 横向必须显式 hidden：只写 overflow-y:auto 时另一轴按规范也是 auto，
-     收缩的 100ms 里内容比栏宽，会闪出一条横向滚动条并挤动纵向布局。 */
   overflow-x: hidden;
   overflow-y: auto;
   /* Keep centered actions stationary when clearing/restoring a scrolling list. */
@@ -576,13 +592,6 @@ function linkTitle(rec: ViewerRec): string {
   /* 场景聚焦遮罩的 z-index 只在本侧栏内比较：卡片 0 < 遮罩 10 < 工具条 30。
      没有这行，侧栏里那个 10 会跑去和页面其他浮层（如聊天面板）抢层。 */
   isolation: isolate;
-  transition: width var(--motion-fold) var(--ease-linear), padding var(--motion-fold) var(--ease-linear);
-}
-.sidebar.collapsed {
-  width: 0;
-  padding: 0;
-  border-right: none;
-  overflow: hidden;
 }
 /* 空列表：提示在工具条以下的剩余空间里上下左右居中。只在空态把侧栏改成
    flex 列（有卡时仍是普通块流，卡片高度与滚动不受影响）。 */
@@ -636,9 +645,11 @@ function linkTitle(rec: ViewerRec): string {
 .side-toggle {
   flex: none;
   width: 26px;
+  padding: 0;
+  font-family: inherit;
   background: var(--surface-2);
+  border: 0;
   border-left: 1px solid var(--line);
-  border-right: none;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -649,6 +660,7 @@ function linkTitle(rec: ViewerRec): string {
   transition: color var(--motion-hover) var(--ease-standard), background var(--motion-hover) var(--ease-standard);
 }
 .side-toggle:hover { color: var(--accent-deep); background: var(--accent-soft); }
+.side-toggle:focus-visible { outline: 2px solid var(--tb-focus); outline-offset: -2px; }
 
 /* 横向紧凑布局：左 96 方块 + 右信息列。信息列在方块高度里垂直居中，
    卡片高度由缩略图决定（96 + 上下内距 8×2 = 112 + 描边）。 */

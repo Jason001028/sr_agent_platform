@@ -19,7 +19,7 @@ const tour=useAutoTourStore();
 import AgentAnnotationOverlay from './AgentAnnotationOverlay.vue';
 import DiffOverlay from './DiffOverlay.vue';
 import AutoMaskOverlay from './AutoMaskOverlay.vue';
-import { computed, nextTick, ref, onMounted, onBeforeUnmount, watch } from 'vue';
+import { computed, inject, nextTick, ref, onMounted, onBeforeUnmount, watch } from 'vue';
 import { useViewerStore } from '../stores/viewer';
 import { drawDiffSource } from '../lib/diffRender';
 import { useDiffStore } from '../stores/diff';
@@ -31,6 +31,7 @@ import { withTileDisplay } from '../lib/tileSource';
 import type { TilePane } from '../lib/tileScheduler';
 import { dropSideAt } from '../lib/compare';
 import type { Pt } from '../lib/maskgen';
+import { sidebarMotionCount } from '../composables/useSidebarMotion';
 
 const store = useViewerStore();
 const diff = useDiffStore();
@@ -140,12 +141,12 @@ function selectedPalette() {
 
 /* ---------------- 尺寸同步 ----------------
  *
- * 侧栏折叠/展开是 100ms 的 width 过渡：stage 每帧都会变宽一点。若照旧每帧
+ * 侧栏折叠/展开时 stage 每帧都会变宽一点。若每帧
  * 重设 `canvas.width/height`（会清空并重建绘制缓冲）再走一遍 `setCanvasSize → fit`，
  * 大图会在**每个中间尺寸**上各付一次重采样 —— 盘阵 8192 显示件实测首次收/开侧栏
  * 整页冻结 0.2–0.5s，第二次尺寸命中缓存才流畅。
  *
- * 所以过渡期间只记「待更新」，不动画布；过渡结束（transitionend，另配 140ms 兜底）
+ * 所以动画期间只记「待更新」，不动画布；左右侧栏都完成后
  * 只落一次：一次重建 + 一次 fit，与未做宽度动画时的开销相同。测宽/窗口 resize
  * 这类没有过渡的变化仍然立即生效。
  *
@@ -153,24 +154,23 @@ function selectedPalette() {
  * 侧栏时，画面会被横向拉伸最多 40% 再弹回来。固定住后多出来的空间由 stage 背景补，
  * 指针换算仍用画布自己的 rect，不受居中偏移影响。 */
 let resizePending = false;
-let resizeTimer: number | null = null;
 let canvasPinned = false;
+const movingSidebars = inject(sidebarMotionCount, ref(0));
 
 /** 把两块画布按当前绘制缓冲尺寸固定住并居中；结束（applyResize）时撤掉。 */
 function pinCanvasSize() {
+  const stage = stageRef.value;
   const vc = viewCanvasRef.value;
   const dc = drawCanvasRef.value;
-  if (!vc || !dc || canvasPinned) return;
+  if (!stage || !vc || !dc || canvasPinned) return;
   const w = dc.width, h = dc.height;
   if (!w || !h) return;
   canvasPinned = true;
+  stage.classList.add('sidebar-resizing');
   vc.style.width = w + 'px';
   vc.style.height = h + 'px';
-  vc.style.margin = '0 auto';
   dc.style.width = w + 'px';
   dc.style.height = h + 'px';
-  dc.style.left = '50%';
-  dc.style.transform = 'translateX(-50%)';
 }
 
 function unpinCanvasSize() {
@@ -178,28 +178,13 @@ function unpinCanvasSize() {
   canvasPinned = false;
   const vc = viewCanvasRef.value;
   const dc = drawCanvasRef.value;
-  if (vc) { vc.style.width = ''; vc.style.height = ''; vc.style.margin = ''; }
-  if (dc) { dc.style.width = ''; dc.style.height = ''; dc.style.left = ''; dc.style.transform = ''; }
-}
-
-/** 是否正有一条 width 过渡在跑（两侧栏折叠）。用 getAnimations 而不是认类名：
- *  以后再加别的宽度动画也不会漏；只认 `width`，进度条的 width 过渡不会挡画布。 */
-function widthTransitionRunning(): boolean {
-  if (typeof document === 'undefined' || typeof document.getAnimations !== 'function') return false;
-  try {
-    return document.getAnimations().some((a) => {
-      const t = a as CSSTransition;
-      return t.transitionProperty === 'width' && t.playState === 'running';
-    });
-  } catch { return false; }        // 老浏览器没有 transitionProperty：按无过渡处理
+  stageRef.value?.classList.remove('sidebar-resizing');
+  if (vc) { vc.style.width = ''; vc.style.height = ''; }
+  if (dc) { dc.style.width = ''; dc.style.height = ''; }
 }
 
 function applyResize() {
   resizePending = false;
-  if (resizeTimer !== null) {
-    clearTimeout(resizeTimer);
-    resizeTimer = null;
-  }
   unpinCanvasSize();
   const stage = stageRef.value;
   const vc = viewCanvasRef.value;
@@ -216,24 +201,22 @@ function applyResize() {
 }
 
 function scheduleResize() {
-  if (!widthTransitionRunning()) { applyResize(); return; }
+  if (!movingSidebars.value) { applyResize(); return; }
   resizePending = true;
   pinCanvasSize();
-  if (resizeTimer !== null) clearTimeout(resizeTimer);
-  // 兜底：过渡被中途打断、元素被隐藏时 transitionend 可能不来，界面不能停在旧画布上。
-  resizeTimer = window.setTimeout(() => {
-    resizeTimer = null;
-    if (widthTransitionRunning()) { scheduleResize(); return; }
-    applyResize();
-  }, 140);
 }
 
-/** 两条侧栏可能先后/同时动画：等所有 width 过渡都结束再落一次。 */
-function onLayoutTransitionEnd(e: TransitionEvent) {
-  if (e.propertyName !== 'width' || !resizePending) return;
-  if (widthTransitionRunning()) return;
-  applyResize();
-}
+watch(movingSidebars, count => {
+  if (!count && resizePending) {
+    applyResize();
+    // applyResize() resized the view canvas (which clears it) and only queued
+    // a frame. This watcher runs right after the animation's final rAF tick,
+    // so the queued frame is for the NEXT frame: the browser would paint the
+    // cleared canvas once. Render now, in the same frame, instead.
+    if (frame) { cancelAnimationFrame(frame); frame = 0; }
+    render(performance.now());
+  }
+}, { flush: 'post' });
 
 /* ---------------- 渲染 ---------------- */
 /** 分屏时把绘制上下文限制在活动格内，并把原点挪到该格左上角。
@@ -875,7 +858,7 @@ watch(() => store.getRois().length, (count, previous) => {
 onMounted(() => {
   applyResize();
   scheduleRender(true);
-  window.addEventListener('resize', applyResize);
+  window.addEventListener('resize', scheduleResize);
   reducedMotion?.addEventListener('change', onMotionChange);
   // 画布「挂着」才说明 view/canvasSize 是这一页的真实视口；换页后 store 里
   // 的旧值不能拿去裁聊天截图（见 viewer.captureForChat）。
@@ -884,7 +867,6 @@ onMounted(() => {
     resizeObs = new ResizeObserver(() => scheduleResize());
     resizeObs.observe(stageRef.value);
   }
-  window.addEventListener('transitionend', onLayoutTransitionEnd, true);
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('keyup', onKeyUp);
   window.addEventListener('blur', onWindowBlur);
@@ -902,15 +884,13 @@ onBeforeUnmount(() => {
   tileRenderer.scheduler.close();
   store.renderedLod = '';
   lastReady.clear();
-  window.removeEventListener('resize', applyResize);
+  window.removeEventListener('resize', scheduleResize);
   reducedMotion?.removeEventListener('change', onMotionChange);
   if (completionTimer !== null) clearTimeout(completionTimer);
   store.setCanvasAttached(false);
   store.setCursor(null);
   if(cursorFrame)cancelAnimationFrame(cursorFrame);
   if (resizeObs) resizeObs.disconnect();
-  if (resizeTimer !== null) { clearTimeout(resizeTimer); resizeTimer = null; }
-  window.removeEventListener('transitionend', onLayoutTransitionEnd, true);
   window.removeEventListener('keydown', onKeyDown);
   window.removeEventListener('keyup', onKeyUp);
   window.removeEventListener('blur', onWindowBlur);
@@ -1062,5 +1042,11 @@ function onMotionChange() { scheduleRender(); }
   width: 100%;
   height: 100%;
   pointer-events: none;
+}
+.stage.sidebar-resizing :is(.view-canvas, .draw-canvas) {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
 }
 </style>

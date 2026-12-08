@@ -50,6 +50,7 @@ export interface ChatMsg {
   toolCalls?: ToolUse[] | null;   // assistant 声明调用（content 常空）
   toolName?: string | null;        // tool 行：工具名
   ok?: boolean;                    // tool 行：成功/失败
+  errorClass?: string;
   detail?: string;                 // tool 行：结果摘要 / 失败原因
   data?: unknown;                  // tool 原始结构化返回（实时 SSE）
   durationMs?: number;
@@ -103,7 +104,7 @@ export function msgFromHistory(h: HistoryMsg): ChatMsg {
   }
   return {
     seq: h.seq, role: 'tool', content: '',
-    toolName: h.tool_name ?? null, toolCallId: h.tool_call_id, ok: h.ok,
+    toolName: h.tool_name ?? null, toolCallId: h.tool_call_id, ok: h.ok, errorClass: h.error_class,
     detail: h.content || (h.ok === true ? '调用成功' : h.ok === false ? '调用失败' : '结果未确认'),
     data,
   };
@@ -206,7 +207,7 @@ export function reduceChatSse(
         : (ev.error ?? '调用失败');
       return [...msgs, {
         seq: null, role: 'tool', content: '', toolName: ev.name, toolCallId: ev.id,
-        ok, detail, data: ev.data, durationMs: ev.duration_ms ?? undefined,
+        ok, detail, data: ev.data, durationMs: ev.duration_ms ?? undefined, errorClass: ev.error_class,
       }];
     }
 
@@ -453,7 +454,8 @@ export const useChatStore = defineStore('chat', () => {
               .map(m => [m.toolCallId, m]));
             messages.value = historyMessages(body, cfg).map(m => {
               const live = m.role === 'tool' ? liveResults.get(m.toolCallId) : undefined;
-              return live ? { ...m, data: m.data ?? live.data, durationMs: live.durationMs } : m;
+              return live ? { ...m, data: m.data ?? live.data, durationMs: live.durationMs,
+                errorClass: m.errorClass ?? live.errorClass } : m;
             });
             entry.resolved = true;
             clearStoredTurn(sid, entry.requestId);

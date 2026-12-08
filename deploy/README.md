@@ -1,7 +1,7 @@
 # sr_agent_platform 离线部署（阶段2 前端 + 阶段4 盘阵场景 API + 阶段5 平台 API）
 
 PAN 局部修复部署契约见 [pan_repair_contract.md](../docs/sr_code/pan_repair_contract.md)。
-后端更新包包含 `backend/` 与 `SR_code/variants/repair_sr.py`、`verify_sr_run.py`，须一并解压到应用根目录。
+后端更新包包含 `backend/` 与 `SR_code/variants/` 下的 SR 适配器、校验器及四个共享模块（`repair_samples.py`、`repair_tuning.py`、`repair_effect_metrics.py`、`repair_quality.py`）。重新打包后，用同版本部署脚本执行 `--check`；旧包缺少这些模块时应重新生成。
 适配层使用生产 SR Python 的 GDAL/NumPy，从完整生产名 `_NOSR.tif` 计算，旧 PAN 保留为 `PAN_old_latest.tif`，新结果发布为 `PAN.tif`。
 
 > 产物自包含、全离线，无任何 CDN/外网依赖。本包 = `dist/`（前端产物）+ `nginx.conf`

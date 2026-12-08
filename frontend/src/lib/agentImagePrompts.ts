@@ -58,7 +58,7 @@ export function agentImagePrompts(active: PromptImage, ordered: readonly PromptI
   const dn = '原始 DN 可读且配准后再量化偏移。';
 
   if (type === 'nosr' && hasSr) return [
-    { label: '对比 NOSR 与 SR', text: `对比当前 NOSR 与同组 SR 结果，检查清晰度提升、条带残留及 DN 偏移。${dn}` },
+    { label: '对比 NOSR 与 SR', text: `对比当前 NOSR 与同组 SR 结果，检查清晰度提升及 DN 偏移。${dn}` },
     { label: '复核修复伪影', text: '在同组 NOSR 与 SR 的对应区域复核边界、纹理和修复伪影，并给出质量验收意见。' },
   ];
 
@@ -69,7 +69,7 @@ export function agentImagePrompts(active: PromptImage, ordered: readonly PromptI
       ? `用${baseline}复核 DN 一致性。${dn}`
       : '如缺少同景对照或原始 DN，请标明 DN 一致性待核验。';
     return [
-      { label: '修复质量验收', text: `对当前 ${stage}进行质量验收，重点检查局部模糊、边界伪影及条带残留。${acceptance}` },
+      { label: '修复质量验收', text: `对当前 ${stage}进行质量验收，重点检查局部模糊、边界伪影。${acceptance}` },
       ...(baseline ? [{ label: '复核局部 DN', text: `对齐当前 ${stage}与${baseline}的对应区域，复核局部 DN 一致性。${dn}` }] : []),
     ];
   }
@@ -80,15 +80,15 @@ export function agentImagePrompts(active: PromptImage, ordered: readonly PromptI
       .some(value => /^(?:JX)?GF07[A-Z0-9]*(?:[_\s.]|$)/i.test(value ?? ''));
     const subject = gf07 && band(active) === 'PAN' ? '当前 GF07 PAN 影像' : '当前影像';
     return [
-      { label: '检查条带与模糊', text: `检查${subject}是否存在条带与局部模糊，结合同组 ${comparison}复核差异，优先保障修复前后 DN 一致性，并给出质量验收意见。${dn}` },
+      { label: '检查局部模糊', text: `检查${subject}是否存在局部模糊，结合同组 ${comparison}复核差异，优先保障修复前后 DN 一致性，并给出质量验收意见。${dn}` },
       { label: 'DN 一致性', text: `对齐当前影像与同组 ${comparison}，检查对应区域的局部 DN 偏移。${dn}` },
-      { label: hasSr || hasOld ? '复核修复伪影' : '复核条带差异', text: `对比当前影像与同组 ${comparison}的对应区域，检查条带、边界和纹理差异，指出需要人工复核的区域。` },
+      { label: hasSr || hasOld ? '复核修复伪影' : '复核纹理差异', text: `对比当前影像与同组 ${comparison}的对应区域，检查边界和纹理差异，指出需要人工复核的区域。` },
     ];
   }
 
   const subject = type === 'nosr' ? '当前 NOSR 影像' : band(active) === 'MSS' ? '当前 MSS 影像' : '当前影像';
   return [{
-    label: '检查条带与模糊',
-    text: `检查${subject}是否存在条带、局部模糊及其他明显质量问题，并给出修复建议和后续验收要点。如现有信息不足，请说明需要补充的截图或 ROI。`,
+    label: '检查局部模糊',
+    text: `检查${subject}是否存在局部模糊及其他明显质量问题，并给出修复建议和后续验收要点。如现有信息不足，请说明需要补充的截图或 ROI。`,
   }];
 }

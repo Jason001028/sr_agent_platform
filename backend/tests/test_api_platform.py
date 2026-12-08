@@ -320,6 +320,21 @@ class TestChat(PlatformBase):
         finally:
             peer.close()
 
+    def test_tool_outcome_codes_survive_the_sse_projection(self):
+        c = self.client()
+        sid = c.post("/api/chat/sessions").json()["session_id"]
+
+        def run(cfg, prompt, **kwargs):
+            for code in ("external_unknown", "not_executed"):
+                kwargs["on_step"]({"type": "tool_result", "id": code, "name": "run_sr",
+                                   "ok": False, "data": None, "error": "fixture", "error_class": code})
+            return {"ok": True, "answer": "ok"}
+
+        with mock.patch("backend.agent.loop.run_loop", side_effect=run):
+            response = c.post(f"/api/chat/sessions/{sid}/messages", json={"content": "hello", "stream": True})
+        events = [e for e in sse_events(response.text) if e["type"] == "tool_result"]
+        self.assertEqual([e["error_class"] for e in events], ["external_unknown", "not_executed"])
+
     def test_send_streams_full_event_sequence(self):
         c = self.client()
         sid = c.post("/api/chat/sessions").json()["session_id"]

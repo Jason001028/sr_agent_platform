@@ -286,6 +286,8 @@ def build_config_xml(params: dict, dataroot=None) -> str:
             add('RepairNOSRStage', json.dumps(params['nosr_stage'], sort_keys=True))
         if params.get("land_constraint"):
             add("LandConstraint", json.dumps(params["land_constraint"], sort_keys=True))
+        if params.get("repair_quality"):
+            add("RepairQuality", json.dumps(params["repair_quality"], sort_keys=True))
     if params.get("grid_align") is False:
         add("GridAlign", "false")
 
