@@ -2,8 +2,9 @@
 import { expect, it, vi } from 'vitest';
 import { createApp, h, nextTick, reactive } from 'vue';
 
-const state = vi.hoisted(() => ({ viewer: {} as any, eligible: vi.fn(), apply: vi.fn() }));
+const state = vi.hoisted(() => ({ viewer: {} as any, eligible: vi.fn(), apply: vi.fn(), discardMtfc: vi.fn() }));
 vi.mock('../../stores/viewer', () => ({ useViewerStore: () => state.viewer }));
+vi.mock('../../stores/imageRefresh', () => ({ useImageRefreshStore: () => ({ discardRestoredMtfc: state.discardMtfc }) }));
 vi.mock('../../lib/repairRestore', () => ({
   repairRestoreEligible: state.eligible, applyRepairRestore: state.apply,
 }));
@@ -35,21 +36,21 @@ it('stays light until the scene has a verified repair record', async () => {
 it('turns light green with a same-colour icon and restores after confirmation', async () => {
   const refreshFineTunedPan = vi.fn().mockResolvedValue(true);
   const showToast = vi.fn();
-  state.viewer = reactive({
-    activeRec: { id: 7, sceneId: 'scene', srcRev: 'rev', previewOnly: false, stageKind: 'input' },
-    refreshFineTunedPan, showToast,
-  });
+  const rec = { id: 7, sceneId: 'scene', srcRev: 'rev', sceneDir: '/scene', previewOnly: false,
+    stageKind: 'input', mtfcAdded: false };
+  state.viewer = reactive({ activeRec: rec, recs: [rec], refreshFineTunedPan, showToast });
   state.eligible.mockResolvedValue({ available: true, body: 'PAN.tif', backup: 'PAN_old_latest.tif',
-    receipt: '_SRREPAIR_x.json', archive: 'PAN_rejected_20260101000000.tif', revision: 'rev' });
+    receipt: '_SRREPAIR_x.json', archive: 'PAN_rejected_20260101000000.tif', revision: 'rev', mtfc_added: true });
   state.apply.mockResolvedValue({ body: 'PAN.tif', backup: 'PAN_old_latest.tif',
     archive: 'PAN_rejected_20260101000000.tif', receipt: '_SRRESTORE_x.json',
-    revision: 'rev-old', scene_id: 'scene' });
+    revision: 'rev-old', scene_id: 'scene', mtfc_reverted: true });
   const methods = { showModal: HTMLDialogElement.prototype.showModal, close: HTMLDialogElement.prototype.close };
   Object.assign(HTMLDialogElement.prototype, { showModal: vi.fn(), close: vi.fn() });
   const { app, host } = mount();
   try {
     const button = host.querySelector<HTMLButtonElement>('[data-e2e="restore-repair"]')!;
     await vi.waitFor(() => expect(button.disabled).toBe(false));
+    expect(state.viewer.activeRec.mtfcAdded).toBe(true);
     expect(button.classList.contains('restore-ready')).toBe(true);
     expect(button.querySelector('svg')).not.toBeNull();
     expect(button.textContent?.trim()).toBe('恢复现场');
@@ -61,6 +62,8 @@ it('turns light green with a same-colour icon and restores after confirmation', 
     confirm.click();
     await vi.waitFor(() => expect(state.apply).toHaveBeenCalledWith('scene', 'rev'));
     await vi.waitFor(() => expect(showToast).toHaveBeenCalled());
+    expect(state.viewer.activeRec.mtfcAdded).toBe(false);
+    expect(state.discardMtfc).toHaveBeenCalledWith('/scene');
     expect(refreshFineTunedPan).toHaveBeenCalledWith(7, {
       token: '', scene_id: 'scene', revision: 'rev-old', undo_available: false, version: null,
     });

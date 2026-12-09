@@ -12,7 +12,7 @@
  * `.name` 的 textContent 有 e2e 断言（按文件名找卡）：小标与文件名之间**不留空白文本
  * 节点**，`.fname` 只负责两行截断。
  */
-import { computed, ref, watch, onMounted, onUnmounted } from 'vue';
+import { computed, ref, watch, nextTick, onMounted, onUnmounted } from 'vue';
 import type { ComponentPublicInstance } from 'vue';
 import { useViewerStore } from '../stores/viewer';
 import type { ViewerRec } from '../stores/viewer';
@@ -24,6 +24,7 @@ import { isIntermediateStage } from '../lib/stage.js';
 import { cascadeDelay } from '../lib/motion.js';
 import FileListTools from './FileListTools.vue';
 import ImportTypePanel from './ImportTypePanel.vue';
+import { normDir } from '../stores/queue';
 import ImportAssociation from './ImportAssociation.vue';
 import FileListSpotlight from './FileListSpotlight.vue';
 import FileThumb from './FileThumb.vue';
@@ -32,7 +33,6 @@ import AppIcon from './AppIcon.vue';
 import FavoriteStar from './FavoriteStar.vue';
 import ExplorerButton from './ExplorerButton.vue';
 import { useImageRefreshStore } from '../stores/imageRefresh';
-import { normDir } from '../stores/queue';
 import { readTabState, writeTabState } from '../lib/tabState';
 import '../styles/sr-holo-card.css';
 
@@ -78,7 +78,7 @@ watch(() => Object.values(refresh.entries).map(e => `${e.recId}:${e.unread}:${e.
   }
 });
 function decorated(id: number) { return refresh.entries[id]?.unread || leaving.value.includes(id); }
-function groupOf(rec: { sceneDir?: string | null; lqPath?: string | null }) { return normDir(rec.sceneDir || rec.lqPath || ''); }
+function groupOf(rec: { sceneDir?: string | null; lqPath?: string | null }) { return store.imageGroupKey(rec.sceneDir || rec.lqPath); }
 const imageGroups = computed(() => {
   const groups = new Map<string | number, { key: string; recs: ViewerRec[] }>();
   // 收藏卡已经在前面，整组跟随首次出现的位置，避免标题和组员分离。
@@ -91,13 +91,48 @@ const imageGroups = computed(() => {
   }
   return [...groups.values()];
 });
+const mtfcGroups = computed(() => {
+  const keys = new Set(Object.values(refresh.entries)
+    .filter(entry => entry.result.mtfc_added)
+    .map(entry => store.imageGroupKey(entry.result.group)));
+  for (const rec of store.recs) if (rec.mtfcAdded) keys.add(groupOf(rec));
+  keys.delete('');
+  return keys;
+});
 const visibleGroupHeaders = computed(() => {
-  const refreshed = new Set(Object.values(refresh.entries).map(e => normDir(e.result.group || '')));
+  const refreshed = new Set(Object.values(refresh.entries).map(e => store.imageGroupKey(e.result.group)));
   // 已操作的组删到只剩一张时，保留标题，展开时列表位置不突变。
   return new Set(imageGroups.value.filter(({ key, recs }) =>
-    key && (recs.length > 1 || refreshed.has(key) || closedGroups.value.includes(key) || groupEntrances.value.has(key))
+    key && (recs.length > 1 || mtfcGroups.value.has(key) || store.serialOpenedGroup?.key === key || refreshed.has(key)
+      || closedGroups.value.includes(key) || groupEntrances.value.has(key))
   ).map(group => group.key));
 });
+function groupRefreshCount(recs: ViewerRec[]) {
+  return [...new Set(recs.map(rec => rec.sceneDir || rec.lqPath || ''))]
+    .reduce((count, dir) => count + refresh.groupCount(dir), 0);
+}
+
+const serialHighlight = ref('');
+let serialHighlightTimer: ReturnType<typeof setTimeout>;
+onUnmounted(() => clearTimeout(serialHighlightTimer));
+watch(() => store.serialOpenedGroup, async group => {
+  clearTimeout(serialHighlightTimer);
+  serialHighlight.value = '';
+  if (!group || store.sidebarCollapsed) return;
+  await nextTick();
+  const header = Array.from(scrollEl.value?.querySelectorAll<HTMLElement>('[data-image-group]') ?? [])
+    .find(element => element.dataset.imageGroup === group.key);
+  if (!header || store.sidebarCollapsed) return;
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const sidebar = scrollEl.value;
+  if (sidebar) sidebar.scrollTo({
+    top: sidebar.scrollTop + header.getBoundingClientRect().top - sidebar.getBoundingClientRect().top - 90,
+    behavior: reducedMotion ? 'instant' : 'smooth',
+  });
+  serialHighlight.value = group.key;
+  serialHighlightTimer = setTimeout(() => { serialHighlight.value = ''; }, 1400);
+});
+
 function toggleGroup(group: string) {
   if (closedGroups.value.includes(group)) {
     closedGroups.value = closedGroups.value.filter(g => g !== group);
@@ -385,12 +420,14 @@ function linkTitle(rec: ViewerRec): string {
         v-if="visibleGroupHeaders.has(group.key)"
         type="button"
         class="refresh-group"
-        :class="{ 'group-active': group.recs.some(rec => rec.id === store.activeId) }"
+        :data-image-group="group.key"
+        :class="{ 'serial-highlight': serialHighlight === group.key, 'group-active': group.recs.some(rec => rec.id === store.activeId) }"
         :aria-expanded="!closedGroups.includes(group.key)"
         @click="toggleGroup(group.key)"
       >
         <span>影像组 {{ String(store.sceneOrdinalOf(group.recs.find(rec => rec.sceneDir) ?? group.recs[0], group.key)).padStart(2, '0') }} · {{ group.recs.length }} 张</span>
-        <span v-if="refresh.groupCount(group.key)" class="refresh-group-count">{{ refresh.groupCount(group.key) }} 张新图</span>
+        <span v-if="mtfcGroups.has(group.key)" class="mtfc-badge">已补MTFC标签</span>
+        <span v-if="groupRefreshCount(group.recs)" class="refresh-group-count">{{ groupRefreshCount(group.recs) }} 张新图</span>
         <span class="group-chevron" aria-hidden="true"></span>
       </button>
       <div
@@ -511,7 +548,7 @@ function linkTitle(rec: ViewerRec): string {
               <span class="sr-refresh-card__subtitle">SR 已完成 · 可查看新图</span>
               <button type="button" class="refresh-open" :disabled="refresh.opening !== null" @click.stop="refresh.open(rec.id)">{{ refresh.opening === rec.id ? '加载中…' : '查看新图' }}</button>
             </template>
-            <span v-else-if="refresh.preparing[groupOf(rec)]" class="status muted">成果准备中</span>
+            <span v-else-if="refresh.preparing[normDir(rec.sceneDir || rec.lqPath || '')]" class="status muted">成果准备中</span>
             <Transition v-else-if="rec.pending || rec.resolvingSource || rec.card" name="standby-status">
               <span :key="thumbnailStatus(rec)" class="status standby-status" :data-phase="thumbnailPhase(rec)"
                 :title="rec.pendingError || rec.linkNote || rec.status">{{ thumbnailStatus(rec) }}</span>
@@ -728,8 +765,10 @@ function linkTitle(rec: ViewerRec): string {
   background: var(--accent-soft);
   color: var(--ink);
 }
+.refresh-group.serial-highlight { box-shadow: inset 0 0 0 2px var(--tb-active-border); }
 .refresh-group:focus-visible { outline: 2px solid var(--accent-3); outline-offset: -2px; }
 .refresh-group-count { margin-left: auto; color: var(--accent-deep); font-size: 12px; }
+.mtfc-badge { flex: none; padding: 1px 5px; border-radius: 4px; background: var(--accent-soft); color: var(--accent-deep); font-size: 11px; }
 .group-chevron {
   width: 6px;
   height: 6px;

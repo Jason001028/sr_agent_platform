@@ -258,10 +258,10 @@ function toggleFavorite(): void {
 }
 .ft-btn:disabled { opacity: .4; cursor: default; }
 .ft-separator{flex:none;width:1px;height:16px;margin:0 3px;background:var(--line,#d8e4df)}
-.ft-btn.ft-annotations{width:32px;height:32px;flex:none;background:#eef0ef;transition:background-color 150ms,border-color 150ms}
-.ft-btn.ft-annotations.annotations-visible{background:#e5f2ee;border-color:#d0e5dd}
-.ft-btn.ft-annotations:hover{background:#e0e6e3;border-color:#c6d5ce}
-.ft-btn.ft-annotations.annotations-visible:hover{background:#d9ece5;border-color:#b5d4c7}
+.ft-btn.ft-annotations{width:32px;height:32px;flex:none;background:var(--surface-2);transition:background-color 150ms,border-color 150ms}
+.ft-btn.ft-annotations.annotations-visible{background:var(--tb-active-bg);border-color:var(--tb-active-border)}
+.ft-btn.ft-annotations:hover{background:var(--tb-hover);border-color:var(--tb-border)}
+.ft-btn.ft-annotations.annotations-visible:hover{background:color-mix(in srgb, var(--tb-active-bg), var(--tb-active-border) 20%);border-color:var(--tb-active-border)}
 .ft-layers{position:relative;flex:none}
 .ft-layer-button{width:32px;height:32px}
 .ft-layer-menu{position:absolute;right:0;top:calc(100% + 8px)}

@@ -173,9 +173,10 @@ async function main() {
     }, rows[0]);
   }
   async function move(x, y, zoom = false) {
-    await page.evaluate(({x,y,zoom}) => {
+    await page.evaluate(async ({x,y,zoom}) => {
       const s = window.imageOpenTest.store;
       s.zoomNative();
+      while (s.viewAnimating) await new Promise(requestAnimationFrame);
       const pane = s.panes[0], r = pane.rec;
       const scale = pane.view.scale * (zoom ? .5 : 1);
       s.setPaneView('A', { scale, ox: pane.rect.w / 2 - x * r.thumb.width / r.W * scale,

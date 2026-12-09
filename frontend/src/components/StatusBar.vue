@@ -34,6 +34,8 @@ const status = computed(() => {
   if (ov.visible && ov.title) {
     return { text: ov.title + (ov.bar ? ' ' + ov.progress + '%' : ''), cls: '' };
   }
+  if (store.nativeDetail === 'loading') return { text: '原生 1:1 · 正在加载原生细节', cls: '' };
+  if (store.nativeDetail === 'ready') return { text: '原生 1:1 · L0 已就绪', cls: 'ok' };
   if (store.drawMode) {
     const tool = TOOL_LABEL[store.drawTool] ?? store.drawTool;
     const pts = store.pendingPts;

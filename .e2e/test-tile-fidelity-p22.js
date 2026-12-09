@@ -27,6 +27,7 @@ async function main() {
       const s=f.store, rec=s.activeRec;
       if (!rec.tileSource.info.displayProfiles) throw Error('Missing display profiles');
       s.zoomNative();
+      while (s.viewAnimating) await new Promise(requestAnimationFrame);
       const p=s.panes[0], v=p.view;
       s.setPaneView('A',{scale:v.scale,ox:p.rect.w/2-(24576+512)*rec.thumb.width/rec.W*v.scale,
         oy:p.rect.h/2-(24576+490)*rec.thumb.height/rec.H*v.scale});
@@ -80,6 +81,7 @@ async function main() {
         await new Promise(requestAnimationFrame);
       }
       s.zoomNative();
+      while (s.viewAnimating) await new Promise(requestAnimationFrame);
       let previous=performance.now();
       for(let i=0;i<120;i++){
         const at=await new Promise(requestAnimationFrame);

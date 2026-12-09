@@ -139,9 +139,10 @@ async function main() {
     await install(page);
     const opened = await page.evaluate(async row => window.imageOpenTest.openScene(row), rows[0]);
     assert.equal(opened, '');
-    const start = await page.evaluate(() => {
+    const start = await page.evaluate(async () => {
       const s = window.imageOpenTest.store;
       s.zoomNative();
+      while (s.viewAnimating) await new Promise(requestAnimationFrame);
       const { rect, rec, view } = s.panes[0];
       s.setPaneView('A', { scale: view.scale,
         ox: rect.w / 2 - 24576 * rec.thumb.width / rec.W * view.scale,

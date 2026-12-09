@@ -216,8 +216,8 @@ function maskRefusal(reg: DiffRegion) {
 .dc-row .dc-actions{margin:4px 0}
 .dc-evidence{font-size:12px;line-height:18px;color:var(--ink-sub);overflow-wrap:anywhere}
 .dc-evidence p{margin:3px 0}
-.dc-act-primary:enabled{background:var(--accent-deep);border-color:var(--accent-deep);color:#fff}
-.dc-act-primary:hover:enabled{background:#176562}
+.dc-act-primary:enabled{background:var(--tb-primary);border-color:var(--tb-primary);color:var(--tb-primary-fg)}
+.dc-act-primary:hover:enabled{background:var(--tb-primary-hover)}
 .diff-cand :is(button, input, summary):focus-visible,.diff-cand:focus-visible{outline:2px solid var(--accent-deep);outline-offset:2px}
 .dc-note{margin:6px 0 0;font-size:12px;line-height:18px;color:var(--ink-sub)}
 .dc-warn{margin-top:6px;font-size:10px;line-height:15px;color:var(--ink-sub)}

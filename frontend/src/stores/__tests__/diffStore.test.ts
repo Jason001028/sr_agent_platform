@@ -12,7 +12,7 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { nextTick, reactive } from 'vue';
 import { createPinia, setActivePinia } from 'pinia';
 
-const mocks = vi.hoisted(() => ({ viewer: null as any, api: vi.fn(), siblings: vi.fn() }));
+const mocks = vi.hoisted(() => ({ viewer: null as any, api: vi.fn(), siblings: vi.fn(), clip: vi.fn(), checkWater: vi.fn() }));
 
 vi.mock('../viewer', () => ({ useViewerStore: () => mocks.viewer }));
 vi.mock('../../lib/api.js', () => ({
@@ -20,6 +20,10 @@ vi.mock('../../lib/api.js', () => ({
   apiSceneSiblings: (...args: unknown[]) => mocks.siblings(...args),
 }));
 vi.mock('../../lib/scene.js', () => ({ loadSrConfig: () => ({}) }));
+vi.mock('../../lib/mssWater', () => ({
+  clipToPanWater: (...args: unknown[]) => mocks.clip(...args),
+  checkPanWater: (...args: unknown[]) => mocks.checkWater(...args),
+}));
 
 import { useDiffStore } from '../diff';
 import { agentRepairSettings, DEFAULT_AGENT_REPAIR_SETTINGS } from '../../lib/agentRepairSettings';
@@ -340,6 +344,8 @@ beforeEach(() => {
   agentRepairSettings.value = { ...DEFAULT_AGENT_REPAIR_SETTINGS };
   mocks.api.mockReset();
   mocks.siblings.mockReset();
+  mocks.clip.mockReset();
+  mocks.checkWater.mockReset();
   mocks.siblings.mockResolvedValue({ items: [], tourItems: [] });
   holdImages = false;
   imageQueue.length = 0;
@@ -388,6 +394,38 @@ async function readyAuto() {
 }
 
 describe('automatic polygon staging and identity isolation', () => {
+  it('publishes only clipped polygons using source-grid coordinates and rechecks the water revision', async () => {
+    const d = await readyAuto();
+    const v = mocks.viewer;
+    agentRepairSettings.value.water_only = true;
+    agentRepairSettings.value.water_safety_px = 3;
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
+    const clipped = [[6, 6], [10, 6], [11, 10], [6, 11]];
+    mocks.clip.mockResolvedValue({ policy: 'water-intersection-v1', water_revision: 'mask-v1',
+      polygons: [{ candidate: 0, points: clipped }] });
+    expect(await d.autoDraw()).toBe(true);
+    expect(mocks.clip.mock.calls[0].slice(3, 6)).toEqual([[[[4, 4], [15, 4], [15, 15], [4, 15]]], 3, false]);
+    expect(mocks.checkWater.mock.calls[0][2]).toBe('mask-v1');
+    const result = v.addMaskPolygonBatch.mock.calls[0][1][0];
+    const { W, H, thumb } = v.recs[0];
+    expect(result.map(([x, y]: [number, number]) => thumbToOrig(x, y, W, H, thumb.width, thumb.height))).toEqual(clipped);
+    expect(result.autoDiff.parameter_version).toBe('water-intersection-v1');
+  });
+
+  it.each(['unaligned', 'empty', 'changed'])('never draws unverified water candidates (%s)', async reason => {
+    const d = await readyAuto();
+    const v = mocks.viewer;
+    agentRepairSettings.value.water_only = true;
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
+    mocks.clip.mockResolvedValue({ policy: 'water-intersection-v1', water_revision: 'mask-v1',
+      polygons: reason === 'empty' ? [] : [{ candidate: 0, points: [[6, 6], [10, 6], [10, 10], [6, 10]] }] });
+    if (reason === 'unaligned') mocks.clip.mockRejectedValue(new Error('PAN 水体掩膜未对齐'));
+    if (reason === 'changed') mocks.checkWater.mockRejectedValue(new Error('PAN 水体掩膜已变更'));
+    expect(await d.autoDraw()).toBe(false);
+    expect(v.addMaskPolygonBatch).not.toHaveBeenCalled();
+    expect(v.showToast).toHaveBeenCalled();
+  });
+
   it.each(['PAN-A', 'PAN-B', 'both-missing'])('draws confirmed input without a tour certificate (%s)', async mode => {
     const d = await readyAuto();
     const v = mocks.viewer;
@@ -405,6 +443,7 @@ describe('automatic polygon staging and identity isolation', () => {
     vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
     expect(await d.autoDraw()).toBe(true);
     expect(v.addMaskPolygonBatch).toHaveBeenCalledTimes(1);
+    expect(mocks.clip).not.toHaveBeenCalled();
     expect(v.addMaskPolygonBatch.mock.calls[0][0]).toBe(1);
     expect(mocks.siblings).toHaveBeenCalledTimes(2); // staging and final commit
   });

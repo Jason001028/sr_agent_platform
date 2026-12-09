@@ -108,10 +108,11 @@ async function instrument(page) {
 
 async function verifyNative(page) {
   const target = 24576;
-  const start = await page.evaluate(target => {
+  const start = await page.evaluate(async target => {
     const s = window.imageOpenTest.store;
     const start = performance.now();
     s.zoomNative();
+    while (s.viewAnimating) await new Promise(requestAnimationFrame);
     const pane = s.panes[0], r = pane.rec, v = pane.view;
     s.setPaneView('A', {scale:v.scale, ox:pane.rect.w/2-target*r.thumb.width/r.W*v.scale,
       oy:pane.rect.h/2-target*r.thumb.height/r.H*v.scale});
@@ -195,7 +196,10 @@ async function configure(page, mode, row, other) {
       await s.openPreviewPair(image.id, small.id);
       s.splitLinked = true;
     }
-    if (mode !== 'fit' && mode !== 'tour') s.zoomNative();
+    if (mode !== 'fit' && mode !== 'tour') {
+      s.zoomNative();
+      while (s.viewAnimating) await new Promise(requestAnimationFrame);
+    }
     if (mode === 'mid') {
       const r = s.panes[0].rect;
       s.onWheel(r.w / 2,r.h / 2,.25);

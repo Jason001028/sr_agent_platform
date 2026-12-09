@@ -10,7 +10,7 @@ afterEach(()=>{app.unmount();root.remove();document.querySelectorAll('.settings-
 it('opens one compact panel, saves switches and chooses the inspection instruction',async()=>{
  root.querySelector<HTMLButtonElement>('button')!.click();await nextTick();
  const panel=document.querySelector<HTMLElement>('.settings-panel')!;
- expect(panel.querySelectorAll('[role=switch]')).toHaveLength(6);
+ expect(panel.querySelectorAll('[role=switch]')).toHaveLength(7);
  const maskSwitch=panel.querySelector<HTMLButtonElement>('[data-e2e=agent-auto-approve-mask]')!;
  expect(maskSwitch.getAttribute('aria-checked')).toBe('true');
  maskSwitch.click();await nextTick();
@@ -33,6 +33,17 @@ it('opens one compact panel, saves switches and chooses the inspection instructi
  expect(buildAgentRepairPrompt()).toContain('检测方法=结构差异 SSIM');
  panel.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await nextTick();
  expect(root.querySelector('button')!.getAttribute('aria-expanded')).toBe('false');
+});
+it('saves the water-only slider and the PAN shoreline distance',async()=>{
+ root.querySelector<HTMLButtonElement>('button')!.click();await nextTick();
+ const toggle=document.querySelector<HTMLButtonElement>('[data-e2e=agent-water-only]')!;
+ expect(toggle.getAttribute('aria-checked')).toBe('false');
+ expect(document.querySelector('#agent-water-safety')).toBeNull();
+ toggle.click();await nextTick();
+ const distance=document.querySelector<HTMLSelectElement>('#agent-water-safety')!;
+ expect(distance.value).toBe('2');
+ distance.value='4';distance.dispatchEvent(new Event('change'));await nextTick();
+ expect(JSON.parse(localStorage.getItem(AGENT_REPAIR_SETTINGS_KEY)!)).toMatchObject({water_only:true,water_safety_px:4});
 });
 it('defaults the mask drawing strategy to balanced and persists a change',async()=>{
  root.querySelector<HTMLButtonElement>('button')!.click();await nextTick();

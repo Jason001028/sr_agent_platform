@@ -145,14 +145,14 @@ function zoomTo(zoom: number) { wheelMotion.cancel(); views.value = [{ zoom, x: 
 .fine-divider::before{content:'';position:absolute;left:8px;top:0;bottom:0;width:2px;background:#e6fff8}
 .fine-divider::after{content:'';position:absolute;left:2px;top:50%;width:14px;height:22px;border-radius:5px;background:#e6fff8}
 .fine-view-tools{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin:11px 0}
-.fine-view-tools button{cursor:pointer;font:inherit;color:inherit;background:#f0f6f2;border:1px solid #d7e4dd;padding:5px 12px}
-.fine-segments{display:flex;overflow:hidden;border:1px solid #d7e4dd;border-radius:10px}
+.fine-view-tools button{cursor:pointer;font:inherit;color:inherit;background:var(--tb-bg);border:1px solid var(--tb-border);padding:5px 12px}
+.fine-segments{display:flex;overflow:hidden;border:1px solid var(--tb-border);border-radius:10px}
 .fine-segments button{border:0;min-width:62px}
-.fine-segments button[aria-pressed="true"]{color:white;background:#183f39}
+.fine-segments button[aria-pressed="true"]{color:var(--tb-primary-fg);background:var(--tb-primary)}
 .fine-view-tools label{display:flex;align-items:center;gap:7px;cursor:pointer;font-size:13px}
-.fine-view-tools input{appearance:none;width:29px;height:16px;border-radius:9px;background:#b4c4bb;position:relative;cursor:pointer;margin:0}
-.fine-view-tools input::before{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:white;transition:transform 150ms ease}
-.fine-view-tools input:checked{background:#168273}.fine-view-tools input:checked::before{transform:translateX(13px)}
+.fine-view-tools input{appearance:none;width:29px;height:16px;border-radius:9px;background:var(--tb-active-border);position:relative;cursor:pointer;margin:0}
+.fine-view-tools input::before{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--tb-primary-fg);transition:transform 150ms ease}
+.fine-view-tools input:checked{background:var(--tb-primary)}.fine-view-tools input:checked::before{transform:translateX(13px)}
 .fine-view-tools input:disabled{opacity:.65;cursor:default}.fine-zoom{margin-left:auto;display:flex;gap:5px}.fine-zoom button{border-radius:6px}
 @media(prefers-reduced-motion:reduce){.fine-view-tools input::before{transition:none}}
 </style>

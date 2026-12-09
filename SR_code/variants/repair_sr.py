@@ -5,6 +5,7 @@ Inference runs in a private scene with an independent NOSR copy. Original PAN,
 NOSR and metadata are untouched until a validated candidate is published.
 """
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import hashlib
@@ -26,10 +27,65 @@ import threading
 import time
 import traceback
 import xml.etree.ElementTree as ET
+from xml.dom import Node, minidom
 
 MODE = 'pan-nosr-v1'
 REPAIR_BRIGHTNESS_DN_LIMIT = 65535
 _GF07_SCENE_RE = re.compile(r'(?:JX)?GF07[A-Z0-9]*_', re.IGNORECASE)
+_MTFC_SCENE_RE = re.compile(r'(?:(?:JX)?GF|(?:JL\d+)?KF)\d[A-Z0-9]*[_\s]', re.IGNORECASE)
+
+
+def prepare_mtfc(scene):
+    """Return original bytes, updated bytes and receipt data for a missing tag."""
+    if not _MTFC_SCENE_RE.match(scene.name):
+        return None
+    meta = scene / (scene.name + '_meta.xml')
+    if meta.is_symlink():
+        raise ValueError('Cannot update symlinked scene metadata')
+    original = meta.read_bytes()
+    document = minidom.parseString(original)
+    sections = document.getElementsByTagName('ProcessInfo')
+    if sections:
+        section = sections[0]
+    else:
+        section = document.createElement('ProcessInfo')
+        document.documentElement.appendChild(section)
+    children = [node for node in section.childNodes if node.nodeType == Node.ELEMENT_NODE]
+    if any(node.tagName == 'MtfCompensation' for node in children):
+        return None
+    bias = next((node for node in children if node.tagName == 'AbsCalibrationBias'), None)
+    geometry = next((node for node in children if node.tagName == 'GeometricCalibrationInfo'), None)
+    tag = document.createElement('MtfCompensation')
+    tag.appendChild(document.createTextNode('NO'))
+    if bias is not None:
+        following = bias.nextSibling
+        if following is not None and following.nodeType == Node.TEXT_NODE and not following.data.strip():
+            section.insertBefore(following.cloneNode(False), following)
+        section.insertBefore(tag, following)
+    else:
+        section.insertBefore(tag, geometry)
+        if geometry is not None and tag.previousSibling is not None:
+            whitespace = tag.previousSibling
+            if whitespace.nodeType == Node.TEXT_NODE and not whitespace.data.strip():
+                section.insertBefore(whitespace.cloneNode(False), geometry)
+    updated = document.toxml(encoding=document.encoding or 'utf-8')
+    return original, updated, {
+        'original': base64.b64encode(original).decode('ascii'),
+        'updated_sha256': hashlib.sha256(updated).hexdigest(),
+    }
+
+
+def replace_scene_meta(path, content):
+    """Replace metadata atomically on the scene filesystem."""
+    with tempfile.NamedTemporaryFile(dir=str(path.parent), prefix='.mtfc-', delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        temporary.write_bytes(content)
+        shutil.copymode(str(path), str(temporary))
+        os.replace(str(temporary), str(path))
+    finally:
+        if temporary.exists():
+            temporary.unlink()
 
 #: Inference card, fixed. Slurm injects an integer CUDA_VISIBLE_DEVICES without
 #: binding the device, so every job lands on card 0, where the LLM service
@@ -1080,6 +1136,8 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None, warm_idle=0):
             raise ValueError('Backup appeared during inference; nothing published: '
                              + str(existing_backup))
         repair_timing('verify_publish_inputs', started)
+        mtfc = prepare_mtfc(scene)
+        meta_path = scene / meta
         # Reserve backup without overwriting, then atomically replace the body.
         started = time.monotonic()
         os.link(str(body), str(backup))
@@ -1105,8 +1163,21 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None, warm_idle=0):
             receipt['land_constraint'] = proof
         target = receipt_path(config)
         temporary = work / 'receipt.json'
-        temporary.write_text(json.dumps(receipt), encoding='utf-8')
-        os.replace(str(temporary), str(target))
+        meta_written = False
+        try:
+            if mtfc is not None:
+                original, updated, receipt['mtfc'] = mtfc
+                if meta_path.read_bytes() != original:
+                    raise ValueError('Scene metadata changed before publication')
+                replace_scene_meta(meta_path, updated)
+                meta_written = True
+            temporary.write_text(json.dumps(receipt), encoding='utf-8')
+            os.replace(str(temporary), str(target))
+        except BaseException:
+            if meta_written:
+                replace_scene_meta(meta_path, original)
+            os.replace(str(backup), str(body))
+            raise
         # The success log is written only after publication and receipt persistence.
         log = debug / (body_stem + '_SRLOG.txt')
         note = ('Repair GPU: ' + gpu_note + '\n') if gpu_note else ''

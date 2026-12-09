@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
 import { useViewerStore } from '../stores/viewer';
+import { useImageRefreshStore } from '../stores/imageRefresh';
 import { applyRepairRestore, repairRestoreEligible, type RepairRestoreState } from '../lib/repairRestore';
 import rotateIcon from '../../icon/rotate-ccw.svg?raw';
 
 const viewer = useViewerStore();
+const refresh = useImageRefreshStore();
 const state = ref<RepairRestoreState | null>(null);
 const checking = ref(false);
 const busy = ref(false);
@@ -35,7 +37,11 @@ watch([
   cleanup(() => request.abort());
   checking.value = true;
   void repairRestoreEligible(rec.sceneId, rec.srcRev, request.signal)
-    .then(result => { if (!request.signal.aborted) state.value = result; })
+    .then(result => {
+      if (request.signal.aborted) return;
+      state.value = result;
+      rec.mtfcAdded = result.mtfc_added === true;
+    })
     .catch(() => { /* Keep the light default while the record cannot be verified. */ })
     .finally(() => { if (!request.signal.aborted) checking.value = false; });
 }, { immediate: true });
@@ -61,6 +67,13 @@ async function confirmRestore() {
   error.value = '';
   try {
     const result = await applyRepairRestore(rec.sceneId, rec.srcRev);
+    if (result.mtfc_reverted) {
+      const directory = rec.sceneDir || rec.lqPath;
+      for (const card of viewer.recs) {
+        if (card === rec || (directory && (card.sceneDir || card.lqPath) === directory)) card.mtfcAdded = false;
+      }
+      if (directory) refresh.discardRestoredMtfc(directory);
+    }
     confirming.value = false;
     dialog.value?.close();
     state.value = { available: false, reason: '修复前本体已恢复' };
@@ -99,6 +112,7 @@ async function confirmRestore() {
         当前超分产物将归档为 <strong>{{ state?.archive }}</strong>，修复前本体将从
         <strong>{{ state?.backup }}</strong> 恢复为 <strong>{{ state?.body }}</strong>。
       </p>
+      <p v-if="state?.mtfc_added" class="restore-copy">本次补写的 MTFC 标签也会随元数据一并撤回。</p>
       <p class="restore-warn">恢复后当前超分结果不再作为本体；归档文件保留在场景目录，可人工核对。</p>
       <p v-if="error" role="alert" class="restore-error">{{ error }}</p>
       <footer class="restore-actions">

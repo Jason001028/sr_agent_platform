@@ -384,7 +384,7 @@ onUnmounted(() => {
   border: none; border-radius: var(--r-ctrl);
   background: var(--accent-grad); color: #fff; cursor: pointer; font-size: 13px;
   font-weight: 500; font-family: inherit;
-  box-shadow: 0 2px 6px rgba(45, 164, 162, 0.22);
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--accent-deep) 22%, transparent);
   transition: filter var(--motion-hover) var(--ease-standard);
 }
 .btn:hover { filter: brightness(1.05); }
@@ -419,7 +419,7 @@ onUnmounted(() => {
   transition: border-color var(--motion-hover) var(--ease-standard), box-shadow var(--motion-hover) var(--ease-standard), background var(--motion-hover) var(--ease-standard);
 }
 .qp-cell input::placeholder { color: var(--ink-faint); }
-.qp-cell input:focus { border-color: var(--accent-3); background: var(--surface); box-shadow: 0 0 0 3px rgba(45, 164, 162, 0.14); }
+.qp-cell input:focus { border-color: var(--accent-3); background: var(--surface); box-shadow: 0 0 0 3px color-mix(in srgb, var(--tb-focus) 14%, transparent); }
 .qp-cell input[type="checkbox"] { accent-color: var(--accent-3); width: 15px; height: 15px; }
 .qp-submit-row { display: flex; align-items: center; gap: 10px; margin-top: 16px; }
 .qp-submit-row .btn { height: 36px; padding: 0 22px; }
@@ -458,7 +458,7 @@ onUnmounted(() => {
 .qp-tbl td.params { width: 30%; max-width: 0; }
 .qp-param-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .qp-tbl td.empty { color: var(--ink-sub); padding: 22px; text-align: center; }
-.qp-tbl tbody tr:hover td { background: #fafcfa; }
+.qp-tbl tbody tr:hover td { background: var(--surface-2); }
 /* 新插入的行淡入；移除立即生效（不改行的生命周期，按行读取的回归不会被残行干扰）。 */
 .qp-row { animation: qp-row-in var(--motion-fade) var(--ease-enter); }
 @keyframes qp-row-in {
@@ -473,7 +473,7 @@ onUnmounted(() => {
   border: 1px solid transparent;
 }
 .st-pending { background: var(--warn-bg); color: var(--warn); border-color: var(--warn-line); }
-.st-run { background: var(--accent-soft); color: var(--accent-deep); border-color: rgba(61,169,164,0.3); }
+.st-run { background: var(--accent-soft); color: var(--accent-deep); border-color: var(--tb-active-border); }
 .st-ok { background: var(--ok-bg); color: var(--ok); border-color: var(--ok-line); }
 .st-fail { background: var(--err-bg); color: var(--err); border-color: var(--err-line); }
 .failure-tag { cursor: pointer; font-family: inherit; }

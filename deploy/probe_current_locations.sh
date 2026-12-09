@@ -207,7 +207,7 @@ if [ -d "$BUNDLE" ]; then
 fi
 
 if [ -n "$APP" ]; then
-  show_file "$APP/SR_code/variants/repair_sr.py" "repair adapter" "291e779c3a4d147e022e9a95d62c207a34b5a2e29474ea05f0b1a8fe3ee8547b"
+  show_file "$APP/SR_code/variants/repair_sr.py" "repair adapter" "c507ae959ff04a28381546124cbff08dd1babb999d63932c9f0232d62d0e20ec"
   show_file "$APP/SR_code/variants/verify_sr_run.py" "app verifier" "9d63c8145eb8cc6090fadc5c6ff853106fcfdd99635b027fd4c405ae5d9aac06"
   if [ -f "$APP/SR_code/variants/code_0817_prod_slurm.py" ]; then
     show_file "$APP/SR_code/variants/code_0817_prod_slurm.py" "app variant copy" "041bea73b36f6e3c8289d4e4c029c5fe492cbd09502a178c5f1d9798287474a9"

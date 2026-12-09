@@ -37,10 +37,14 @@ def discover(task, root):
     aliases = [row["id"]] + ([scene_id(row["rel"])] if row.get("rel") else [])
     ready = bool(row.get("W") and row.get("H"))
     kind = "input" if params.get("repair") else "product"
+    mtfc_added = False
+    if kind == "input":
+        from backend.services.repair_restore import inspect_scene
+        mtfc_added = inspect_scene(source.parent).get("mtfc_added", False)
     return {**base, "state": "ready" if ready else "preparing",
             "note": "新成果就绪" if ready else "成果准备中",
             "version": row["id"] + "|" + revision, "row": row, "aliases": aliases,
-            "group": source.parent.as_posix(), "kind": kind,
+            "group": source.parent.as_posix(), "kind": kind, "mtfc_added": mtfc_added,
             "source": source.as_posix(), "finished_at": task.get("finished_at") or task.get("updated_at")}
 
 

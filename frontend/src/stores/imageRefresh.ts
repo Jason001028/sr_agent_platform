@@ -169,6 +169,13 @@ export const useImageRefreshStore = defineStore('imageRefresh', () => {
     finally { opening.value = null; void warm(); }
   }
   function groupCount(group: string) { return Object.values(entries.value).filter(e => e.unread && normDir(e.result.group || '') === normDir(group)).length; }
+  function discardRestoredMtfc(directory: string) {
+    for (const [id, entry] of Object.entries(entries.value)) {
+      if (!entry.result.mtfc_added || normDir(entry.result.group || '') !== normDir(directory)) continue;
+      if (entry.result.version) dismissed.add(entry.result.version);
+      delete entries.value[Number(id)];
+    }
+  }
   function onVisibility() { if (document.hidden) warmController?.abort(); else { void scan(true); void warm(); } }
   async function pollRefresh() {
     const viewer = useViewerStore(), queue = useQueueStore();
@@ -194,5 +201,5 @@ export const useImageRefreshStore = defineStore('imageRefresh', () => {
     document.addEventListener('visibilitychange', onVisibility);
   }
   function stop() { active = false; stopWatch?.(); if (poll) clearInterval(poll); warmController?.abort(); document.removeEventListener('visibilitychange', onVisibility); }
-  return { entries, preparing, errors, opening, unreadCount, visibleIds, nearIds, accept, scan, setVisible, open, groupCount, start, stop };
+  return { entries, preparing, errors, opening, unreadCount, visibleIds, nearIds, accept, scan, setVisible, open, groupCount, discardRestoredMtfc, start, stop };
 });

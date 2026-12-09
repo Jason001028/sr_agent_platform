@@ -89,7 +89,7 @@ import { withRequestDeadline } from '../lib/signals';
 import type { PreviewAsset } from '../lib/imageOpen';
 import { IMPORT_SERIALS, IMPORT_TYPES, importFamily, readImportTypes, saveImportTypes, SHORT_IMPORT_TIFF } from '../lib/importTypes';
 import type { ImportSelection, ImportSerial, ImportType } from '../lib/importTypes';
-import { importRevisionKey, isImportCandidate, prepareImportBatch } from '../lib/viewerImport';
+import { importRevisionKey, isImportCandidate, prepareImportBatch, productionGroupName } from '../lib/viewerImport';
 import type { ImportCard, ImportSource } from '../lib/viewerImport';
 import type { LocalPixels, LocalSourceInfo } from '../lib/localDecodeWorker';
 import { wholeJpegFits } from '../lib/progressivePreview';
@@ -113,6 +113,7 @@ export type DrawTool = 'rect' | 'polygon' | 'wand' | 'del';
 
 /** 一条解码记录（HTML rec 直译；thumb/src/stats 为 markRaw 重字段） */
 export interface ViewerRec {
+  mtfcAdded?: boolean;
   displayStretch?:DisplayStretch;
   stretchDefaultMode?:StretchMode;
   stretchPreview?:KitCanvas;
@@ -531,6 +532,8 @@ export const useViewerStore = defineStore('viewer', () => {
   const canvasAttached = ref(false);
   const renderTick = ref(0);
   const renderedLod = ref('');
+  const nativeZoomCue = shallowRef<{ x: number; y: number } | null>(null);
+  const nativeDetail = ref<'loading' | 'ready' | null>(null);
   const marker = ref<{ tx: number; ty: number; until: number } | null>(null);
   /** 指针在**原图全分辨率**下的像素坐标（底部状态栏右段）。
    *  由 TifCanvas 的 window mousemove 写；指针不在活动格影像上时为 null（显示「—」）。
@@ -785,6 +788,15 @@ export const useViewerStore = defineStore('viewer', () => {
 
      交替对比是第六处：读的是「当前可见那张」的视图，写回去时**换算回参考图**
      —— 这样滚轮/拖动改的永远是同一份 `flickerView`，两张图不会各自漂移。 */
+  function toFlickerReferenceView(v: ViewState): ViewState {
+    const a = flickerRefRec.value;
+    const b = flickerAltRec.value;
+    return flickerIndex.value === 1 && a?.thumb && b?.thumb
+      ? remapViewForImage(v, { w: b.thumb.width, h: b.thumb.height },
+        { w: a.thumb.width, h: a.thumb.height }, canvasSize.value.w, canvasSize.value.h)
+      : v;
+  }
+
   const view = computed<ViewState>({
     get: () => {
       if (compareMode.value === 'flicker') return flickerDisplayView.value;
@@ -792,18 +804,7 @@ export const useViewerStore = defineStore('viewer', () => {
     },
     set: (v) => {
       if (compareMode.value === 'flicker') {
-        const a = flickerRefRec.value;
-        const b = flickerAltRec.value;
-        if (flickerIndex.value === 1 && a?.thumb && b?.thumb) {
-          flickerView.value = remapViewForImage(
-            v,
-            { w: b.thumb.width, h: b.thumb.height },
-            { w: a.thumb.width, h: a.thumb.height },
-            canvasSize.value.w, canvasSize.value.h,
-          );
-        } else {
-          flickerView.value = v;
-        }
+        flickerView.value = toFlickerReferenceView(v);
         return;
       }
       if (activeSide.value === 'B') viewB.value = v; else viewA.value = v;
@@ -1314,6 +1315,7 @@ export const useViewerStore = defineStore('viewer', () => {
   /** 切图/切侧时的公共重置。`activate` 与 `setActiveSide` 共用 —— 两处各写一遍
       迟早漂移，漏一个就是「云量卡还挂着上一张的数」。 */
   function switchActive(id: number, doFit = false) {
+    if (activeId.value !== id) stopViewAnim();
     marker.value = null;
     activeId.value = id;
     clearRoiSel();                   // 侧舱选择/统计随图失效
@@ -1371,6 +1373,7 @@ export const useViewerStore = defineStore('viewer', () => {
   /** 外部组件（鹰眼）改某一格的视口。交替对比只有一份视口，且 `panes[0].view` 在
    *  第二张时是**换算出来的临时对象** —— 直接改它不会留下任何状态，必须走这里。 */
   function setPaneView(side: 'A' | 'B', v: ViewState) {
+    stopViewAnim();
     noteViewGesture();
     if (compareMode.value === 'flicker') view.value = v;
     else setSideView(side, v);
@@ -2186,8 +2189,16 @@ export const useViewerStore = defineStore('viewer', () => {
    *  渲染中改状态，Vue 会警告递归更新；发号结果也不需要触发重渲（rec 列表本身
    *  变了才会有这次渲染）。只增不减 —— 移除一张再拖回来，还是原来的号。 */
   const sceneOrdinals = new Map<string, number>();
+  const serialOpenedGroup = shallowRef<{ key: string } | null>(null);
+  function imageGroupKey(directory?: string | null) {
+    const name = directory?.split(/[\\/]/).filter(Boolean).at(-1) ?? '';
+    const production = productionGroupName(name);
+    return production ? 'production:' + production.replace(/\s+/g, '_').toUpperCase()
+      : (directory ?? '').replace(/[/\\]+$/, '');
+  }
+
   function sceneOrdinalOf(rec: ViewerRec, fallbackGroup = ''): number {
-    const key = rec.sceneDir || fallbackGroup;
+    const key = imageGroupKey(rec.sceneDir) || fallbackGroup;
     if (!key) return 0;
     let n = sceneOrdinals.get(key);
     if (n === undefined) {
@@ -2626,6 +2637,26 @@ export const useViewerStore = defineStore('viewer', () => {
       }
     });
     return selected.length;
+  }
+
+  function serialSelection(cards: readonly ImportCard[]) {
+    return cards.filter(card => matchesImportSelection(card, importSelection.value));
+  }
+
+  async function openSerialCards(cards: readonly ImportCard[]) {
+    const selected = serialSelection(cards);
+    if (!selected.length) return false;
+    commitImportBatch(selected, importSelection.value, false);
+    const first = selected.find(card => card.type === 'input') ?? selected[0];
+    const revision = importRevisionKey(first.meta.sceneDir, first.row.srcRev);
+    const rec = recs.value.find(item => item.sceneId === first.row.id
+      || (revision && importRevisionKey(item.sceneDir, item.srcRev) === revision));
+    if (!rec) return false;
+    const key = imageGroupKey(rec.sceneDir);
+    await activate(rec.id);
+    if (!recs.value.includes(rec) || !rec.thumb) return false;
+    serialOpenedGroup.value = { key };
+    return true;
   }
 
   function queueImportBatch(sources: ImportSource[], anchor: string | null, side?: 'A' | 'B', listOnly = false) {
@@ -5125,30 +5156,32 @@ export const useViewerStore = defineStore('viewer', () => {
     }
   }
 
+  function splitWheelTargets(mx: number, my: number, factor: number): { A?: ViewState; B?: ViewState } {
+    if (!recForSide('A') && !recForSide('B')) return {};
+    const { a, b } = splitRects(splitRatio.value, canvasSize.value.w, canvasSize.value.h);
+    const side = paneAtX(mx, a.w);
+    const pane = side === 'A' ? a : b;
+    if (!splitSynchronized.value) {
+      const rec = recForSide(side);
+      if (!rec?.thumb && !rec?.progressivePreview) return {};
+      const current = side === 'A' ? viewA.value : viewB.value;
+      return { [side]: wheelZoom(current, mx - pane.x, my - pane.y, factor, .05, maxWheelScale(rec)) };
+    }
+    // Apply the same normalized anchor to the other pane.
+    const out = wheelZoomBoth(viewA.value, viewB.value, pane, side === 'A' ? b : a,
+      side, mx, my, factor, maxWheelScale(recForSide('A')), maxWheelScale(recForSide('B')));
+    return { A: out.a, B: out.b };
+  }
+
   function onWheel(mx: number, my: number, factor: number) {
     noteUserIntent();
     stopViewAnim();                       // 手势优先：缓动中的归位立即让位
     noteViewGesture();
     if (split.value) {
-      // 指针落在哪一格，就以那一格里的归一化位置为锚点，同一个归一化位置施加到另一格。
-      // 两格等宽且都 fit 时这条规则就是逐像素锁定。
-      if (!recForSide('A') && !recForSide('B')) return;
-      const r = splitRects(splitRatio.value, canvasSize.value.w, canvasSize.value.h);
-      const onA = paneAtX(mx, r.a.w) === 'A';
-      const pPane = onA ? r.a : r.b;      // 指针所在格
-      const oPane = onA ? r.b : r.a;      // 另一格
-      if (!splitSynchronized.value) {
-        const side = onA ? 'A' : 'B';
-        if (!recForSide(side)?.thumb && !recForSide(side)?.progressivePreview) return;
-        const target = onA ? viewA : viewB;
-        target.value = wheelZoom(target.value, mx - pPane.x, my - pPane.y, factor, .05, maxWheelScale(recForSide(side)));
-        renderTick.value++;
-        return;
-      }
-      const out = wheelZoomBoth(viewA.value, viewB.value, pPane, oPane,
-        onA ? 'A' : 'B', mx, my, factor, maxWheelScale(recForSide('A')), maxWheelScale(recForSide('B')));
-      viewA.value = out.a;
-      viewB.value = out.b;
+      const targets = splitWheelTargets(mx, my, factor);
+      if (!targets.A && !targets.B) return;
+      if (targets.A) viewA.value = targets.A;
+      if (targets.B) viewB.value = targets.B;
       renderTick.value++;
       return;
     }
@@ -5174,7 +5207,22 @@ export const useViewerStore = defineStore('viewer', () => {
     if (!pane || !rec?.thumb || (!rec.tileSource && !fineTuneCompareSources.value)) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const scale = nativePreviewScale(rec.thumb.width, rec.thumb.height, rec.W, rec.H, dpr);
-    onWheel(pane.rect.x + pane.rect.w / 2, pane.rect.y + pane.rect.h / 2, scale / pane.view.scale);
+    const x = pane.rect.x + pane.rect.w / 2;
+    const y = pane.rect.y + pane.rect.h / 2;
+    noteUserIntent();
+    if (Math.abs(pane.view.scale / scale - 1) <= 1e-9) {
+      stopViewAnim();
+      renderTick.value++;
+    } else {
+      const factor = scale / pane.view.scale;
+      // Interpolating scale and offsets together keeps the shared centre
+      // anchor fixed. Clamp both bounds to the native scale for an exact endpoint.
+      const target = wheelZoom(pane.view, pane.rect.w / 2, pane.rect.h / 2, factor, scale, scale);
+      const targets = split.value ? splitWheelTargets(x, y, factor) : {};
+      if (compareMode.value === 'flicker') animateViewsTo({ F: toFlickerReferenceView(target) });
+      else animateViewsTo({ ...targets, [pane.side]: target });
+    }
+    nativeZoomCue.value = { x, y };
   }
 
   function onPan(dx: number, dy: number) {
@@ -6530,7 +6578,7 @@ export const useViewerStore = defineStore('viewer', () => {
     histogramScope,histogramTarget,histogramRec,stretchLink,sharedStretchReason,histogramSnapshot,setStretchBounds,setStretchCurve,setToneAdjustment,setStretchLink,resetHistogramStretch,finishStretchInteraction,
     repairToneShared: computed(() => !!repairTonePair.value && stretchLink.value === 'shared'),
     previewDiv: computed(() => previewRequestDiv(activeRec.value ?? { W: 0, H: 0 })),
-    previewRequestDiv, renderedLod,
+    previewRequestDiv, renderedLod, nativeZoomCue, nativeDetail,
     wandTol, merging, overlay, toast, error, modal,
     imageLoad, pauseImageLoad, resumeImageLoad, stopImageLoad, downloadLocalPreview,
     sidebarCollapsed, busy, srBusy,
@@ -6583,7 +6631,7 @@ export const useViewerStore = defineStore('viewer', () => {
     flickerShowingAlt, flickerIndex, displayRec, flickerRefRec, flickerAltRec, flickerView, setTourLayer, setTourCamera, selectTourPair, loadTourImage, ensureSceneImage, ensureCardPixels, openComparePair,
     dragHint, setDragHint,
     // 侧栏卡片拖进画布：载荷类型 + 起手/收尾 + 同景序号（卡片小标）
-    REC_MIME, startRecDrag, endRecDrag, sceneOrdinalOf,
+    REC_MIME, startRecDrag, endRecDrag, sceneOrdinalOf, imageGroupKey, serialOpenedGroup, serialSelection, openSerialCards,
     ctxRailOpen, ctxRailPrevOpen, setCtxRailOpen,
     activeSceneId, openSceneSibling,
     // 设置浮层（右上角）：对比模式后台预取开关 + 本地预览缓存

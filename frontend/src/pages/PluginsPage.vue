@@ -193,8 +193,8 @@ onMounted(() => void plugins.refresh());
 .plugins-table { border-collapse: separate; border-spacing: 0; margin: 0; width: 100%; }
 .plugins-table thead { display: none; }
 .plugins-table tbody { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 12px; }
-.plugins-table tr { display: flex; flex-direction: column; min-height: 0; padding: 14px; background: #fff; border: 1px solid #DCE6E1; border-radius: 12px; box-shadow: 0 1px 2px rgba(16,55,48,.06), 0 6px 18px rgba(16,55,48,.05), 0 16px 36px rgba(16,55,48,.025); transition: transform 160ms ease, box-shadow 160ms ease, border-color 160ms ease; }
-.plugins-table tr:hover { transform: translateY(-2px); border-color: #b8cec5; }
+.plugins-table tr { display: flex; flex-direction: column; min-height: 0; padding: 14px; background: var(--surface); border: 1px solid var(--tb-border); border-radius: 12px; box-shadow: 0 1px 2px rgba(16,55,48,.06), 0 6px 18px rgba(16,55,48,.05), 0 16px 36px rgba(16,55,48,.025); transition: transform 160ms ease, box-shadow 160ms ease, border-color 160ms ease; }
+.plugins-table tr:hover { transform: translateY(-2px); border-color: var(--tb-active-border); }
 .plugins-table td { border: 0; padding: 0; }
 .plugins-table td:not(.plugin-info):not(.plugin-actions) { display: none; }
 .plugins-table td.mono { display: none; }

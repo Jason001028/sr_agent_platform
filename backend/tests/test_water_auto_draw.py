@@ -1,0 +1,100 @@
+import numpy as np
+import pytest
+import tifffile
+from scipy.ndimage import binary_erosion
+
+from backend.services import batch_mask, water_auto_draw
+from backend.tests.test_mss_water import geo, scene, write_mss
+
+
+class ArrayBand:
+    def __init__(self, data):
+        self.data = data
+
+    def ReadAsArray(self, x, y, w, h):
+        return self.data[y:y+h, x:x+w]
+
+
+FULL = [[0, 0], [127, 0], [127, 111], [0, 111]]
+
+
+@pytest.mark.parametrize('shape', ['water', 'shore', 'land', 'narrow', 'islands', 'bend', 'curve', 'hole', 'fragment'])
+def test_water_geometry_is_contained_in_both_export_rasters(shape):
+    y, x = np.indices((112, 128))
+    water = {
+        'water': np.ones(x.shape, bool),
+        'shore': x < 55,
+        'land': np.zeros(x.shape, bool),
+        'narrow': (y >= 10) & (y < 20),
+        'islands': ((x < 37) & (y < 58)) | ((x > 75) & (y > 55)),
+        'bend': ((x < 42) & (y < 100)) | ((y > 63) & (x < 101)),
+        'curve': (x >= 10) & (x <= 114) & (abs(y - 55 - 20 * np.sin(x / 26)) <= 15),
+        'hole': ((x >= 10) & (x < 110) & (y >= 5) & (y < 105))
+                & (((x - 56)**2 + (y - 55)**2) > 19**2),
+        'fragment': (x >= 20) & (x < 32) & (y >= 20) & (y < 32),
+    }[shape]
+    pixels = np.where(water, 1, np.where(x > 78, 255, 0)).astype('uint8')
+    points = [[3, 3], [121, 12], [109, 108], [3, 103]] if shape == 'shore' else FULL
+    safe = binary_erosion(water, np.ones((5, 5), dtype=bool))
+    expected = safe & water_auto_draw._viewer_pixels(points, 0, 0, 128, 112, adaptive=True)
+    result = water_auto_draw.clip(ArrayBand(pixels), 128, 112, [points], 2, True)
+    if shape in ('land', 'fragment'):
+        assert not result
+        return
+    assert result
+    if shape in ('islands', 'hole'):
+        assert len(result) >= 2
+    browser = np.zeros_like(water)
+    for poly in result:
+        vertices = poly['points']
+        assert 3 <= len(vertices) <= 24
+        browser |= water_auto_draw._viewer_pixels(vertices, 0, 0, 128, 112)
+    candidates = [{'kind': 'polygon', 'points': poly['points']} for poly in result]
+    # Exercise the strip rasterizer with different strip origins.
+    server = np.concatenate([np.asarray(batch_mask._strip_image(128, 16, candidates, row))
+                             for row in range(0, 112, 16)]).astype(bool)
+    assert np.count_nonzero((browser | server) & ~expected) == 0
+    assert np.count_nonzero(browser) >= .75 * np.count_nonzero(expected)
+
+
+def test_erosion_uses_water_across_window_seams(monkeypatch):
+    monkeypatch.setattr(water_auto_draw, 'WINDOW', 64)
+    pixels = np.ones((112, 128), dtype='uint8')
+    result = water_auto_draw.clip(ArrayBand(pixels), 128, 112, [FULL], 2, False)
+    combined = np.zeros_like(pixels, dtype=bool)
+    for poly in result:
+        combined |= water_auto_draw._viewer_pixels(poly['points'], 0, 0, 128, 112)
+    np.testing.assert_array_equal(combined, binary_erosion(pixels, np.ones((5, 5), dtype=bool)))
+
+
+def test_api_clips_current_pan_product_and_refuses_missing_or_unaligned_product(scene, monkeypatch, tmp_path):
+    pytest.importorskip('osgeo.gdal')
+    from fastapi.testclient import TestClient
+    from backend.api.app import create_app
+    from backend.api.paths import scene_id_abs
+    from backend.services.mss_water import plan_pan_water
+    from backend.services.preview_jpg import source_revision
+
+    monkeypatch.setenv('SR_AGENT_DB', str(tmp_path / 'test.db'))
+    monkeypatch.setenv('SR_SLURM_FAKE', '1')
+    monkeypatch.setenv('SR_LLM_MOCK', '1')
+    pan, mss, _ = scene
+    tifffile.imwrite(pan, np.zeros((128, 256), dtype='uint8'), extratags=geo(1), metadata=None)
+    write_mss(mss, spatial=geo(64))
+    endpoint = '/api/scenes/' + scene_id_abs(pan) + '/mss-water'
+    request = {'source_revision': source_revision(pan), 'radius': 2, 'adaptive': False,
+               'candidates': [[[0, 0], [110, 0], [110, 55], [0, 55]]]}
+    with TestClient(create_app()) as client:
+        result = client.post(endpoint + '/clip', json=request).json()
+        assert result['status'] == 'ready', result
+        assert len(result['polygons']) == 1
+        assert set(map(tuple, result['polygons'][0]['points'])) == {(2, 2), (61, 2), (61, 55), (2, 55)}
+        asset = endpoint + '/' + result['water_revision'] + '/pan-water.tif'
+        assert client.head(asset).status_code == 200
+        plan, _ = plan_pan_water(pan)
+        (plan[1] / 'pan-water.tif').unlink()
+        assert client.head(asset).status_code == 404
+        assert client.post(endpoint + '/clip', json=request).json()['status'] == 'unavailable'
+        write_mss(mss, spatial=[])
+        assert client.post(endpoint + '/clip', json=request).json()['status'] == 'unavailable'
+        assert client.post(endpoint + '/clip', json={**request, 'source_revision': 'stale'}).json()['status'] == 'unavailable'

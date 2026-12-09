@@ -99,8 +99,8 @@ function resetToday(): void {
   transition: border-color var(--motion-hover) var(--ease-standard), box-shadow var(--motion-hover) var(--ease-standard), background var(--motion-hover) var(--ease-standard);
 }
 .spb-in::placeholder { color: var(--ink-faint); }
-.spb-in:hover { border-color: #d8dfdc; }
-.spb-in:focus { border-color: var(--accent-3); background: var(--surface); box-shadow: 0 0 0 3px rgba(45, 164, 162, 0.14); }
+.spb-in:hover { border-color: var(--tb-border); }
+.spb-in:focus { border-color: var(--accent-3); background: var(--surface); box-shadow: 0 0 0 3px color-mix(in srgb, var(--tb-focus) 14%, transparent); }
 .spb-hint {
   flex: 1 1 100%;
   color: var(--ink-sub);
@@ -119,7 +119,7 @@ function resetToday(): void {
   font-weight: 500;
   font-family: inherit;
   transition: filter var(--motion-hover) var(--ease-standard), box-shadow var(--motion-hover) var(--ease-standard);
-  box-shadow: 0 2px 6px rgba(45, 164, 162, 0.22);
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--accent-deep) 22%, transparent);
 }
 .btn:hover { filter: brightness(1.05); }
 .btn:disabled { opacity: .5; cursor: not-allowed; box-shadow: none; }

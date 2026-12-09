@@ -32,6 +32,15 @@ onBeforeUnmount(()=>document.removeEventListener('pointerdown',outside));
       <button class="setting-row" type="button" role="switch" :aria-checked="settings.auto_approve_mask" data-e2e="agent-auto-approve-mask" @click="settings.auto_approve_mask=!settings.auto_approve_mask">
         <span><b>自动绘制免复核</b><small>开启时，自动生成的掩码通过校验后继续修复；关闭后逐区复核掩码</small></span><LayerSwitch :selected="settings.auto_approve_mask" />
       </button>
+      <button class="setting-row" type="button" role="switch" :aria-checked="settings.water_only" data-e2e="agent-water-only" @click="settings.water_only=!settings.water_only">
+        <span><b>仅修复水面</b><small>工作台自动绘制仅保留可信水域内的候选</small></span><LayerSwitch :selected="settings.water_only" />
+      </button>
+      <div v-if="settings.water_only" class="method-row">
+        <label for="agent-water-safety">岸线安全距离（PAN 像素）</label>
+        <select id="agent-water-safety" v-model.number="settings.water_safety_px">
+          <option v-for="distance in 16" :key="distance" :value="distance">{{ distance }}</option>
+        </select>
+      </div>
       <button class="setting-row" type="button" role="switch" :aria-checked="settings.auto_play_preview" data-e2e="agent-auto-play-preview" @click="settings.auto_play_preview=!settings.auto_play_preview">
         <span><b>全程播放预览</b><small>Agent 修复时在左侧自动播放质检分屏、热力图与掩码绘制；手动操作即暂停</small></span><LayerSwitch :selected="settings.auto_play_preview" />
       </button>

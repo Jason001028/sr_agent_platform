@@ -1,4 +1,5 @@
 ﻿<script setup lang="ts">
+import AgentStatusCheckbox from './AgentStatusCheckbox.vue';
 import { nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import type { BatchTodo } from '../lib/api';
 
@@ -87,13 +88,7 @@ onBeforeUnmount(() => clearTimeout(completionTimer));
     <ul ref="viewport" class="todo-viewport">
       <li v-for="row in rows" :key="row.todo_id" :data-todo-id="row.todo_id"
         class="todo-row" :class="{ 'is-focused': row.todo_id === focusedId, 'is-complete': showsCheck(row) }">
-        <span class="todo-checkbox" aria-hidden="true">
-          <Transition name="todo-check">
-            <span v-if="showsCheck(row)" class="todo-fill">
-              <svg viewBox="0 0 16 16"><path d="m4 8 2.5 2.5L12 5" pathLength="1" /></svg>
-            </span>
-          </Transition>
-        </span>
+        <AgentStatusCheckbox :checked="showsCheck(row)" />
         <span class="todo-title todo-ordinal">第 {{ row.ordinal }} 景</span>
         <span class="todo-title todo-status" :title="describe?.(row) || row.error || label(row)">{{ label(row) }}</span>
         <span class="todo-title todo-name" :title="row.name">{{ row.name }}</span>
@@ -123,53 +118,12 @@ header { display: flex; align-items: center; }
 .todo-actions { display: flex; flex: none; white-space: nowrap; }
 .todo-actions:empty { display: none; }
 .todo-actions :deep(button) { padding: 2px 4px; font-size: 11px; }
-.todo-checkbox {
-  position: relative;
-  flex: none;
-  width: 16px;
-  height: 16px;
-  border: 1px solid var(--ink-sub, #829087);
-  border-radius: 4px;
-  box-sizing: border-box;
-}
-.is-complete .todo-checkbox { border-color: transparent; }
-.todo-fill {
-  position: absolute;
-  inset: -1px;
-  border-radius: inherit;
-  background: var(--tb-primary, #166c67);
-  color: var(--tb-primary-fg, #fff);
-}
-.todo-fill svg { display: block; width: 100%; height: 100%; }
-.todo-fill path {
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.7;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
 .todo-title { min-width: 0; transition: color 180ms ease; }
 .is-complete .todo-title {
   color: var(--ink-sub, #64736c);
   text-decoration: line-through;
 }
-.todo-check-enter-active { animation: todo-check-pop 300ms ease-out both; }
-.todo-check-enter-active path {
-  stroke-dasharray: 1;
-  animation: todo-check-draw 300ms ease-out both;
-}
-@keyframes todo-check-pop {
-  0% { transform: scale(.8); }
-  55% { transform: scale(1.14); }
-  78% { transform: scale(.96); }
-  100% { transform: scale(1); }
-}
-@keyframes todo-check-draw {
-  from { stroke-dashoffset: 1; }
-  to { stroke-dashoffset: 0; }
-}
 @media (prefers-reduced-motion: reduce) {
-  .todo-check-enter-active, .todo-check-enter-active path { animation: none; }
   .todo-title { transition: none; }
 }
 p { margin-block: 5px; }

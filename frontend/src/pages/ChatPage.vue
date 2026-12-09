@@ -420,12 +420,12 @@ onMounted(() => {
 .cp-sessions li.cur .cp-sess-btn {
   background: var(--accent-soft);
   color: var(--accent-deep);
-  border-color: rgba(61, 169, 164, 0.35);
+  border-color: var(--tb-active-border);
   font-weight: 600;
 }
 .cp-sess-item.picked .cp-sess-btn {
   background: var(--accent-soft);
-  border-color: rgba(61, 169, 164, 0.35);
+  border-color: var(--tb-active-border);
 }
 .cp-sess-btn {
   flex: 1; min-width: 0; display: flex; flex-direction: column;
@@ -528,7 +528,7 @@ onMounted(() => {
   max-width: 78%; padding: 9px 14px; border-radius: 14px;
   font-size: 13.5px; line-height: 1.6; white-space: pre-wrap; word-break: break-word;
 }
-.bubble.user { background: var(--accent-grad); color: #fff; border-bottom-right-radius: 4px; box-shadow: 0 2px 6px rgba(45,164,162,0.18); }
+.bubble.user { background: var(--accent-grad); color: #fff; border-bottom-right-radius: 4px; box-shadow: 0 2px 6px color-mix(in srgb, var(--accent-deep) 18%, transparent); }
 /* 原话段落自己吃掉 margin：气泡内距已给足，浏览器默认的 p 间距会把它顶偏 */
 .bubble.user .utext { margin: 0; }
 /* 图在上、话在下，两者之间留一点缝 */
@@ -540,7 +540,7 @@ onMounted(() => {
   border: 1px solid var(--line); border-bottom-left-radius: 4px;
 }
 .bubble.assistant.err { white-space: pre-wrap; background: var(--err-bg); color: var(--err); border-color: var(--err-line); }
-.bubble.tools { background: #fbfcfa; border: 1px dashed var(--line); border-radius: 12px; }
+.bubble.tools { background: var(--surface-2); border: 1px dashed var(--line); border-radius: 12px; }
 .bubble.assistant.tools { width:100%; max-width:100%; padding:0; background:transparent; border:0; box-shadow:none; }
 /* 推理块与正文气泡同宽，避免同一回合出现两种右边距 */
 .cp-row :deep(.reason) { max-width: 86%; }
@@ -575,14 +575,14 @@ onMounted(() => {
   transition: border-color var(--motion-hover) var(--ease-standard), box-shadow var(--motion-hover) var(--ease-standard), background var(--motion-hover) var(--ease-standard);
 }
 .cp-input::placeholder { color: var(--ink-faint); }
-.cp-input:focus { border-color: var(--accent-3); background: var(--surface); box-shadow: 0 0 0 3px rgba(45, 164, 162, 0.14); }
+.cp-input:focus { border-color: var(--accent-3); background: var(--surface); box-shadow: 0 0 0 3px color-mix(in srgb, var(--tb-focus) 14%, transparent); }
 .cp-input:disabled { background: var(--surface-2); color: var(--ink-faint); }
 .btn {
   height: 36px; padding: 0 20px;
   border: none; border-radius: var(--r-ctrl);
   background: var(--accent-grad); color: #fff; cursor: pointer; font-size: 14px;
   font-weight: 500; font-family: inherit; flex: none;
-  box-shadow: 0 2px 6px rgba(45, 164, 162, 0.22);
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--accent-deep) 22%, transparent);
   transition: filter var(--motion-hover) var(--ease-standard);
 }
 .btn:hover { filter: brightness(1.05); }

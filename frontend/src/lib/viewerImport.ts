@@ -1,4 +1,4 @@
-import { apiResolveScene, apiSceneSiblings, apiSceneTiffFiles, siblingRow } from './api';
+import { apiResolveScene, apiSceneSiblings, apiSceneTiffFiles, HttpError, siblingRow } from './api';
 import type { SceneResolveResult, SceneSibling, SceneSiblings } from './api';
 import type { PreviewAsset } from './imageOpen';
 import { importFamily, importSerial, importType, SHORT_IMPORT_TIFF } from './importTypes';
@@ -94,10 +94,28 @@ export async function prepareImportBatch(sources: readonly ImportSource[], ancho
     await inGroups(sources.filter(source => !verified.has(source) && SHORT_IMPORT_TIFF.test(source.name)), signal,
       source => verify(source, shortAnchor));
   }
+  const { all, cards, ids, revisions } = await collectImportCards([...verified.values()], signal);
+  // A scene can contain both its production input and a separate PAN.tif.
+  // Keep an explicitly selected preview-only PAN even when it has no import category.
+  const directPan = new Map<string, SceneResolveResult>();
+  for (const [source, res] of verified) {
+    const revision = importRevisionKey(res.resolved.dir, res.row.srcRev);
+    if (/^PAN\.tiff?$/i.test(source.name) && res.resolved.viewer_role === 'other'
+        && !ids.has(res.row.id) && !revisions.has(revision)) directPan.set(res.row.id, res);
+  }
+  const acceptedDirs = new Set(all.filter(group => group.cards.length).map(group => group.dir));
+  const ordinary = sources.filter(source => {
+    const match = verified.get(source);
+    return !match || (!directPan.has(match.row.id) && !acceptedDirs.has(match.resolved.dir));
+  });
+  return { cards, ordinary, directPan: [...directPan.values()] };
+}
+
+async function collectImportCards(resolvedScenes: readonly SceneResolveResult[], signal: AbortSignal) {
+  const cfg = loadSrConfig();
   const groups = new Map<string, SceneResolveResult[]>();
-  for (const source of sources) {
-    const res = verified.get(source);
-    if (!res) continue;
+  for (const res of resolvedScenes) {
+    if (!familyOfDirectory(res.resolved.dir)) continue;
     const group = groups.get(res.resolved.dir) ?? [];
     group.push(res);
     groups.set(res.resolved.dir, group);
@@ -151,7 +169,7 @@ export async function prepareImportBatch(sources: readonly ImportSource[], ancho
   });
 
   const requestedIds = new Set<string>(), requestedRevisions = new Set<string>();
-  for (const { row, resolved } of verified.values()) {
+  for (const { row, resolved } of resolvedScenes) {
     requestedIds.add(row.id);
     const revision = importRevisionKey(resolved.dir, row.srcRev);
     if (revision) requestedRevisions.add(revision);
@@ -166,18 +184,38 @@ export async function prepareImportBatch(sources: readonly ImportSource[], ancho
     card.requested = requestedIds.has(row.id) || requestedRevisions.has(revision);
     return true;
   });
-  // A scene can contain both its production input and a separate PAN.tif.
-  // Keep an explicitly selected preview-only PAN even when it has no import category.
-  const directPan = new Map<string, SceneResolveResult>();
-  for (const [source, res] of verified) {
-    const revision = importRevisionKey(res.resolved.dir, res.row.srcRev);
-    if (/^PAN\.tiff?$/i.test(source.name) && res.resolved.viewer_role === 'other'
-        && !ids.has(res.row.id) && !revisions.has(revision)) directPan.set(res.row.id, res);
-  }
-  const acceptedDirs = new Set(all.filter(group => group.cards.length).map(group => group.dir));
-  const ordinary = sources.filter(source => {
-    const match = verified.get(source);
-    return !match || (!directPan.has(match.row.id) && !acceptedDirs.has(match.resolved.dir));
-  });
-  return { cards, ordinary, directPan: [...directPan.values()] };
+  return { all, cards, ids, revisions };
+}
+
+export function productionGroupName(name: string) {
+  const stem = name.replace(/\.tiff?$/i, '');
+  return importSerial(stem) === 'production' ? stem.replace(/[_\s]+(?:PAN|MSS)$/i, '') : null;
+}
+
+export async function findProductionImages(name: string, signal: AbortSignal) {
+  const cfg = loadSrConfig();
+  const stem = name.trim().replace(/\.tiff?$/i, '');
+  const base = productionGroupName(stem) ?? stem;
+  const separator = base.match(/[_\s]+(?=L\d+$)/i)?.[0] ?? '_';
+  const products = ['PAN', 'MSS'].map(code => ({ code, name: base + separator + code }));
+  if (importSerial(products[0].name) !== 'production') throw new Error('请输入完整的生产序列号');
+  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(25000)]);
+  const matches = await Promise.all(products.map(async product => {
+    try {
+      const result = await apiResolveScene(cfg, { name: product.name }, { signal: requestSignal });
+      if (!result.row.id || !result.row.W || !result.row.H || !familyOfDirectory(result.resolved.dir)) {
+        throw new Error('产品元数据不完整');
+      }
+      return { ...product, result };
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 404 && error.jsonBody) return product;
+      throw error;
+    }
+  }));
+  const resolved = matches.flatMap(match => 'result' in match && match.result ? [match.result] : []);
+  const { cards } = await collectImportCards(resolved, signal);
+  return { base, products: matches.map(match => {
+    const directory = 'result' in match ? match.result?.resolved.dir ?? '' : '';
+    return { code: match.code, name: match.name, directory, available: !!directory };
+  }), cards };
 }

@@ -59,7 +59,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKey));
   max-height: 70vh;
   overflow: auto;
   background: var(--surface);
-  border: 1px solid rgba(236, 236, 240, 0.9);
+  border: 1px solid var(--line);
   border-radius: var(--r-card);
   box-shadow: var(--shadow-pop);
   padding: 22px 26px;

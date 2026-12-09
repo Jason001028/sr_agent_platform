@@ -25,7 +25,7 @@ import { drawDiffSource } from '../lib/diffRender';
 import { useDiffStore } from '../stores/diff';
 import type { Pane } from '../stores/viewer';
 import { useQcListStore } from '../stores/qclist';
-import { easeOutCubic, mouseToThumb, thumbToScreen, thumbToDisplaySource, clampSourcePixel, paneAtX, sourceScale } from '../lib/viewMath';
+import { easeOutCubic, mouseToThumb, thumbToScreen, thumbToDisplaySource, clampSourcePixel, paneAtX, sourceScale, nativePreviewScale } from '../lib/viewMath';
 import { useWheelZoomMotion } from '../lib/wheelZoomMotion';
 import { TileRenderer } from '../lib/tileRenderer';
 import { withTileDisplay } from '../lib/tileSource';
@@ -68,6 +68,11 @@ const FULL_IMAGE_EDGE_TOLERANCE = 1; // CSS pixels
 let detailSources = new Map<string, string>();
 const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
 const tileDebug = new URLSearchParams(location.search).has('tileDebug');
+const nativeCue = ref<{ x: number; y: number; id: number } | null>(null);
+let nativeCueId = 0;
+watch(() => store.nativeZoomCue, cue => {
+  nativeCue.value = cue && !reducedMotion?.matches ? { ...cue, id: ++nativeCueId } : null;
+});
 
 function scheduleRender(present = false) {
   presentationPending ||= present;
@@ -264,6 +269,12 @@ function render(now: number) {
   const tilePanes = new Map<string, TilePane>();
   const nextDetailSources = new Map<string, string>();
   const paneKey = (p: Pane) => `${p.side}:${p.rec?.id}`;
+  const activePane = ps.find(p => p.active);
+  const activeRec = activePane?.rec;
+  const nativeScale = activeRec?.thumb
+    ? nativePreviewScale(activeRec.thumb.width, activeRec.thumb.height, activeRec.W, activeRec.H, dpr) : 0;
+  const nativePane = store.nativeZoomCue && activePane && nativeScale > 0
+    && Math.abs(activePane.view.scale / nativeScale - 1) <= 1e-9 ? activePane : null;
   for (const p of [...ps, ...store.hiddenFlickerPanes()]) {
     const tiled = tilePane(p);
     if (!tiled) continue;
@@ -275,7 +286,7 @@ function render(now: number) {
       const originalScale = sourceScale(p.view, tw, th, source.info.width, source.info.height).x;
       // A complete overview is stable at fit. Keep native detail available even
       // for a small raster that fits while showing one source pixel per device pixel.
-      if ((tiled.hasJpegFallback || originalScale * dpr < 1) && ox >= -tolerance && oy >= -tolerance
+      if (p !== nativePane && (tiled.hasJpegFallback || originalScale * dpr < 1) && ox >= -tolerance && oy >= -tolerance
         && ox + tw * scale <= tiled.rect.w + tolerance
         && oy + th * scale <= tiled.rect.h + tolerance) continue;
       // view.scale is the size of one preview pixel in CSS pixels.
@@ -302,13 +313,17 @@ function render(now: number) {
   }
   const immediate = !!comparePane || !!reducedMotion?.matches || store.compareMode === 'flicker' || store.compareMode === 'click';
   tileRenderer.update(tilePanes, sources, now, dpr, immediate);
+  const waitingForNative = nativePane && (nativePane === comparePane || tilePanes.has(paneKey(nativePane)));
   if (store.compareMode === 'click' && ps[0]) {
     const pane = ps[0], previous = lastReady.get(pane.side);
     const key = paneKey(pane), target = tilePanes.get(key);
     // 没有匹配的概览时，等到同一显示层的整幅粗瓦片或当前视口瓦片就绪再硬切。
     if (previous?.rec && previous.rec !== pane.rec && previous.rect.w === pane.rect.w && previous.rect.h === pane.rect.h
       && target?.source.info.displayProfiles && !target.hasOverview && !target.hasJpegFallback
-      && !tileRenderer.covers(key, true) && tileRenderer.scheduler.hasVisibleWork(target.source.key)) return;
+      && !tileRenderer.covers(key, true) && tileRenderer.scheduler.hasVisibleWork(target.source.key)) {
+      store.nativeDetail = waitingForNative ? 'loading' : null;
+      return;
+    }
   }
   let compareLayer: string | undefined;
   if (comparePane) {
@@ -320,13 +335,17 @@ function render(now: number) {
     }
     const key = compareKey(store.fineTuneCompareVersion);
     if (tileRenderer.covers(key)) compareLayer = key;
-    else if (store.fineTuneCompareVersion === 'before') return; // Keep the last complete frame during navigation.
+    else if (store.fineTuneCompareVersion === 'before') {
+      store.nativeDetail = waitingForNative ? 'loading' : null;
+      return; // Keep the last complete frame during navigation.
+    }
   }
   ctx.resetTransform();
   ctx.clearRect(0, 0, vc.width, vc.height);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   let animate = false;
   let renderedLod = '';
+  let nativeDetail: typeof store.nativeDetail = waitingForNative ? 'loading' : null;
   for (const current of ps) {
     const previous = lastReady.get(current.side);
     const ready = current.rec?.thumb || current.rec?.progressivePreview;
@@ -371,6 +390,7 @@ function render(now: number) {
     }
     if (tiled) {
       animate = tileRenderer.draw(ctx, key, now, dpr, immediate) || animate;
+      if (p === nativePane && tileRenderer.presentation(key)?.readyLOD === 0) nativeDetail = 'ready';
       if (layer && diff.display !== 'regions') {
         ctx.save();
         ctx.beginPath();
@@ -392,6 +412,7 @@ function render(now: number) {
     }
   }
   store.renderedLod = renderedLod;
+  store.nativeDetail = nativeDetail;
   if (tileDebug) {
     vc.dataset.tiles = JSON.stringify(ps.map(p => tileRenderer.status(paneKey(p)) ?? null));
     vc.dataset.tilePresentation = JSON.stringify(ps.map(p => tileRenderer.presentation(paneKey(p)) ?? null));
@@ -600,12 +621,14 @@ function askSelected(){
 }
 const wheelZoomMotion = useWheelZoomMotion();
 watch(() => store.panes.map(pane => pane.rec?.id).join(','), wheelZoomMotion.cancel, { flush: 'sync' });
+watch(() => store.nativeZoomCue, wheelZoomMotion.cancel, { flush: 'sync' });
 
 function onWheel(e: WheelEvent) {
   copyCoordinateMenu.value = null;
   const vc = viewCanvasRef.value;
   // 分屏下只要**任一侧**有图就该响应：活动侧恰好空着时也还能缩放另一侧。
   if (!e.deltaY || !vc || !store.panes.some((p) => p.rec?.thumb || p.rec?.progressivePreview)) return;
+  if (store.viewAnimating) store.stopViewAnim();
   const r = vc.getBoundingClientRect();
   const mx = e.clientX - r.left, my = e.clientY - r.top;
   e.preventDefault();
@@ -626,6 +649,7 @@ function onMouseDown(e: MouseEvent) {
   // The temporary pan gesture owns movement before drawing or pane selection.
   if (e.button === 1 || (e.button === 0 && spaceHeld.value)) {
     if (!store.panes.some(p => p.rec?.thumb || p.rec?.progressivePreview) || store.pendingRect) return;
+    if (store.viewAnimating) store.stopViewAnim();
     if (store.split && !store.pendingPts?.length) {
       const r = viewCanvasRef.value!.getBoundingClientRect();
       store.setActiveSide(paneAtX(e.clientX - r.left, store.splitX));
@@ -651,6 +675,7 @@ function onMouseDown(e: MouseEvent) {
   if (store.drawMode && !pointerInActivePane(e)) return;
   const p = mousePos(e);
   if (store.activeRec?.thumb && store.onCanvasDownDraw(p, e.detail)) return;   // 仅完整 DN 可绘制
+  if (store.viewAnimating) store.stopViewAnim();
   dragging.value = true;
   panButton = 0;
   lastX = e.clientX;
@@ -930,6 +955,11 @@ function onMotionChange() { scheduleRender(); }
       @mousedown="onMouseDown"
     ></canvas>
     <canvas ref="drawCanvasRef" class="draw-canvas"></canvas>
+    <span v-if="nativeCue" :key="nativeCue.id" class="native-zoom-cue" aria-hidden="true"
+      :style="{ left: nativeCue.x + 'px', top: nativeCue.y + 'px' }"
+      @animationend.self="nativeCue = null">
+      <i v-for="corner in 4" :key="corner"></i>
+    </span>
     <div v-if="store.fineTuneCompareSources" class="fine-tune-switch" role="group" aria-label="对比微调效果"
       :class="{ 'is-after': store.fineTuneCompareVersion === 'after' }"
       :aria-busy="store.fineTuneCompareVersion !== store.fineTuneCompareWanted"
@@ -960,6 +990,34 @@ function onMotionChange() { scheduleRender(); }
 </template>
 
 <style scoped>
+.native-zoom-cue {
+  position: absolute;
+  z-index: 3;
+  width: 48px;
+  height: 48px;
+  color: #fff;
+  pointer-events: none;
+  filter: drop-shadow(0 1px 2px #142c21);
+  animation: native-align 280ms ease-out both;
+}
+.native-zoom-cue i {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  border: solid currentColor;
+}
+.native-zoom-cue i:nth-child(1) { top: 0; left: 0; border-width: 2px 0 0 2px; }
+.native-zoom-cue i:nth-child(2) { top: 0; right: 0; border-width: 2px 2px 0 0; }
+.native-zoom-cue i:nth-child(3) { bottom: 0; left: 0; border-width: 0 0 2px 2px; }
+.native-zoom-cue i:nth-child(4) { bottom: 0; right: 0; border-width: 0 2px 2px 0; }
+@keyframes native-align {
+  0% { transform: translate(-50%, -50%) scale(1.12); opacity: 1; }
+  65% { transform: translate(-50%, -50%) scale(.68); opacity: 1; }
+  100% { transform: translate(-50%, -50%) scale(.72); opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .native-zoom-cue { visibility: hidden; }
+}
 .fine-tune-switch {
   position: absolute;
   top: 16px;

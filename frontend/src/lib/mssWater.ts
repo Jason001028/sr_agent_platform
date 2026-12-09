@@ -1,4 +1,31 @@
+import { joinBase, type SrConfig } from './scene';
+import type { Poly } from './maskgen';
+
 export const MSS_WATER_VERSION = 'mss-ndwi.v3';
+
+function waterUrl(cfg: SrConfig, sceneId: string) {
+  return joinBase(cfg.apiBase, '/api/scenes/' + encodeURIComponent(sceneId) + '/mss-water');
+}
+
+export async function clipToPanWater(cfg: SrConfig, sceneId: string, sourceRevision: string,
+                                    candidates: Poly[], radius: number, adaptive: boolean, signal: AbortSignal) {
+  const response = await fetch(waterUrl(cfg, sceneId) + '/clip', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+    body: JSON.stringify({ source_revision: sourceRevision, candidates, radius, adaptive }),
+  });
+  if (!response.ok) throw new Error('仅修复水面不可用：水域裁剪请求失败');
+  const result = await response.json();
+  if (result.status !== 'ready' || result.policy !== 'water-intersection-v1') {
+    throw new Error('仅修复水面不可用：' + (result.detail || '缺少已对齐的 PAN 水体掩膜'));
+  }
+  return result as { policy: string; water_revision: string; polygons: { candidate: number; points: Poly }[] };
+}
+
+export async function checkPanWater(cfg: SrConfig, sceneId: string, waterRevision: string, signal: AbortSignal) {
+  const response = await fetch(waterUrl(cfg, sceneId) + '/' + encodeURIComponent(waterRevision) + '/pan-water.tif',
+    { method: 'HEAD', signal });
+  if (!response.ok) throw new Error('PAN 水体掩膜已变更或不可用，请重新自动绘制');
+}
 
 export interface WaterReady {
   status: 'ready';

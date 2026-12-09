@@ -107,7 +107,7 @@ async function select(rec: ViewerRec) {
 .click-pair.single { grid-template-columns: minmax(0, 1fr); width: 85px; }
 .click-pair::before {
   content: ''; position: absolute; inset: 0 50% 0 0; border-radius: 999px;
-  background: #1d5146; opacity: 0;
+  background: var(--tb-primary); opacity: 0;
   transition: transform var(--motion-history-reveal) var(--ease-gear-snap), opacity var(--motion-hover) var(--ease-enter);
 }
 .click-pair:has([aria-pressed="true"])::before { opacity: 1; }

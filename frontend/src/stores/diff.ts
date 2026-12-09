@@ -35,6 +35,7 @@ import { registerViewerObservation } from '../lib/viewerContext';
 import { visibleThumbRect, sourceToMaskThumb, thumbToOrig } from '../lib/viewMath';
 import type { OwnedPoly } from '../lib/maskHistory';
 import { agentRepairSettings, MASK_DRAW_LABELS, MASK_DRAW_LIMITS, type MaskDrawStrategy } from '../lib/agentRepairSettings';
+import { checkPanWater, clipToPanWater } from '../lib/mssWater';
 import type { AutoMaskPolygon } from '../lib/diffLocate';
 import type { ViewerRec } from './viewer';
 
@@ -816,9 +817,13 @@ export const useDiffStore = defineStore('diff', () => {
     const explicit = !!regionIds || (res.method === 'smart' && selectedRegionIds.value.length > 0);
     const strategy: MaskDrawStrategy = explicit ? 'fine'
       : inspectionDrawStrategy.value ?? agentRepairSettings.value.mask_draw_strategy;
-    const polygons = strategy === 'fine' ? candidates
-      : rankedAutoCandidates(candidates, auto.polygons).slice(0, MASK_DRAW_LIMITS[strategy]);
-    const strategySkipped = candidates.length - polygons.length;
+    const waterOnly = agentRepairSettings.value.water_only;
+    const waterDistance = agentRepairSettings.value.water_safety_px;
+    const ranked = strategy === 'fine' ? candidates : rankedAutoCandidates(candidates, auto.polygons);
+    const limit = strategy === 'fine' ? ranked.length : MASK_DRAW_LIMITS[strategy];
+    let polygons = ranked.slice(0, limit);
+    let strategySkipped = ranked.length - polygons.length;
+    let waterRevision: string | undefined;
     autoPreparing.value = true;
     error.value = ''; notice.value = '';
     const inputs = [res.imageA.id, res.imageB.id].map(id => viewer.recs.find(r => r.id === id)!);
@@ -832,6 +837,7 @@ export const useDiffStore = defineStore('diff', () => {
       try {
         siblings = await apiSceneSiblings(loadSrConfig(), target.sceneId!, undefined, true,
           inputs.map(r => r.sceneId!).filter(Boolean), controller.signal);
+        if (waterRevision) await checkPanWater(loadSrConfig(), target.sceneId!, waterRevision, controller.signal);
       } finally {
         clearTimeout(timeout);
         if (autoValidation === controller) autoValidation = null;
@@ -859,6 +865,38 @@ export const useDiffStore = defineStore('diff', () => {
       await validateFiles();
       if (epoch !== autoEpoch || result.value !== res || stale.value || currentKey() !== key
         || viewer.pendingPts?.length || viewer.pendingRect) return false;
+      if (waterOnly) {
+        const thumb = target.thumb!;
+        const controller = new AbortController();
+        autoValidation = controller;
+        try {
+          const clipped = await clipToPanWater(loadSrConfig(), target.sceneId!, target.srcRev!,
+            ranked.map(poly => poly.map(([x, y]) => thumbToOrig(x, y, target.W, target.H, thumb.width, thumb.height))),
+            waterDistance, auto.parameter_version === 'adaptive-4to6-v1', controller.signal);
+          waterRevision = clipped.water_revision;
+          const eligible = [...new Set(clipped.polygons.map(p => p.candidate))].sort((a, b) => a - b);
+          const selected = new Set(eligible.slice(0, limit));
+          strategySkipped = eligible.length - selected.size;
+          polygons = clipped.polygons.flatMap(({ candidate, points }, index) => {
+            const origin = ranked[candidate]?.autoDiff;
+            if (!selected.has(candidate) || !origin) return [];
+            const poly: OwnedPoly = points.map(([x, y]) => sourceToMaskThumb(x, y, target.W, target.H, thumb.width, thumb.height));
+            if (points.length < 3 || points.length > 24 || points.some(([x, y], i) => {
+              const [tx, ty] = poly[i];
+              const [sx, sy] = thumbToOrig(tx, ty, target.W, target.H, thumb.width, thumb.height);
+              return sx !== x || sy !== y;
+            })) return [];
+            poly.autoDiff = { ...origin, region_id: `${origin.region_id}:water:${index}`,
+              parameter_version: clipped.policy, initial_points: JSON.stringify(poly) };
+            return [poly];
+          });
+        } finally {
+          if (autoValidation === controller) autoValidation = null;
+        }
+        if (epoch !== autoEpoch || result.value !== res || stale.value || currentKey() !== key || target.thumb !== thumb
+          || viewer.pendingPts?.length || viewer.pendingRect) return false;
+        if (!polygons.length) throw new Error('候选与安全水域求交后，没有满足面积和轮廓要求的可绘制区域');
+      }
       autoActivating = true;
       try { if (viewer.activeId !== target.id) await viewer.activate(target.id); }
       finally { autoActivating = false; }
@@ -951,6 +989,9 @@ export const useDiffStore = defineStore('diff', () => {
       return false;
     } finally { if (epoch === autoEpoch) autoPreparing.value = false; }
   }
+  watch(() => [agentRepairSettings.value.water_only, agentRepairSettings.value.water_safety_px], () => {
+    if (autoPreparing.value || autoDrawing.value) cancelAutoDraw();
+  }, { flush: 'sync' });
   watch([() => viewer.activeId, () => viewer.drawMode, () => viewer.pendingPts?.length,
     () => viewer.pendingRect, result, currentKey, busy], () => {
     if (autoDrawing.value) cancelAutoDraw();

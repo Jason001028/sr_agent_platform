@@ -6,7 +6,7 @@
  * 预览下采样档位拖动条 / 绘制掩码 toggle / 生成掩码 / 提交 SR。
  * 最小原型删去了 HTML 的「输出目录」三态按钮与「自动JPG」勾选（前端不再导出 JPG）。
  */
-import { computed, ref, watch, onBeforeUnmount } from 'vue';
+import { computed, ref, nextTick, onBeforeUnmount } from 'vue';
 import { useViewerStore } from '../stores/viewer';
 import { useQcListStore } from '../stores/qclist';
 import CoordinateInput from './CoordinateInput.vue';
@@ -19,8 +19,10 @@ import CompareBar from './CompareBar.vue';
 import { isIntermediateStage } from '../lib/stage';
 import HistogramStretch from './HistogramStretch.vue';
 import AppIcon from './AppIcon.vue';
+import AgentStatusCheckbox from './AgentStatusCheckbox.vue';
 import SRSubmitFeedback from './SRSubmitFeedback.vue';
 import FineTuneTool from './FineTuneTool.vue';
+import { findProductionImages } from '../lib/viewerImport';
 import { useQueueStore } from '../stores/queue';
 
 const emit = defineEmits<{ showDiffCandidates: [action: 'refine' | 'select'] }>();
@@ -38,6 +40,106 @@ function submissionAccepted(_id: number, fresh: boolean) {
 }
 
 const store = useViewerStore();
+const serialOpen = ref(false);
+const serialTrigger = ref<HTMLButtonElement | null>(null);
+const serialInput = ref<HTMLInputElement | null>(null);
+const serialText = ref('');
+const serialResult = ref<Awaited<ReturnType<typeof findProductionImages>> | null>(null);
+const serialError = ref('');
+const searching = ref(false);
+const opening = ref(false);
+let serialRequest: AbortController | undefined;
+const excludedDirectories = ref(new Set<string>());
+const eligibleCards = computed(() => store.serialSelection(serialResult.value?.cards ?? []));
+const selectedCards = computed(() => eligibleCards.value.filter(card =>
+  !excludedDirectories.value.has(card.meta.sceneDir ?? '')));
+const eligibleByDirectory = computed(() => {
+  const counts = new Map<string, number>();
+  for (const card of eligibleCards.value) {
+    const directory = card.meta.sceneDir;
+    if (directory) counts.set(directory, (counts.get(directory) ?? 0) + 1);
+  }
+  return counts;
+});
+const groupCount = computed(() => new Set(selectedCards.value.map(card =>
+  store.imageGroupKey(card.meta.sceneDir))).size);
+
+function productSelected(directory: string) {
+  return eligibleByDirectory.value.has(directory) && !excludedDirectories.value.has(directory);
+}
+
+function toggleSerialProduct(directory: string, event: Event) {
+  if ((event.target as HTMLInputElement).checked) excludedDirectories.value.delete(directory);
+  else excludedDirectories.value.add(directory);
+}
+
+function clearSerialResult() {
+  serialRequest?.abort();
+  serialRequest = undefined;
+  searching.value = false;
+  serialResult.value = null;
+  excludedDirectories.value.clear();
+  serialError.value = '';
+}
+
+async function closeSerial() {
+  serialOpen.value = false;
+  if (searching.value) clearSerialResult();
+  await nextTick();
+  serialTrigger.value?.focus();
+}
+
+function onSerialEscape(event: KeyboardEvent) {
+  if (!serialOpen.value) return;
+  event.preventDefault();
+  event.stopPropagation();
+  void closeSerial();
+}
+
+async function toggleSerial() {
+  if (serialOpen.value) return closeSerial();
+  serialOpen.value = true;
+  await nextTick();
+  serialInput.value?.focus();
+}
+
+async function searchSerial() {
+  if (searching.value || opening.value || !serialText.value.trim()) return;
+  clearSerialResult();
+  const request = new AbortController();
+  serialRequest = request;
+  searching.value = true;
+  try {
+    const result = await findProductionImages(serialText.value, request.signal);
+    if (!request.signal.aborted) serialResult.value = result;
+  } catch (error) {
+    if (!request.signal.aborted) serialError.value = '查询失败，' + (error instanceof Error ? error.message : String(error));
+  } finally {
+    if (serialRequest === request) {
+      serialRequest = undefined;
+      searching.value = false;
+    }
+  }
+}
+
+async function openSerial() {
+  if (!groupCount.value || opening.value || store.busy) return;
+  opening.value = true;
+  serialError.value = '';
+  try {
+    if (await store.openSerialCards(selectedCards.value)) {
+      if (serialOpen.value) await closeSerial();
+    } else {
+      serialError.value = '打开失败，请重试';
+    }
+  } catch (error) {
+    serialError.value = '打开失败，' + (error instanceof Error ? error.message : String(error));
+  } finally {
+    opening.value = false;
+  }
+}
+
+onBeforeUnmount(() => serialRequest?.abort());
 const diff = useDiffStore();
 const tourSettingsOpen = ref(false);
 const qc = useQcListStore();
@@ -107,17 +209,74 @@ function onPick(e: Event) {
 </script>
 
 <template>
-  <div class="toolbar" :class="{ 'toolbar-popover-open': tourSettingsOpen || diff.open || store.cmpStripOpen }">
-    <button
-      type="button"
-      class="btn"
-      title="选择 TIFF 或 JPG；核对盘阵后可打开同景影像。GF07 和 KF 可同时选择生产序列号影像与同景短文件名影像"
-      :disabled="store.busy"
-      @click="fileInput?.click()"
-    >
-      <AppIcon name="image" :size="15" tint />
-      选择影像…
-    </button>
+  <div class="toolbar" :class="{ 'toolbar-popover-open': tourSettingsOpen || diff.open || store.cmpStripOpen || serialOpen }">
+    <div class="image-open-buttons" @keydown.esc="onSerialEscape">
+      <button
+        type="button"
+        class="btn file-trigger"
+        title="选择 TIFF 或 JPG；核对盘阵后可打开同景影像。GF07 和 KF 可同时选择生产序列号影像与同景短文件名影像"
+        :disabled="store.busy"
+        @click="fileInput?.click()"
+      >
+        <AppIcon name="image" :size="15" tint />
+        选择影像…
+      </button>
+      <button ref="serialTrigger" class="btn serial-trigger" type="button"
+        :aria-expanded="serialOpen" aria-controls="serial-search-panel" @click="toggleSerial">
+        <AppIcon name="scan-text" :size="15" tint />
+        按序列号
+        <span class="serial-chevron" aria-hidden="true"></span>
+      </button>
+      <section v-if="serialOpen" id="serial-search-panel" class="serial-panel" aria-label="按序列号查找影像">
+        <form @submit.prevent="searchSerial">
+          <label for="production-serial">生产序列号</label>
+          <div class="serial-form-row">
+            <input id="production-serial" ref="serialInput" v-model="serialText" spellcheck="false"
+              autocomplete="off" :readonly="opening" @input="clearSerialResult" />
+            <button class="btn" type="submit" :disabled="searching || opening || !serialText.trim()">
+              {{ searching ? '查找中…' : '查找' }}
+            </button>
+          </div>
+        </form>
+        <div class="serial-feedback" aria-live="polite">
+          <p v-if="serialError" class="serial-error">{{ serialError }}</p>
+          <p v-else-if="searching">正在查找匹配的影像…</p>
+          <p v-else-if="serialResult && !serialResult.products.some(product => product.available)">未找到匹配的影像</p>
+        </div>
+        <template v-if="serialResult?.products.some(product => product.available)">
+          <div class="serial-group">
+            <strong>影像组</strong>
+            <span class="serial-name" :title="serialResult.base">{{ serialResult.base }}</span>
+            <ul>
+              <li v-for="product in serialResult.products" :key="product.code">
+                <label class="serial-product">
+                  <span class="serial-checkbox">
+                    <input type="checkbox" :aria-label="product.code"
+                      :checked="productSelected(product.directory)"
+                      :disabled="opening || !eligibleByDirectory.has(product.directory)"
+                      @change="toggleSerialProduct(product.directory, $event)" />
+                    <AgentStatusCheckbox :checked="productSelected(product.directory)" />
+                  </span>
+                  <span class="serial-product-name" :title="product.name + '\n' + eligibleCards
+                    .filter(card => card.meta.sceneDir === product.directory).map(card => card.row.name).join('\n')">
+                    {{ product.name.match(/L\d+(?=[_\s]+(?:PAN|MSS)$)/i)?.[0] }} {{ product.code }} · {{ product.code === 'PAN' ? '全色' : '多光谱' }}
+                  </span>
+                  <span v-if="!product.available">未找到</span>
+                  <span v-else-if="productSelected(product.directory)" class="serial-selected">
+                    将打开 {{ eligibleByDirectory.get(product.directory) }} 张
+                  </span>
+                  <span v-else-if="!eligibleByDirectory.has(product.directory)">关联选择未包含</span>
+                  <span v-else>可用 · 未选中</span>
+                </label>
+              </li>
+            </ul>
+          </div>
+          <p v-if="!eligibleCards.length">当前关联选择没有可打开的影像。</p>
+          <button class="btn serial-confirm" type="button" :disabled="!groupCount || opening || store.busy"
+            @click="openSerial">{{ opening ? '打开中…' : '打开 ' + groupCount + ' 组' }}</button>
+        </template>
+      </section>
+    </div>
     <input
       ref="fileInput"
       type="file"
@@ -144,7 +303,7 @@ function onPick(e: Event) {
       <button v-if="store.fineTuneCompareSources || (store.activeRec?.tileSource && (store.activeRec.tileSource.info.displayProfiles
         || (!store.activeRec.displayStretch && store.activeRec.paintedMode === 'equal')))"
         type="button" class="cmp-btn" data-e2e="native-zoom" title="一个原图像素对应一个 Canvas 背板像素"
-        @click="store.zoomNative()">原生 1:1</button>
+        @click="store.zoomNative()"><AppIcon name="maximize" :size="15" tint />原生 1:1</button>
     </div>
     <AutoTourButton v-model:open="tourSettingsOpen" />
     <span class="tb-sep" aria-hidden="true"></span>
@@ -392,4 +551,56 @@ function onPick(e: Event) {
   color: var(--tb-active-fg);
 }
 .set-btn.on:hover { background: var(--tb-active-bg); }
+
+.image-open-buttons { position: relative; display: inline-flex; flex: none; }
+.image-open-buttons .file-trigger { border-radius: 8px 0 0 8px; }
+.image-open-buttons .serial-trigger { border-radius: 0 8px 8px 0; border-left: 0; }
+.image-open-buttons > .btn:focus-visible { position: relative; z-index: 1; }
+.image-open-buttons .serial-trigger[aria-expanded="true"] { background: var(--tb-active-bg); color: var(--tb-active-fg); }
+.serial-chevron {
+  width: 5px; height: 5px; border: solid currentColor; border-width: 0 1px 1px 0;
+  transform: translateY(-1px) rotate(45deg); transition: transform 150ms var(--ease-standard);
+}
+.serial-trigger[aria-expanded="true"] .serial-chevron { transform: translateY(2px) rotate(225deg); }
+.serial-panel {
+  position: absolute; z-index: 2; top: calc(100% + 6px); left: 0;
+  box-sizing: border-box; width: min(400px, calc(100vw - 32px)); max-height: min(520px, 72vh);
+  overflow: auto; padding: 14px; border: 1px solid var(--tb-border); border-radius: 10px;
+  background: var(--tb-surface); box-shadow: 0 4px 16px #142c2124;
+  font-size: 13px; line-height: 1.45; animation: serial-enter 150ms var(--ease-standard);
+}
+@keyframes serial-enter { from { opacity: 0; transform: translateY(-4px); } }
+.serial-panel label, .serial-panel strong { font-weight: 600; }
+.serial-form-row { display: flex; gap: 6px; margin-top: 5px; }
+.serial-form-row input {
+  min-width: 0; flex: 1; padding: 0 8px; border: 1px solid var(--tb-border); border-radius: 8px;
+  background: var(--tb-bg); color: inherit; font: inherit;
+}
+.serial-form-row input:focus-visible { outline: 2px solid var(--tb-focus); outline-offset: 1px; }
+.serial-feedback p { margin: 8px 0 0; }
+.serial-error { color: var(--err); overflow-wrap: anywhere; }
+.serial-group { margin: 12px 0; padding: 9px; border: 1px solid var(--tb-divider); border-radius: 8px; }
+.serial-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--tb-muted); }
+.serial-panel ul { list-style: none; padding: 0; margin: 5px 0 0; }
+.serial-panel li { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; }
+.serial-panel li + li { border-top: 1px solid var(--tb-divider); }
+.serial-panel .serial-product { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; white-space: nowrap; font-weight: 400; }
+.serial-product:has(input:enabled) { cursor: pointer; }
+.serial-checkbox { position: relative; display: inline-flex; flex: none; }
+.serial-checkbox input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: inherit; z-index: 1; }
+.serial-checkbox:has(input:focus-visible) { outline: 2px solid var(--tb-focus); outline-offset: 2px; border-radius: 4px; }
+.serial-checkbox:has(input:disabled) { opacity: .55; }
+.serial-product-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.serial-product > :last-child { color: var(--tb-muted); }
+.serial-product > .serial-selected {
+  padding-inline: 6px; border-radius: 4px;
+  background: var(--tb-active-bg); color: var(--tb-active-fg); font-weight: 600;
+}
+.serial-panel .serial-confirm:not(:disabled) { background: var(--tb-primary); color: var(--tb-primary-fg); }
+.serial-panel .serial-confirm:hover:not(:disabled) { background: var(--tb-primary-hover); }
+.serial-confirm { width: 100%; margin-top: 10px; }
+@media (prefers-reduced-motion: reduce) {
+  .serial-panel { animation: none; }
+  .serial-chevron { transition: none; }
+}
 </style>

@@ -21,6 +21,9 @@ from __future__ import annotations
 from contextlib import contextmanager
 from typing import Optional
 
+import base64
+import binascii
+import hashlib
 import json
 import os
 import secrets
@@ -88,6 +91,25 @@ def _archive_path(body: Path) -> Path:
     raise RestoreError("无法分配归档文件名，请稍后重试")
 
 
+def _mtfc_rollback(scene: Path, receipt: dict):
+    record = receipt.get("mtfc")
+    if record is None:
+        return None
+    path = scene / (scene.name + "_meta.xml")
+    try:
+        if path.is_symlink():
+            raise ValueError("symlinked metadata")
+        current = path.read_bytes()
+        original = base64.b64decode(record["original"], validate=True)
+        if hashlib.sha256(current).hexdigest() == record["updated_sha256"]:
+            return path, original, current
+        if current == original:
+            return None
+    except (OSError, KeyError, TypeError, ValueError, binascii.Error) as exc:
+        raise RestoreError("无法核对 MTFC 元数据备份") from exc
+    raise RestoreError("MTFC 元数据在修复后已变化，请核对后恢复")
+
+
 def inspect_scene(scene) -> dict:
     """Read-only: can this scene's current body be restored?"""
     scene = Path(scene)
@@ -107,12 +129,16 @@ def inspect_scene(scene) -> dict:
     match = _receipt_match(scene, body, backup)
     if match is None:
         return {"available": False, "reason": "修复回执缺失或与备份签名不一致"}
-    receipt, _ = match
+    receipt, data = match
     if (scene / "Debug" / "_SRREPAIR.lock").exists():
         return {"available": False, "reason": "场景仍有未完成的修复记录，请先核对"}
+    try:
+        mtfc_added = _mtfc_rollback(scene, data) is not None
+    except RestoreError as exc:
+        return {"available": False, "reason": str(exc)}
     return {"available": True, "body": body.name, "backup": backup.name,
             "receipt": receipt.name, "archive": _archive_path(body).name,
-            "revision": source_revision(body)}
+            "revision": source_revision(body), "mtfc_added": mtfc_added}
 
 
 @contextmanager
@@ -178,6 +204,7 @@ def restore_scene(scene, *, expected_revision: Optional[str] = None,
                 or body_sig != data.get("output_signature")):
             raise RestoreError("正式版本或备份不属于本次修复，已停止恢复")
         revision_before = source_revision(body)
+        mtfc = _mtfc_rollback(scene, data)
         archive = expected_archive if expected_archive is not None else _archive_path(body)
         if archive.exists() and (archive.is_symlink() or not os.path.samefile(body, archive)):
             raise RestoreError("待恢复产物的归档位置已被其他版本占用")
@@ -188,9 +215,18 @@ def restore_scene(scene, *, expected_revision: Optional[str] = None,
                 linked = True
         except OSError as exc:
             raise RestoreError("当前超分产物无法归档：" + str(exc)) from exc
+        meta_restored = False
         try:
+            if mtfc is not None:
+                meta_path, original_meta, updated_meta = mtfc
+                if meta_path.read_bytes() != updated_meta:
+                    raise RestoreError("MTFC 元数据在恢复前已变化")
+                repair_sr.replace_scene_meta(meta_path, original_meta)
+                meta_restored = True
             os.replace(str(backup), str(body))
         except BaseException:
+            if meta_restored:
+                repair_sr.replace_scene_meta(meta_path, updated_meta)
             try:
                 if linked:
                     archive.unlink()
@@ -216,6 +252,8 @@ def restore_scene(scene, *, expected_revision: Optional[str] = None,
             "repair_receipt": receipt.name,
             "revision_before": revision_before,
             "revision_after": revision_after,
+            "mtfc_reverted": mtfc is not None,
         })
         return {"body": body.name, "backup": backup.name, "archive": archive.name,
-                "receipt": target.name, "revision": revision_after}
+                "receipt": target.name, "revision": revision_after,
+                "mtfc_reverted": "mtfc" in data}

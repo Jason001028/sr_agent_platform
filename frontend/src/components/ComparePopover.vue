@@ -96,19 +96,19 @@ watch([open, root], ([visible], _, cleanup) => {
 <style>
 .compare-popover-anchor { position: relative; display: inline-flex; flex: none; min-width: 0; }
 .compare-popover {
-  --compare-ink: #24483e;
-  --compare-muted: #526b61;
-  --compare-hover: #eef4ef;
-  --compare-selected: #e4f1e9;
-  --compare-emphasis: #1d6655;
-  --compare-line: #dee8e0;
+  --compare-ink: var(--tb-fg);
+  --compare-muted: var(--tb-muted);
+  --compare-hover: var(--tb-hover);
+  --compare-selected: var(--tb-active-bg);
+  --compare-emphasis: var(--tb-active-fg);
+  --compare-line: var(--tb-divider);
   position: absolute; z-index: 1;
   top: calc(100% + 6px); right: 0;
   box-sizing: border-box; padding: 6px;
   overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin;
   border: 1px solid var(--compare-line); border-radius: 11px;
-  background: #f8faf8; color: var(--compare-ink);
-  box-shadow: 0 2px 8px #173e3117;
+  background: var(--tb-surface); color: var(--compare-ink);
+  box-shadow: var(--shadow-card);
   font-size: 12px;
   transform-origin: var(--compare-popover-origin, top right);
 }

@@ -35,6 +35,29 @@ def write_receipt(scene: Path, body: Path, backup: Path) -> Path:
 
 
 class RepairRestoreTests(unittest.TestCase):
+    def test_existing_mtfc_is_not_claimed_by_repair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scene, _, _ = make_scene(Path(tmp))
+            meta = scene / (scene.name + "_meta.xml")
+            meta.write_text("<Meta><ProcessInfo><MtfCompensation>YES</MtfCompensation>"
+                            "</ProcessInfo></Meta>", encoding="utf-8")
+            self.assertIsNone(repair_sr.prepare_mtfc(scene))
+
+    def test_metadata_changed_after_repair_blocks_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scene, body, backup = make_scene(Path(tmp))
+            receipt = write_receipt(scene, body, backup)
+            _, updated, mtfc = repair_sr.prepare_mtfc(scene)
+            payload = json.loads(receipt.read_text(encoding="utf-8"))
+            receipt.write_text(json.dumps({**payload, "mtfc": mtfc}), encoding="utf-8")
+            meta = scene / (scene.name + "_meta.xml")
+            meta.write_bytes(updated + b"\n")
+            with self.assertRaises(repair_restore.RestoreError):
+                repair_restore.restore_scene(scene)
+            self.assertEqual(meta.read_bytes(), updated + b"\n")
+            self.assertEqual(body.read_bytes(), b"sr-product-pixels")
+            self.assertTrue(backup.exists())
+
     def test_restore_archives_product_and_puts_backup_back(self):
         with tempfile.TemporaryDirectory() as tmp:
             scene, body, backup = make_scene(Path(tmp))

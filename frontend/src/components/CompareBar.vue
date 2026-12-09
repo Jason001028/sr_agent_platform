@@ -167,27 +167,27 @@ function selectImage(option: ImageOption) {
   --compare-popover-max-height: 410px;
 }
 .compare-entry :deep(#compare-mode-popover) {
-  --compare-ink: #304b41;
-  --compare-muted: #667b71;
-  --compare-hover: #f2f6f2;
-  --compare-selected: #e1f0e7;
-  --compare-emphasis: #1c6047;
-  --compare-line: #e3ebe5;
+  --compare-ink: var(--tb-fg);
+  --compare-muted: var(--tb-muted);
+  --compare-hover: var(--tb-hover);
+  --compare-selected: var(--tb-active-bg);
+  --compare-emphasis: var(--tb-active-fg);
+  --compare-line: var(--tb-divider);
   padding: 6px;
   border-radius: 11px;
-  background: #fcfdfc;
-  box-shadow: 0 8px 23px #233e3020, 0 2px 5px #233e300a;
+  background: var(--tb-surface);
+  box-shadow: var(--shadow-pop);
 }
 .compare-split-button {
   display: flex; height: 32px;
   border: 1px solid var(--compare-trigger-border, #e1eee5);
   border-radius: 9px;
-  background: var(--compare-trigger-bg, #e1f0e7);
+  background: var(--compare-trigger-bg, var(--tb-active-bg));
 }
 .compare-split-button button {
   display: grid; place-items: center; height: 30px;
   padding: 0 10px; border: 0; background: transparent;
-  color: var(--compare-trigger-fg, #1c6047); font: inherit; font-size: 13px; white-space: nowrap;
+  color: var(--compare-trigger-fg, var(--tb-active-fg)); font: inherit; font-size: 13px; white-space: nowrap;
   cursor: pointer; transition: background-color var(--motion-hover) var(--ease-standard);
 }
 .compare-split-button button:hover { background: var(--compare-trigger-hover, #d7eade); }
@@ -233,26 +233,26 @@ function selectImage(option: ImageOption) {
 .compare-extra button:disabled { opacity: .5; cursor: default; }
 .compare-scenes { margin: 6px 2px 1px; padding-top: 6px; border-top: 1px solid var(--compare-line); }
 .compare-scenes-heading { display: flex; align-items: center; justify-content: space-between; height: 18px; margin: 0 4px 5px; }
-#compare-scenes-label { display: inline-flex; align-items: center; gap: 6px; color: #1d5b45; font-size: 12px; font-weight: 600; }
-#compare-scenes-label::before { content: ''; width: 2px; height: 11px; border-radius: 2px; background: #267659; }
+#compare-scenes-label { display: inline-flex; align-items: center; gap: 6px; color: var(--accent-ink); font-size: 12px; font-weight: 600; }
+#compare-scenes-label::before { content: ''; width: 2px; height: 11px; border-radius: 2px; background: var(--tb-primary); }
 .compare-scenes-heading small { color: var(--compare-muted); font-size: 10px; }
 .compare-scene-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
 .cmp-scene {
   display: flex; align-items: center; justify-content: space-between; gap: 5px; min-width: 0; min-height: 36px;
-  padding: 0 8px; border: 1px solid #edf1ed; border-radius: 7px; background: #f5f8f5;
+  padding: 0 8px; border: 1px solid var(--tb-border); border-radius: 7px; background: var(--surface-2);
   color: var(--compare-ink); text-align: left; font: inherit; font-size: 12px; cursor: pointer;
   transition: background-color var(--motion-hover) var(--ease-standard),
               border-color var(--motion-hover) var(--ease-standard), color var(--motion-hover) var(--ease-standard);
 }
-.cmp-scene:hover:enabled { background: #edf4ee; }
-.cmp-scene[aria-pressed="true"] { background: #e0f0e6; border-color: #91c4a7; color: #185b40; font-weight: 600; }
+.cmp-scene:hover:enabled { background: var(--tb-hover); }
+.cmp-scene[aria-pressed="true"] { background: var(--tb-active-bg); border-color: var(--tb-active-border); color: var(--tb-active-fg); font-weight: 600; }
 .cmp-scene:disabled { opacity: .55; cursor: default; }
 .cmp-scene:focus-visible { outline: 2px solid var(--tb-focus); outline-offset: -2px; }
 .compare-image-label, .compare-current span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .compare-scene-note { display: block; padding: 5px 8px; color: var(--compare-muted); font-size: 11px; }
 .compare-current {
   display: flex; align-items: center; gap: 6px; min-height: 26px; margin-top: 6px; padding: 0 7px;
-  border-radius: 7px; background: #f2f6f2; color: #365548; font-size: 11px;
+  border-radius: 7px; background: var(--tb-hover); color: var(--tb-fg); font-size: 11px;
 }
-.compare-current::before { content: ''; flex: none; width: 5px; height: 5px; border-radius: 50%; background: #278264; }
+.compare-current::before { content: ''; flex: none; width: 5px; height: 5px; border-radius: 50%; background: var(--tb-primary); }
 </style>

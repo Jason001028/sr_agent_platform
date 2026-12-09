@@ -1794,6 +1794,7 @@ export const freshApi = () => loadSrConfig();
 
 export interface ImageRefreshResult {
   task_id: number;
+  mtfc_added?: boolean;
   aliases?: string[];
   state: 'preparing' | 'ready' | 'unavailable';
   note: string;

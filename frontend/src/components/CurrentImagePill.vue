@@ -31,8 +31,8 @@ onBeforeUnmount(() => disposePress?.());
 
 <style scoped>
 .image-context{padding:10px 12px 4px;min-width:0;flex:none}
-.image-pill{display:flex;align-items:center;gap:9px;width:100%;min-width:0;box-sizing:border-box;border:1px solid var(--line,#d8e4df);border-radius:24px;padding:8px 10px 8px 12px;background:#fff;color:var(--text,#203e36);box-shadow:0 1px 2px #00000005,0 4px 12px #00000006}
-.image-pill-icon{display:grid;place-items:center;flex:none;width:29px;height:29px;border-radius:50%;background:#f1f7f4}
+.image-pill{display:flex;align-items:center;gap:9px;width:100%;min-width:0;box-sizing:border-box;border:1px solid var(--line,#d8e4df);border-radius:24px;padding:8px 10px 8px 12px;background:var(--surface);color:var(--text,#203e36);box-shadow:0 1px 2px #00000005,0 4px 12px #00000006}
+.image-pill-icon{display:grid;place-items:center;flex:none;width:29px;height:29px;border-radius:50%;background:var(--accent-soft)}
 .image-pill-copy{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}.image-pill-label{font-size:11px;color:var(--text-muted,#758780)}
 .image-pill-name{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;font-weight:500}
 .image-pill-action {

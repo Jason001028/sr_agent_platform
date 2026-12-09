@@ -810,6 +810,25 @@ class TestScRepair(unittest.TestCase):
     def test_sc_body_is_repaired_and_decoy_pan_untouched(self):
         self.assert_repair_result()
 
+    def test_kf_repair_adds_mtfc_in_process_info_and_restore_recovers_metadata(self):
+        from backend.services import repair_restore
+        self.write_scene('JL1KF02B03_PMS02_20260910124710_L1_PAN')
+        original = (
+            b'<Meta><ProductInfo><SolarAzimuth>137.8424</SolarAzimuth></ProductInfo>'
+            b'<ProcessInfo>\r\n  <AbsCalibrationBias>0.75</AbsCalibrationBias>\r\n'
+            b'  <GeometricCalibrationInfo />\r\n</ProcessInfo></Meta>'
+        )
+        self.meta.write_bytes(original)
+        self.assert_repair_result()
+        process = ET.parse(self.meta).getroot().find('ProcessInfo')
+        self.assertEqual([child.tag for child in process],
+                         ['AbsCalibrationBias', 'MtfCompensation', 'GeometricCalibrationInfo'])
+        self.assertEqual(process.findtext('MtfCompensation'), 'NO')
+        self.assertTrue(repair_restore.inspect_scene(self.scene)['mtfc_added'])
+        self.assertTrue(repair_restore.restore_scene(self.scene)['mtfc_reverted'])
+        self.assertEqual(self.meta.read_bytes(), original)
+        self.assertFalse(repair_restore.inspect_scene(self.scene)['available'])
+
     def test_gf07_uses_pan_ori_from_submit_through_contract(self):
         self.write_scene('JXGF07B04_PMS_20261120110901_L1_PAN', 'PAN_ori.tif')
         # The SC-named raster is a different grid; repair must only touch PAN.tif.
@@ -835,6 +854,7 @@ class TestScRepair(unittest.TestCase):
         original = self.nosr.read_bytes()
         self.assert_repair_result()
         self.assertEqual(self.nosr.read_bytes(), original)
+        self.assertEqual(ET.parse(self.meta).getroot().findtext('ProcessInfo/MtfCompensation'), 'NO')
 
     def test_pan_ori_alias_is_gf07_only_and_standard_name_has_priority(self):
         self.write_scene('GF07A03_PMS_20261120110901_L1_PAN', 'PAN_ori.tif')

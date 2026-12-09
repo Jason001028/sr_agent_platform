@@ -89,9 +89,9 @@ const target = computed(() => {
   align-items: center;
   gap: 6px;
   padding: 8px 10px;
-  background: rgba(255, 255, 255, 0.92);
+  background: color-mix(in srgb, var(--tb-surface) 92%, transparent);
   backdrop-filter: blur(8px);
-  border: 1px solid rgba(236, 236, 240, 0.9);
+  border: 1px solid var(--tb-border);
   border-radius: 12px;
   box-shadow: var(--shadow-pop);
 }
@@ -107,7 +107,7 @@ const target = computed(() => {
   white-space: nowrap;
   transition: background var(--motion-hover) var(--ease-standard), color var(--motion-hover) var(--ease-standard);
 }
-.draw-panel button:hover { background: #e9eeea; color: var(--ink); }
+.draw-panel button:hover { background: var(--tb-hover); color: var(--ink); }
 .draw-panel button.on { background: var(--accent-soft); color: var(--accent-deep); border-color: var(--accent-2); }
 .draw-panel button:disabled { opacity: 0.5; cursor: wait; }
 .draw-panel .lbl { color: var(--ink-sub); font-size: 11px; margin: 0 2px; }

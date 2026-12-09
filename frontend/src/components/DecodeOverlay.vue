@@ -87,7 +87,7 @@ const progressLabel = computed(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(233, 237, 235, 0.72);
+  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
   backdrop-filter: blur(4px);
   z-index: 20;
   text-align: center;
@@ -109,7 +109,7 @@ const progressLabel = computed(() => {
   gap: 12px;
   max-width: 80%;
   background: var(--surface);
-  border: 1px solid rgba(236, 236, 240, 0.9);
+  border: 1px solid var(--line);
   border-radius: var(--r-card);
   box-shadow: var(--shadow-pop);
   padding: 26px 34px;

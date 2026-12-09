@@ -176,6 +176,7 @@ async function main() {
       }
       const drift = Math.abs(anchor - sourceX(store.view));
       store.zoomNative();
+      while (store.viewAnimating) await new Promise(requestAnimationFrame);
       const scale = store.view.scale;
       let blank = 0;
       for (let i = 0; i < 16; i++) {

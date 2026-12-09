@@ -2379,8 +2379,9 @@ def create_app() -> FastAPI:
         except OSError:
             return {'status': 'unavailable', 'reason': 'io_error', 'detail': '无法读取 MSS 源或写入水体产物'}
 
+    @app.head("/api/scenes/{scene_id}/mss-water/{revision}/{asset}", include_in_schema=False)
     @app.get("/api/scenes/{scene_id}/mss-water/{revision}/{asset}")
-    async def mss_water_asset(scene_id: str, revision: str, asset: str):
+    async def mss_water_asset(scene_id: str, revision: str, asset: str, request: Request):
         from backend.services.mss_water import ASSETS, WaterUnavailable
         if asset not in ASSETS:
             raise HTTPException(404, '水体产物不存在')
@@ -2395,10 +2396,55 @@ def create_app() -> FastAPI:
             raise HTTPException(404, '水体产物源不可访问') from exc
         if path is None:
             raise HTTPException(404, '水体产物不存在或对应的源版本已更改')
+        if request.method == "HEAD":
+            return Response(headers={'Cache-Control': 'no-store'})
         inline = asset in ('overlay.png', 'mss-preview.png')
         media = 'image/png' if inline else 'application/json' if asset == 'metadata.json' else 'image/tiff'
         return FileResponse(path, media_type=media, headers={'Cache-Control': 'no-store'},
                             filename=None if inline else asset)
+
+    @app.post("/api/scenes/{scene_id}/mss-water/clip")
+    async def clip_mss_water(scene_id: str, body: dict):
+        from backend.services.mss_water import WaterUnavailable, generate_water
+        from backend.services.water_auto_draw import POLICY, clip_product
+
+        requested = body.get('candidates')
+        radius = body.get('radius')
+        adaptive = body.get('adaptive')
+        if (type(radius) is not int or not 1 <= radius <= 16 or type(adaptive) is not bool
+                or not isinstance(requested, list) or not 1 <= len(requested) <= 256
+                or any(not isinstance(poly, list) or not 3 <= len(poly) <= 24
+                       or any(not isinstance(p, list) or len(p) != 2
+                              or any(type(v) is not int for v in p) for p in poly)
+                       for poly in requested)):
+            raise HTTPException(422, '水域裁剪参数无效')
+
+        def checked_plan():
+            plan, shoreline_radius = _water_plan(scene_id)
+            if body.get('source_revision') != plan[3]['pan']['preview_revision']:
+                raise WaterUnavailable('source_changed', 'PAN 版本已改变，请重新加载影像并分析')
+            return plan, shoreline_radius
+
+        try:
+            plan, shoreline_radius = await app.state.heavy_work.read(checked_plan)
+            water = await app.state.heavy_work.run(generate_water, plan, shoreline_radius,
+                                                   background=True, key=('mss-water', plan[0]))
+            alignment = water['alignment']
+            if alignment['status'] != 'aligned':
+                raise WaterUnavailable('unaligned', alignment['detail'])
+            if any(not (0 <= x < alignment['width'] and 0 <= y < alignment['height'])
+                   for poly in requested for x, y in poly):
+                raise HTTPException(422, '水域裁剪候选超出 PAN 原图范围')
+            polygons = await app.state.heavy_work.run(clip_product, plan, alignment, requested,
+                                                      radius, adaptive, background=True)
+            current, _ = await app.state.heavy_work.read(checked_plan)
+            if current[0] != plan[0]:
+                raise WaterUnavailable('source_changed', 'MSS 或 PAN 已改变，请重新自动绘制')
+            return {'status': 'ready', 'policy': POLICY, 'water_revision': plan[0], 'polygons': polygons}
+        except WaterUnavailable as exc:
+            return {'status': 'unavailable', 'detail': str(exc)}
+        except (PathDeniedError, scene_resolve.SceneLookupError, OSError):
+            return {'status': 'unavailable', 'detail': '无法读取 PAN 或同景 MSS 水体掩膜'}
 
     @app.get("/api/work-status")
     async def work_status():

@@ -3,6 +3,7 @@ import { apiUrl, loadSrConfig } from './api';
 /** Read-only answer for the Viewer entry: can the current body be restored? */
 export interface RepairRestoreState {
   available: boolean;
+  mtfc_added?: boolean;
   reason?: string;
   body?: string;
   backup?: string;
@@ -12,6 +13,7 @@ export interface RepairRestoreState {
 }
 
 export interface RepairRestoreResult {
+  mtfc_reverted?: boolean;
   body: string;
   backup: string;
   archive: string;
