@@ -6,7 +6,7 @@ import tifffile
 from PIL import Image
 
 from backend.services.mss_water import (WaterProfile, WaterUnavailable, generate_water,
-                                        ndwi_window, plan_water, resolve_mss)
+                                        ndwi_window, plan_pan_water, plan_water, resolve_mss)
 from backend.tests import allowed_roots_env
 
 
@@ -289,7 +289,12 @@ def test_api_returns_unavailability_and_fences_asset_revision(scene, monkeypatch
         document = client.post(endpoint).json()
         assert document['status'] == 'ready', document
         url = endpoint + '/' + document['id']
-        assert client.get(url + '/overlay.png').headers['content-type'] == 'image/png'
+        if document['alignment']['status'] == 'aligned':
+            assert client.get(url + '/overlay.png').headers['content-type'] == 'image/png'
+            assert client.get(url + '/pan-water.tif').status_code == 200
+        else:
+            assert 'GDAL' in document['alignment']['detail']
+            assert client.get(url + '/mss-preview.png').status_code == 200
         mss.with_suffix('.rpc').touch()
         native = client.post(endpoint).json()
         native_url = endpoint + '/' + native['id']
@@ -301,6 +306,56 @@ def test_api_returns_unavailability_and_fences_asset_revision(scene, monkeypatch
         assert client.get(url + '/PAN.tif').status_code == 404
         write_mss(mss, 'uint16')
         assert client.get(url + '/water.tif').status_code == 404
+
+
+def test_pan_grid_uses_origin_and_preserves_unknown(scene, monkeypatch):
+    gdal = pytest.importorskip('osgeo.gdal')
+    pan, mss, _ = scene
+    write_mss(mss, spatial=geo(origin=102))
+    monkeypatch.setenv('SR_PAN_WATER_SHORELINE_RADIUS', '1')
+    plan, radius = plan_pan_water(pan)
+    result = generate_water(plan, radius)
+    assert result['alignment']['status'] == 'aligned', result['alignment']
+    reference = gdal.Open(str(pan))
+    water = gdal.Open(str(plan[1] / 'pan-water.tif'))
+    protected = gdal.Open(str(plan[1] / 'pan-shoreline.tif'))
+    for product in (water, protected):
+        assert (product.RasterXSize, product.RasterYSize) == (8, 4)
+        assert product.GetGeoTransform() == reference.GetGeoTransform()
+        assert product.GetSpatialRef().IsSame(reference.GetSpatialRef())
+        assert product.GetRasterBand(1).GetNoDataValue() == 255
+    np.testing.assert_array_equal(water.ReadAsArray()[0], [255, 255, 1, 1, 0, 0, 255, 255])
+    np.testing.assert_array_equal(protected.ReadAsArray()[0], [255, 255, 1, 1, 1, 0, 255, 255])
+    with Image.open(plan[1] / 'overlay.png') as overlay:
+        assert overlay.getpixel((2, 0)) == (0, 189, 255, 128)
+        assert overlay.getpixel((0, 0)) == (118, 103, 84, 110)
+
+
+def test_pan_grid_rejects_matching_dimensions_without_georef(scene):
+    pan, mss, _ = scene
+    tifffile.imwrite(pan, np.zeros((2, 4), dtype='uint8'), metadata=None)
+    write_mss(mss)
+    plan, radius = plan_pan_water(pan)
+    result = generate_water(plan, radius)
+    assert result['alignment']['status'] == 'unaligned'
+    assert 'pan-water.tif' not in result['assets']
+    assert 'mss-preview.png' in result['assets']
+
+
+def test_pan_shoreline_crosses_block_boundary(scene, monkeypatch):
+    gdal = pytest.importorskip('osgeo.gdal')
+    pan, mss, _ = scene
+    tifffile.imwrite(pan, np.zeros((2, 1024), dtype='uint8'), extratags=geo(1), metadata=None)
+    write_mss(mss, spatial=geo(scale=512))
+    monkeypatch.setenv('SR_PAN_WATER_SHORELINE_RADIUS', '1')
+    plan, radius = plan_pan_water(pan)
+    result = generate_water(plan, radius)
+    assert result['alignment']['status'] == 'aligned', result['alignment']
+    water = gdal.Open(str(plan[1] / 'pan-water.tif'))
+    protected = gdal.Open(str(plan[1] / 'pan-shoreline.tif'))
+    np.testing.assert_array_equal(water.ReadAsArray(511, 0, 3, 1), [[1, 0, 0]])
+    np.testing.assert_array_equal(protected.ReadAsArray(511, 0, 3, 1), [[1, 1, 0]])
+
 
 @pytest.mark.parametrize("value, accepted", [(" pms ", True), ("PMS09", False)])
 def test_repeated_sensor_id_requires_consensus(scene, value, accepted):

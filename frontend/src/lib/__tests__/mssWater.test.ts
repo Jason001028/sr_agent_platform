@@ -4,7 +4,7 @@ import { waterOverlayMatches, type WaterReady } from '../mssWater';
 const result: WaterReady = {
   status: 'ready', version: 'mss-ndwi.v3', usage: 'viewer_preview_only', id: 'water-key', profile: { threshold: 0.3 },
   sources: { pan: { preview_revision: 'pan-rev-1' } },
-  alignment: { status: 'aligned', width: 8000, height: 4000, method: 'exact_embedded_geotiff_footprint' },
+  alignment: { status: 'aligned', width: 8000, height: 4000, method: 'gdal_affine_nearest' },
 };
 const record = { route: 'jpg', sceneId: 'pan-A', srcRev: 'pan-rev-1', W: 8000, H: 4000 };
 

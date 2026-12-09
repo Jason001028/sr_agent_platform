@@ -2362,15 +2362,15 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="Scene resource unavailable") from exc
 
     def _water_plan(scene_id):
-        from backend.services.mss_water import plan_water
-        return plan_water(_diff_source_path(scene_id, root))
+        from backend.services.mss_water import plan_pan_water
+        return plan_pan_water(_diff_source_path(scene_id, root))
 
     @app.post("/api/scenes/{scene_id}/mss-water")
     async def mss_water(scene_id: str):
         from backend.services.mss_water import WaterUnavailable, generate_water
         try:
-            plan = await app.state.heavy_work.read(_water_plan, scene_id)
-            return await app.state.heavy_work.run(generate_water, plan, background=True,
+            plan, radius = await app.state.heavy_work.read(_water_plan, scene_id)
+            return await app.state.heavy_work.run(generate_water, plan, radius, background=True,
                                                   key=('mss-water', plan[0]))
         except WaterUnavailable as exc:
             return {'status': 'unavailable', 'reason': exc.code, 'detail': str(exc)}
@@ -2386,7 +2386,7 @@ def create_app() -> FastAPI:
             raise HTTPException(404, '水体产物不存在')
         try:
             def find_asset():
-                key, output, *_ = _water_plan(scene_id)
+                (key, output, *_), _radius = _water_plan(scene_id)
                 if revision == key and (output / 'metadata.json').is_file() and (output / asset).is_file():
                     return output / asset
                 return None

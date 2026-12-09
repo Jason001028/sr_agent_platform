@@ -1,4 +1,4 @@
-"""P0 advisory water products; no repair or review side effects."""
+"""Advisory water products for MSS and PAN grids."""
 from __future__ import annotations
 
 import hashlib
@@ -27,7 +27,8 @@ from backend.services.store import default_db_path
 
 
 VERSION = 'mss-ndwi.v3'
-ASSETS = {'ndwi.tif', 'water.tif', 'valid.tif', 'metadata.json', 'overlay.png', 'mss-preview.png'}
+ASSETS = {'ndwi.tif', 'water.tif', 'valid.tif', 'metadata.json', 'overlay.png',
+          'mss-preview.png', 'pan-water.tif', 'pan-shoreline.tif'}
 SPATIAL_TAGS = (274, 33550, 33922, 34264, 34735, 34736, 34737, 50844)
 SCENE = re.compile(
     r'(?P<sat>[A-Z0-9]+)[_ ](?P<sensor>PMS[0-9]*)[_ ][0-9]{14}[_ ][0-9]{9}'
@@ -449,9 +450,31 @@ def require_tifffile():
     return tifffile
 
 
-def generate_water(plan):
+def plan_pan_water(pan):
+    from backend.services.raster_window import RasterUnavailable, _gdal
+
+    try:
+        radius = int(os.environ.get('SR_PAN_WATER_SHORELINE_RADIUS', '0'))
+        if not 0 <= radius <= 16:
+            raise ValueError
+    except ValueError as exc:
+        raise WaterUnavailable('invalid_profile', '岸线半径 SR_PAN_WATER_SHORELINE_RADIUS 必须为 0–16 PAN 像素') from exc
+    key, output, paths, sources, profile = plan_water(pan)
+    try:
+        rasterio = _gdal().VersionInfo()
+    except RasterUnavailable:
+        rasterio = 'unavailable'
+    key = hashlib.sha256(f'{key}:pan-affine-v1:{radius}:{rasterio}'.encode()).hexdigest()
+    return (key, output.with_name(key), paths, sources, profile), radius
+
+
+def generate_water(plan, pan_radius=None):
     key, output, (pan, mss, xml, satellite, sensor), sources, profile = plan
-    if plan_water(pan, profile)[0] != key:
+
+    def current_key():
+        return plan_water(pan, profile)[0] if pan_radius is None else plan_pan_water(pan)[0][0]
+
+    if current_key() != key:
         raise WaterUnavailable('source_changed', 'MSS 或 PAN 在排队期间变更，请重试')
     if (output / 'metadata.json').is_file():
         return json.loads((output / 'metadata.json').read_text(encoding='utf-8'))
@@ -466,13 +489,35 @@ def generate_water(plan):
                 page = tif.pages[0]
                 if len(tif.pages) != 1 or page.subifds:
                     raise WaterUnavailable('unsupported_raster', 'MSS 必须是单 IFD 四波段 TIFF')
-                alignment = _alignment(pan, page, external_spatial_metadata(sources['mss']))
+                if pan_radius is None:
+                    alignment = _alignment(pan, page, external_spatial_metadata(sources['mss']))
+                else:
+                    alignment = {'status': 'unaligned'}
+                    mss_orientation = page.tags[274].value if 274 in page.tags else 1
                 raster = _render(page, stream, staged, profile, calibration, alignment)
         except WaterUnavailable:
             raise
         except (ValueError, TypeError, IndexError, StopIteration, OverflowError) as exc:
             raise WaterUnavailable('invalid_raster', '无法按原始 MSS 网格读取或编码 TIFF') from exc
-        if plan_water(pan, profile)[0] != key:
+        if pan_radius is not None:
+            from backend.services.pan_water_grid import GridUnavailable, render_pan_water
+            try:
+                with tifffile.TiffFile(pan) as tif:
+                    if not len(tif.pages):
+                        raise GridUnavailable('PAN 缺少原始影像页')
+                    tags = tif.pages[0].tags
+                    orientation = tags[274].value if 274 in tags else 1
+                    if orientation != 1 or mss_orientation != 1:
+                        raise GridUnavailable('影像像素方向与 Viewer 网格不一致')
+                if _sidecars(pan) or external_spatial_metadata(sources['mss']):
+                    raise GridUnavailable('存在未经核验的外部空间参考或有效性旁车')
+                alignment = render_pan_water(pan, staged, pan_radius)
+                (staged / 'mss-preview.png').unlink()
+            except (GridUnavailable, tifffile.TiffFileError) as exc:
+                alignment = {'status': 'unaligned', 'detail': f'未完成空间对齐：{exc}'}
+                for name in ('pan-water.tif', 'pan-shoreline.tif', 'overlay.png'):
+                    (staged / name).unlink(missing_ok=True)
+        if current_key() != key:
             raise WaterUnavailable('source_changed', 'MSS 或 PAN 在处理期间变更，请重试')
         result = {'status': 'ready', 'version': VERSION, 'id': key, 'profile': asdict(profile),
                   'sensor': sensor, 'satellite': satellite, 'sources': sources, 'mss_grid': raster,

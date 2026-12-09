@@ -252,7 +252,7 @@ sequenceDiagram
 - **库外与拖入两条链的落点同名**，差别只在目录，别按文件名区分它们。
 - **检索的白名单是「有 `_meta.xml`」**。看不到某个目录时先查这份 xml，不要先怀疑路径。
 
-## 9. MSS 辅助水体（P0）
+## 9. MSS 水体与 PAN 网格匹配
 
 - 在 Viewer 的生产场景 PAN/NOSR 上点「MSS 水体」。
   `POST /api/scenes/{scene_id}/mss-water` 返回 `ready`（带源版本、产物 ID、阈值和对齐状态），
@@ -275,11 +275,14 @@ sequenceDiagram
   `valid.tif`（0 无效 / 1 有效）与 `metadata.json`（输入版本、波段、系数、阈值、算法版本等）。
   产物保留内嵌空间标签，不补造坐标，也不应用或复制外部 RPC；压缩/分块、外置有效性掩膜、
   PAM XML 和世界文件暂不支持，提示会列出触发拦截的文件名。
-- 只有 PAN/MSS 内嵌 GeoTIFF 明确声明同一 CRS、相同范围、轴对齐的 PixelIsArea 网格，并且 Viewer
-  显示版本匹配时，才提供最多 1024 像素长边的半透明预览。无可靠映射时提示「未完成空间对齐」，仍可下载 MSS 原生栅格。
-  不做 RPC 正射、重投影、裁切补偿或影像配准；不从相同尺寸推断对齐。
-  外部 RPC 不妨碍按原始 MSS 像素分类，但会禁用 PAN 叠加；未对齐时 Viewer 单独显示
-  `mss-preview.png`，不是地理对齐图层。`mss-ndwi.v3` 仍标记 `usage=viewer_preview_only`，
-  不复用旧缓存，也不为 P1 放行。
-- API 进程需安装部署依赖 `tifffile`。分析按需走后台栅格队列，产物原子发布到
+- Viewer 接口使用 GDAL 按内嵌 CRS 和仿射变换做分块最近邻映射。下载的 `pan-water.tif`
+  使用 PAN 原始宽高、CRS 与仿射变换。有效区为 0 陆地或 1 水体，255 为 NoData，包含 MSS 覆盖外区域。
+  `metadata.json` 记录输入版本、两侧网格与重采样方式。
+- 服务端可设置 `SR_PAN_WATER_SHORELINE_RADIUS`（0–16 个 PAN 像素，默认 0）。
+  正值生成单独的 `pan-shoreline.tif`，用方形邻域扩展水体并保留 NoData。
+- Viewer 在显示源版本和原始尺寸匹配时叠加最长边 1024 像素的半透明预览，蓝色表示水体，棕灰表示无效。
+  缺少可核验的内嵌仿射网格、存在未核验旁车或缺少 GDAL 时，显示具体原因和 MSS 原生预览。
+  PAN 网格产物用于 Viewer 核验。
+- API 进程需安装部署依赖 `tifffile`，PAN 映射复用 Tile API 的 GDAL（≥ 3.4.1，需匹配 NumPy）。
+  分析按需走后台栅格队列，产物原子发布到
   `SR_MSS_WATER_DIR`（缺省为数据库所在目录下 `mss_water/`），按源版本与 Profile 保存；旧版本目录暂由运维清理。

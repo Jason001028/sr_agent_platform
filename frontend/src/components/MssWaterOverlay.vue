@@ -95,7 +95,10 @@ const paneLayers = computed(() => {
         <span v-else role="status">{{ ready.alignment.status === 'unaligned' ? ready.alignment.detail : '未完成空间对齐：当前显示影像版本未核对' }}</span>
         <span>NDWI ≥ {{ ready.profile.threshold }}（参考阈值）</span>
         <a :href="assetBase + 'ndwi.tif'">NDWI</a>
-        <a :href="assetBase + 'water.tif'">水体</a>
+        <a :href="assetBase + 'water.tif'">MSS 水体</a>
+        <a v-if="ready.assets?.includes('pan-water.tif')" :href="assetBase + 'pan-water.tif'">PAN 水体</a>
+        <a v-if="ready.assets?.includes('pan-shoreline.tif')" :href="assetBase + 'pan-shoreline.tif'">PAN 岸线保护</a>
+        <span v-if="matching && ready.alignment.status === 'aligned' && ready.alignment.method === 'gdal_affine_nearest'">蓝色水体 · 棕灰无效</span>
         <a :href="assetBase + 'valid.tif'">有效像素</a>
         <a :href="assetBase + 'metadata.json'">元数据</a>
       </template>
