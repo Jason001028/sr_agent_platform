@@ -481,6 +481,16 @@ def _pick_regions(regions: list[_Region], min_area: int) -> list[_Region]:
     return kept
 
 
+def _rank_window(primary, secondary, limit):
+    """Keep the leaders of both orders available when the UI changes ranking."""
+    if len(primary) <= limit:
+        return primary
+    reserve = secondary[:min(5, limit // 2)]
+    labels = {r.label for r in reserve}
+    chosen = {r.label for r in [r for r in primary if r.label not in labels][:limit-len(reserve)]}
+    return [r for r in primary if r.label in chosen or r.label in labels]
+
+
 def _roi_slice(roi, shape, *, minimum=8) -> tuple[int, int, int, int]:
     if roi is None:
         return 0, 0, int(shape[1]), int(shape[0])
@@ -527,7 +537,10 @@ def analyze_arrays(
     auto_mask: bool = False,
     auto_mask_margin: str = "standard",
     auto_mask_geometry_policy=None,
-    auto_mask_limit: int = 16,
+    auto_mask_limit: Optional[int] = None,
+    tone_priority: Optional[bool] = None,
+    tone_grid: Optional[tuple[np.ndarray, np.ndarray]] = None,
+    cancel_check=None,
     smart_options: Optional[dict] = None,
     reference_side: Optional[str] = None,
     scene_masks: Optional[dict] = None,
@@ -589,6 +602,9 @@ def analyze_arrays(
     if not valid.any():
         raise DiffError("分析范围内没有共同有效像素（全部是 NoData）")
 
+    tone_inputs = None
+    if method == 'ssim' and tone_priority is not None:
+        tone_inputs = (a, b) if tone_grid is None else (tone_grid[0][y0:y1, x0:x1], tone_grid[1][y0:y1, x0:x1])
     if blur and method != "smart":
         # 有效邻域加权平滑；图外/NoData 不当 0 参与平均。
         a = _masked_blur(a, valid, sigma=1.0 / 3.0)
@@ -674,20 +690,36 @@ def analyze_arrays(
         keep = np.zeros_like(mask, dtype=bool)
     final_mask = (mask & keep)
 
+    ranks = {r.label: rank for rank, r in enumerate(kept, 1)}
+    tone_scores, tone_ranks, weighted = {}, {}, None
+    primary, secondary = kept, kept
+    if tone_inputs is not None:
+        from backend.services.repair_tone import weight_map
+
+        weighted = weight_map(*tone_inputs, valid)
+        weighted *= diff
+        for r in kept:
+            box = np.s_[r.y:r.y+r.h, r.x:r.x+r.w]
+            tone_scores[r.label] = float(np.percentile(weighted[box][labels[box] == r.label], 90))
+        ordered = sorted(kept, key=lambda r: (-tone_scores[r.label], ranks[r.label]))
+        tone_ranks = {r.label: rank for rank, r in enumerate(ordered, 1)}
+        primary, secondary = (ordered, kept) if tone_priority else (kept, ordered)
+
     truncated = len(kept) > MAX_REGIONS
-    shown = kept[:MAX_REGIONS]
+    shown = _rank_window(primary, secondary, MAX_REGIONS) if tone_inputs is not None else kept[:MAX_REGIONS]
     grid_h, grid_w = diff.shape
     # 相对面积按**本次分析范围**算（ROI 模式下不是整幅）。
     scope_px = max(1, int((x1 - x0) * (y1 - y0)))
     out_regions = []
     hole_regions = 0
-    for rank, r in enumerate(shown):
+    for r in shown:
+        rank = ranks[r.label]
         contour, contour_kind, holes = _contour_and_holes(labels, r)
         if holes:
             hole_regions += 1
         out_regions.append({
-            "id": f"r{rank + 1:03d}",
-            "rank": rank + 1,
+            "id": f"r{rank:03d}",
+            "rank": rank,
             "areaPx": r.area,
             "relativeArea": round(r.area / float(scope_px), 6),
             # 坐标相对本次分析网格（ROI 时就是 ROI 局部坐标，见 analysisGrid.origin）。
@@ -700,6 +732,8 @@ def analyze_arrays(
             "contourKind": contour_kind,
             "holes": holes,
         })
+        if tone_inputs is not None:
+            out_regions[-1].update(weightedRank=tone_ranks[r.label], weightedP90=tone_scores[r.label])
         if evidence is not None:
             digest = hashlib.sha256(np.packbits(labels[r.y:r.y+r.h, r.x:r.x+r.w] == r.label).tobytes()
                                     + f"{r.x+x0},{r.y+y0},{r.w},{r.h}".encode()).hexdigest()[:16]
@@ -786,10 +820,27 @@ def analyze_arrays(
             "insufficientTexturePixels": int((valid & ~evidence["informative"]).sum())}
         result["warnings"].extend(["LTD为实验性纹理损失证据，评分不是模糊概率；候选需人工复核。",
             "云、水、阴影掩膜未验证时，不代表干扰不存在。下采样可能遗漏细小缺陷。"])
+    if weighted is not None:
+        result['weightedDifferenceMap'] = _b64_png(np.rint(np.clip(weighted, 0, 1) * 255).astype(np.uint8))
     if auto_mask:
-        from backend.services.auto_mask_geometry import build_auto_mask
+        from backend.services.auto_mask_geometry import MAX_BATCH_REGIONS, MAX_REGIONS as DEFAULT_GEOMETRY_LIMIT, build_auto_mask
         try:
-            result["autoMask"] = build_auto_mask(labels, kept, margin=auto_mask_margin, limit=auto_mask_limit, policy=auto_mask_geometry_policy)
+            limit = auto_mask_limit if auto_mask_limit is not None else (
+                MAX_BATCH_REGIONS if tone_inputs is not None else DEFAULT_GEOMETRY_LIMIT)
+            geometry_regions = _rank_window(primary, secondary, limit) if tone_inputs is not None else kept
+            if tone_inputs is not None:
+                # Geometry grouping remains deterministic when toggling the ranking.
+                geometry_regions = sorted(geometry_regions, key=lambda r: ranks[r.label])
+            auto = build_auto_mask(labels, geometry_regions, margin=auto_mask_margin, limit=limit,
+                                   policy=auto_mask_geometry_policy, cancel_check=cancel_check)
+            if tone_inputs is not None:
+                auto.update(total_regions=len(kept), unprocessed_regions=len(kept)-len(geometry_regions),
+                            truncated=len(kept)>len(geometry_regions))
+                for polygon in auto['polygons']:
+                    seeds = polygon.get('analysis_member_seeds') or polygon.get('analysis_seeds') or [polygon['analysis_seed']]
+                    members = [int(labels[y, x]) for x, y in seeds]
+                    polygon['region_ranks'] = [{'raw': ranks[label], 'weighted': tone_ranks[label]} for label in members]
+            result['autoMask'] = auto
         except ValueError as e:
             raise DiffError(str(e)) from e
     return result
@@ -872,6 +923,8 @@ def analyze_payload(payload: dict, *, load_scene=None) -> dict:
         auto_mask=payload.get("autoMask") is True,
         auto_mask_margin=payload.get("autoMaskMargin", "standard"),
         auto_mask_geometry_policy=payload.get("autoMaskGeometryPolicy"),
+        tone_priority=payload.get('toneWeight') if type(payload.get('toneWeight')) is bool else None,
+        cancel_check=payload.get('_cancel_check'),
         smart_options=payload.get("smartOptions"),
         reference_side=payload.get("referenceSide"),
     )
@@ -902,7 +955,8 @@ def analyze_payload(payload: dict, *, load_scene=None) -> dict:
     if payload.get("autoMask") is True:
         from backend.services.auto_mask_geometry import bind_auto_mask
         try:
-            bind_auto_mask(result, (spec_a, spec_b), preview_grid=payload.get("autoMaskGrid"))
+            bind_auto_mask(result, (spec_a, spec_b), preview_grid=payload.get("autoMaskGrid"),
+                           cancel_check=payload.get('_cancel_check'))
         except (ValueError, KeyError, TypeError) as e:
             raise DiffError(str(e)) from e
     return result

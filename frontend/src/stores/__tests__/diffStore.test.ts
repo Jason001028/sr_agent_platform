@@ -12,7 +12,8 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { nextTick, reactive } from 'vue';
 import { createPinia, setActivePinia } from 'pinia';
 
-const mocks = vi.hoisted(() => ({ viewer: null as any, api: vi.fn(), siblings: vi.fn(), clip: vi.fn(), checkWater: vi.fn() }));
+const mocks = vi.hoisted(() => ({ viewer: null as any, api: vi.fn(), siblings: vi.fn(), clip: vi.fn(), checkWater: vi.fn(),
+  clipLand: vi.fn(), checkLand: vi.fn() }));
 
 vi.mock('../viewer', () => ({ useViewerStore: () => mocks.viewer }));
 vi.mock('../../lib/api.js', () => ({
@@ -23,6 +24,8 @@ vi.mock('../../lib/scene.js', () => ({ loadSrConfig: () => ({}) }));
 vi.mock('../../lib/mssWater', () => ({
   clipToPanWater: (...args: unknown[]) => mocks.clip(...args),
   checkPanWater: (...args: unknown[]) => mocks.checkWater(...args),
+  clipToPanLand: (...args: unknown[]) => mocks.clipLand(...args),
+  checkPanLand: (...args: unknown[]) => mocks.checkLand(...args),
 }));
 
 import { useDiffStore } from '../diff';
@@ -346,6 +349,8 @@ beforeEach(() => {
   mocks.siblings.mockReset();
   mocks.clip.mockReset();
   mocks.checkWater.mockReset();
+  mocks.clipLand.mockReset();
+  mocks.checkLand.mockReset();
   mocks.siblings.mockResolvedValue({ items: [], tourItems: [] });
   holdImages = false;
   imageQueue.length = 0;
@@ -398,6 +403,86 @@ async function readyAuto() {
 }
 
 describe('automatic polygon staging and identity isolation', () => {
+  it('uses the same weighted rank for the candidate list and efficient drawing, retaining all parts', async () => {
+    const d = await readyAuto();
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
+    agentRepairSettings.value.mask_draw_strategy = 'efficient';
+    const result = d.result!;
+    const template = result.autoMask!.polygons[0];
+    const weights = [2, 3, 4, 1, 1];
+    const polygons = weights.map((weighted, index) => ({
+      ...template, region_id: `part${index + 1}`, rank: index + 1,
+      region_ranks: [{ raw: Math.min(index + 1, 4), weighted }],
+    }));
+    d.result = { ...result, weightedDifferenceMap: result.differenceMap,
+      autoMask: { ...result.autoMask!, polygons },
+      regions: weights.slice(0, 4).map((weightedRank, index) => ({
+        ...result.regions[0], id: `r${index + 1}`, rank: index + 1, weightedRank,
+      })) };
+    expect(d.orderedRegions.map(r => r.id)).toEqual(['r4', 'r1', 'r2', 'r3']);
+    expect(await d.autoDraw()).toBe(true);
+    expect(mocks.viewer.addMaskPolygonBatch.mock.calls[0][1].map((p: { autoDiff: { region_id: string } }) => p.autoDiff.region_id))
+      .toEqual(['part4', 'part5', 'part1', 'part2']);
+    d.toneWeight = false;
+    expect(d.orderedRegions.map(r => r.id)).toEqual(['r1', 'r2', 'r3', 'r4']);
+    expect(await d.autoDraw()).toBe(true);
+    expect(mocks.viewer.addMaskPolygonBatch.mock.calls[1][1].map((p: { autoDiff: { region_id: string } }) => p.autoDiff.region_id))
+      .toEqual(['part1', 'part2', 'part3']);
+    agentRepairSettings.value.mask_draw_strategy = 'fine';
+    d.result!.autoMask!.unprocessed_regions = 2;
+    expect(await d.autoDraw()).toBe(true);
+    expect(mocks.viewer.addMaskPolygonBatch.mock.calls[2][1]).toHaveLength(5);
+    expect(d.notice).toContain('2 个检测区域超出几何处理预算');
+  });
+
+  it.each([
+    { entry: 'automatic', ids: undefined },
+    { entry: 'quick-add', ids: ['region1'] },
+  ])('reviews and commits only land-clipped geometry ($entry)', async ({ ids }) => {
+    const d = await readyAuto();
+    agentRepairSettings.value.require_mss_land = true;
+    d.setAutoDrawApproval(true);
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
+    const points = [[6, 6], [10, 6], [10, 10], [6, 10]];
+    mocks.clipLand.mockResolvedValue({ policy: 'land-intersection-v1', land_revision: 'land-v3',
+      polygons: [{ candidate: 0, points }] });
+
+    expect(await d.autoDraw(ids)).toBe(true);
+    expect(mocks.clip).not.toHaveBeenCalled();
+    expect(mocks.clipLand.mock.calls[0].slice(3, 5)).toEqual([[[[4, 4], [15, 4], [15, 15], [4, 15]]], false]);
+    expect(d.autoDrawing?.reviewing).toBe(true);
+    expect(mocks.viewer.addMaskPolygonBatch).not.toHaveBeenCalled();
+    await d.reviewAutoRegion(d.autoDrawing!.polygons[0].autoDiff!.region_id, 'approved');
+    expect(mocks.checkLand.mock.calls.map(call => call[2])).toEqual(['land-v3', 'land-v3']);
+    const polygon = mocks.viewer.addMaskPolygonBatch.mock.calls[0][1][0];
+    const { W, H, thumb } = mocks.viewer.recs[0];
+    expect(polygon.map(([x, y]: [number, number]) => thumbToOrig(x, y, W, H, thumb.width, thumb.height))).toEqual(points);
+  });
+
+  it.each(['empty', 'unavailable', 'revision', 'scope'])('does not commit unverified land (%s)', async reason => {
+    const d = await readyAuto();
+    agentRepairSettings.value.require_mss_land = true;
+    d.setAutoDrawApproval(true);
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
+    const polygons = [{ candidate: 0, points: [[6, 6], [10, 6], [10, 10], [6, 10]] }];
+    mocks.clipLand.mockResolvedValue({ policy: 'land-intersection-v1', land_revision: 'land-v3',
+      polygons: reason === 'empty' ? [] : polygons });
+    if (reason === 'unavailable') mocks.clipLand.mockRejectedValue(new Error('缺少可信陆地约束'));
+    const started = await d.autoDraw();
+    if (reason === 'empty' || reason === 'unavailable') {
+      expect(started).toBe(false);
+      expect(d.autoDrawing).toBeNull();
+    } else {
+      expect(started).toBe(true);
+      const id = d.autoDrawing!.polygons[0].autoDiff!.region_id;
+      if (reason === 'revision') mocks.checkLand.mockRejectedValue(new Error('MSS 陆地约束已变更'));
+      else agentRepairSettings.value.require_mss_land = false;
+      await d.reviewAutoRegion(id, 'approved');
+      expect(d.autoDrawing).toBeNull();
+    }
+    expect(mocks.viewer.addMaskPolygonBatch).not.toHaveBeenCalled();
+  });
+
   it('publishes only clipped polygons using source-grid coordinates and rechecks the water revision', async () => {
     const d = await readyAuto();
     const v = mocks.viewer;
@@ -444,8 +529,8 @@ describe('automatic polygon staging and identity isolation', () => {
     vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
     mocks.clip.mockResolvedValue({ policy: 'water-intersection-v1', water_revision: 'mask-v1',
       polygons: reason === 'empty' ? [] : [{ candidate: 0, points: [[6, 6], [10, 6], [10, 10], [6, 10]] }] });
-    if (reason === 'unaligned') mocks.clip.mockRejectedValue(new Error('PAN 水体掩膜未对齐'));
-    if (reason === 'changed') mocks.checkWater.mockRejectedValue(new Error('PAN 水体掩膜已变更'));
+    if (reason === 'unaligned') mocks.clip.mockRejectedValue(new Error('PAN 水体掩码未对齐'));
+    if (reason === 'changed') mocks.checkWater.mockRejectedValue(new Error('PAN 水体掩码已变更'));
     expect(await d.autoDraw()).toBe(false);
     expect(v.addMaskPolygonBatch).not.toHaveBeenCalled();
     expect(v.showToast).toHaveBeenCalled();

@@ -43,7 +43,7 @@ def _measure(points, original):
     return coverage, covered / count, int(filled.sum()) / count
 
 
-def build_auto_mask(labels, regions, *, margin="standard", limit=MAX_REGIONS, policy=None):
+def build_auto_mask(labels, regions, *, margin="standard", limit=MAX_REGIONS, policy=None, cancel_check=None):
     """One polygon per *sorted independent label*, never a mixed mask contour.
 
     Callers supply regions with label/x/y/w/h/area attributes. Coordinates in
@@ -58,11 +58,13 @@ def build_auto_mask(labels, regions, *, margin="standard", limit=MAX_REGIONS, po
         raise ValueError(f"auto mask region limit must be in 1..{MAX_BATCH_REGIONS}")
     policy = adaptive_polygon.geometry_policy(policy)
     if policy == adaptive_polygon.POLICY:
-        return _build_adaptive(labels, regions, margin, limit)
+        return _build_adaptive(labels, regions, margin, limit, cancel_check)
     started = time.perf_counter()
     output = []
     height, width = labels.shape
     for rank, r in enumerate(regions[:limit], 1):
+        if cancel_check:
+            cancel_check()
         tick = time.perf_counter()
         # Include enough background for the maximum buffer + retries.
         x0, y0 = max(0, r.x - 24), max(0, r.y - 24)
@@ -151,7 +153,7 @@ def build_auto_mask(labels, regions, *, margin="standard", limit=MAX_REGIONS, po
             "elapsed_ms": round((time.perf_counter() - started) * 1000, 2)}
 
 
-def _build_adaptive(labels, regions, margin, limit):
+def _build_adaptive(labels, regions, margin, limit, cancel_check):
     from backend.services.repair_regions import group_regions
 
     start = time.perf_counter()
@@ -205,6 +207,8 @@ def _build_adaptive(labels, regions, margin, limit):
         return translated, tested, count
 
     for group in group_regions(labels, regions[:limit]):
+        if cancel_check:
+            cancel_check()
         tick = time.perf_counter()
         options, tested, count = fit(group)
         proposals = [(group, options, tested, count, None)]
@@ -361,7 +365,7 @@ def _adaptive_source_polygon(polygon, alternatives, source, evidence, top, left)
     return {**doc, "reason": first_error}
 
 
-def bind_auto_mask(result, specs, *, preview_grid=None, source_windows=None):
+def bind_auto_mask(result, specs, *, preview_grid=None, source_windows=None, cancel_check=None):
     """Attach source identity and grid->source affine transforms for BOTH sides.
 
     Pre-cropped browser PNGs must declare their full grid and crop origin.
@@ -424,6 +428,8 @@ def bind_auto_mask(result, specs, *, preview_grid=None, source_windows=None):
     mask = np.asarray(Image.open(io.BytesIO(base64.b64decode(result["binaryMask"].split(",", 1)[1])))) > 0
     labels, _ = label(mask, structure=np.ones((3, 3), bool))
     for polygon in auto["polygons"]:
+        if cancel_check:
+            cancel_check()
         polygon["sources"] = transforms
         alternatives = polygon.pop("_projection_alternatives", ())
         if adaptive and not polygon["drawable"]:

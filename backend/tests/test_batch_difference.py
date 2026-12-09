@@ -63,6 +63,59 @@ def test_workbench_ssim_matches_agent_mask(tmp_path):
             np.asarray(actual) > 0, rasterize_polygons(*original.shape[::-1], polygons) > 0)
 
 
+def test_weighted_ssim_keeps_the_promoted_region_in_viewer_and_agent_masks(tmp_path, monkeypatch):
+    from backend.services import repair_tone
+
+    target, reference, original = refs(tmp_path)
+    specs = [{'id': i, 'sourceWidth': ref['width'], 'sourceHeight': ref['height'],
+              'sourceRevision': ref['revision']} for i, ref in enumerate((target, reference), 1)]
+    centers = [(x, y) for y in range(16, 145, 28) for x in range(16, 145, 28)]
+    x, y = centers[-1]
+
+    def ssim(a, *_):
+        score = np.zeros_like(a)
+        for index, (cx, cy) in enumerate(centers):
+            score[cy-5:cy+6, cx-5:cx+6] = .60 - index * .01
+        score[centers[-2][1], centers[-2][0]] = .99  # A single hot pixel should not dominate P90.
+        return 1 - score
+
+    def weights(a, *_):
+        weight = np.ones_like(a)
+        weight[y-5:y+6, x-5:x+6] = 2.5
+        return weight
+
+    monkeypatch.setattr(image_diff, '_ssim_map', ssim)
+    monkeypatch.setattr(repair_tone, 'weight_map', weights)
+    limited = image_diff.analyze_arrays(original, original, method='ssim', min_area_px=64, tone_priority=True,
+        auto_mask=True, auto_mask_limit=16, auto_mask_geometry_policy=POLICY)
+    assert limited['regions'][0]['rank'] == 25 and limited['regions'][0]['weightedRank'] == 1
+    assert any({'raw': 25, 'weighted': 1} in p['region_ranks'] and p['drawable']
+               for p in limited['autoMask']['polygons'])
+
+    workbench = batch_difference.analyze_workbench(Path(target['path']), Path(reference['path']), specs,
+                                                   {'toneWeight': True})
+    raw = batch_difference.analyze_workbench(Path(target['path']), Path(reference['path']), specs,
+                                            {'toneWeight': False})
+    assert workbench['binaryMask'] == raw['binaryMask']
+    assert workbench['autoMask']['unprocessed_regions'] == 0
+    viewer_top_three = [p['source_polygons'][0]['points'] for p in workbench['autoMask']['polygons']
+                        if min(r['weighted'] for r in p['region_ranks']) <= 3]
+    viewer_mask = rasterize_polygons(*original.shape[::-1], viewer_top_three) > 0
+    config = {'mode': 'diff', 'method': 'ssim', 'version': batch_difference.WORKBENCH_SSIM}
+    raw_fast = batch_detector.detect(target, reference, {**config, 'mask_draw_strategy': 'efficient'})
+    for strategy, expected in [('fine', 25), ('balanced', 5), ('efficient', 3)]:
+        selected = batch_detector.detect(target, reference, {**config, 'tone_weight': True, 'mask_draw_strategy': strategy})
+        assert selected['candidate_count'] == expected
+        assert selected['candidate_accounting']['unprocessed'] == 0
+        assert selected['analysis']['weightedDifferenceMap'] == workbench['weightedDifferenceMap']
+        actual = batch_mask.build_mask_result(selected, target, {'path': str(tmp_path / strategy / 'mask.tif')})
+        with Image.open(actual['path']) as mask:
+            assert mask.getpixel((x, y)) == 255
+            if strategy == 'efficient':
+                np.testing.assert_array_equal(np.asarray(mask) > 0, viewer_mask)
+    assert not rasterize_polygons(*original.shape[::-1], [c['points'] for c in raw_fast['candidates']])[y, x]
+
+
 def test_nonlinear_weights_preserve_neutral_and_raise_flat_midtones():
     from backend.services.repair_tone import weight_map
     a=np.tile(np.linspace(0,1,101,dtype=np.float32),(101,1));b=a.copy();b[:,45:55]+=.05

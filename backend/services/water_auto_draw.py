@@ -111,20 +111,14 @@ def _outlines(mask, x, y, depth=0):
                 yield from _outlines(region[h // 2:], left, top + h // 2, depth + 1)
 
 
-def _water_outlines(band, width, height, candidates, radius, adaptive):
-    structure = np.ones((2 * radius + 1, 2 * radius + 1), dtype=bool)
+def _clipped_outlines(read_safe, width, height, candidates, adaptive):
     for index, points in enumerate(candidates if candidates is not None else (None,)):
         x0, y0 = map(min, zip(*points)) if points is not None else (0, 0)
         x1, y1 = map(max, zip(*points)) if points is not None else (width - 1, height - 1)
         for y in range(y0, y1 + 1, WINDOW):
             for x in range(x0, x1 + 1, WINDOW):
                 w, h = min(WINDOW, x1 + 1 - x), min(WINDOW, y1 + 1 - y)
-                left, top = max(0, x - radius), max(0, y - radius)
-                right, bottom = min(width, x + w + radius), min(height, y + h + radius)
-                pixels = band.ReadAsArray(left, top, right - left, bottom - top)
-                if pixels is None or np.any((pixels != 0) & (pixels != 1) & (pixels != 255)):
-                    raise WaterUnavailable('invalid_water_mask', '仅修复水面不可用：PAN 水体掩膜无效')
-                safe = binary_erosion(pixels == 1, structure)[y-top:y-top+h, x-left:x-left+w]
+                safe = read_safe(x, y, w, h)
                 if not safe.any():
                     continue
                 if points is not None:
@@ -136,8 +130,8 @@ def _water_outlines(band, width, height, candidates, radius, adaptive):
                     yield {'candidate': index, 'points': polygon}
 
 
-def clip(band, width, height, candidates, radius, adaptive):
-    outlines = _water_outlines(band, width, height, candidates, radius, adaptive)
+def clip_surface(read_safe, width, height, candidates, adaptive, surface):
+    outlines = _clipped_outlines(read_safe, width, height, candidates, adaptive)
     if candidates is None:
         def area(item):
             points = item['points']
@@ -149,8 +143,23 @@ def clip(band, width, height, candidates, radius, adaptive):
     for item in outlines:
         output.append(item)
         if len(output) > MAX_POLYGONS:
-            raise WaterUnavailable('water_fragment_limit', '安全水域裁剪后的区域过多，请缩小分析范围或减少候选')
+            label = '可信陆地' if surface == 'land' else '安全水域'
+            raise WaterUnavailable(f'{surface}_fragment_limit', f'{label}裁剪后的区域过多，请缩小分析范围或减少候选')
     return output
+
+
+def clip(band, width, height, candidates, radius, adaptive):
+    structure = np.ones((2 * radius + 1, 2 * radius + 1), dtype=bool)
+
+    def read_safe(x, y, w, h):
+        left, top = max(0, x - radius), max(0, y - radius)
+        right, bottom = min(width, x + w + radius), min(height, y + h + radius)
+        pixels = band.ReadAsArray(left, top, right - left, bottom - top)
+        if pixels is None or np.any((pixels != 0) & (pixels != 1) & (pixels != 255)):
+            raise WaterUnavailable('invalid_water_mask', '仅修复水面不可用：PAN 水体掩膜无效')
+        return binary_erosion(pixels == 1, structure)[y-top:y-top+h, x-left:x-left+w]
+
+    return clip_surface(read_safe, width, height, candidates, adaptive, 'water')
 
 
 def clip_product(plan, alignment, candidates, radius, adaptive):

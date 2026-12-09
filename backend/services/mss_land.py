@@ -14,9 +14,8 @@ from PIL import Image
 from backend.pathguard import PathDeniedError
 from backend.services import batch_mask, mss_water
 
-VERSION = 'mss-land.v2'
+VERSION = 'mss-land.v3'
 METHOD = 'exact_embedded_geotiff_footprint'
-SMALL_WATER_MAX_PAN_PIXELS = 100_000
 LAND, WATER, UNCERTAIN = 0, 1, 2
 WaterUnavailable = mss_water.WaterUnavailable
 
@@ -97,7 +96,6 @@ def _preflight(pan_path):
         raise WaterUnavailable('source_changed', 'MSS 或 PAN 在预检期间变化')
     evidence = {'version': VERSION, 'sources': sources, 'p0_revision': key, 'profile': profile,
                 'alignment': alignment, 'xml_identity': identity,
-                'small_water_max_pan_pixels': SMALL_WATER_MAX_PAN_PIXELS,
                 'band_mapping': {'green': 2, 'nir': 4, 'bands': bands, 'gain': gain, 'bias': bias}}
     evidence = json.loads(json.dumps(evidence, allow_nan=False))
     evidence['revision'] = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
@@ -124,6 +122,8 @@ def _artifact(path, *, contents=True):
 
 def verify(pan_path, evidence, *, contents=True):
     current = preflight(pan_path)
+    if evidence.get('version') != VERSION:
+        raise WaterUnavailable('source_changed', 'MSS 陆地校验规则已变化，请重新准备计划')
     if any(current[key] != evidence.get(key) for key in current):
         raise WaterUnavailable('source_changed', 'MSS、PAN 或执行 Profile 已变化')
     if 'candidate_mask' in evidence or 'final_mask' in evidence:
@@ -149,6 +149,8 @@ def _open_array(stack, tifffile, path, temporary, name, shape):
         if (page.shape != shape or page.is_tiled
                 or page.rowsperstrip * shape[1] * page.dtype.itemsize > 128 * 1024**2):
             raise WaterUnavailable('execution_raster', '栅格布局超出执行掩膜读取预算')
+        if shutil.disk_usage(temporary).free < page.dtype.itemsize * shape[0] * shape[1]:
+            raise WaterUnavailable('storage_budget', '执行掩膜暂存空间不足')
         pixels = page.asarray(out=str(temporary / name), maxworkers=1)
     if pixels.shape != shape:
         pixels._mmap.close()
@@ -161,38 +163,79 @@ def _nearest(source, target):
     return (2 * np.arange(target, dtype=np.int64) + 1) * source // (2 * target)
 
 
-def _small_water_components(staged, stack, water, ndwi, rows, cols, limit):
-    """Count the PAN pixels represented by each connected MSS water component."""
-    from scipy.ndimage import label, maximum_filter
+def _read_ndwi(stack, staged, mss_path, shape, calibration, water_profile):
+    tifffile = mss_water.require_tifffile()
+    ndwi = np.memmap(staged / 'ndwi.raw', mode='w+', dtype='<f4', shape=shape)
+    stack.callback(ndwi._mmap.close)
+    # Recompute from the frozen source instead of trusting the advisory cache.
+    with tifffile.TiffFile(mss_path) as tif, mss_path.open('rb') as stream:
+        page = tif.pages[0]
+        nodata = mss_water._read_nodata(page)
+        for index, (green, nir) in enumerate(mss_water._mss_rows(page, stream)):
+            ndwi[index] = mss_water.ndwi_window(
+                green, nir, nodata, calibration['gain'], calibration['bias'], water_profile)[0]
+    return ndwi
 
-    mh, mw = water.shape
-    labels = np.memmap(staged / 'water-labels.raw', mode='w+', dtype=np.int32, shape=water.shape)
-    stack.callback(labels._mmap.close)
-    count = label(water, structure=np.ones((3, 3), bool), output=labels)
-    areas = np.memmap(staged / 'water-areas.raw', mode='w+', dtype=np.uint64, shape=(count + 1,))
-    stack.callback(areas._mmap.close)
-    areas[:] = 0
-    row_weights = np.bincount(rows, minlength=mh)
-    col_weights = np.bincount(cols, minlength=mw)
-    block = max(1, 512_000 // mw)
-    for start in range(0, mh, block):
-        stop = min(mh, start + block)
-        ids = labels[start:stop]
-        weights = row_weights[start:stop, None] * col_weights
-        foreground = ids != 0
-        np.add.at(areas, ids[foreground], weights[foreground].astype(np.uint64))
-        upper, lower = max(0, start - 1), min(mh, stop + 1)
-        unknown = maximum_filter(~np.isfinite(ndwi[upper:lower]), size=3, mode='constant', cval=1)
-        # A component touching NoData or the image edge may extend beyond the observed area.
-        touching = unknown[start-upper:stop-upper]
-        areas[ids[touching]] = np.maximum(areas[ids[touching]], limit + 1)
-    areas[0] = limit + 1
-    return labels, areas
+
+def _classify(values, samples, nodata, profile, water_profile, radius, core):
+    from scipy.ndimage import maximum_filter
+
+    rx, ry = radius
+    water = values >= min(water_profile.threshold, profile['water_threshold'])
+    land = (values <= profile['land_threshold']) & ~water
+    window = (2 * ry + 1, 2 * rx + 1)
+    safe_land = ~maximum_filter(~land, size=window, mode='constant', cval=1)[core]
+    safe_water = ~maximum_filter(~water, size=window, mode='constant', cval=1)[core]
+    classes = np.full(samples.shape, UNCERTAIN, np.uint8)
+    classes[safe_land] = LAND
+    classes[safe_water] = WATER
+    valid = np.isfinite(samples)
+    if nodata is not None:
+        valid &= samples != nodata
+    classes[~valid] = UNCERTAIN
+    return classes
+
+
+def clip_candidates(pan_path, source_revision, candidates, adaptive):
+    """Intersect Viewer polygons with the execution classification in PAN windows."""
+    from backend.services.water_auto_draw import clip_surface
+
+    evidence, plan = _preflight(pan_path)
+    if source_revision != evidence['sources']['pan']['preview_revision']:
+        raise WaterUnavailable('source_changed', 'PAN 版本已改变，请重新加载影像并分析')
+    grid = evidence['alignment']
+    width, height = grid['width'], grid['height']
+    if any(not (0 <= x < width and 0 <= y < height) for poly in candidates for x, y in poly):
+        raise WaterUnavailable('candidate_bounds', '陆地裁剪候选超出 PAN 原图范围')
+    mw, mh = grid['mss_width'], grid['mss_height']
+    rx, ry = grid['radius_pan_pixels']
+    rows, cols = _nearest(mh, height), _nearest(mw, width)
+    pan_path, mss_path = plan[2][:2]
+    tifffile = mss_water.require_tifffile()
+    with tempfile.TemporaryDirectory(prefix='mss-land-clip-') as temporary, ExitStack() as stack:
+        staged = Path(temporary)
+        if shutil.disk_usage(staged).free < 4 * mw * mh:
+            raise WaterUnavailable('storage_budget', '陆地裁剪暂存空间不足')
+        ndwi = _read_ndwi(stack, staged, mss_path, (mh, mw), evidence['band_mapping'], plan[4])
+        pan = _open_array(stack, tifffile, pan_path, staged, 'pan.raw', (height, width))
+        with tifffile.TiffFile(pan_path) as tif:
+            nodata = mss_water._read_nodata(tif.pages[0])
+
+        def read_safe(x, y, w, h):
+            left, top = max(0, x - rx), max(0, y - ry)
+            right, bottom = min(width, x + w + rx), min(height, y + h + ry)
+            values = ndwi[np.ix_(rows[top:bottom], cols[left:right])].astype(np.float64)
+            core = (slice(y - top, y - top + h), slice(x - left, x - left + w))
+            classes = _classify(values, pan[y:y+h, x:x+w], nodata, evidence['profile'], plan[4], (rx, ry), core)
+            return classes == LAND
+
+        polygons = clip_surface(read_safe, width, height, candidates, adaptive, 'land')
+    verify(pan_path, evidence)
+    return evidence['revision'], polygons
 
 
 def _render(staged, candidate, candidates, evidence, pan_path, mss_path, water_profile):
     tifffile = mss_water.require_tifffile()
-    from scipy.ndimage import maximum_filter
 
     grid, profile = evidence['alignment'], evidence['profile']
     width, height = grid['width'], grid['height']
@@ -212,27 +255,12 @@ def _render(staged, candidate, candidates, evidence, pan_path, mss_path, water_p
     with tifffile.TiffFile(pan_path) as tif:
         page = tif.pages[0]
         nodata, spatial = mss_water._read_nodata(page), mss_water._tags(page)
-        needed = (page.dtype.itemsize + 3) * width * height + 17 * mw * mh + 32 * 1024**2
+        needed = (page.dtype.itemsize + 3) * width * height + 4 * mw * mh + 32 * 1024**2
     if shutil.disk_usage(staged).free < needed:
         raise WaterUnavailable('storage_budget', '执行掩膜暂存空间不足')
     block = max(1, min(128, 2_000_000 // width))
     with ExitStack() as stack:
-        ndwi = np.memmap(staged / 'ndwi.raw', mode='w+', dtype='<f4', shape=(mh, mw))
-        stack.callback(ndwi._mmap.close)
-        water_cells = np.memmap(staged / 'water-cells.raw', mode='w+', dtype=bool, shape=(mh, mw))
-        stack.callback(water_cells._mmap.close)
-        # Recompute from the frozen MSS instead of consuming an advisory cache
-        # whose bytes could have changed since publication.
-        calibration = evidence['band_mapping']
-        with tifffile.TiffFile(mss_path) as tif, mss_path.open('rb') as stream:
-            page = tif.pages[0]
-            mss_nodata = mss_water._read_nodata(page)
-            for index, (green, nir) in enumerate(mss_water._mss_rows(page, stream)):
-                ndwi[index] = mss_water.ndwi_window(
-                    green, nir, mss_nodata, calibration['gain'], calibration['bias'], water_profile)[0]
-                water_cells[index] = ndwi[index].astype(np.float64) >= profile['water_threshold']
-        limit = evidence['small_water_max_pan_pixels']
-        labels, areas = _small_water_components(staged, stack, water_cells, ndwi, rows, cols, limit)
+        ndwi = _read_ndwi(stack, staged, mss_path, (mh, mw), evidence['band_mapping'], water_profile)
         pan = _open_array(stack, tifffile, pan_path, staged, 'pan.raw', shape)
         selected = (_open_array(stack, tifffile, candidate, staged, 'candidate.raw', shape)
                     if candidate is not None else None)
@@ -243,24 +271,10 @@ def _render(staged, candidate, candidates, evidence, pan_path, mss_path, water_p
             upper, lower = max(0, y - ry), min(height, stop + ry)
             halo = slice(y - upper, stop - upper)
             values = ndwi[np.ix_(rows[upper:lower], cols)].astype(np.float64)
-            component = labels[np.ix_(rows[upper:lower], cols)]
-            small_water = areas[component] <= limit
-            land = (values <= profile['land_threshold']) | small_water
-            water = (component != 0) & ~small_water
-            window = (2 * ry + 1, 2 * rx + 1)
-            safe_land = ~maximum_filter(~land, size=window, mode='constant', cval=1)[halo]
-            safe_water = ~maximum_filter(~water, size=window, mode='constant', cval=1)[halo]
-            classes = np.full(safe_land.shape, UNCERTAIN, np.uint8)
-            classes[safe_land] = LAND
-            classes[safe_water] = WATER
-            samples = pan[y:stop]
-            valid = np.isfinite(samples)
-            if nodata is not None:
-                valid &= samples != nodata
-            classes[~valid] = UNCERTAIN
+            classes = _classify(values, pan[y:stop], nodata, profile, water_profile, (rx, ry), halo)
             proposed = (selected[y:stop] == 255 if selected is not None
-                        else np.zeros(safe_land.shape, dtype=bool))
-            execute = proposed & safe_land & valid
+                        else np.zeros(classes.shape, dtype=bool))
+            execute = proposed & (classes == LAND)
             classification.write(classes.tobytes())
             final.write((execute.astype(np.uint8) * 255).tobytes())
             candidate_pixels += int(np.count_nonzero(proposed))

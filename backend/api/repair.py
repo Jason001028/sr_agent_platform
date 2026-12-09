@@ -179,6 +179,9 @@ async def prepare(request: Request):
     auto_approve_mask = body.get("auto_approve_mask")
     if auto_approve_mask is not None and type(auto_approve_mask) is not bool:
         raise HTTPException(400, "auto_approve_mask must be a boolean")
+    tone_weight = body.get("tone_weight", False)
+    if type(tone_weight) is not bool:
+        raise HTTPException(400, "tone_weight must be a boolean")
     heavy = getattr(request.app.state, "heavy_work", None)
     raster_runner = (lambda fn: heavy.background_executor().submit(fn).result()) if heavy is not None else None
     try:
@@ -193,6 +196,7 @@ async def prepare(request: Request):
             exclusions=_validate_exclusions(body.get("exclusions")),
             mode=mode, strategy=strategy, detection_method=detection,
             mask_draw_strategy=mask_draw,
+            tone_weight=tone_weight, workbench_ssim=detection == 'ssim' and 'tone_weight' in body,
             smart_options=body.get("smart_options"),
             mask_policy=mask_policy, mask_path=mask_path,
             auto_approve_mask=auto_approve_mask,

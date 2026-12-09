@@ -7,6 +7,29 @@ function waterUrl(cfg: SrConfig, sceneId: string) {
   return joinBase(cfg.apiBase, '/api/scenes/' + encodeURIComponent(sceneId) + '/mss-water');
 }
 
+function landUrl(cfg: SrConfig, sceneId: string) {
+  return joinBase(cfg.apiBase, '/api/scenes/' + encodeURIComponent(sceneId) + '/mss-land');
+}
+
+export async function clipToPanLand(cfg: SrConfig, sceneId: string, sourceRevision: string,
+                                    candidates: Poly[], adaptive: boolean, signal: AbortSignal) {
+  const response = await fetch(landUrl(cfg, sceneId) + '/clip', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+    body: JSON.stringify({ source_revision: sourceRevision, candidates, adaptive }),
+  });
+  if (!response.ok) throw new Error('仅修复地物不可用：陆地裁剪请求失败');
+  const result = await response.json();
+  if (result.status !== 'ready' || result.policy !== 'land-intersection-v1' || typeof result.land_revision !== 'string') {
+    throw new Error('仅修复地物不可用：' + (result.detail || '缺少可信陆地约束'));
+  }
+  return result as { policy: string; land_revision: string; polygons: { candidate: number; points: Poly }[] };
+}
+
+export async function checkPanLand(cfg: SrConfig, sceneId: string, landRevision: string, signal: AbortSignal) {
+  const response = await fetch(landUrl(cfg, sceneId) + '/' + encodeURIComponent(landRevision), { method: 'HEAD', signal });
+  if (!response.ok) throw new Error('MSS 陆地约束已变更或不可用，请重新自动绘制');
+}
+
 export async function clipToPanWater(cfg: SrConfig, sceneId: string, sourceRevision: string,
                                     candidates: Poly[] | null, radius: number, adaptive: boolean, signal: AbortSignal) {
   const response = await fetch(waterUrl(cfg, sceneId) + '/clip', {
@@ -17,7 +40,7 @@ export async function clipToPanWater(cfg: SrConfig, sceneId: string, sourceRevis
   if (!response.ok) throw new Error('仅修复水面不可用：水域裁剪请求失败');
   const result = await response.json();
   if (result.status !== 'ready' || result.policy !== 'water-intersection-v1') {
-    throw new Error('仅修复水面不可用：' + (result.detail || '缺少已对齐的 PAN 水体掩膜'));
+    throw new Error('仅修复水面不可用：' + (result.detail || '缺少已对齐的 PAN 水体掩码'));
   }
   return result as { policy: string; water_revision: string; validation_asset?: 'pan-water.tif' | 'water.tif';
     polygons: { candidate: number; points: Poly }[]; truncated?: boolean };
@@ -27,7 +50,7 @@ export async function checkPanWater(cfg: SrConfig, sceneId: string, waterRevisio
                                     asset: 'pan-water.tif' | 'water.tif' = 'pan-water.tif') {
   const response = await fetch(waterUrl(cfg, sceneId) + '/' + encodeURIComponent(waterRevision) + '/' + asset,
     { method: 'HEAD', signal });
-  if (!response.ok) throw new Error('PAN 水体掩膜已变更或不可用，请重新自动绘制');
+  if (!response.ok) throw new Error('PAN 水体掩码已变更或不可用，请重新自动绘制');
 }
 
 export interface WaterReady {

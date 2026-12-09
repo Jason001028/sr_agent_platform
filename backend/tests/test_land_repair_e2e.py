@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import tifffile
 
-from SR_code.variants import repair_sr, verify_sr_run
+from SR_code.variants import repair_quality, repair_sr, verify_sr_run
 from backend.services import batch_detector, batch_quality, mss_land, repair_application, slurm
 from backend.services.store import Store
 from backend.tests import test_batch_worker
@@ -111,6 +111,14 @@ def test_confirmed_land_plan_publishes_only_eligible_pixels(case, count):
     mock_detector(monkeypatch)
     receipts = []
 
+    def accept_synthetic_quality(_gdal, _path, record, _body, _nosr, _mask, _model, _candidate, compensation, _recompose):
+        # Fake inference uses a flat DN fill. Keep the quality verdict deterministic
+        # while exercising the real land mask, publication, and receipt checks.
+        record.update(state='quality_passed', qc1={'verdict': 'PASSED'})
+        return True, compensation
+
+    monkeypatch.setattr(repair_quality, 'assess_candidate', accept_synthetic_quality)
+
     def fake_executor(script, *args, **kwargs):
         receipts.append(repair_sr.run(Path(script).with_suffix('.xml'), 'fake-sr',
                                       gdal=FakeGdal(), execute=fake_inference))
@@ -138,11 +146,12 @@ def test_confirmed_land_plan_publishes_only_eligible_pixels(case, count):
         if index == 0:
             assert final.any()
             assert evidence['stats']['excluded'] == evidence['stats']['clipped'] == 1
+            assert evidence['version'] == 'mss-land.v3'
             assert receipts[0]['land_constraint']['mask_sha256'] == evidence['final_mask']['sha256']
         else:
             assert not final.any()
             assert not item['checkpoint'].get('job_id')
-        np.testing.assert_array_equal(tifffile.imread(pan), np.where(final, 999, before))
+        np.testing.assert_array_equal(tifffile.imread(pan) != before, final)
     case.store.close()
     case.store = case.state.store = Store(case.root / 'test.db')
     item = next(item for item in case.items(gid) if item['status'] == 'AWAITING_REVIEW')

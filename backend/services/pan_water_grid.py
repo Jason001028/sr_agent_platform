@@ -88,7 +88,7 @@ def _render(gdal, pan, target, radius):
                 raise GridUnavailable('无法读取 PAN 水体掩膜分块')
             core = np.s_[row-y:row-y+h, col-x:col-x+w]
             values = pixels[core]
-            valid += np.count_nonzero(values != 255)
+            valid += int(np.count_nonzero(values != 255))
             if protected_band is not None:
                 expanded = maximum_filter(pixels == 1, size=2 * radius + 1, mode='constant')[core]
                 if protected_band.WriteArray(np.where(values == 255, 255, expanded).astype('uint8'),

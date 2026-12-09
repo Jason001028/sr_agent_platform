@@ -1681,7 +1681,10 @@ def _verify_item(state, goal, item, lease, cfg, mode, *, defer_effect=False):
     cp.pop("monitor_failures", None)
 
     verification = _verify_layers(status, mode, task, job_id)
-    if mode == "production" and ((task or {}).get("params") or {}).get("repair_quality"):
+    # Once automatic QC created a review, verify its current binding and human
+    # decision below. Running QC again would put the approved item back in review.
+    qc_review_bound = cp.get("quality_review_id") and (cp.get("quality_closure") or {}).get("state") == "passed"
+    if mode == "production" and ((task or {}).get("params") or {}).get("repair_quality") and not qc_review_bound:
         return _verify_quality_job(state, goal, item, lease, task, job_id, cp, verification)
     effect = cp.get("effect_review")
     if (defer_effect and mode == "production" and effect

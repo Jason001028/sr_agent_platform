@@ -242,7 +242,7 @@ onUnmounted(() => {
               data-e2e="set-mss-land-check" @click="repairSurfaceScope = repairSurfaceScope === 'land' ? 'both' : 'land'">
               <span>MSS 可信陆地校验</span><LayerSwitch :selected="repairSurfaceScope === 'land'" />
             </button>
-            <div class="set-note">关闭时，新建自动修复计划使用差异掩码，水面也可能纳入修复。开启时仅修复通过 MSS 校验的可信陆地。</div>
+            <div class="set-note">开启后，自动绘制和新建自动修复计划只选通过 MSS 校验的陆地，排除水体、岸线保护区和不确定区。</div>
           </div>
           <div class="set-row" role="group" aria-labelledby="repair-compensation-label">
             <span id="repair-compensation-label" class="set-line">局部 SR 补偿</span>

@@ -78,6 +78,8 @@ def consolidate(auto, transforms):
         p['points'] = [[x0,y0],[x1,y0],[x1,y1],[x0,y1]]
         p['vertex_count'] = 4
         p['analysis_seeds'] = [seed for m in members for seed in m.get('analysis_seeds', [m['analysis_seed']])]
+        if 'region_ranks' in p:
+            p['region_ranks'] = [rank for m in members for rank in m['region_ranks']]
         p['region_id'] = hashlib.sha256('|'.join(sorted(m['region_id'] for m in members)).encode()).hexdigest()[:16]
         p['rank'] = rank
         p['merged_regions'] = len(members)

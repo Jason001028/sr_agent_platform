@@ -1,12 +1,11 @@
 import json
-from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
 import pytest
 import tifffile
 
-from backend.services import mss_land
+from backend.services import mss_land, mss_water
 from backend.tests.test_mss_water import MSS, XML, geo, scene
 
 
@@ -92,27 +91,32 @@ def test_no_candidates_preserves_evidence_without_executable_pixels(execution_sc
     assert failed.value.code == 'missing_mss'
 
 
-def test_small_water_threshold_counts_pan_area_and_keeps_unknown_borders(tmp_path):
-    water = np.zeros((148, 430), dtype=bool)
-    water[10:135, 5:205] = True
-    water[10:135, 220:420] = True
-    water[135, 220] = True
-    water[0:2, 210:213] = True
-    water[10:12, 210:213] = True
-    ndwi = np.where(water, .7, -.7)
-    ndwi[12, 212] = np.nan
-    rows, cols = (np.repeat(np.arange(size), 2) for size in water.shape)
-    limit = mss_land.SMALL_WATER_MAX_PAN_PIXELS
-    with ExitStack() as stack:
-        labels, areas = mss_land._small_water_components(tmp_path, stack, water, ndwi, rows, cols, limit)
-        assert areas[labels[10, 5]] == 100_000
-        assert areas[labels[10, 220]] == 100_004
-        assert areas[labels[0, 210]] > limit
-        assert areas[labels[10, 210]] > limit
-        assert areas[0] > limit
+def test_land_mask_excludes_both_sides_of_previous_water_area_limit(execution_scene, tmp_path):
+    pan, mss, *_ = execution_scene
+    tifffile.imwrite(pan, np.full((320, 880), 65, np.uint16), extratags=geo(1), metadata=None)
+    spectral = np.zeros((160, 440, 4), np.uint8)
+    spectral[:, :, [1, 3]] = [10, 100]
+    spectral[10:135, 5:205, [1, 3]] = [90, 20]
+    spectral[10:135, 220:420, [1, 3]] = [90, 20]
+    spectral[135, 220, [1, 3]] = [90, 20]
+    tifffile.imwrite(mss, spectral, photometric='rgb', extrasamples=['unspecified'],
+                     extratags=geo(2), metadata=None)
+    product = mss_water.plan_water(pan)
+    mss_water.generate_water(product)
+    water = (tifffile.imread(product[1] / 'water.tif') == 1).repeat(2, 0).repeat(2, 1)
+    assert (np.count_nonzero(water[:, :430]), np.count_nonzero(water[:, 430:])) == (100_000, 100_004)
+    candidate = tmp_path / 'candidate.tif'
+    tifffile.imwrite(candidate, np.full(water.shape, 255, np.uint8), metadata=None)
+    evidence = mss_land.build(pan, candidate, tmp_path / 'execution',
+                              [{'candidate_id': 'all', 'bbox': [0, 0, 879, 319]}])
+    final = tifffile.imread(evidence['final_mask']['path']) == 255
+    assert final.any()
+    assert not np.any(final & water)
+    with pytest.raises(mss_land.WaterUnavailable, match='已变化'):
+        mss_land.verify(pan, {**evidence, 'version': 'mss-land.v2'})
 
 
-def test_land_candidate_survives_small_water_false_positive(execution_scene, tmp_path):
+def test_small_water_and_its_shoreline_are_excluded(execution_scene, tmp_path):
     pan, mss, *_ = execution_scene
     spectral = tifffile.imread(mss)
     spectral[5, 15, [1, 3]] = [90, 20]
@@ -125,10 +129,66 @@ def test_land_candidate_survives_small_water_false_positive(execution_scene, tmp
     evidence = mss_land.build(pan, candidate, tmp_path / 'execution',
                               [{'candidate_id': 'bright-land', 'bbox': [29, 9, 32, 12]}])
     final = tifffile.imread(evidence['final_mask']['path'])
-    assert evidence['small_water_max_pan_pixels'] == 100_000
-    assert final[10, 30] == 255
-    assert final[10, 31] == 0  # Original PAN NoData.
-    assert np.count_nonzero(final) == np.count_nonzero(mask) - 1
+    assert not final.any()
+
+
+def test_preview_water_threshold_also_blocks_execution(execution_scene, monkeypatch, tmp_path):
+    pan, _, _, profile_path, profile = execution_scene
+    profile.update(land_threshold=0.1, water_threshold=0.3)
+    profile_path.write_text(json.dumps(profile), encoding='utf-8')
+    monkeypatch.setenv('SR_MSS_WATER_THRESHOLD', '0')
+    evidence = mss_land.build(pan, None, tmp_path / 'execution', [])
+    classes = tifffile.imread(evidence['classification']['path'])
+    assert classes[9, 18] != mss_land.LAND  # NDWI 0 is blue in the MSS preview.
+    # One pixel lies within the execution shoreline buffer for that water band.
+    assert classes[9, 20] == mss_land.UNCERTAIN
+    assert classes[9, 26] == mss_land.LAND
+
+
+def test_viewer_land_clip_uses_execution_pixels_and_revision(execution_scene, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from backend.api.app import create_app
+    from backend.api.paths import scene_id_abs
+    from backend.services.mask import rasterize_polygons
+    from backend.services.preview_jpg import source_revision
+    from backend.services.water_auto_draw import _viewer_pixels
+
+    pan, mss, _, profile_path, profile = execution_scene
+    tifffile.imwrite(pan, np.full((96, 128), 65, np.uint16), extratags=geo(1), metadata=None)
+    spectral = np.zeros((48, 64, 4), np.uint8)
+    spectral[:, :, [1, 3]] = [10, 100]
+    spectral[4:44, 4:30, [1, 3]] = [90, 20]
+    tifffile.imwrite(mss, spectral, photometric='rgb', extrasamples=['unspecified'],
+                     extratags=geo(2), metadata=None)
+    evidence = mss_land.build(pan, None, tmp_path / 'execution', [])
+    safe = tifffile.imread(evidence['classification']['path']) == mss_land.LAND
+    monkeypatch.setenv('SR_AGENT_DB', str(tmp_path / 'test.db'))
+    monkeypatch.setenv('SR_SLURM_FAKE', '1')
+    monkeypatch.setenv('SR_LLM_MOCK', '1')
+    endpoint = '/api/scenes/' + scene_id_abs(pan) + '/mss-land'
+    water = [[12, 12], [46, 12], [46, 72], [12, 72]]
+    coast = [[12, 12], [112, 12], [112, 72], [12, 72]]
+    request = {'source_revision': source_revision(pan), 'adaptive': False, 'candidates': [water, coast]}
+    with TestClient(create_app()) as client:
+        result = client.post(endpoint + '/clip', json=request).json()
+        assert result['status'] == 'ready', result
+        assert result['land_revision'] == evidence['revision']
+        assert {p['candidate'] for p in result['polygons']} == {1}
+        shapes = [p['points'] for p in result['polygons']]
+        actual = rasterize_polygons(128, 96, shapes).astype(bool)
+        assert actual[40, 90] and not np.any(actual & ~safe)
+        for shape in shapes:
+            assert not np.any(_viewer_pixels(shape, 0, 0, 128, 96) & ~safe)
+        empty = client.post(endpoint + '/clip', json={**request, 'candidates': [water]}).json()
+        assert empty['status'] == 'ready' and empty['polygons'] == []
+        revision_url = endpoint + '/' + result['land_revision']
+        assert client.head(revision_url).status_code == 200
+        profile['shoreline_pan_pixels'] = 4
+        profile_path.write_text(json.dumps(profile), encoding='utf-8')
+        assert client.head(revision_url).status_code == 404
+        assert client.post(endpoint + '/clip', json={**request, 'source_revision': 'stale'}).json()['reason'] == 'source_changed'
+        monkeypatch.delenv('SR_MSS_EXEC_PROFILE')
+        assert client.post(endpoint + '/clip', json=request).json()['reason'] == 'execution_profile'
 
 
 def test_missing_tifffile_becomes_raster_dependency_error(execution_scene, monkeypatch):

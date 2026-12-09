@@ -10,7 +10,7 @@ import time
 import numpy as np
 
 from backend.services import adaptive_polygon, image_diff, batch_contracts as contracts, preview_jpg
-from backend.services.auto_mask_geometry import MAX_BATCH_REGIONS, MAX_REGIONS, bind_auto_mask
+from backend.services.auto_mask_geometry import MAX_BATCH_REGIONS, bind_auto_mask
 from backend.services.tour_identity import image_identity
 from backend.services.spatial_identity import resource_identity
 
@@ -156,6 +156,7 @@ def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None):
         close_kernel=options.get("closeKernel", 5), ssim_window=options.get("ssimWindow", 7),
         ssim_gaussian=options.get("ssimGaussian", False),
         source="preview", auto_mask=True, auto_mask_geometry_policy=adaptive_polygon.POLICY,
+        tone_priority=options.get('toneWeight', False) is True, tone_grid=(a, b), cancel_check=check,
         warnings=["整景 SSIM 使用服务端 1/2 档预览灰度。"])
     gh, gw = shape
     for side, spec in zip(("A", "B"), specs):
@@ -163,7 +164,7 @@ def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None):
             "id", "name", "sourceWidth", "sourceHeight", "thumbWidth", "thumbHeight")},
             "gridWidth": gw, "gridHeight": gh}
     result["analysisGrid"]["mode"] = "preview"
-    bind_auto_mask(result, specs)
+    bind_auto_mask(result, specs, cancel_check=check)
     for path, spec in zip((pan, nosr), specs):
         if preview_jpg.source_revision(path) != spec["sourceRevision"]:
             raise contracts.DetectionError("检测期间源影像被替换")
@@ -187,7 +188,8 @@ def detect(target, reference, base, config):
         specs = [{"id": ref["image_key"], "sourceRevision": ref["revision"],
                   "sourceWidth": width, "sourceHeight": height}
                  for ref, (width, height) in zip((target, reference), ((w, h), (rw, rh)))]
-        result = analyze_workbench(pan, nosr, specs, check=config.get("cancel_check"))
+        result = analyze_workbench(pan, nosr, specs, {'toneWeight': bool(config.get('tone_weight'))},
+                                   check=config.get("cancel_check"))
         gw, gh = result["imageA"]["gridWidth"], result["imageA"]["gridHeight"]
     else:
         max_edge = image_diff.resolve_max_edge(config.get("max_edge", 2048))
@@ -205,6 +207,7 @@ def detect(target, reference, base, config):
             ssim_gaussian=config.get("ssim_gaussian",False), source="source-grid",
             auto_mask=True, auto_mask_limit=MAX_BATCH_REGIONS, auto_mask_margin=config.get("margin","standard"),
             auto_mask_geometry_policy=adaptive_polygon.POLICY,
+            tone_priority=True if config.get('method') == 'ssim' and config.get('tone_weight') else None,
             scale_a=(w/shape[1], h/shape[0]), scale_b=(rw/shape[1], rh/shape[0]))
         gh, gw = shape
         for key, ref in (("imageA",target),("imageB",reference)):
@@ -215,7 +218,11 @@ def detect(target, reference, base, config):
     auto=result["autoMask"]
     tone = {}
     weights = None
-    if config.get('tone_weight') and not workbench:
+    if config.get('tone_weight') and result.get('weightedDifferenceMap'):
+        tone = {'tone_weight': True, 'tone_weight_version': 'ssim-weighted-p90.v1',
+                'weightedDifferenceMap': result['weightedDifferenceMap'],
+                'tone_weight_semantics': 'weighted_p90_ranking; binaryMask and mask eligibility unchanged'}
+    elif config.get('tone_weight') and not workbench:
         from backend.services.repair_tone import weight_map,VERSION as TONE_VERSION
         weights=weight_map(a,b,va&vb)
         difference,_=image_diff.decode_gray_png(result['differenceMap'])
@@ -233,6 +240,8 @@ def detect(target, reference, base, config):
         candidates.append({"candidate_id":p["region_id"],"kind":"polygon","points":source["points"],
                            "label":"difference", "rasterizer":adaptive_polygon.POLICY,
                            "rank":p.get("rank")})
+        if p.get('region_ranks'):
+            candidates[-1]['region_ranks'] = p['region_ranks']
         if weights is not None:
             x, y, right, bottom = p.get("analysis_partition") or p["analysis_bounds"]
             valid = va[y:bottom, x:right] & vb[y:bottom, x:right]
@@ -248,9 +257,16 @@ def detect(target, reference, base, config):
         # x sensor priority). The raster mask is the union of the selected
         # polygons, so overlapping regions are merged by construction.
         limit = 5 if strategy == "balanced" else 3
-        ordered = sorted(candidates, key=lambda c: (c.get("rank") is None, c.get("rank") or 0))
-        strategy_skipped = max(0, len(ordered) - limit)
-        candidates = ordered[:limit]
+        if candidates[0].get('region_ranks'):
+            rank_key = 'weighted' if config.get('tone_weight') else 'raw'
+            ranks = sorted({r[rank_key] for c in candidates for r in c['region_ranks']})
+            chosen = set(ranks[:limit])
+            ordered = sorted(candidates, key=lambda c: min(r[rank_key] for r in c['region_ranks']))
+            candidates = [c for c in ordered if any(r[rank_key] in chosen for r in c['region_ranks'])]
+        else:
+            ordered = sorted(candidates, key=lambda c: (c.get("rank") is None, c.get("rank") or 0))
+            candidates = ordered[:limit]
+        strategy_skipped = len(ordered) - len(candidates)
         base["diagnostics"].append({"code": "mask_draw_strategy", "strategy": strategy,
                                     "selected": len(candidates), "skipped": strategy_skipped})
     for ref in (target,reference):
@@ -260,12 +276,10 @@ def detect(target, reference, base, config):
     # A geometry can merge detector regions or split one region into multiple
     # masks. Count the resulting work units plus regions omitted by the budget.
     budget_omitted = auto["unprocessed_regions"]
-    if workbench:
-        strategy_skipped += budget_omitted
     counts={"total":len(auto["polygons"])+budget_omitted,"processed":len(candidates),
-            "unprocessed":len(rejected)+(0 if workbench else budget_omitted),
+            "unprocessed":len(rejected)+budget_omitted,
             "rejected":rejected,
-            "region_budget":MAX_REGIONS if workbench else MAX_BATCH_REGIONS,"budget_exhausted":auto["truncated"]}
+            "region_budget":MAX_BATCH_REGIONS,"budget_exhausted":auto["truncated"]}
     if strategy != "fine" or workbench:
         counts["strategy_skipped"]=strategy_skipped
     return contracts.validate_detection_result({**base,"provenance":"real","detector_name":"shared-difference",

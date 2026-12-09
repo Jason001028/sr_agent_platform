@@ -74,6 +74,8 @@ export interface DiffRegion {
   sourceBboxA?: [number, number, number, number];
   id: string;
   rank: number;
+  weightedRank?: number;
+  weightedP90?: number;
   areaPx: number;
   relativeArea: number;
   bbox: [number, number, number, number];
@@ -160,11 +162,13 @@ export interface DiffResult {
   analysisGrid: DiffAnalysisGrid;
   /** data:image/png;base64 —— 8-bit 连续差异图。 */
   differenceMap: string;
+  weightedDifferenceMap?: string;
   /** 白=有效，黑=NoData；兼容未提供此字段的旧服务。 */
   validityMap?: string;
   /** data:image/png;base64 —— 面积筛选后的精确二值掩码。 */
   binaryMask: string;
   regions: DiffRegion[];
+  regionAccounting?: { connected: number; eligible: number; filtered_min_area: number };
   truncated: boolean;
   coverage: { validPixels: number; gridPixels: number; validRatio: number };
   parameters: DiffParameters;
@@ -204,6 +208,7 @@ export interface DiffRequest {
   closeKernel?: number;
   ssimWindow?: number;
   ssimGaussian?: boolean;
+  toneWeight?: boolean;
   maxEdge?: number;
   roi?: { x: number; y: number; w: number; h: number } | null;
   image_a: DiffImageInput;
@@ -219,6 +224,7 @@ export interface AutoMaskSource {
 }
 export interface AutoMaskPolygon {
   candidate_ids?: string[];
+  region_ranks?: { raw: number; weighted: number }[];
   source_polygons: { image_id: number; points: [number, number][];
     coordinate_space: 'source_pixel'; coverage_ratio: number | null; drawable: boolean }[];
   region_id: string; rank: number; coordinate_space: 'analysis_pixel';
@@ -233,6 +239,7 @@ export interface AutoMaskGeometry {
   parameter_version: string; margin: string; coordinate_space: 'analysis_pixel';
   analysis_size: [number, number]; polygons: AutoMaskPolygon[];
   sources: AutoMaskSource[]; truncated: boolean; elapsed_ms: number;
+  unprocessed_regions?: number;
 }
 
 export interface GridPlan {

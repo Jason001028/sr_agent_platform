@@ -334,6 +334,8 @@ def _diff_source_roi(body: dict, root: Optional[Path]) -> dict:
         auto_mask=body.get("autoMask") is True,
         auto_mask_margin=body.get("autoMaskMargin", "standard"),
         auto_mask_geometry_policy=body.get("autoMaskGeometryPolicy"),
+        tone_priority=body.get('toneWeight') if type(body.get('toneWeight')) is bool else None,
+        cancel_check=body.get('_cancel_check'),
         scale_a=(ra, ah / a.shape[0]),
         scale_b=(dims_b[0] / b.shape[1], dims_b[1] / b.shape[0]),
         warnings=["原始 ROI 分析：按原始分辨率重算该区域，区域外仍是预览结果。"],
@@ -364,7 +366,8 @@ def _diff_source_roi(body: dict, root: Optional[Path]) -> dict:
     if body.get("autoMask") is True:
         from backend.services.auto_mask_geometry import bind_auto_mask
         try:
-            bind_auto_mask(result, (sa, sb), source_windows=(rect_a, rect_b))
+            bind_auto_mask(result, (sa, sb), source_windows=(rect_a, rect_b),
+                           cancel_check=body.get('_cancel_check'))
         except (ValueError, TypeError, KeyError) as e:
             raise image_diff.DiffError(str(e)) from e
     return result
@@ -2434,6 +2437,52 @@ def create_app() -> FastAPI:
         return FileResponse(path, media_type=media, headers={'Cache-Control': 'no-store'},
                             filename=None if inline else asset)
 
+    def _valid_surface_candidates(candidates, limit):
+        return (isinstance(candidates, list) and 1 <= len(candidates) <= limit
+                and all(isinstance(poly, list) and 3 <= len(poly) <= 24
+                        and all(isinstance(p, list) and len(p) == 2
+                                and all(type(v) is int for v in p) for p in poly)
+                        for poly in candidates))
+
+    @app.post("/api/scenes/{scene_id}/mss-land/clip")
+    async def clip_mss_land(scene_id: str, body: dict):
+        from backend.services import mss_land
+        from backend.services.water_auto_draw import MAX_POLYGONS
+
+        candidates, adaptive = body.get('candidates'), body.get('adaptive')
+        source_revision = body.get('source_revision')
+        if (not _valid_surface_candidates(candidates, MAX_POLYGONS) or type(adaptive) is not bool
+                or not isinstance(source_revision, str) or not source_revision):
+            raise HTTPException(422, '陆地裁剪参数无效')
+
+        def clip_land():
+            pan = _diff_source_path(scene_id, root)
+            return mss_land.clip_candidates(pan, source_revision, candidates, adaptive)
+
+        try:
+            revision, polygons = await app.state.heavy_work.run(clip_land, background=True)
+            return {'status': 'ready', 'policy': 'land-intersection-v1',
+                    'land_revision': revision, 'polygons': polygons}
+        except mss_land.WaterUnavailable as exc:
+            return {'status': 'unavailable', 'reason': exc.code, 'detail': str(exc)}
+        except (PathDeniedError, scene_resolve.SceneLookupError, OSError, ValueError, TypeError, IndexError, StopIteration):
+            return {'status': 'unavailable', 'detail': '无法读取 PAN 或核验同景 MSS 陆地约束'}
+
+    @app.head("/api/scenes/{scene_id}/mss-land/{revision}")
+    async def check_mss_land(scene_id: str, revision: str):
+        from backend.services import mss_land
+
+        def preflight():
+            return mss_land.preflight(_diff_source_path(scene_id, root))['revision']
+
+        try:
+            current = await app.state.heavy_work.read(preflight)
+        except (PathDeniedError, scene_resolve.SceneLookupError, mss_land.WaterUnavailable, OSError) as exc:
+            raise HTTPException(404, 'MSS 陆地约束不可用') from exc
+        if revision != current:
+            raise HTTPException(404, 'MSS 陆地约束已改变')
+        return Response(headers={'Cache-Control': 'no-store'})
+
     @app.post("/api/scenes/{scene_id}/mss-water/clip")
     async def clip_mss_water(scene_id: str, body: dict):
         from backend.services.mss_water import WaterUnavailable, generate_water
@@ -2448,11 +2497,7 @@ def create_app() -> FastAPI:
         if whole_scene:
             if requested is not None:
                 raise HTTPException(422, '整景水域生成不能同时指定差异候选')
-        elif (not isinstance(requested, list) or not 1 <= len(requested) <= MAX_POLYGONS
-                or any(not isinstance(poly, list) or not 3 <= len(poly) <= 24
-                       or any(not isinstance(p, list) or len(p) != 2
-                              or any(type(v) is not int for v in p) for p in poly)
-                       for poly in requested)):
+        elif not _valid_surface_candidates(requested, MAX_POLYGONS):
             raise HTTPException(422, '水域裁剪参数无效')
 
         def checked_plan():

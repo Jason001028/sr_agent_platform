@@ -35,7 +35,7 @@ import { registerViewerObservation } from '../lib/viewerContext';
 import { visibleThumbRect, sourceToMaskThumb, thumbToOrig } from '../lib/viewMath';
 import type { OwnedPoly } from '../lib/maskHistory';
 import { agentRepairSettings, MASK_DRAW_LABELS, MASK_DRAW_LIMITS, type MaskDrawStrategy } from '../lib/agentRepairSettings';
-import { checkPanWater, clipToPanWater } from '../lib/mssWater';
+import { checkPanLand, checkPanWater, clipToPanLand, clipToPanWater } from '../lib/mssWater';
 import type { AutoMaskPolygon } from '../lib/diffLocate';
 import type { ViewerRec } from './viewer';
 
@@ -51,6 +51,7 @@ export const AUTO_DRAW_GUIDANCE = {
 interface GridRect { x: number; y: number; w: number; h: number }
 
 const VIEWER_MARKER_MAX = 8;
+const SURFACE_CLIP_CANDIDATE_LIMIT = 256;
 const MASK_COLOR = 'rgb(224,86,50)';
 class AutoMaskSourceChanged extends Error {}
 const MAX_CANVAS_EDGE = ANALYSIS_MAX_EDGE;
@@ -223,6 +224,7 @@ export interface DiffLayer {
 
 /** 解码后的差异强度（单通道）与有效位，逐像素加权重建热力图时用。 */
 interface HeatData {
+  weighted?: Uint8Array;
   diff: Uint8Array;
   /** null = 全部有效（旧服务没有 validityMap）。 */
   valid: Uint8Array | null;
@@ -320,8 +322,11 @@ export const useDiffStore = defineStore('diff', () => {
   /** 候选展示顺序：归因开启时按复核分降序，保持稳定排序（同分仍按原顺序）。 */
   const orderedRegions = computed(() => {
     const list = regions.value;
-    if (!toneWeight.value) return list;
-    return [...list].sort((a, b) => reviewScore(b) - reviewScore(a));
+    if (result.value?.weightedDifferenceMap) {
+      return [...list].sort((a, b) => (toneWeight.value ? a.weightedRank ?? a.rank : a.rank)
+        - (toneWeight.value ? b.weightedRank ?? b.rank : b.rank));
+    }
+    return toneWeight.value ? [...list].sort((a, b) => reviewScore(b) - reviewScore(a)) : list;
   });
   const viewerRegions = computed(() => orderedRegions.value.slice(0, VIEWER_MARKER_MAX));
   const selectedRegion = computed(() => regions.value.find((r) => r.id === selectedId.value) ?? null);
@@ -808,16 +813,44 @@ export const useDiffStore = defineStore('diff', () => {
 
   /** Rank candidates by the backend's combined area/difference score. */
   function rankedAutoCandidates(polys: OwnedPoly[], polygons: AutoMaskPolygon[]): OwnedPoly[] {
-    const rank = new Map(polygons.map(p => [p.region_id, p.rank]));
+    const rank = new Map(polygons.map(p => [p.region_id, autoRegionRanks(p)]));
     return [...polys].sort((a, b) =>
-      (rank.get(a.autoDiff!.region_id) ?? Number.MAX_SAFE_INTEGER)
-      - (rank.get(b.autoDiff!.region_id) ?? Number.MAX_SAFE_INTEGER));
+      Math.min(...(rank.get(a.autoDiff!.region_id) ?? [Infinity]))
+      - Math.min(...(rank.get(b.autoDiff!.region_id) ?? [Infinity])));
+  }
+
+  function autoRegionRanks(polygon: AutoMaskPolygon): number[] {
+    return polygon.region_ranks?.map(r => toneWeight.value ? r.weighted : r.raw) ?? [polygon.rank];
+  }
+
+  const ssimGeometryStatus = computed(() => {
+    const polygons = result.value?.autoMask?.polygons ?? [];
+    const status = new Map<number, { ready: boolean; rejected: boolean }>();
+    if (!polygons.some(p => p.region_ranks)) return status;
+    const drawable = new Set(autoCandidates([]).map(p => p.autoDiff?.region_id));
+    for (const polygon of polygons) {
+      for (const { raw } of polygon.region_ranks ?? []) {
+        const current = status.get(raw) ?? { ready: false, rejected: false };
+        if (drawable.has(polygon.region_id)) current.ready = true;
+        else current.rejected = true;
+        status.set(raw, current);
+      }
+    }
+    return status;
+  });
+
+  function limitAutoCandidates(polys: OwnedPoly[], polygons: AutoMaskPolygon[], limit: number): OwnedPoly[] {
+    const byId = new Map(polygons.map(p => [p.region_id, autoRegionRanks(p)]));
+    const ranks = polys.map(p => byId.get(p.autoDiff!.region_id) ?? []);
+    const chosen = new Set([...new Set(ranks.flat())].sort((a, b) => a - b).slice(0, limit));
+    return polys.filter((_, i) => ranks[i].some(rank => chosen.has(rank)));
   }
 
   async function autoDraw(regionIds?: string[]): Promise<boolean> {
     const refusal = autoDrawRefusal(regionIds);
     if (refusal) { error.value = refusal; return false; }
     const waterOnly = agentRepairSettings.value.water_only;
+    const landOnly = agentRepairSettings.value.require_mss_land && !waterOnly;
     const directWater = waterOnly && !regionIds;
     const requireReview = directWater || autoDrawApproval.value;
     const res = result.value, auto = res?.autoMask;
@@ -833,12 +866,13 @@ export const useDiffStore = defineStore('diff', () => {
     const strategy: MaskDrawStrategy = explicit ? 'fine'
       : inspectionDrawStrategy.value ?? agentRepairSettings.value.mask_draw_strategy;
     const waterDistance = agentRepairSettings.value.water_safety_px;
-    const ranked = strategy === 'fine' ? candidates : rankedAutoCandidates(candidates, auto?.polygons ?? []);
+    const ordered = strategy === 'fine' ? candidates : rankedAutoCandidates(candidates, auto?.polygons ?? []);
+    const ranked = landOnly || waterOnly ? ordered.slice(0, SURFACE_CLIP_CANDIDATE_LIMIT) : ordered;
+    const surfaceOmitted = ordered.length - ranked.length;
     const limit = strategy === 'fine' ? ranked.length : MASK_DRAW_LIMITS[strategy];
-    let polygons = ranked.slice(0, limit);
+    let polygons = strategy === 'fine' ? ranked : limitAutoCandidates(ranked, auto?.polygons ?? [], limit);
     let strategySkipped = ranked.length - polygons.length;
-    let waterRevision: string | undefined;
-    let waterAsset: 'pan-water.tif' | 'water.tif' | undefined;
+    let validateSurface: ((signal: AbortSignal) => Promise<void>) | undefined;
     let waterTruncated = false;
     autoPreparing.value = true;
     error.value = ''; notice.value = '';
@@ -853,7 +887,7 @@ export const useDiffStore = defineStore('diff', () => {
       try {
         siblings = await apiSceneSiblings(loadSrConfig(), target.sceneId!, undefined, true,
           inputs.map(r => r.sceneId!).filter(Boolean), controller.signal);
-        if (waterRevision) await checkPanWater(loadSrConfig(), target.sceneId!, waterRevision, controller.signal, waterAsset);
+        if (validateSurface) await validateSurface(controller.signal);
       } finally {
         clearTimeout(timeout);
         if (autoValidation === controller) autoValidation = null;
@@ -881,23 +915,31 @@ export const useDiffStore = defineStore('diff', () => {
       await validateFiles();
       if (epoch !== autoEpoch || !analysisMatches()
         || viewer.pendingPts?.length || viewer.pendingRect) return false;
-      if (waterOnly) {
+      if (waterOnly || landOnly) {
         const thumb = target.thumb!;
         const controller = new AbortController();
         autoValidation = controller;
         try {
-          const clipped = await clipToPanWater(loadSrConfig(), target.sceneId!, target.srcRev!,
-            directWater ? null : ranked.map(poly => poly.map(([x, y]) => thumbToOrig(x, y, target.W, target.H, thumb.width, thumb.height))),
-            waterDistance, !directWater && auto?.parameter_version === 'adaptive-4to6-v1', controller.signal);
-          waterRevision = clipped.water_revision;
-          waterAsset = clipped.validation_asset;
-          waterTruncated = clipped.truncated === true;
-          if (directWater) {
-            analysisId = `water:${waterRevision}:${waterDistance}`;
-            groupId = `${analysisId}:${target.id}`;
+          const cfg = loadSrConfig(), sceneId = target.sceneId!, sourceRev = target.srcRev!;
+          const sourcePolygons = ranked.map(poly => poly.map(([x, y]) => thumbToOrig(x, y, target.W, target.H, thumb.width, thumb.height)));
+          const adaptive = !directWater && auto?.parameter_version === 'adaptive-4to6-v1';
+          const clipped = landOnly ? await clipToPanLand(cfg, sceneId, sourceRev, sourcePolygons, adaptive, controller.signal)
+            : await clipToPanWater(cfg, sceneId, sourceRev, directWater ? null : sourcePolygons, waterDistance, adaptive, controller.signal);
+          if ('land_revision' in clipped) {
+            validateSurface = signal => checkPanLand(cfg, sceneId, clipped.land_revision, signal);
+          } else {
+            validateSurface = signal => checkPanWater(cfg, sceneId, clipped.water_revision, signal, clipped.validation_asset);
+            waterTruncated = clipped.truncated === true;
+            if (directWater) {
+              analysisId = `water:${clipped.water_revision}:${waterDistance}`;
+              groupId = `${analysisId}:${target.id}`;
+            }
           }
           const eligible = [...new Set(clipped.polygons.map(p => p.candidate))].sort((a, b) => a - b);
-          const selected = new Set(eligible.slice(0, limit));
+          const eligiblePolygons = eligible.flatMap(index => ranked[index] ? [ranked[index]] : []);
+          const selectedPolygons = new Set(strategy === 'fine' ? eligiblePolygons
+            : limitAutoCandidates(eligiblePolygons, auto?.polygons ?? [], limit));
+          const selected = new Set(eligible.filter(index => selectedPolygons.has(ranked[index])));
           strategySkipped = directWater ? 0 : eligible.length - selected.size;
           polygons = clipped.polygons.flatMap(({ candidate, points }, index) => {
             const origin = ranked[candidate]?.autoDiff;
@@ -909,7 +951,7 @@ export const useDiffStore = defineStore('diff', () => {
               return sx !== x || sy !== y;
             })) return [];
             poly.autoDiff = { source: 'auto_diff', analysis_id: analysisId, image_id: target.id, group_id: groupId,
-              needs_review: true, ...origin, region_id: directWater ? `water:${index}` : `${origin!.region_id}:water:${index}`,
+              needs_review: true, ...origin, region_id: directWater ? `water:${index}` : `${origin!.region_id}:${landOnly ? 'land' : 'water'}:${index}`,
               parameter_version: clipped.policy, initial_points: JSON.stringify(poly) };
             return [poly];
           });
@@ -918,7 +960,8 @@ export const useDiffStore = defineStore('diff', () => {
         }
         if (epoch !== autoEpoch || !analysisMatches() || target.thumb !== thumb
           || viewer.pendingPts?.length || viewer.pendingRect) return false;
-        if (!polygons.length) throw new Error(directWater ? '整景未找到面积足够且可绘制的安全水域'
+        if (!polygons.length) throw new Error(landOnly ? '经 MSS 校验，候选中没有可绘制的陆地区域'
+          : directWater ? '整景未找到面积足够且可绘制的安全水域'
           : '候选与安全水域求交后，没有满足面积和轮廓要求的可绘制区域');
       }
       autoActivating = true;
@@ -972,7 +1015,10 @@ export const useDiffStore = defineStore('diff', () => {
             : `自动绘制完成：已加入 ${accepted.length} 个区域`;
           const strategyNote = strategySkipped
             ? `；其余 ${strategySkipped} 个按${MASK_DRAW_LABELS[strategy]}策略未绘制` : '';
-          notice.value = `${summary}${skipped ? `；${skipped} 个因覆盖或坐标冲突未绘制` : ''}${strategyNote}；通过区域已转为可编辑掩码，可整批撤销 / 重做。`;
+          const budgetOmitted = directWater ? 0 : auto?.unprocessed_regions ?? 0;
+          const budgetNote = (budgetOmitted ? `；${budgetOmitted} 个检测区域超出几何处理预算` : '')
+            + (surfaceOmitted ? `；${surfaceOmitted} 个多边形超出水陆裁剪预算` : '');
+          notice.value = `${landOnly ? '已应用 MSS 陆地约束。' : ''}${summary}${skipped ? `；${skipped} 个因覆盖或坐标冲突未绘制` : ''}${strategyNote}${budgetNote}；通过区域已转为可编辑掩码，可整批撤销 / 重做。`;
           viewer.showToast(accepted.length ? `已将 ${accepted.length} 个区域加入可编辑掩码` : summary);
         } else {
           notice.value = '';
@@ -993,7 +1039,9 @@ export const useDiffStore = defineStore('diff', () => {
           || JSON.stringify(target.maskRois ?? []) !== before) { cancelAutoDraw(); return false; }
         autoDrawing.value = { ...autoDrawing.value, reviewing: true };
         finishReview = commit;
-        notice.value = `${waterTruncated ? '整景水域较多，本批保留面积最大的 256 个区域。' : ''}请逐区点击右上角 √ / ×；全部审批后，通过区域将转为普通掩码。`;
+        const surfaceNote = landOnly ? `MSS 校验后保留 ${polygons.length} 个可绘制区域。`
+          : waterTruncated ? '整景水域较多，本批保留面积最大的 256 个区域。' : '';
+        notice.value = `${surfaceNote}请逐区点击右上角 √ / ×；全部审批后，通过区域将转为普通掩码。`;
         autoPreparing.value = false;
         return true;
       };
@@ -1013,7 +1061,7 @@ export const useDiffStore = defineStore('diff', () => {
       return false;
     } finally { if (epoch === autoEpoch) autoPreparing.value = false; }
   }
-  watch(() => [agentRepairSettings.value.water_only, agentRepairSettings.value.water_safety_px], () => {
+  watch(() => [agentRepairSettings.value.require_mss_land, agentRepairSettings.value.water_only, agentRepairSettings.value.water_safety_px], () => {
     if (autoPreparing.value || autoDrawing.value) cancelAutoDraw();
   }, { flush: 'sync' });
   watch([() => viewer.activeId, () => viewer.drawMode, () => viewer.pendingPts?.length,
@@ -1068,10 +1116,11 @@ export const useDiffStore = defineStore('diff', () => {
   /** 只解码，不落任何 store 状态；由调用方复核身份后一次性安装。
    *  差异强度只留单通道字节，逐像素加权/关闭时都从这里重新着色。 */
   async function decodeLayers(res: DiffResult): Promise<DecodedLayers> {
-    const [diffCanvas, maskCanvas, validCanvas] = await Promise.all([
+    const [diffCanvas, maskCanvas, validCanvas, weightedCanvas] = await Promise.all([
       canvasFromPng(res.differenceMap),
       canvasFromPng(res.binaryMask),
       res.validityMap ? canvasFromPng(res.validityMap) : Promise.resolve(null),
+      res.weightedDifferenceMap ? canvasFromPng(res.weightedDifferenceMap) : Promise.resolve(null),
     ]);
     const w = diffCanvas.width;
     const h = diffCanvas.height;
@@ -1084,7 +1133,12 @@ export const useDiffStore = defineStore('diff', () => {
       const v = validCanvas.getContext('2d')!.getImageData(0, 0, w, h).data;
       for (let i = 0; i < valid.length; i++) valid[i] = v[i * 4] ? 1 : 0;
     }
-    return { raw: { diff, valid, w, h }, rawMask: markRaw(maskCanvas) };
+    let weighted: Uint8Array | undefined;
+    if (weightedCanvas?.width === w && weightedCanvas.height === h) {
+      const pixels = weightedCanvas.getContext('2d')!.getImageData(0, 0, w, h).data;
+      weighted = Uint8Array.from(diff, (_, i) => pixels[i * 4]);
+    }
+    return { raw: { diff, weighted, valid, w, h }, rawMask: markRaw(maskCanvas) };
   }
 
   /* ---------------- 逐像素归因权重（显示层） ---------------- */
@@ -1132,11 +1186,11 @@ export const useDiffStore = defineStore('diff', () => {
     const raw = rawHeat.value;
     if (!raw) { heatLayer.value = null; return; }
     let weights: Uint8Array | null = null;
-    if (toneWeight.value && result.value?.method !== 'smart') {
+    if (toneWeight.value && !raw.weighted && result.value?.method !== 'smart') {
       const map = ensureToneMap();
       if (map) weights = upsampleWeights(map, raw.w, raw.h);
     }
-    const rgba = colorizeHeatBytes(raw.diff, raw.w, raw.h, raw.valid, weights, {
+    const rgba = colorizeHeatBytes(toneWeight.value && raw.weighted ? raw.weighted : raw.diff, raw.w, raw.h, raw.valid, weights, {
       palette: heatPalette.value,
       smart: result.value?.method === 'smart', threshold: result.value?.method === 'smart' ? displayThreshold.value : 0,
       selectedBbox: result.value?.method === 'smart' ? selectedRegion.value?.bbox : null,
@@ -1472,6 +1526,7 @@ export const useDiffStore = defineStore('diff', () => {
         closeKernel: advanced.value.closeKernel,
         ssimWindow: advanced.value.ssimWindow,
         ssimGaussian: advanced.value.ssimGaussian,
+        toneWeight: method.value === 'ssim' ? toneWeight.value : undefined,
         maxEdge: MAX_CANVAS_EDGE,
         image_a: specA,
         image_b: specB,
@@ -1533,7 +1588,7 @@ export const useDiffStore = defineStore('diff', () => {
       blur:advanced.value.blur, ssimWindow:advanced.value.ssimWindow, ssimGaussian:advanced.value.ssimGaussian,
       smartOptions:{...smartOptions.value}, referenceSide:(a.tourIdentity?.role ?? roleOf(a)) === 'nosr' ? 'A' : 'B',
       maxEdge:ANALYSIS_MAX_EDGE, autoMask:true, autoMaskGeometryPolicy:'adaptive-4to6-v1', image_a:spec(a), image_b:spec(b), precision:smartPrecision.value,
-      compare:parallelCompare.value};
+      compare:parallelCompare.value, toneWeight:parallelCompare.value ? toneWeight.value : undefined};
   }
 
   async function analyzeSmart(): Promise<boolean> {
@@ -1575,7 +1630,7 @@ export const useDiffStore = defineStore('diff', () => {
         notice.value = '所选方法检测失败，已显示成功方法；失败原因见对照摘要。';
       }
       installLayers(layers);
-      toneWeight.value = true;
+      if (!res.comparison) toneWeight.value = true;
       analysisState.value = '已完成';
       return true;
     } catch (e) {
@@ -1792,6 +1847,7 @@ export const useDiffStore = defineStore('diff', () => {
         precision: 'source-roi',
         autoMask: true,
         autoMaskGeometryPolicy: 'adaptive-4to6-v1',
+        toneWeight: method.value === 'ssim' ? toneWeight.value : undefined,
         roi,
         image_a: {
           id: a.id, name: a.name, sourceWidth: a.W, sourceHeight: a.H,
@@ -2026,10 +2082,11 @@ export const useDiffStore = defineStore('diff', () => {
   /* 逐像素加权只改热力图着色：从原始差异字节重建，不改差异数值与候选资格。
      第一次开启时才计算滑动窗口权重图，之后反复开关直接用缓存。 */
   watch(toneWeight, () => {
+    if (result.value?.weightedDifferenceMap && (autoPreparing.value || autoDrawing.value)) cancelAutoDraw();
     if (!rawHeat.value) return;
     rebuildHeat();
     viewer.renderTick++;
-  });
+  }, { flush: 'sync' });
   watch([displayThreshold, heatPalette], () => { rebuildHeat(); viewer.renderTick++; });
   watch(selectedId, () => { if(result.value?.method==='smart'){rebuildHeat();viewer.renderTick++;} });
   watch(boundariesVisible, () => { viewer.renderTick++; });
@@ -2106,7 +2163,7 @@ export const useDiffStore = defineStore('diff', () => {
     analyze, stale, currentKey, resultKey,
     showContinueScene, canContinueScene, continueSceneReason, continuing, continueToNextScene,
     // 结果
-    result, regions, orderedRegions, viewerRegions, selectedRegion, selectedId, hoveredId, precisionReason, alignmentNote, flickerPairReason, selectedRegionIds, toggleRegionSelection,
+    result, regions, orderedRegions, viewerRegions, selectedRegion, selectedId, hoveredId, precisionReason, alignmentNote, flickerPairReason, selectedRegionIds, toggleRegionSelection, ssimGeometryStatus,
     selectRegion, hoverRegion, locateRegion, addRegionToMask, openFlicker,
     clearResults, lastWarnings, refined, canRestore, refineRegion, restorePreview,
     // 显示层

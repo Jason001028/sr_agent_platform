@@ -21,7 +21,7 @@ const strategy = computed<'automatic' | 'review'>(() => detectionMethod.value ==
 const chosen = computed(() => groups.value.filter(g => g.checked && g.count && !g.reason && !g.loading));
 // A prepared plan is shown first; the second click is the real user
 // confirmation, recorded server-side. The Agent cannot produce that record.
-const signature = () => JSON.stringify([chat.sessionId, chosen.value.map(g => g.path), mode.value, detectionMethod.value, strategy.value, agentRepairSettings.value.mask_draw_strategy, agentRepairSettings.value.require_mss_land]);
+const signature = () => JSON.stringify([chat.sessionId, chosen.value.map(g => g.path), mode.value, detectionMethod.value, strategy.value, agentRepairSettings.value.mask_draw_strategy, agentRepairSettings.value.require_mss_land, agentRepairSettings.value.tone_weight]);
 const currentDraft = computed(() => repairLaunch.draft?.key === signature() ? repairLaunch.draft : undefined);
 const pendingPlan = computed(() => currentDraft.value?.plan);
 const statusError = computed(() => error.value || currentDraft.value?.error
@@ -71,6 +71,7 @@ async function prepareOnly(sessionId: string, key: string) {
     session_id: sessionId, sources, mode: mode.value,
     strategy: strategy.value, detection_method: detectionMethod.value,
     mask_draw_strategy: agentRepairSettings.value.mask_draw_strategy,
+    tone_weight: agentRepairSettings.value.tone_weight,
     mask_policy: agentRepairSettings.value.require_mss_land ? 'auto' : 'auto_diff',
     title: `批量自动修复 · ${sources.length} 组`, created_by: 'tool_panel',
   };

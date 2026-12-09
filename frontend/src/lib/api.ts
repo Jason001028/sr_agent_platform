@@ -1943,6 +1943,7 @@ export async function apiPrepareRepair(body: {
   strategy?: 'automatic' | 'review';
   detection_method?: 'absdiff' | 'ssim' | 'smart';
   mask_draw_strategy?: 'fine' | 'balanced' | 'efficient';
+  tone_weight?: boolean;
   smart_options?: unknown;
   mask_policy?: 'auto' | 'auto_diff' | 'existing';
   auto_approve_mask?: boolean;

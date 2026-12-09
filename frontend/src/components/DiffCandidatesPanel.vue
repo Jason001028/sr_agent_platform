@@ -36,6 +36,13 @@ const summary = computed(() => {
 function pad(rank: number): string {
   return String(rank).padStart(2, '0');
 }
+function geometryNote(region: DiffRegion): string {
+  if (region.weightedRank == null || !diff.result?.autoMask) return '';
+  const status = diff.ssimGeometryStatus.get(region.rank);
+  if (!status) return diff.result.autoMask.truncated ? '超出几何处理预算' : '无可绘制几何';
+  if (status.rejected) return status.ready ? '部分轮廓未通过几何校验' : '未通过几何校验';
+  return '';
+}
 function areaText(n: number): string {
   return n.toLocaleString('en-US');
 }
@@ -90,7 +97,11 @@ function maskRefusal(reg: DiffRegion) {
       </div>
       <button v-if="diff.result.method === 'smart' && diff.selectedRegionIds.length" class="dc-act" :disabled="diff.busy || !!diff.autoDrawReason" :title="diff.autoDrawReason" @click="diff.autoDraw()">将勾选候选加入修复掩码</button>
       <p v-if="diff.toneWeight" class="dc-note">
-        已按亮度归因权重排序，热力图同步逐像素加权；灰度取显示层，不是原始 DN。
+        {{ diff.result.weightedDifferenceMap ? '按区域内加权差异的第 90 百分位排序，自动绘制沿用该顺序。' : '按亮度归因权重调整复核顺序。' }}
+      </p>
+      <p v-if="diff.result.autoMask?.unprocessed_regions || diff.result.regionAccounting?.filtered_min_area" class="dc-note">
+        <template v-if="diff.result.regionAccounting?.filtered_min_area">{{ diff.result.regionAccounting.filtered_min_area }} 个连通域低于最小面积。 </template>
+        <template v-if="diff.result.autoMask?.unprocessed_regions">{{ diff.result.autoMask.unprocessed_regions }} 个候选超出几何处理预算。</template>
       </p>
       <p v-if="diff.refined || diff.result.source === 'source-tiled'" class="dc-refined">
         {{ diff.refined ? '当前仅显示原始 DN ROI 精检范围。' : '补扫保留原始尺度评分，概览轮廓仍需精检。' }}
@@ -121,11 +132,15 @@ function maskRefusal(reg: DiffRegion) {
               @blur="diff.hoverRegion(null)"
               @click="choose(reg)"
             >
-              <span class="dc-no">#{{ pad(reg.rank) }}</span>
+              <span class="dc-no">#{{ pad(diff.toneWeight ? reg.weightedRank ?? reg.rank : reg.rank) }}</span>
               <span class="dc-text">
                 <b>{{ reg.diagnostics ? (reg.diagnostics.classification === 'difference_only' ? '差异 · 模糊证据不足' : '疑似模糊 · 待复核') : '差异区域' }}</b>
                 <small>面积 {{ areaText(reg.areaPx) }} px² · 平均强度 {{ reg.meanDiff.toFixed(3) }}</small>
-                <template v-if="diff.toneWeight && reg.tone">
+                <small v-if="geometryNote(reg)">{{ geometryNote(reg) }}</small>
+                <small v-if="diff.toneWeight && reg.weightedP90 != null">
+                  加权 P90 {{ reg.weightedP90.toFixed(3) }} · 原始第 {{ reg.rank }} 名
+                </small>
+                <template v-else-if="diff.toneWeight && reg.tone">
                   <span class="dc-tone" :title="'复核权重 ' + reg.tone.weight.toFixed(2) + '×'">
                     <i class="dc-tone-track"><i class="dc-tone-fill" :style="{ width: pct(reg.tone.norm) }"></i></i>
                     <em>{{ reg.tone.weight.toFixed(2) }}×</em>
