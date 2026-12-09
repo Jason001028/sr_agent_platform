@@ -725,6 +725,16 @@ export const useDiffStore = defineStore('diff', () => {
   function autoDrawRefusal(regionIds?: string[]) {
     const res = result.value, auto = res?.autoMask, target = autoTarget.value;
     if (busy.value || autoPreparing.value || autoDrawing.value || viewer.merging) return '正在处理，请稍候';
+    if (agentRepairSettings.value.water_only && !regionIds) {
+      const pan = viewer.activeRec;
+      if (pan?.stageKind !== 'input' || (pan.tourIdentity && pan.tourIdentity.role !== 'pan')) {
+        return '请先打开并选中 PAN 本体';
+      }
+      if (!pan.thumb || (!pan.src && !pan.previewPixelsDeferred) || pan.pending || !pan.sceneId || !pan.srcRev) {
+        return 'PAN 本体源文件或预览不可用';
+      }
+      return viewer.pendingPts?.length || viewer.pendingRect ? '请先完成或取消当前手绘草稿' : '';
+    }
     if (!res) return AUTO_DRAW_GUIDANCE.analyze;
     if (stale.value) return AUTO_DRAW_GUIDANCE.stale;
     if (target && viewer.activeId !== res.imageA.id && viewer.activeId !== res.imageB.id) return AUTO_DRAW_GUIDANCE.mismatch;
@@ -807,27 +817,32 @@ export const useDiffStore = defineStore('diff', () => {
   async function autoDraw(regionIds?: string[]): Promise<boolean> {
     const refusal = autoDrawRefusal(regionIds);
     if (refusal) { error.value = refusal; return false; }
-    const requireReview = autoDrawApproval.value;
-    const res = result.value!, auto = res.autoMask!, target = autoTarget.value!;
+    const waterOnly = agentRepairSettings.value.water_only;
+    const directWater = waterOnly && !regionIds;
+    const requireReview = directWater || autoDrawApproval.value;
+    const res = result.value, auto = res?.autoMask;
+    const target = (directWater ? viewer.activeRec : autoTarget.value)!;
     const key = currentKey(), pixels = pixelKey(target.id), epoch = ++autoEpoch;
-    const groupId = `${auto.analysis_id}:${target.id}:${auto.parameter_version}`;
-    const candidates = autoCandidates(regionIds ?? selectedRegionIds.value);
+    const analysisMatches = () => directWater || (result.value === res && !stale.value && currentKey() === key);
+    let analysisId = auto?.analysis_id ?? '';
+    let groupId = `${analysisId}:${target.id}:${auto?.parameter_version}`;
+    const candidates = directWater ? [] : autoCandidates(regionIds ?? selectedRegionIds.value);
     // Explicit region choices (quick add / smart candidate checkboxes) are
     // never narrowed; the strategy governs the whole-image「自动绘制」action.
-    const explicit = !!regionIds || (res.method === 'smart' && selectedRegionIds.value.length > 0);
+    const explicit = !!regionIds || (res?.method === 'smart' && selectedRegionIds.value.length > 0);
     const strategy: MaskDrawStrategy = explicit ? 'fine'
       : inspectionDrawStrategy.value ?? agentRepairSettings.value.mask_draw_strategy;
-    const waterOnly = agentRepairSettings.value.water_only;
     const waterDistance = agentRepairSettings.value.water_safety_px;
-    const ranked = strategy === 'fine' ? candidates : rankedAutoCandidates(candidates, auto.polygons);
+    const ranked = strategy === 'fine' ? candidates : rankedAutoCandidates(candidates, auto?.polygons ?? []);
     const limit = strategy === 'fine' ? ranked.length : MASK_DRAW_LIMITS[strategy];
     let polygons = ranked.slice(0, limit);
     let strategySkipped = ranked.length - polygons.length;
     let waterRevision: string | undefined;
     let waterAsset: 'pan-water.tif' | 'water.tif' | undefined;
+    let waterTruncated = false;
     autoPreparing.value = true;
     error.value = ''; notice.value = '';
-    const inputs = [res.imageA.id, res.imageB.id].map(id => viewer.recs.find(r => r.id === id)!);
+    const inputs = directWater ? [target] : [res!.imageA.id, res!.imageB.id].map(id => viewer.recs.find(r => r.id === id)!);
     async function validateFiles() {
       // Existing read-only, named-sibling endpoint: no scan, preview generation,
       // mask write or SR. Check again after animation to catch source replacement.
@@ -864,7 +879,7 @@ export const useDiffStore = defineStore('diff', () => {
     }
     try {
       await validateFiles();
-      if (epoch !== autoEpoch || result.value !== res || stale.value || currentKey() !== key
+      if (epoch !== autoEpoch || !analysisMatches()
         || viewer.pendingPts?.length || viewer.pendingRect) return false;
       if (waterOnly) {
         const thumb = target.thumb!;
@@ -872,38 +887,45 @@ export const useDiffStore = defineStore('diff', () => {
         autoValidation = controller;
         try {
           const clipped = await clipToPanWater(loadSrConfig(), target.sceneId!, target.srcRev!,
-            ranked.map(poly => poly.map(([x, y]) => thumbToOrig(x, y, target.W, target.H, thumb.width, thumb.height))),
-            waterDistance, auto.parameter_version === 'adaptive-4to6-v1', controller.signal);
+            directWater ? null : ranked.map(poly => poly.map(([x, y]) => thumbToOrig(x, y, target.W, target.H, thumb.width, thumb.height))),
+            waterDistance, !directWater && auto?.parameter_version === 'adaptive-4to6-v1', controller.signal);
           waterRevision = clipped.water_revision;
           waterAsset = clipped.validation_asset;
+          waterTruncated = clipped.truncated === true;
+          if (directWater) {
+            analysisId = `water:${waterRevision}:${waterDistance}`;
+            groupId = `${analysisId}:${target.id}`;
+          }
           const eligible = [...new Set(clipped.polygons.map(p => p.candidate))].sort((a, b) => a - b);
           const selected = new Set(eligible.slice(0, limit));
-          strategySkipped = eligible.length - selected.size;
+          strategySkipped = directWater ? 0 : eligible.length - selected.size;
           polygons = clipped.polygons.flatMap(({ candidate, points }, index) => {
             const origin = ranked[candidate]?.autoDiff;
-            if (!selected.has(candidate) || !origin) return [];
+            if (!directWater && (!selected.has(candidate) || !origin)) return [];
             const poly: OwnedPoly = points.map(([x, y]) => sourceToMaskThumb(x, y, target.W, target.H, thumb.width, thumb.height));
             if (points.length < 3 || points.length > 24 || points.some(([x, y], i) => {
               const [tx, ty] = poly[i];
               const [sx, sy] = thumbToOrig(tx, ty, target.W, target.H, thumb.width, thumb.height);
               return sx !== x || sy !== y;
             })) return [];
-            poly.autoDiff = { ...origin, region_id: `${origin.region_id}:water:${index}`,
+            poly.autoDiff = { source: 'auto_diff', analysis_id: analysisId, image_id: target.id, group_id: groupId,
+              needs_review: true, ...origin, region_id: directWater ? `water:${index}` : `${origin!.region_id}:water:${index}`,
               parameter_version: clipped.policy, initial_points: JSON.stringify(poly) };
             return [poly];
           });
         } finally {
           if (autoValidation === controller) autoValidation = null;
         }
-        if (epoch !== autoEpoch || result.value !== res || stale.value || currentKey() !== key || target.thumb !== thumb
+        if (epoch !== autoEpoch || !analysisMatches() || target.thumb !== thumb
           || viewer.pendingPts?.length || viewer.pendingRect) return false;
-        if (!polygons.length) throw new Error('候选与安全水域求交后，没有满足面积和轮廓要求的可绘制区域');
+        if (!polygons.length) throw new Error(directWater ? '整景未找到面积足够且可绘制的安全水域'
+          : '候选与安全水域求交后，没有满足面积和轮廓要求的可绘制区域');
       }
       autoActivating = true;
       try { if (viewer.activeId !== target.id) await viewer.activate(target.id); }
       finally { autoActivating = false; }
-      if (epoch !== autoEpoch || viewer.activeId !== target.id || result.value !== res || stale.value
-        || currentKey() !== key || pixelKey(target.id) !== pixels || viewer.pendingPts?.length || viewer.pendingRect) return false;
+      if (epoch !== autoEpoch || viewer.activeId !== target.id || !analysisMatches()
+        || pixelKey(target.id) !== pixels || viewer.pendingPts?.length || viewer.pendingRect) return false;
       const vertices = polygons.flat();
       const xs = vertices.map(p => p[0]), ys = vertices.map(p => p[1]);
       viewer.focusPaneRect(viewer.activeSide, [Math.min(...xs), Math.min(...ys),
@@ -922,7 +944,7 @@ export const useDiffStore = defineStore('diff', () => {
           return false;
         }
         const canCommit = () => epoch === autoEpoch && viewer.activeId === target.id
-          && result.value === res && !stale.value && currentKey() === key
+          && analysisMatches()
           && pixelKey(target.id) === pixels && viewer.drawMode
           && !viewer.pendingPts?.length && !viewer.pendingRect && JSON.stringify(target.maskRois ?? []) === before;
         if (epoch !== autoEpoch) return false;
@@ -936,13 +958,13 @@ export const useDiffStore = defineStore('diff', () => {
         });
         let ok: boolean;
         try {
-          ok = !accepted.length || await viewer.addMaskPolygonBatch(target.id, accepted, auto.analysis_id, canCommit);
+          ok = !accepted.length || await viewer.addMaskPolygonBatch(target.id, accepted, analysisId, canCommit);
         } catch (e) {
           if (epoch === autoEpoch) { reportAutoDrawError(e); cancelAutoDraw(); }
           return false;
         }
         if (epoch !== autoEpoch) return false;
-        const skipped = res.method === 'smart' ? 0 : auto.polygons.length - candidates.length;
+        const skipped = directWater || res?.method === 'smart' ? 0 : (auto?.polygons.length ?? 0) - candidates.length;
         if (ok) {
           resultVisible.value = false;
           const summary = requireReview
@@ -966,12 +988,12 @@ export const useDiffStore = defineStore('diff', () => {
           return false;
         }
         if (epoch !== autoEpoch || !autoDrawing.value) return false;
-        if (viewer.activeId !== target.id || result.value !== res || stale.value || currentKey() !== key
+        if (viewer.activeId !== target.id || !analysisMatches()
           || pixelKey(target.id) !== pixels || !viewer.drawMode || viewer.pendingPts?.length || viewer.pendingRect
           || JSON.stringify(target.maskRois ?? []) !== before) { cancelAutoDraw(); return false; }
         autoDrawing.value = { ...autoDrawing.value, reviewing: true };
         finishReview = commit;
-        notice.value = '请逐区点击右上角 √ / ×；全部审批后，通过区域将转为普通掩码。';
+        notice.value = `${waterTruncated ? '整景水域较多，本批保留面积最大的 256 个区域。' : ''}请逐区点击右上角 √ / ×；全部审批后，通过区域将转为普通掩码。`;
         autoPreparing.value = false;
         return true;
       };

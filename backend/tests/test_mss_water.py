@@ -524,6 +524,10 @@ def test_paired_rpc_supports_viewer_windows_and_water_only_clipping(scene, monke
         assert clipped['status'] == 'ready', clipped
         assert clipped['validation_asset'] == 'water.tif'
         assert clipped['polygons'] == [{'candidate': 0, 'points': [[2, 2], [61, 2], [61, 61], [2, 61]]}]
+        whole = client.post(base + '/clip', json={
+            'source_revision': source_revision(pan), 'radius': 2, 'adaptive': False, 'whole_scene': True,
+        }).json()
+        assert whole == clipped
         assert client.head(url + '/water.tif').status_code == 200
         pan.with_suffix('.tfw').touch()
         assert client.get(url + '/rpc-window.png?x=1&y=0&w=5&h=2').status_code == 404

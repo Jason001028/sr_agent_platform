@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { AUTO_DRAW_GUIDANCE, useDiffStore } from '../stores/diff';
 import { useViewerStore } from '../stores/viewer';
+import { agentRepairSettings } from '../lib/agentRepairSettings';
 
 const emit = defineEmits<{ showCandidates: [action: 'refine' | 'select'] }>();
 const diff = useDiffStore();
@@ -35,10 +36,10 @@ function closeHint(restoreFocus = false) {
   hintOpen.value = false;
 }
 
-watch(() => diff.autoDrawReason, async (reason) => {
+watch(() => [diff.autoDrawReason, agentRepairSettings.value.water_only] as const, async ([reason, waterOnly]) => {
   if (guidanceToast && viewer.toast === guidanceToast) viewer.toast = '';
   guidanceToast = '';
-  if (reason) { closeHint(true); return; }
+  if (reason || waterOnly) { closeHint(true); return; }
   const id = diff.result?.autoMask?.analysis_id;
   if (used || !id || shownAnalyses.has(id)) return;
   shownAnalyses.add(id);

@@ -67,6 +67,20 @@ def test_erosion_uses_water_across_window_seams(monkeypatch):
     np.testing.assert_array_equal(combined, binary_erosion(pixels, np.ones((5, 5), dtype=bool)))
 
 
+def test_whole_scene_uses_only_safe_water_sorted_by_area(monkeypatch):
+    monkeypatch.setattr(water_auto_draw, 'WINDOW', 64)
+    pixels = np.zeros((112, 128), dtype=np.uint8)
+    pixels[3:25, 4:26] = 1
+    pixels[70:111, 65:126] = 1
+    pixels[65:76, 5:16] = 1  # Too small.
+    pixels[31:55, 4:35] = 255
+    result = water_auto_draw.clip(ArrayBand(pixels), 128, 112, None, 2, False)
+    assert len(result) == 2
+    actual = [water_auto_draw._viewer_pixels(item['points'], 0, 0, 128, 112) for item in result]
+    assert actual[0].sum() > actual[1].sum() >= water_auto_draw.MIN_AREA
+    assert not np.any(np.logical_or.reduce(actual) & ~binary_erosion(pixels == 1, np.ones((5, 5), dtype=bool)))
+
+
 def test_api_clips_current_pan_product_and_refuses_missing_or_unaligned_product(scene, monkeypatch, tmp_path):
     pytest.importorskip('osgeo.gdal')
     from fastapi.testclient import TestClient
@@ -89,6 +103,10 @@ def test_api_clips_current_pan_product_and_refuses_missing_or_unaligned_product(
         assert result['status'] == 'ready', result
         assert len(result['polygons']) == 1
         assert set(map(tuple, result['polygons'][0]['points'])) == {(2, 2), (61, 2), (61, 55), (2, 55)}
+        whole = client.post(endpoint + '/clip', json={**request, 'whole_scene': True, 'candidates': None}).json()
+        assert whole['status'] == 'ready'
+        assert set(map(tuple, whole['polygons'][0]['points'])) == {(2, 2), (61, 2), (61, 61), (2, 61)}
+        assert client.post(endpoint + '/clip', json={**request, 'whole_scene': True}).status_code == 422
         asset = endpoint + '/' + result['water_revision'] + '/pan-water.tif'
         assert client.head(asset).status_code == 200
         plan, _ = plan_pan_water(pan)

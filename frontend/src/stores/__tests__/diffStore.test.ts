@@ -357,7 +357,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function readyAuto() {
+function configureAutoViewer() {
   const v = mocks.viewer;
   v.activeId = 1;
   v.recs[0].stageKind = 'input';
@@ -370,6 +370,10 @@ async function readyAuto() {
   mocks.siblings.mockImplementation(async () => ({ items: v.recs.map((r: any) => ({
     id:r.sceneId, exists:true, srcRev:r.srcRev, W:r.W, H:r.H, kind:r.stageKind, tourIdentity:r.tourIdentity,
   })) }));
+}
+
+async function readyAuto() {
+  configureAutoViewer();
   mocks.api.mockImplementation(async (_cfg, req) => {
     const r = fakeResult();
     r.imageA = { ...r.imageA, ...req.image_a };
@@ -403,7 +407,7 @@ describe('automatic polygon staging and identity isolation', () => {
     const clipped = [[6, 6], [10, 6], [11, 10], [6, 11]];
     mocks.clip.mockResolvedValue({ policy: 'water-intersection-v1', water_revision: 'mask-v1', validation_asset: 'water.tif',
       polygons: [{ candidate: 0, points: clipped }] });
-    expect(await d.autoDraw()).toBe(true);
+    expect(await d.autoDraw(['region1'])).toBe(true);
     expect(mocks.clip.mock.calls[0].slice(3, 6)).toEqual([[[[4, 4], [15, 4], [15, 15], [4, 15]]], 3, false]);
     expect(mocks.checkWater.mock.calls[0][2]).toBe('mask-v1');
     expect(mocks.checkWater.mock.calls[0][4]).toBe('water.tif');
@@ -411,6 +415,26 @@ describe('automatic polygon staging and identity isolation', () => {
     const { W, H, thumb } = v.recs[0];
     expect(result.map(([x, y]: [number, number]) => thumbToOrig(x, y, W, H, thumb.width, thumb.height))).toEqual(clipped);
     expect(result.autoDiff.parameter_version).toBe('water-intersection-v1');
+  });
+
+  it('draws whole-scene MSS water without a difference result and commits only after review', async () => {
+    configureAutoViewer();
+    const d = useDiffStore();
+    const v = mocks.viewer;
+    agentRepairSettings.value.water_only = true;
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
+    mocks.clip.mockResolvedValue({ policy: 'water-intersection-v1', water_revision: 'mask-v1',
+      validation_asset: 'water.tif', polygons: [{ candidate: 0, points: [[2, 2], [22, 2], [22, 22], [2, 22]] }] });
+    expect(d.result).toBeNull();
+    expect(d.autoDrawReason).toBe('');
+    expect(await d.autoDraw()).toBe(true);
+    expect(mocks.api).not.toHaveBeenCalled();
+    expect(mocks.clip.mock.calls[0].slice(3, 6)).toEqual([null, 2, false]);
+    expect(d.autoDrawing?.reviewing).toBe(true);
+    expect(v.addMaskPolygonBatch).not.toHaveBeenCalled();
+    await d.reviewAutoRegion(d.autoDrawing!.polygons[0].autoDiff!.region_id, 'approved');
+    expect(v.addMaskPolygonBatch.mock.calls[0][2]).toBe('water:mask-v1:2');
+    expect(mocks.checkWater.mock.calls.at(-1)?.[4]).toBe('water.tif');
   });
 
   it.each(['unaligned', 'empty', 'changed'])('never draws unverified water candidates (%s)', async reason => {

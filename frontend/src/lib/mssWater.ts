@@ -8,10 +8,11 @@ function waterUrl(cfg: SrConfig, sceneId: string) {
 }
 
 export async function clipToPanWater(cfg: SrConfig, sceneId: string, sourceRevision: string,
-                                    candidates: Poly[], radius: number, adaptive: boolean, signal: AbortSignal) {
+                                    candidates: Poly[] | null, radius: number, adaptive: boolean, signal: AbortSignal) {
   const response = await fetch(waterUrl(cfg, sceneId) + '/clip', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
-    body: JSON.stringify({ source_revision: sourceRevision, candidates, radius, adaptive }),
+    body: JSON.stringify({ source_revision: sourceRevision, candidates, radius, adaptive,
+      ...(candidates === null ? { whole_scene: true } : {}) }),
   });
   if (!response.ok) throw new Error('仅修复水面不可用：水域裁剪请求失败');
   const result = await response.json();
@@ -19,7 +20,7 @@ export async function clipToPanWater(cfg: SrConfig, sceneId: string, sourceRevis
     throw new Error('仅修复水面不可用：' + (result.detail || '缺少已对齐的 PAN 水体掩膜'));
   }
   return result as { policy: string; water_revision: string; validation_asset?: 'pan-water.tif' | 'water.tif';
-    polygons: { candidate: number; points: Poly }[] };
+    polygons: { candidate: number; points: Poly }[]; truncated?: boolean };
 }
 
 export async function checkPanWater(cfg: SrConfig, sceneId: string, waterRevision: string, signal: AbortSignal,

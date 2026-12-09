@@ -2437,13 +2437,18 @@ def create_app() -> FastAPI:
     @app.post("/api/scenes/{scene_id}/mss-water/clip")
     async def clip_mss_water(scene_id: str, body: dict):
         from backend.services.mss_water import WaterUnavailable, generate_water
-        from backend.services.water_auto_draw import POLICY, clip_product
+        from backend.services.water_auto_draw import MAX_POLYGONS, POLICY, clip_product
 
         requested = body.get('candidates')
+        whole_scene = body.get('whole_scene') is True
         radius = body.get('radius')
         adaptive = body.get('adaptive')
-        if (type(radius) is not int or not 1 <= radius <= 16 or type(adaptive) is not bool
-                or not isinstance(requested, list) or not 1 <= len(requested) <= 256
+        if type(radius) is not int or not 1 <= radius <= 16 or type(adaptive) is not bool:
+            raise HTTPException(422, '水域裁剪参数无效')
+        if whole_scene:
+            if requested is not None:
+                raise HTTPException(422, '整景水域生成不能同时指定差异候选')
+        elif (not isinstance(requested, list) or not 1 <= len(requested) <= MAX_POLYGONS
                 or any(not isinstance(poly, list) or not 3 <= len(poly) <= 24
                        or any(not isinstance(p, list) or len(p) != 2
                               or any(type(v) is not int for v in p) for p in poly)
@@ -2464,16 +2469,18 @@ def create_app() -> FastAPI:
             if alignment['status'] not in ('aligned', 'rpc_ready'):
                 raise WaterUnavailable('unaligned', alignment['detail'])
             if any(not (0 <= x < alignment['width'] and 0 <= y < alignment['height'])
-                   for poly in requested for x, y in poly):
+                   for poly in (requested or []) for x, y in poly):
                 raise HTTPException(422, '水域裁剪候选超出 PAN 原图范围')
             polygons = await app.state.heavy_work.run(clip_product, plan, alignment, requested,
-                                                      radius, adaptive, background=True)
+                                                      radius, adaptive, background=True,
+                                                      key=('whole-pan-water', plan[0], radius) if whole_scene else None)
             current, _ = await app.state.heavy_work.read(checked_plan)
             if current[0] != plan[0]:
                 raise WaterUnavailable('source_changed', 'MSS 或 PAN 已改变，请重新自动绘制')
             asset = 'water.tif' if alignment['status'] == 'rpc_ready' else 'pan-water.tif'
             return {'status': 'ready', 'policy': POLICY, 'water_revision': plan[0],
-                    'validation_asset': asset, 'polygons': polygons}
+                    'validation_asset': asset, 'polygons': polygons[:MAX_POLYGONS],
+                    'truncated': len(polygons) > MAX_POLYGONS}
         except WaterUnavailable as exc:
             return {'status': 'unavailable', 'detail': str(exc)}
         except (PathDeniedError, scene_resolve.SceneLookupError, OSError):

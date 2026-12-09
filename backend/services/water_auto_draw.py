@@ -1,4 +1,5 @@
-"""Vectorize the intersection of existing repair candidates and safe PAN water."""
+"""Vectorize safe PAN water, optionally within existing repair candidates."""
+import heapq
 import math
 
 import numpy as np
@@ -13,6 +14,7 @@ from backend.services.spatial_annotations import geometry
 POLICY = 'water-intersection-v1'
 WINDOW = 1024
 MIN_AREA = image_diff.DEFAULT_MIN_AREA_PX
+MAX_POLYGONS = 256
 
 
 def _viewer_pixels(points, x, y, width, height, adaptive=False):
@@ -109,12 +111,11 @@ def _outlines(mask, x, y, depth=0):
                 yield from _outlines(region[h // 2:], left, top + h // 2, depth + 1)
 
 
-def clip(band, width, height, candidates, radius, adaptive):
+def _water_outlines(band, width, height, candidates, radius, adaptive):
     structure = np.ones((2 * radius + 1, 2 * radius + 1), dtype=bool)
-    output = []
-    for index, points in enumerate(candidates):
-        x0, y0 = map(min, zip(*points))
-        x1, y1 = map(max, zip(*points))
+    for index, points in enumerate(candidates if candidates is not None else (None,)):
+        x0, y0 = map(min, zip(*points)) if points is not None else (0, 0)
+        x1, y1 = map(max, zip(*points)) if points is not None else (width - 1, height - 1)
         for y in range(y0, y1 + 1, WINDOW):
             for x in range(x0, x1 + 1, WINDOW):
                 w, h = min(WINDOW, x1 + 1 - x), min(WINDOW, y1 + 1 - y)
@@ -124,11 +125,31 @@ def clip(band, width, height, candidates, radius, adaptive):
                 if pixels is None or np.any((pixels != 0) & (pixels != 1) & (pixels != 255)):
                     raise WaterUnavailable('invalid_water_mask', '仅修复水面不可用：PAN 水体掩膜无效')
                 safe = binary_erosion(pixels == 1, structure)[y-top:y-top+h, x-left:x-left+w]
-                if safe.any():
-                    intersection = safe & _viewer_pixels(points, x, y, w, h, adaptive)
-                    output.extend({'candidate': index, 'points': p} for p in _outlines(intersection, x, y))
-                    if len(output) > 256:
-                        raise WaterUnavailable('water_fragment_limit', '安全水域裁剪后的区域过多，请缩小分析范围或减少候选')
+                if not safe.any():
+                    continue
+                if points is not None:
+                    safe = safe & _viewer_pixels(points, x, y, w, h, adaptive)
+                elif w * h >= MIN_AREA and min(w, h) >= 3 and safe.all():
+                    yield {'candidate': index, 'points': [[x, y], [x+w-1, y], [x+w-1, y+h-1], [x, y+h-1]]}
+                    continue
+                for polygon in _outlines(safe, x, y):
+                    yield {'candidate': index, 'points': polygon}
+
+
+def clip(band, width, height, candidates, radius, adaptive):
+    outlines = _water_outlines(band, width, height, candidates, radius, adaptive)
+    if candidates is None:
+        def area(item):
+            points = item['points']
+            return abs(sum(x * ny - nx * y for (x, y), (nx, ny) in zip(points, points[1:] + points[:1])))
+
+        # Keep the largest pieces without accumulating whole-scene geometry in memory.
+        return heapq.nlargest(MAX_POLYGONS + 1, outlines, key=area)
+    output = []
+    for item in outlines:
+        output.append(item)
+        if len(output) > MAX_POLYGONS:
+            raise WaterUnavailable('water_fragment_limit', '安全水域裁剪后的区域过多，请缩小分析范围或减少候选')
     return output
 
 
