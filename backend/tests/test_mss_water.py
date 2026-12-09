@@ -468,6 +468,67 @@ def test_registration_probe_validates_numbered_rpc_fields():
     assert _rpc_summary(text + '\nLINE_OFF: 8', 7695, 7719)['status'] == 'invalid_field'
     assert _rpc_summary('LINE_OFF: 10 pixels', 7695, 7719)['status'] == 'incomplete'
 
+
+def test_paired_rpc_supports_viewer_windows_and_water_only_clipping(scene, monkeypatch, tmp_path):
+    pytest.importorskip('osgeo.gdal')
+    from fastapi.testclient import TestClient
+    from backend.api.app import create_app
+    from backend.api.paths import scene_id_abs
+    from backend.probe_mss_registration import RPC_COEFFICIENTS
+    from backend.services import rpc_water_preview
+    from backend.services.preview_jpg import source_revision
+
+    monkeypatch.setenv('SR_AGENT_DB', str(tmp_path / 'test.db'))
+    monkeypatch.setenv('SR_SLURM_FAKE', '1')
+    monkeypatch.setenv('SR_LLM_MOCK', '1')
+    pan, mss, _ = scene
+    tifffile.imwrite(pan, np.zeros((128, 256), dtype='uint8'), metadata=None)
+    write_mss(mss, spatial=[])
+    prj = ('GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137,'
+           '298.257223563]],PRIMEM["Greenwich",0],UNIT["Degree",0.017453292519943295]]')
+    for path, w, h in ((pan, 256, 128), (mss, 4, 2)):
+        path.with_suffix('.prj').write_text(prj, encoding='ascii')
+        fields = dict.fromkeys(RPC_COEFFICIENTS, 0)
+        fields.update(LINE_OFF=(h-1)/2, SAMP_OFF=(w-1)/2, LAT_OFF=30, LONG_OFF=113, HEIGHT_OFF=198.5,
+                      LINE_SCALE=h/2, SAMP_SCALE=w/2, LAT_SCALE=.1, LONG_SCALE=.1, HEIGHT_SCALE=100,
+                      LINE_NUM_COEFF_3=1, SAMP_NUM_COEFF_2=1, LINE_DEN_COEFF_1=1, SAMP_DEN_COEFF_1=1)
+        path.with_name(path.stem + '_rpc.txt').write_text(
+            '\n'.join(f'{key}: {value}' for key, value in fields.items()), encoding='ascii')
+
+    from io import BytesIO
+    base = '/api/scenes/' + scene_id_abs(pan) + '/mss-water'
+    with TestClient(create_app()) as client:
+        doc = client.post(base).json()
+        assert doc['alignment']['status'] == 'rpc_ready', doc
+        assert doc['alignment']['assumed_height_m'] == 198.5
+        url = base + '/' + doc['id']
+        assert set(doc['assets']).isdisjoint({'pan-water.tif', 'pan-shoreline.tif'})
+        overview = Image.open(BytesIO(client.get(url + '/overlay.png').content))
+        response = client.get(url + '/rpc-window.png?x=1&y=0&w=5&h=2')
+        assert response.status_code == 200, response.text
+        with Image.open(BytesIO(response.content)) as detail:
+            np.testing.assert_array_equal(np.asarray(detail), np.asarray(overview)[:2, 1:6])
+        assert overview.getpixel((0, 0))[3] == 128
+        assert overview.getpixel((64, 0))[3] == 0
+        assert overview.getpixel((128, 0))[3] == 110
+        monkeypatch.setattr(rpc_water_preview, 'MAX_EDGE', 128)
+        plan, _ = plan_pan_water(pan)
+        reduced, _ = rpc_water_preview.render(pan, mss, plan[1] / 'water.tif', (256, 128))
+        with Image.open(BytesIO(reduced)) as small:
+            np.testing.assert_array_equal(np.asarray(small), np.asarray(overview)[1::2, 1::2])
+        assert client.get(url + '/rpc-window.png?x=255&y=0&w=2&h=2').status_code == 422
+        clipped = client.post(base + '/clip', json={
+            'source_revision': source_revision(pan), 'radius': 2, 'adaptive': False,
+            'candidates': [[[0, 0], [255, 0], [255, 127], [0, 127]]],
+        }).json()
+        assert clipped['status'] == 'ready', clipped
+        assert clipped['validation_asset'] == 'water.tif'
+        assert clipped['polygons'] == [{'candidate': 0, 'points': [[2, 2], [61, 2], [61, 61], [2, 61]]}]
+        assert client.head(url + '/water.tif').status_code == 200
+        pan.with_suffix('.tfw').touch()
+        assert client.get(url + '/rpc-window.png?x=1&y=0&w=5&h=2').status_code == 404
+        assert client.post(base).json()['alignment']['status'] == 'unaligned'
+
 def test_rpc_sweep_measures_height_sensitivity_without_decoding(scene, monkeypatch):
     from backend.probe_mss_registration import RPC_COEFFICIENTS, rpc_sweep
 

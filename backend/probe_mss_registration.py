@@ -133,7 +133,7 @@ def inspect_registration(pan_path):
     }
 
 
-def _whole_scene_rpc(source):
+def _whole_scene_rpc_path(source):
     names = {base.casefold() + suffix for base in (source.stem, source.parent.name)
              for suffix in ("_rpc.txt", ".rpc.txt")}
     candidates = {path for path in mss_water._sidecars(source) if path.name.casefold() in names}
@@ -145,7 +145,12 @@ def _whole_scene_rpc(source):
     checked = ensure_allowed(path, kind="file")
     if checked.resolve(strict=True).parent != source.resolve(strict=True).parent:
         raise ValueError(f"{path.name}: RPC outside scene")
-    with checked.open("rb") as stream:
+    return checked
+
+
+def _whole_scene_rpc(source):
+    path = _whole_scene_rpc_path(source)
+    with path.open("rb") as stream:
         raw = stream.read(SIDECAR_LIMIT + 1)
     if len(raw) > SIDECAR_LIMIT:
         raise ValueError(f"{path.name}: RPC exceeds read budget")

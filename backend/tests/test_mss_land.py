@@ -1,4 +1,5 @@
 import json
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
@@ -89,6 +90,46 @@ def test_no_candidates_preserves_evidence_without_executable_pixels(execution_sc
     with pytest.raises(mss_land.WaterUnavailable) as failed:
         mss_land.verify(pan, evidence)
     assert failed.value.code == 'missing_mss'
+
+
+def test_small_water_threshold_counts_pan_area_and_keeps_unknown_borders(tmp_path):
+    water = np.zeros((148, 430), dtype=bool)
+    water[10:135, 5:205] = True
+    water[10:135, 220:420] = True
+    water[135, 220] = True
+    water[0:2, 210:213] = True
+    water[10:12, 210:213] = True
+    ndwi = np.where(water, .7, -.7)
+    ndwi[12, 212] = np.nan
+    rows, cols = (np.repeat(np.arange(size), 2) for size in water.shape)
+    limit = mss_land.SMALL_WATER_MAX_PAN_PIXELS
+    with ExitStack() as stack:
+        labels, areas = mss_land._small_water_components(tmp_path, stack, water, ndwi, rows, cols, limit)
+        assert areas[labels[10, 5]] == 100_000
+        assert areas[labels[10, 220]] == 100_004
+        assert areas[labels[0, 210]] > limit
+        assert areas[labels[10, 210]] > limit
+        assert areas[0] > limit
+
+
+def test_land_candidate_survives_small_water_false_positive(execution_scene, tmp_path):
+    pan, mss, *_ = execution_scene
+    spectral = tifffile.imread(mss)
+    spectral[5, 15, [1, 3]] = [90, 20]
+    tifffile.imwrite(mss, spectral, photometric='rgb', extrasamples=['unspecified'],
+                     extratags=geo(2), metadata=None)
+    candidate = tmp_path / 'candidate.tif'
+    mask = np.zeros((24, 40), np.uint8)
+    mask[9:13, 29:33] = 255
+    tifffile.imwrite(candidate, mask, metadata=None)
+    evidence = mss_land.build(pan, candidate, tmp_path / 'execution',
+                              [{'candidate_id': 'bright-land', 'bbox': [29, 9, 32, 12]}])
+    final = tifffile.imread(evidence['final_mask']['path'])
+    assert evidence['small_water_max_pan_pixels'] == 100_000
+    assert final[10, 30] == 255
+    assert final[10, 31] == 0  # Original PAN NoData.
+    assert np.count_nonzero(final) == np.count_nonzero(mask) - 1
+
 
 def test_missing_tifffile_becomes_raster_dependency_error(execution_scene, monkeypatch):
     import sys

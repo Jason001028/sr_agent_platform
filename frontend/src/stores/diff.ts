@@ -824,6 +824,7 @@ export const useDiffStore = defineStore('diff', () => {
     let polygons = ranked.slice(0, limit);
     let strategySkipped = ranked.length - polygons.length;
     let waterRevision: string | undefined;
+    let waterAsset: 'pan-water.tif' | 'water.tif' | undefined;
     autoPreparing.value = true;
     error.value = ''; notice.value = '';
     const inputs = [res.imageA.id, res.imageB.id].map(id => viewer.recs.find(r => r.id === id)!);
@@ -837,7 +838,7 @@ export const useDiffStore = defineStore('diff', () => {
       try {
         siblings = await apiSceneSiblings(loadSrConfig(), target.sceneId!, undefined, true,
           inputs.map(r => r.sceneId!).filter(Boolean), controller.signal);
-        if (waterRevision) await checkPanWater(loadSrConfig(), target.sceneId!, waterRevision, controller.signal);
+        if (waterRevision) await checkPanWater(loadSrConfig(), target.sceneId!, waterRevision, controller.signal, waterAsset);
       } finally {
         clearTimeout(timeout);
         if (autoValidation === controller) autoValidation = null;
@@ -874,6 +875,7 @@ export const useDiffStore = defineStore('diff', () => {
             ranked.map(poly => poly.map(([x, y]) => thumbToOrig(x, y, target.W, target.H, thumb.width, thumb.height))),
             waterDistance, auto.parameter_version === 'adaptive-4to6-v1', controller.signal);
           waterRevision = clipped.water_revision;
+          waterAsset = clipped.validation_asset;
           const eligible = [...new Set(clipped.polygons.map(p => p.candidate))].sort((a, b) => a - b);
           const selected = new Set(eligible.slice(0, limit));
           strategySkipped = eligible.length - selected.size;

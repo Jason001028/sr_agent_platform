@@ -133,13 +133,26 @@ def clip(band, width, height, candidates, radius, adaptive):
 
 
 def clip_product(plan, alignment, candidates, radius, adaptive):
-    pan = plan[2][0]
+    pan, mss = plan[2][:2]
     try:
         gdal = _gdal()
         with _raster_io(gdal, {'GDAL_GEOREF_SOURCES': 'INTERNAL', 'GDAL_PAM_ENABLED': 'NO'}):
-            product = gdal.Open(str(plan[1] / 'pan-water.tif'))
             reference = gdal.Open(str(pan))
             width, height = alignment['width'], alignment['height']
+            if alignment['status'] == 'rpc_ready':
+                from backend.services.pan_water_grid import GridUnavailable
+                from backend.services.rpc_water_preview import RpcWaterGrid
+
+                if reference is None or (reference.RasterXSize, reference.RasterYSize) != (width, height):
+                    raise WaterUnavailable('invalid_water_mask', 'PAN 原图尺寸已改变，请重新自动绘制')
+                try:
+                    grid = RpcWaterGrid(gdal, pan, mss, plan[1] / 'water.tif')
+                    if grid.height != alignment['assumed_height_m']:
+                        raise GridUnavailable('RPC 假设高程已改变')
+                    return clip(grid, width, height, candidates, radius, adaptive)
+                except GridUnavailable as exc:
+                    raise WaterUnavailable('invalid_water_mask', str(exc)) from exc
+            product = gdal.Open(str(plan[1] / 'pan-water.tif'))
             if (product is None or reference is None or product.RasterCount != 1
                     or (product.RasterXSize, product.RasterYSize) != (width, height)
                     or (reference.RasterXSize, reference.RasterYSize) != (width, height)

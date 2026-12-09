@@ -63,6 +63,26 @@ it('offers native-grid downloads without requesting an unaligned overlay', async
   expect(element.querySelector('a')).toBeNull();
 });
 
+it.each(['rpc_preview', 'rpc_ready'])('labels an %s overview and shows the native PAN window after loading', async status => {
+  await analyze({ ...doc, alignment: { status, method: 'paired_rpc_nearest',
+    width: 8, height: 4, assumed_height_m: 198.5 } });
+  expect(element.textContent).toContain('假设高程 198.5 m');
+  expect(element.textContent).toContain(status === 'rpc_ready' ? '可用于水面绘制' : '岸线待核验');
+  expect(element.textContent).toContain('概览叠加');
+  expect(element.querySelector('a[href$="/pan-water.tif"]')).toBeNull();
+  await vi.waitFor(() => expect(element.querySelector('img[src*="rpc-window.png"]')).not.toBeNull());
+  const native = element.querySelector<HTMLImageElement>('img[src*="rpc-window.png"]')!;
+  expect(native.getAttribute('src')).toContain('?x=0&y=0&w=8&h=4');
+  expect(native.style.display).toBe('none');
+  native.dispatchEvent(new Event('load'));
+  await nextTick();
+  expect(element.textContent).toContain('原像素叠加');
+  expect(element.querySelector<HTMLImageElement>('img[src$="/overlay.png"]')?.style.display).toBe('none');
+  native.dispatchEvent(new Event('error'));
+  await nextTick();
+  expect(element.textContent).toContain('概览叠加');
+});
+
 it('offers a retry when the native-grid asset expires after analysis', async () => {
   const result = { ...doc, alignment: { status: 'unaligned', detail: '未完成空间对齐' } };
   await analyze(result);

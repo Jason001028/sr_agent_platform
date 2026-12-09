@@ -401,11 +401,12 @@ describe('automatic polygon staging and identity isolation', () => {
     agentRepairSettings.value.water_safety_px = 3;
     vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
     const clipped = [[6, 6], [10, 6], [11, 10], [6, 11]];
-    mocks.clip.mockResolvedValue({ policy: 'water-intersection-v1', water_revision: 'mask-v1',
+    mocks.clip.mockResolvedValue({ policy: 'water-intersection-v1', water_revision: 'mask-v1', validation_asset: 'water.tif',
       polygons: [{ candidate: 0, points: clipped }] });
     expect(await d.autoDraw()).toBe(true);
     expect(mocks.clip.mock.calls[0].slice(3, 6)).toEqual([[[[4, 4], [15, 4], [15, 15], [4, 15]]], 3, false]);
     expect(mocks.checkWater.mock.calls[0][2]).toBe('mask-v1');
+    expect(mocks.checkWater.mock.calls[0][4]).toBe('water.tif');
     const result = v.addMaskPolygonBatch.mock.calls[0][1][0];
     const { W, H, thumb } = v.recs[0];
     expect(result.map(([x, y]: [number, number]) => thumbToOrig(x, y, W, H, thumb.width, thumb.height))).toEqual(clipped);

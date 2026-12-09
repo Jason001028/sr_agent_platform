@@ -2,7 +2,7 @@
 import { beforeEach,afterEach,expect,it } from 'vitest';
 import {createApp,nextTick,type App} from 'vue';
 import Settings from '../AgentRepairSettings.vue';
-import {agentRepairSettings,DEFAULT_AGENT_REPAIR_SETTINGS,AGENT_REPAIR_SETTINGS_KEY} from '../../lib/agentRepairSettings';
+import {agentRepairSettings,DEFAULT_AGENT_REPAIR_SETTINGS,AGENT_REPAIR_SETTINGS_KEY,repairSurfaceScope} from '../../lib/agentRepairSettings';
 import {buildAgentRepairPrompt,AGENT_INSPECTION_PROMPT} from '../../lib/repairPrompt';
 let app:App,root:HTMLDivElement;
 beforeEach(()=>{agentRepairSettings.value={...DEFAULT_AGENT_REPAIR_SETTINGS};root=document.createElement('div');document.body.append(root);app=createApp(Settings);app.mount(root);});
@@ -10,7 +10,7 @@ afterEach(()=>{app.unmount();root.remove();document.querySelectorAll('.settings-
 it('opens one compact panel, saves switches and chooses the inspection instruction',async()=>{
  root.querySelector<HTMLButtonElement>('button')!.click();await nextTick();
  const panel=document.querySelector<HTMLElement>('.settings-panel')!;
- expect(panel.querySelectorAll('[role=switch]')).toHaveLength(7);
+ expect(panel.querySelectorAll('[role=switch]')).toHaveLength(6);
  const maskSwitch=panel.querySelector<HTMLButtonElement>('[data-e2e=agent-auto-approve-mask]')!;
  expect(maskSwitch.getAttribute('aria-checked')).toBe('true');
  maskSwitch.click();await nextTick();
@@ -34,16 +34,28 @@ it('opens one compact panel, saves switches and chooses the inspection instructi
  panel.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await nextTick();
  expect(root.querySelector('button')!.getAttribute('aria-expanded')).toBe('false');
 });
-it('saves the water-only slider and the PAN shoreline distance',async()=>{
- root.querySelector<HTMLButtonElement>('button')!.click();await nextTick();
- const toggle=document.querySelector<HTMLButtonElement>('[data-e2e=agent-water-only]')!;
- expect(toggle.getAttribute('aria-checked')).toBe('false');
+it('shares the three scope positions and saves the PAN shoreline distance',async()=>{
+ const trigger=root.querySelector<HTMLButtonElement>('button')!;
+ trigger.click();await nextTick();
+ const radio=(value:string)=>document.querySelector<HTMLInputElement>(`.scope input[value="${value}"]`)!;
+ const saved=()=>JSON.parse(localStorage.getItem(AGENT_REPAIR_SETTINGS_KEY)!);
+ expect(radio('both').checked).toBe(true);
  expect(document.querySelector('#agent-water-safety')).toBeNull();
- toggle.click();await nextTick();
+ radio('water').click();await nextTick();
+ expect(saved()).toMatchObject({water_only:true,require_mss_land:false});
+ expect(document.querySelector('.scope')?.getAttribute('data-scope')).toBe('water');
  const distance=document.querySelector<HTMLSelectElement>('#agent-water-safety')!;
  expect(distance.value).toBe('2');
  distance.value='4';distance.dispatchEvent(new Event('change'));await nextTick();
- expect(JSON.parse(localStorage.getItem(AGENT_REPAIR_SETTINGS_KEY)!)).toMatchObject({water_only:true,water_safety_px:4});
+ expect(saved()).toMatchObject({water_only:true,water_safety_px:4});
+ repairSurfaceScope.value='land';await nextTick();
+ expect(radio('land').checked).toBe(true);
+ expect(saved()).toMatchObject({water_only:false,require_mss_land:true,water_safety_px:4});
+ trigger.click();await nextTick();trigger.click();await nextTick();
+ expect(radio('land').checked).toBe(true);
+ radio('both').click();await nextTick();
+ expect(saved()).toMatchObject({water_only:false,require_mss_land:false});
+ expect(radio('both').checked).toBe(true);
 });
 it('defaults the mask drawing strategy to balanced and persists a change',async()=>{
  root.querySelector<HTMLButtonElement>('button')!.click();await nextTick();

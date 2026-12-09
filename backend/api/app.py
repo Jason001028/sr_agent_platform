@@ -2379,6 +2379,37 @@ def create_app() -> FastAPI:
         except OSError:
             return {'status': 'unavailable', 'reason': 'io_error', 'detail': '无法读取 MSS 源或写入水体产物'}
 
+    @app.get("/api/scenes/{scene_id}/mss-water/{revision}/rpc-window.png")
+    async def rpc_water_window(scene_id: str, revision: str, x: int = Query(ge=0), y: int = Query(ge=0),
+                               w: int = Query(ge=1, le=2048), h: int = Query(ge=1, le=2048)):
+        from backend.services.mss_water import WaterUnavailable
+        from backend.services.pan_water_grid import GridUnavailable
+        from backend.services.rpc_water_preview import render
+
+        def read_window():
+            plan, _ = _water_plan(scene_id)
+            key, output, (pan, mss, *_), *_ = plan
+            metadata = output / 'metadata.json'
+            if key != revision or not metadata.is_file():
+                raise HTTPException(404, 'RPC 预览版本已变更或不可用')
+            alignment = json.loads(metadata.read_text(encoding='utf-8'))['alignment']
+            if alignment['status'] != 'rpc_ready':
+                raise HTTPException(404, 'RPC 预览不可用')
+            size = alignment['width'], alignment['height']
+            if x + w > size[0] or y + h > size[1]:
+                raise HTTPException(422, 'RPC 预览窗口超出 PAN 像素范围')
+            png, _ = render(pan, mss, output / 'water.tif', size, (x, y, w, h))
+            if _water_plan(scene_id)[0][0] != revision:
+                raise HTTPException(404, 'RPC 预览版本已变更')
+            return png
+
+        try:
+            png = await app.state.heavy_work.run(read_window, background=True,
+                                                key=('rpc-water-window', scene_id, revision, x, y, w, h))
+        except (GridUnavailable, WaterUnavailable, PathDeniedError, scene_resolve.SceneLookupError, OSError) as exc:
+            raise HTTPException(404, 'RPC 预览窗口不可用') from exc
+        return Response(png, media_type='image/png', headers={'Cache-Control': 'no-store'})
+
     @app.head("/api/scenes/{scene_id}/mss-water/{revision}/{asset}", include_in_schema=False)
     @app.get("/api/scenes/{scene_id}/mss-water/{revision}/{asset}")
     async def mss_water_asset(scene_id: str, revision: str, asset: str, request: Request):
@@ -2430,7 +2461,7 @@ def create_app() -> FastAPI:
             water = await app.state.heavy_work.run(generate_water, plan, shoreline_radius,
                                                    background=True, key=('mss-water', plan[0]))
             alignment = water['alignment']
-            if alignment['status'] != 'aligned':
+            if alignment['status'] not in ('aligned', 'rpc_ready'):
                 raise WaterUnavailable('unaligned', alignment['detail'])
             if any(not (0 <= x < alignment['width'] and 0 <= y < alignment['height'])
                    for poly in requested for x, y in poly):
@@ -2440,7 +2471,9 @@ def create_app() -> FastAPI:
             current, _ = await app.state.heavy_work.read(checked_plan)
             if current[0] != plan[0]:
                 raise WaterUnavailable('source_changed', 'MSS 或 PAN 已改变，请重新自动绘制')
-            return {'status': 'ready', 'policy': POLICY, 'water_revision': plan[0], 'polygons': polygons}
+            asset = 'water.tif' if alignment['status'] == 'rpc_ready' else 'pan-water.tif'
+            return {'status': 'ready', 'policy': POLICY, 'water_revision': plan[0],
+                    'validation_asset': asset, 'polygons': polygons}
         except WaterUnavailable as exc:
             return {'status': 'unavailable', 'detail': str(exc)}
         except (PathDeniedError, scene_resolve.SceneLookupError, OSError):

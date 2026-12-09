@@ -1441,6 +1441,7 @@ export const useViewerStore = defineStore('viewer', () => {
 
   function animateViewsTo(
     targets: { A?: ViewState; B?: ViewState; F?: ViewState }, duration = VIEW_FIT_MS,
+    ease = easeOutCubic,
   ) {
     stopViewAnim();
     const toA = targets.A;
@@ -1466,7 +1467,7 @@ export const useViewerStore = defineStore('viewer', () => {
       if (id !== viewAnimId) return;                 // 被新动画或手势接管
       noteViewGesture();
       const p = Math.min(1, Math.max(0, (now - t0) / duration));
-      const e = easeOutCubic(p);
+      const e = ease(p);
       if (toA) viewA.value = lerpView(fromA, toA, e);
       if (toB) viewB.value = lerpView(fromB, toB, e);
       if (toF) flickerView.value = lerpView(fromF, toF, e);
@@ -5219,8 +5220,11 @@ export const useViewerStore = defineStore('viewer', () => {
       // anchor fixed. Clamp both bounds to the native scale for an exact endpoint.
       const target = wheelZoom(pane.view, pane.rect.w / 2, pane.rect.h / 2, factor, scale, scale);
       const targets = split.value ? splitWheelTargets(x, y, factor) : {};
-      if (compareMode.value === 'flicker') animateViewsTo({ F: toFlickerReferenceView(target) });
-      else animateViewsTo({ ...targets, [pane.side]: target });
+      const duration = VIEW_FIT_MS * 2;
+      // Smoothstep starts and ends with zero velocity.
+      const ease = (t: number) => t * t * (3 - 2 * t);
+      if (compareMode.value === 'flicker') animateViewsTo({ F: toFlickerReferenceView(target) }, duration, ease);
+      else animateViewsTo({ ...targets, [pane.side]: target }, duration, ease);
     }
     nativeZoomCue.value = { x, y };
   }

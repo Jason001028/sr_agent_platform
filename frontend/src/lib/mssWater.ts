@@ -18,11 +18,13 @@ export async function clipToPanWater(cfg: SrConfig, sceneId: string, sourceRevis
   if (result.status !== 'ready' || result.policy !== 'water-intersection-v1') {
     throw new Error('仅修复水面不可用：' + (result.detail || '缺少已对齐的 PAN 水体掩膜'));
   }
-  return result as { policy: string; water_revision: string; polygons: { candidate: number; points: Poly }[] };
+  return result as { policy: string; water_revision: string; validation_asset?: 'pan-water.tif' | 'water.tif';
+    polygons: { candidate: number; points: Poly }[] };
 }
 
-export async function checkPanWater(cfg: SrConfig, sceneId: string, waterRevision: string, signal: AbortSignal) {
-  const response = await fetch(waterUrl(cfg, sceneId) + '/' + encodeURIComponent(waterRevision) + '/pan-water.tif',
+export async function checkPanWater(cfg: SrConfig, sceneId: string, waterRevision: string, signal: AbortSignal,
+                                    asset: 'pan-water.tif' | 'water.tif' = 'pan-water.tif') {
+  const response = await fetch(waterUrl(cfg, sceneId) + '/' + encodeURIComponent(waterRevision) + '/' + asset,
     { method: 'HEAD', signal });
   if (!response.ok) throw new Error('PAN 水体掩膜已变更或不可用，请重新自动绘制');
 }
@@ -36,15 +38,18 @@ export interface WaterReady {
   sources: { pan: { preview_revision: string } };
   assets?: string[];
   alignment: { status: 'unaligned'; detail: string }
+    | { status: 'rpc_preview' | 'rpc_ready'; method: 'paired_rpc_nearest'; width: number; height: number; assumed_height_m: number; detail: string }
     | { status: 'aligned'; width: number; height: number; method: 'exact_embedded_geotiff_footprint' | 'gdal_affine_nearest' };
 }
 
 export function waterOverlayMatches(result: WaterReady, sceneId: string, rec: {
   sceneId: string | null; srcRev?: string | null; route: string | null; W: number; H: number;
 }): boolean {
-  return result.version === MSS_WATER_VERSION && result.usage === 'viewer_preview_only' && result.alignment.status === 'aligned'
-    && ['exact_embedded_geotiff_footprint', 'gdal_affine_nearest'].includes(result.alignment.method)
+  const alignment = result.alignment;
+  return result.version === MSS_WATER_VERSION && result.usage === 'viewer_preview_only'
+    && (((alignment.status === 'rpc_preview' || alignment.status === 'rpc_ready') && alignment.method === 'paired_rpc_nearest')
+      || (alignment.status === 'aligned' && ['exact_embedded_geotiff_footprint', 'gdal_affine_nearest'].includes(alignment.method)))
     && rec.sceneId === sceneId && rec.route === 'jpg' && !!rec.srcRev
     && rec.srcRev === result.sources.pan.preview_revision
-    && rec.W === result.alignment.width && rec.H === result.alignment.height;
+    && rec.W === alignment.width && rec.H === alignment.height;
 }

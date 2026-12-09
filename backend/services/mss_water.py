@@ -464,7 +464,13 @@ def plan_pan_water(pan):
         rasterio = _gdal().VersionInfo()
     except RasterUnavailable:
         rasterio = 'unavailable'
-    key = hashlib.sha256(f'{key}:pan-affine-v1:{radius}:{rasterio}'.encode()).hexdigest()
+    sidecars = []
+    for path in paths[:2]:
+        for entry in sorted(set(_sidecars(path))):
+            stat = entry.lstat()
+            sidecars.append((path.name, entry.name, stat.st_size, stat.st_mtime_ns, stat.st_ino))
+    proj = [os.environ.get(name) for name in ('PROJ_LIB', 'PROJ_DATA')] if sidecars else []
+    key = hashlib.sha256(json.dumps([key, 'pan-rpc-window-v2', radius, rasterio, sidecars, proj]).encode()).hexdigest()
     return (key, output.with_name(key), paths, sources, profile), radius
 
 
@@ -506,12 +512,19 @@ def generate_water(plan, pan_radius=None):
                     if not len(tif.pages):
                         raise GridUnavailable('PAN 缺少原始影像页')
                     tags = tif.pages[0].tags
+                    pan_page = tif.pages[0]
+                    size = (pan_page.imagewidth, pan_page.imagelength)
+                    if pan_page.samplesperpixel != 1:
+                        raise GridUnavailable('PAN 预览要求单波段影像')
                     orientation = tags[274].value if 274 in tags else 1
                     if orientation != 1 or mss_orientation != 1:
                         raise GridUnavailable('影像像素方向与 Viewer 网格不一致')
                 if _sidecars(pan) or external_spatial_metadata(sources['mss']):
-                    raise GridUnavailable('存在未经核验的外部空间参考或有效性旁车')
-                alignment = render_pan_water(pan, staged, pan_radius)
+                    from backend.services.rpc_water_preview import render
+                    png, alignment = render(pan, mss, staged / 'water.tif', size)
+                    (staged / 'overlay.png').write_bytes(png)
+                else:
+                    alignment = render_pan_water(pan, staged, pan_radius)
                 (staged / 'mss-preview.png').unlink()
             except (GridUnavailable, tifffile.TiffFileError) as exc:
                 alignment = {'status': 'unaligned', 'detail': f'未完成空间对齐：{exc}'}

@@ -37,6 +37,10 @@ const assetBase = computed(() => active.value?.sceneId && ready.value
   ? endpoint(active.value.sceneId) + '/' + encodeURIComponent(ready.value.id) + '/' : '');
 const matching = computed(() => active.value?.sceneId && ready.value
   && waterOverlayMatches(ready.value, active.value.sceneId, active.value));
+const rpcAlignment = computed(() => {
+  const alignment = ready.value?.alignment;
+  return alignment?.status === 'rpc_preview' || alignment?.status === 'rpc_ready' ? alignment : null;
+});
 
 async function load() {
   const id = active.value?.sceneId;
@@ -65,9 +69,35 @@ const paneLayers = computed(() => {
   if (!result || !sceneId || !visible.value || !viewer.overlayMasterVisible || viewer.drawMode || failure.value) return [];
   return viewer.panes.flatMap(({ rec, rect, view, side }) => {
     if (!rec?.thumb || !waterOverlayMatches(result, sceneId, rec)) return [];
-    return [{ side, rect, image: overlayPaneRect({ source_width: rec.W, source_height: rec.H },
-      rec.thumb.width, rec.thumb.height, view, { ...rect, x: 0, y: 0 }) }];
+    const image = overlayPaneRect({ source_width: rec.W, source_height: rec.H },
+      rec.thumb.width, rec.thumb.height, view, { ...rect, x: 0, y: 0 });
+    const sx = image.width / rec.W, sy = image.height / rec.H;
+    const x = Math.max(0, Math.floor(-image.left / sx / 128) * 128);
+    const y = Math.max(0, Math.floor(-image.top / sy / 128) * 128);
+    const w = Math.min(rec.W, Math.ceil((rect.w - image.left) / sx / 128) * 128) - x;
+    const h = Math.min(rec.H, Math.ceil((rect.h - image.top) / sy / 128) * 128) - y;
+    const detail = rpcAlignment.value && Math.min(sx, sy) >= .75
+      && w > 0 && h > 0 && w <= 2048 && h <= 2048
+      ? { url: assetBase.value + `rpc-window.png?x=${x}&y=${y}&w=${w}&h=${h}`,
+          left: image.left + x * sx, top: image.top + y * sy, width: w * sx, height: h * sy }
+      : null;
+    return [{ side, rect, image, detail }];
   });
+});
+const detailUrls = computed(() => paneLayers.value.map(pane => pane.detail?.url || '').join('|'));
+const requestedDetails = ref<string[]>([]);
+const loadedDetails = ref<Record<string, boolean>>({});
+watch(detailUrls, (urls, _previous, onCleanup) => {
+  if (!urls) {
+    requestedDetails.value = [];
+    loadedDetails.value = {};
+    return;
+  }
+  const timer = setTimeout(() => {
+    requestedDetails.value = urls.split('|').filter(Boolean);
+    loadedDetails.value = Object.fromEntries(requestedDetails.value.map(url => [url, loadedDetails.value[url] ?? false]));
+  }, 160);
+  onCleanup(() => clearTimeout(timer));
 });
 </script>
 
@@ -75,9 +105,13 @@ const paneLayers = computed(() => {
   <template v-if="active">
     <div v-for="pane in paneLayers" :key="pane.side" class="water-pane"
       :style="{ left: pane.rect.x + 'px', top: pane.rect.y + 'px', width: pane.rect.w + 'px', height: pane.rect.h + 'px' }">
-      <img :src="assetBase + 'overlay.png'" alt="" draggable="false" class="water-image"
+      <img v-show="!pane.detail || !loadedDetails[pane.detail.url]" :src="assetBase + 'overlay.png'" alt="" draggable="false" class="water-image"
         :style="{ left: pane.image.left + 'px', top: pane.image.top + 'px', width: pane.image.width + 'px', height: pane.image.height + 'px' }"
         @error="failure = '水体叠加预览不可用，请重试'">
+      <img v-if="pane.detail && requestedDetails.includes(pane.detail.url)" :key="pane.detail.url"
+        v-show="loadedDetails[pane.detail.url]" :src="pane.detail.url" alt="" draggable="false" class="water-image"
+        :style="{ left: pane.detail.left + 'px', top: pane.detail.top + 'px', width: pane.detail.width + 'px', height: pane.detail.height + 'px' }"
+        @load="loadedDetails[pane.detail.url] = true" @error="loadedDetails[pane.detail.url] = false">
     </div>
     <div class="water-controls" data-e2e="mss-water">
       <details v-if="ready?.alignment.status === 'unaligned' && !failure" open class="water-native">
@@ -93,6 +127,12 @@ const paneLayers = computed(() => {
       <template v-if="ready && !failure">
         <button v-if="matching" type="button" :aria-pressed="visible" @click="visible = !visible">{{ visible ? '隐藏水体' : '显示水体' }}</button>
         <span v-else role="status">{{ ready.alignment.status === 'unaligned' ? ready.alignment.detail : '未完成空间对齐：当前显示影像版本未核对' }}</span>
+        <span v-if="matching && rpcAlignment" role="status">
+          RPC 映射 · 假设高程 {{ rpcAlignment.assumed_height_m }} m · {{ rpcAlignment.status === 'rpc_ready' ? '可用于水面绘制' : '岸线待核验' }}
+        </span>
+        <span v-if="matching && rpcAlignment && visible">
+          {{ paneLayers.some(pane => pane.detail && loadedDetails[pane.detail.url]) ? '原像素叠加' : '概览叠加' }}
+        </span>
         <span>NDWI ≥ {{ ready.profile.threshold }}（参考阈值）</span>
         <a :href="assetBase + 'ndwi.tif'">NDWI</a>
         <a :href="assetBase + 'water.tif'">MSS 水体</a>

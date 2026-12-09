@@ -1,7 +1,8 @@
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 
 /** Mask drawing policy shared by the Viewer's「自动绘制」and Agent repair. */
 export type MaskDrawStrategy = 'fine' | 'balanced' | 'efficient';
+export type RepairSurfaceScope = 'water' | 'land' | 'both';
 export const MASK_DRAW_STRATEGIES: readonly MaskDrawStrategy[] = ['fine', 'balanced', 'efficient'];
 export const MASK_DRAW_LABELS: Record<MaskDrawStrategy, string> = {
   fine: '精细', balanced: '均衡', efficient: '效率',
@@ -36,7 +37,7 @@ export function normalizeAgentRepairSettings(value: Partial<AgentRepairSettings>
       ?value.mask_draw_strategy as MaskDrawStrategy:defaults.mask_draw_strategy,
     tone_weight:typeof value.tone_weight==='boolean'?value.tone_weight:defaults.tone_weight,
     skip_completed:typeof value.skip_completed==='boolean'?value.skip_completed:defaults.skip_completed,
-    require_mss_land:typeof value.require_mss_land==='boolean'?value.require_mss_land:defaults.require_mss_land,
+    require_mss_land:value.require_mss_land===true&&value.water_only!==true,
     water_only:value.water_only===true,
     water_safety_px:typeof value.water_safety_px==='number'&&Number.isInteger(value.water_safety_px)
       &&value.water_safety_px>=1&&value.water_safety_px<=16?value.water_safety_px:defaults.water_safety_px,
@@ -46,4 +47,15 @@ export function normalizeAgentRepairSettings(value: Partial<AgentRepairSettings>
 }
 function load(){try{return normalizeAgentRepairSettings(JSON.parse(localStorage.getItem(AGENT_REPAIR_SETTINGS_KEY)||'{}')??{});}catch{return {...DEFAULT_AGENT_REPAIR_SETTINGS};}}
 export const agentRepairSettings=ref(load());
+export const repairSurfaceScope = computed<RepairSurfaceScope>({
+  get: () => agentRepairSettings.value.water_only ? 'water'
+    : agentRepairSettings.value.require_mss_land ? 'land' : 'both',
+  set: scope => {
+    agentRepairSettings.value = {
+      ...agentRepairSettings.value,
+      water_only: scope === 'water',
+      require_mss_land: scope === 'land',
+    };
+  },
+});
 watch(agentRepairSettings,value=>{try{localStorage.setItem(AGENT_REPAIR_SETTINGS_KEY,JSON.stringify(value));}catch{/* Keep current tab settings. */}},{deep:true,flush:'sync'});

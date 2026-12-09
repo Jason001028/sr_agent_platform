@@ -13,7 +13,7 @@
  */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useDiffStore } from '../stores/diff';
-import { agentRepairSettings } from '../lib/agentRepairSettings';
+import { repairSurfaceScope } from '../lib/agentRepairSettings';
 import { useQcListStore } from '../stores/qclist';
 import { useChatStore } from '../stores/chat';
 import { useViewerStore } from '../stores/viewer';
@@ -238,9 +238,9 @@ onUnmounted(() => {
           </div>
           <div class="set-row">
             <button type="button" class="set-switch"
-              role="switch" aria-label="MSS 可信陆地校验" :aria-checked="agentRepairSettings.require_mss_land"
-              data-e2e="set-mss-land-check" @click="agentRepairSettings.require_mss_land = !agentRepairSettings.require_mss_land">
-              <span>MSS 可信陆地校验</span><LayerSwitch :selected="agentRepairSettings.require_mss_land" />
+              role="switch" aria-label="MSS 可信陆地校验" :aria-checked="repairSurfaceScope === 'land'"
+              data-e2e="set-mss-land-check" @click="repairSurfaceScope = repairSurfaceScope === 'land' ? 'both' : 'land'">
+              <span>MSS 可信陆地校验</span><LayerSwitch :selected="repairSurfaceScope === 'land'" />
             </button>
             <div class="set-note">关闭时，新建自动修复计划使用差异掩码，水面也可能纳入修复。开启时仅修复通过 MSS 校验的可信陆地。</div>
           </div>
