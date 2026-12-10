@@ -1448,7 +1448,8 @@ def _bake_mask_sync(request: Request, body: dict):
     if W <= 0 or H <= 0:
         raise HTTPException(status_code=400, detail="W/H 须为正整数")
     polys_raw = body.get("polygons")
-    if not isinstance(polys_raw, list) or not polys_raw:
+    water_rows = body.get("water_rows")
+    if not isinstance(polys_raw, list) or not (polys_raw or water_rows is not None):
         raise HTTPException(status_code=400,
                             detail="polygons 须为至少一个多边形")
     polygons: list[list[list[float]]] = []
@@ -1473,7 +1474,24 @@ def _bake_mask_sync(request: Request, body: dict):
     tif_path = out_dir / f"{stem}_mask.tif"
     txt_path = out_dir / f"{stem}_mask.txt"
     try:
-        mask_svc.generate_mask(W, H, polygons, str(tif_path), str(txt_path))
+        if water_rows is not None:
+            from backend.services.mss_water import plan_pan_water
+            from backend.services.preview_jpg import scene_dims, source_revision
+            def check_water_source():
+                revision = body.get("water_source_revision")
+                if not revision or revision != source_revision(scene_abs):
+                    raise ValueError("PAN 源版本已变化，请重新生成水域选区")
+                plan, _ = plan_pan_water(scene_abs)
+                if plan[0] != body.get("water_revision"):
+                    raise ValueError("MSS 水域约束已变化，请重新生成水域选区")
+            check_water_source()
+            dims = scene_dims(scene_abs, prefer_tiff=True) or {}
+            if (dims.get("W"), dims.get("H")) != (W, H):
+                raise ValueError("水域选区与 PAN 原图尺寸不一致")
+            mask_svc.generate_water_mask(W, H, polygons, water_rows, tif_path, txt_path,
+                                         check_source=check_water_source)
+        else:
+            mask_svc.generate_mask(W, H, polygons, str(tif_path), str(txt_path))
     except Exception as e:  # noqa: BLE001 — 栅格化/写盘失败
         raise HTTPException(status_code=422,
                             detail=f"掩码生成失败：{type(e).__name__}: {e}") from e

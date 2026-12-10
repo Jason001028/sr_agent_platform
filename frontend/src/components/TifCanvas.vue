@@ -31,7 +31,7 @@ import { TileRenderer } from '../lib/tileRenderer';
 import { withTileDisplay } from '../lib/tileSource';
 import type { TilePane } from '../lib/tileScheduler';
 import { dropSideAt } from '../lib/compare';
-import type { Pt } from '../lib/maskgen';
+import type { Poly, WaterRuns, Pt } from '../lib/maskgen';
 import { sidebarMotionCount } from '../composables/useSidebarMotion';
 
 const store = useViewerStore();
@@ -448,11 +448,42 @@ function render(now: number) {
   if (animate) scheduleRender();
 }
 
-function strokePoly(pts: Pt[], fill: string, stroke: string, lw: number, open: boolean) {
+function drawWaterSelection(ctx: CanvasRenderingContext2D, water: WaterRuns, color: string) {
+  const thumb = store.activeRec?.thumb;
+  const pane = store.panes.find(p => p.active);
+  const canvas = drawCanvasRef.value;
+  if (!thumb || !canvas) return;
+  const { ox, oy, scale } = store.view;
+  const sx = Math.max(1, thumb.width - 1) * scale / Math.max(1, water.width - 1);
+  const sy = Math.max(1, thumb.height - 1) * scale / Math.max(1, water.height - 1);
+  if (!(sx > 0 && sy > 0)) return;
+  const width = Math.ceil(pane?.rect.w ?? canvas.width);
+  const height = Math.ceil(pane?.rect.h ?? canvas.height);
+  const first = Math.max(0, Math.ceil(oy + (water.bounds[1] - .5) * sy - .5));
+  const last = Math.min(height, Math.ceil(oy + (water.bounds[3] + .5) * sy - .5));
+  ctx.fillStyle = color;
+  for (let y = first; y < last;) {
+    const sourceRow = Math.round((y + .5 - oy) / sy);
+    const next = Math.min(last, Math.max(y + 1, Math.ceil(oy + (sourceRow + .5) * sy - .5)));
+    const row = water.rows[sourceRow];
+    for (let i = 0; row && i < row.length; i += 2) {
+      const left = Math.max(0, Math.ceil(ox + (row[i] - .5) * sx - .5));
+      const right = Math.min(width, Math.ceil(ox + (row[i + 1] + .5) * sx - .5));
+      if (right > left) ctx.fillRect(left, y, right - left, next - y);
+    }
+    y = next;
+  }
+}
+
+function strokePoly(pts: Poly, fill: string, stroke: string, lw: number, open: boolean) {
   if (!pts || pts.length < 2) return;
   const dc = drawCanvasRef.value;
   if (!dc) return;
   const ctx = dc.getContext('2d')!;
+  if (pts.water) {
+    if (fill && pts.water.sourceRevision === store.activeRec?.srcRev) drawWaterSelection(ctx, pts.water, fill);
+    return;
+  }
   const a = thumbToScreen(store.view, pts[0][0], pts[0][1]);
   ctx.beginPath();
   ctx.moveTo(a[0], a[1]);
@@ -466,12 +497,19 @@ function strokePoly(pts: Pt[], fill: string, stroke: string, lw: number, open: b
 }
 
 /* 侧舱选中 ROI 高亮（非绘制模式也可见）：白 halo 分离影像 → 青绿主线 + 极浅填充 */
-function drawSelectedOutline(pts: Pt[]) {
+function drawSelectedOutline(pts: Poly) {
   if (!pts || pts.length < 3) return;
   const dc = drawCanvasRef.value;
   if (!dc) return;
   const ctx = dc.getContext('2d')!;
   const p = selectedPalette();
+  if (pts.water) {
+    if (pts.water.sourceRevision !== store.activeRec?.srcRev) return;
+    ctx.globalAlpha = .38;
+    drawWaterSelection(ctx, pts.water, p.line);
+    ctx.globalAlpha = 1;
+    return;
+  }
   ctx.globalAlpha = 0.9;
   strokePoly(pts, '', p.halo, 5, false);
   ctx.globalAlpha = 0.14;
@@ -522,7 +560,12 @@ function renderDrawBody(ctx: CanvasRenderingContext2D) {
     if (store.overlayMasterVisible && store.roiOverlaySelected && si >= 0 && si < rois.length) drawSelectedOutline(rois[si]);
     return;
   }
+  const selected = store.roiSelIndex();
   for (let i = 0; i < rois.length; i++) {
+    if (rois[i].water && i === selected && store.overlayMasterVisible && store.roiOverlaySelected) {
+      drawSelectedOutline(rois[i]);
+      continue;
+    }
     strokePoly(rois[i], '', 'rgba(255,255,255,0.35)', 2.8, false);
     strokePoly(rois[i], 'rgba(217,71,82,0.18)', '#D94752', 1.4, false);
   }

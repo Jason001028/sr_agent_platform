@@ -46,6 +46,7 @@ import threading
 import logging
 import os
 import sqlite3
+import stat
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -72,13 +73,14 @@ from backend.pathguard import (
     strip_raster_ext, to_posix_array_path)
 from backend.services import image_diff
 from backend.services import platform_settings
-from backend.services.heavy_work import HeavyWork, WorkCapacityError
+from backend.services.heavy_work import HeavyWork, WorkCapacityError, until_disconnect
 from backend.services.async_work import run_sync
 from backend.services import preview_cache
 from backend.services.image_open import (ImageOpen, clear_mapped_previews, mapped_preview_snapshot, retier_preview_response,
                                          router_for as image_open_router, purge_loop as image_open_purge_loop)
 from backend.services.image_tiles import TILE_HEADERS
 from backend.services import scene_resolve
+from backend.services.repair_restore import inspect_scene as inspect_repair_restore
 from backend.runtime_context import AppContext
 from backend.tools import build_builtin_registry
 from backend.services import preview_clear
@@ -336,6 +338,7 @@ def _diff_source_roi(body: dict, root: Optional[Path]) -> dict:
         auto_mask_geometry_policy=body.get("autoMaskGeometryPolicy"),
         tone_priority=body.get('toneWeight') if type(body.get('toneWeight')) is bool else None,
         cancel_check=body.get('_cancel_check'),
+        geometry_budget=body.get('_geometry_budget'),
         scale_a=(ra, ah / a.shape[0]),
         scale_b=(dims_b[0] / b.shape[1], dims_b[1] / b.shape[0]),
         warnings=["原始 ROI 分析：按原始分辨率重算该区域，区域外仍是预览结果。"],
@@ -367,7 +370,7 @@ def _diff_source_roi(body: dict, root: Optional[Path]) -> dict:
         from backend.services.auto_mask_geometry import bind_auto_mask
         try:
             bind_auto_mask(result, (sa, sb), source_windows=(rect_a, rect_b),
-                           cancel_check=body.get('_cancel_check'))
+                           cancel_check=body.get('_cancel_check'), budget=body.get('_geometry_budget'))
         except (ValueError, TypeError, KeyError) as e:
             raise image_diff.DiffError(str(e)) from e
     return result
@@ -1596,7 +1599,7 @@ def create_app() -> FastAPI:
         return {"ok": True, "source": "disk" if root else "fake"}
 
     @app.post("/api/diff/analyze")
-    async def diff_analyze(request: Request):
+    async def diff_analyze(request: Request, response: Response):
         """智能差异定位（只读）：两张影像 → 连续差异图、二值掩码、候选区域。
 
         两种输入：
@@ -1621,14 +1624,27 @@ def create_app() -> FastAPI:
         if not isinstance(body, dict):
             raise HTTPException(400, "请求体必须是 JSON 对象")
         cancelled = threading.Event()
-        deadline = time.monotonic() + 120
+        started = time.monotonic()
+        deadline = started + 120
+        request_id = secrets.token_hex(6)
+        response.headers["X-Diff-Request-Id"] = request_id
+        phases = [("queued", started)]
+
+        def mark_phase(phase):
+            phases.append((phase, time.monotonic()))
+
         def check_cancelled():
-            if cancelled.is_set() or time.monotonic() > deadline:
-                raise image_diff.DiffError("检测已取消或超过 120 秒预算")
+            if time.monotonic() >= deadline:
+                raise asyncio.TimeoutError()
+            if cancelled.is_set():
+                raise image_diff.DiffError("检测已取消")
         body["_cancel_check"] = check_cancelled
+        from backend.services.auto_mask_geometry import GeometryBudget
+        body["_geometry_budget"] = GeometryBudget(deadline, mark=mark_phase)
 
         def _run():
             check_cancelled()
+            mark_phase("input")
             from backend.services.adaptive_polygon import geometry_policy
             try:
                 geometry_policy(body.get("autoMaskGeometryPolicy"))
@@ -1675,20 +1691,31 @@ def create_app() -> FastAPI:
         try:
             # SSIM、形态学、PNG 编码与原始 TIFF 窗口读取都是同步 CPU/磁盘工作，
             # 放到工作线程，避免阻塞事件循环与同一 worker 上的 SSE 请求。
-            async def watch_disconnect():
-                while not cancelled.is_set():
-                    if await request.is_disconnected():
-                        cancelled.set()
-                        return
-                    await asyncio.sleep(.25)
-            monitor = asyncio.create_task(watch_disconnect())
+            outcome = "failed"
             try:
-                return await asyncio.wait_for(app.state.heavy_work.run(_run), timeout=120)
+                result = await until_disconnect(
+                    request, asyncio.wait_for(
+                        app.state.heavy_work.run(_run, cancel_unobserved=True), timeout=120),
+                    cancelled.set)
+                outcome = "cancelled" if cancelled.is_set() else "completed"
+                return result
             except asyncio.TimeoutError as e:
-                raise HTTPException(504, "差异分析超过 120 秒预算") from e
+                outcome = "timed_out"
+                phase = phases[-1][0]
+                if phase == "queued":
+                    detail = "等待分析资源超过 120 秒，请稍后重试"
+                elif phase.startswith("preview_") or phase == "input":
+                    detail = "读取影像时超时，请稍后重试"
+                else:
+                    detail = "差异分析超过 120 秒，请缩小分析范围后重试"
+                raise HTTPException(504, detail, headers={"X-Diff-Request-Id": request_id}) from e
             finally:
                 cancelled.set()
-                monitor.cancel()
+                timeline = [*phases, ("response", time.monotonic())]
+                timings = [(phase, round((end - begin) * 1000))
+                           for (phase, begin), (_, end) in zip(timeline, timeline[1:])]
+                logging.getLogger("uvicorn.error.sr.diff").info(
+                    "diff_analyze id=%s outcome=%s phases_ms=%s", request_id, outcome, timings)
         except image_diff.DiffError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         except PathDeniedError as e:
@@ -2444,8 +2471,23 @@ def create_app() -> FastAPI:
                                 and all(type(v) is int for v in p) for p in poly)
                         for poly in candidates))
 
+    async def _surface_clip(request, operation):
+        cancelled = threading.Event()
+        deadline = time.monotonic() + 90
+
+        def check():
+            if cancelled.is_set() or time.monotonic() >= deadline:
+                raise asyncio.TimeoutError()
+
+        try:
+            return await until_disconnect(request, asyncio.wait_for(operation(check), timeout=90), cancelled.set)
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(504, '水陆裁剪超时，请缩小分析范围后重试') from exc
+        finally:
+            cancelled.set()
+
     @app.post("/api/scenes/{scene_id}/mss-land/clip")
-    async def clip_mss_land(scene_id: str, body: dict):
+    async def clip_mss_land(scene_id: str, body: dict, request: Request):
         from backend.services import mss_land
         from backend.services.water_auto_draw import MAX_POLYGONS
 
@@ -2455,14 +2497,18 @@ def create_app() -> FastAPI:
                 or not isinstance(source_revision, str) or not source_revision):
             raise HTTPException(422, '陆地裁剪参数无效')
 
-        def clip_land():
-            pan = _diff_source_path(scene_id, root)
-            return mss_land.clip_candidates(pan, source_revision, candidates, adaptive)
+        async def draw_land(check):
+            def clip_land():
+                check()
+                pan = _diff_source_path(scene_id, root)
+                return mss_land.clip_candidates(pan, source_revision, candidates, adaptive, cancel_check=check)
 
-        try:
-            revision, polygons = await app.state.heavy_work.run(clip_land, background=True)
+            revision, polygons = await app.state.heavy_work.run(clip_land, cancel_unobserved=True)
             return {'status': 'ready', 'policy': 'land-intersection-v1',
                     'land_revision': revision, 'polygons': polygons}
+
+        try:
+            return await _surface_clip(request, draw_land)
         except mss_land.WaterUnavailable as exc:
             return {'status': 'unavailable', 'reason': exc.code, 'detail': str(exc)}
         except (PathDeniedError, scene_resolve.SceneLookupError, OSError, ValueError, TypeError, IndexError, StopIteration):
@@ -2484,12 +2530,16 @@ def create_app() -> FastAPI:
         return Response(headers={'Cache-Control': 'no-store'})
 
     @app.post("/api/scenes/{scene_id}/mss-water/clip")
-    async def clip_mss_water(scene_id: str, body: dict):
+    async def clip_mss_water(scene_id: str, body: dict, request: Request):
         from backend.services.mss_water import WaterUnavailable, generate_water
         from backend.services.water_auto_draw import MAX_POLYGONS, POLICY, clip_product
 
         requested = body.get('candidates')
         whole_scene = body.get('whole_scene') is True
+        selection_format = body.get('selection_format')
+        as_runs = whole_scene and selection_format == 'pan-runs-v1'
+        if selection_format is not None and not as_runs:
+            raise HTTPException(422, '水域选区格式无效')
         radius = body.get('radius')
         adaptive = body.get('adaptive')
         if type(radius) is not int or not 1 <= radius <= 16 or type(adaptive) is not bool:
@@ -2506,26 +2556,36 @@ def create_app() -> FastAPI:
                 raise WaterUnavailable('source_changed', 'PAN 版本已改变，请重新加载影像并分析')
             return plan, shoreline_radius
 
-        try:
+        async def draw_water(check):
             plan, shoreline_radius = await app.state.heavy_work.read(checked_plan)
             water = await app.state.heavy_work.run(generate_water, plan, shoreline_radius,
-                                                   background=True, key=('mss-water', plan[0]))
+                                                   background=True, key=('mss-water', plan[0]),
+                                                   cancel_unobserved=True)
+            check()
             alignment = water['alignment']
             if alignment['status'] not in ('aligned', 'rpc_ready'):
                 raise WaterUnavailable('unaligned', alignment['detail'])
             if any(not (0 <= x < alignment['width'] and 0 <= y < alignment['height'])
                    for poly in (requested or []) for x, y in poly):
                 raise HTTPException(422, '水域裁剪候选超出 PAN 原图范围')
-            polygons = await app.state.heavy_work.run(clip_product, plan, alignment, requested,
-                                                      radius, adaptive, background=True,
-                                                      key=('whole-pan-water', plan[0], radius) if whole_scene else None)
+            def clip_water():
+                check()
+                return clip_product(plan, alignment, requested, radius, adaptive, cancel_check=check, as_runs=as_runs)
+
+            result = await app.state.heavy_work.run(clip_water, cancel_unobserved=True)
             current, _ = await app.state.heavy_work.read(checked_plan)
             if current[0] != plan[0]:
                 raise WaterUnavailable('source_changed', 'MSS 或 PAN 已改变，请重新自动绘制')
             asset = 'water.tif' if alignment['status'] == 'rpc_ready' else 'pan-water.tif'
+            if as_runs:
+                return {'status': 'ready', 'policy': POLICY, 'water_revision': plan[0],
+                        'validation_asset': asset, 'selection': result}
             return {'status': 'ready', 'policy': POLICY, 'water_revision': plan[0],
-                    'validation_asset': asset, 'polygons': polygons[:MAX_POLYGONS],
-                    'truncated': len(polygons) > MAX_POLYGONS}
+                    'validation_asset': asset, 'polygons': result[:MAX_POLYGONS],
+                    'truncated': len(result) > MAX_POLYGONS}
+
+        try:
+            return await _surface_clip(request, draw_water)
         except WaterUnavailable as exc:
             return {'status': 'unavailable', 'detail': str(exc)}
         except (PathDeniedError, scene_resolve.SceneLookupError, OSError):
@@ -2537,6 +2597,34 @@ def create_app() -> FastAPI:
         return {**work.snapshot(), "event_loop_delay_ms": work.loop_delay_ms,
                 "read_admitted": work.read_admitted, "resolve_admitted": work.resolve_admitted,
                 "tiles": app.state.image_open.tiles.snapshot()}
+
+    @app.get("/api/scenes/{scene_id}/card-status")
+    async def scene_card_status(scene_id: str, response: Response):
+        def read():
+            try:
+                source = paths.scene_id_to_abs(scene_id, root, allow_preview=True, require_file=False)
+            except PathDeniedError as exc:
+                raise HTTPException(403, "无法核对影像来源") from exc
+            try:
+                info = source.stat()
+            except FileNotFoundError:
+                # A missing scene directory may indicate an unavailable mount.
+                if not source.parent.is_dir():
+                    raise HTTPException(503, "场景目录暂不可访问")
+                return {"exists": False}
+            except OSError as exc:
+                raise HTTPException(503, "暂时无法读取影像状态") from exc
+            if not stat.S_ISREG(info.st_mode):
+                return {"exists": False}
+            result = {"exists": True, "name": source.name}
+            if source.suffix.lower() in (".tif", ".tiff") and not is_preview_only(source):
+                body = scene_search.body_path(source.parent)
+                if body is not None and _same_file(body, source):
+                    result["mtfcAdded"] = inspect_repair_restore(source.parent).get("mtfc_added", False)
+            return result
+
+        response.headers["Cache-Control"] = "no-store"
+        return await app.state.heavy_work.read(read)
 
     @app.get("/api/scenes/{scene_id}/preview-status")
     async def preview_status(scene_id: str, div: int = Query(2), progress_only: bool = False):

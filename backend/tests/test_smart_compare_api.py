@@ -52,8 +52,9 @@ def test_http_legacy_contract_is_unchanged(client):
         assert 'algorithmVersion' not in response.json()
 
 
-def test_http_workbench_ssim_geometry_and_revision(client, tmp_path):
+def test_http_workbench_ssim_geometry_and_revision(client, tmp_path, monkeypatch):
     from backend.api.paths import scene_id_abs
+    from backend.services import auto_mask_geometry
     from backend.tests.test_batch_difference import refs
 
     target, reference, _ = refs(tmp_path)
@@ -70,17 +71,111 @@ def test_http_workbench_ssim_geometry_and_revision(client, tmp_path):
     result = response.json()
     assert result["regions"]
     assert result["autoMask"]["sources"][0]["pixel_key"] == "viewer-1"
+    monkeypatch.setattr(auto_mask_geometry, "VIEWER_FIT_SECONDS", 0)
+    for extra in ({}, {"precision": "source-roi", "roi": {"x": 2, "y": 2, "w": 120, "h": 120}}):
+        limited = client.post("/api/diff/analyze", json={
+            **body, **extra, "toneWeight": True, "autoMask": True,
+            "autoMaskGeometryPolicy": "adaptive-4to6-v1",
+        })
+        assert limited.status_code == 200, limited.text
+        data = limited.json()
+        assert data["weightedDifferenceMap"] and data["regions"]
+        assert data["autoMask"]["polygons"] == []
+        assert data["autoMask"]["unprocessed_regions"] == data["regionAccounting"]["eligible"]
     specs[0]["sourceRevision"] = "changed"
     assert client.post("/api/diff/analyze", json=body).status_code == 400
 
 
-def test_queue_timeout_is_explicit(client,pair):
-    from unittest.mock import AsyncMock
+@pytest.mark.parametrize("tone", [False, True])
+def test_http_ssim_keeps_detection_when_geometry_budget_expires(client, monkeypatch, tone):
+    import numpy as np
+    from backend.services import auto_mask_geometry, image_diff
+
+    a = np.random.default_rng(4).integers(0, 256, (384, 384), dtype=np.uint8)
+    b = a.copy()
+    for y in range(6, 360, 36):
+        for x in range(6, 360, 36):
+            b[y:y+15, x:x+15] = 128
+    body = {
+        "method": "ssim", "threshold": .3, "minAreaPx": 32, "toneWeight": tone,
+        "autoMask": True, "autoMaskGeometryPolicy": "adaptive-4to6-v1",
+        "image_a": {"grayPng": image_diff._b64_png(a), "sourceWidth": 384, "sourceHeight": 384},
+        "image_b": {"grayPng": image_diff._b64_png(b), "sourceWidth": 384, "sourceHeight": 384},
+    }
+    reference = client.post("/api/diff/analyze", json={**body, "autoMask": False}).json()
+    monkeypatch.setattr(auto_mask_geometry, "VIEWER_FIT_SECONDS", 0)
+    response = client.post("/api/diff/analyze", json=body)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    for field in ("differenceMap", "weightedDifferenceMap", "binaryMask", "regions"):
+        assert result[field] == reference[field]
+    auto = result["autoMask"]
+    assert auto["truncated"] and auto["unprocessed_regions"] == result["regionAccounting"]["eligible"] > 16
+    assert auto["processed_regions"] == 0 and auto["polygons"] == []
+
+
+def test_complex_ssim_candidate_keeps_maps_and_rank_with_bbox(client, monkeypatch):
+    import numpy as np
+    from backend.services import image_diff
+
+    n = 832
+    a = np.zeros((n, n), np.uint8)
+    b = a.copy()
+    b[3:n-3, 3:6] = 255
+    b[3:n-3:5, 3:n-3] = 255
+    body = {
+        "method": "ssim", "toneWeight": True, "threshold": .6, "minAreaPx": 32,
+        "blur": False, "openKernel": 1, "closeKernel": 1, "ssimWindow": 3,
+        "image_a": {"grayPng": image_diff._b64_png(a)},
+        "image_b": {"grayPng": image_diff._b64_png(b)},
+    }
+    response = client.post("/api/diff/analyze", json=body)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    region = result["regions"][0]
+    assert region["contourLimited"] and region["contourKind"] == "bbox"
+    assert region["rank"] == region["weightedRank"] == 1
+    mask, _ = image_diff.decode_gray_png(result["binaryMask"])
+    assert np.count_nonzero(mask) == region["areaPx"] > 300_000
+    assert result["differenceMap"] and result["weightedDifferenceMap"]
+    assert "X-Diff-Request-Id" in response.headers
+    monkeypatch.setattr(image_diff, "_VIEWER_CONTOUR_SECONDS", 0)
+    limited = client.post("/api/diff/analyze", json=body).json()
+    for field in ("binaryMask", "differenceMap", "weightedDifferenceMap", "regions"):
+        assert limited[field] == result[field]
+
+
+def test_queue_timeout_is_explicit_and_removes_queued_request(client, pair, caplog):
     import asyncio
-    _,body,_=pair
-    with patch.object(client.app.state.heavy_work,'run',new=AsyncMock(side_effect=asyncio.TimeoutError)):
-        response=client.post('/api/diff/analyze',json=body)
-        assert response.status_code==504
+    from threading import Event
+    from unittest.mock import Mock
+
+    _, body, _ = pair
+    queue = client.app.state.heavy_work
+    started, release = Event(), Event()
+
+    def hold_raster_slot():
+        started.set()
+        release.wait(5)
+
+    async def short_wait(operation, timeout):
+        assert timeout == 120
+        return await asyncio.wait_for(operation, .1)
+
+    blocker = client.portal.start_task_soon(queue.run, hold_raster_slot)
+    try:
+        assert started.wait(3)
+        fake_asyncio = Mock(wraps=asyncio, wait_for=short_wait, TimeoutError=asyncio.TimeoutError)
+        with caplog.at_level("INFO", logger="uvicorn.error.sr.diff"), patch("backend.api.app.asyncio", fake_asyncio):
+            response = client.post("/api/diff/analyze", json=body)
+        assert response.status_code == 504
+        assert "等待分析资源" in response.json()["detail"]
+        assert "X-Diff-Request-Id" in response.headers
+        assert f"id={response.headers['X-Diff-Request-Id']} outcome=timed_out phases_ms=[('queued'," in caplog.text
+        assert not any(queue.queues)
+    finally:
+        release.set()
+        blocker.result(timeout=5)
 
 
 def test_ltd_runtime_failures_never_fall_through_to_opaque_500(client,pair):

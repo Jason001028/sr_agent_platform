@@ -227,7 +227,7 @@ def _write_ifd(stream, ifd_offset, width, height, rows_per_strip,
 
 
 def _write_strips(path, *, width, height, candidates, rows_per_strip,
-                  overlay_max_edge, overlay_path):
+                  overlay_max_edge, overlay_path, water_rows=None):
     if overlay_path is not None:
         scale = max(1, math.ceil(max(width, height) / overlay_max_edge))
         overlay_width = max(1, math.ceil(width / scale))
@@ -248,6 +248,11 @@ def _write_strips(path, *, width, height, candidates, rows_per_strip,
         for start in range(0, height, rows_per_strip):
             strip_height = min(rows_per_strip, height - start)
             image = _strip_image(width, strip_height, candidates, start)
+            if water_rows is not None:
+                draw = ImageDraw.Draw(image)
+                for local, row in enumerate(water_rows[start:start + strip_height]):
+                    for x0, x1 in zip(row[::2], row[1::2]):
+                        draw.line((x0, local, x1, local), fill=contracts.FOREGROUND_VALUE)
             raw = image.tobytes()
             if len(raw) != strip_height * width:
                 raise MaskError("条带字节数与尺寸不一致")

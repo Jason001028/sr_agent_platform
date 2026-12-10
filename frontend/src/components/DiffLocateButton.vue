@@ -3,8 +3,7 @@
  * DiffLocateButton.vue — 顶栏「差异定位」入口 + 紧凑参数面板
  * ------------------------------------------------------------------
  * 与自动巡览同一套按钮/浮层几何：32px 高、336px 宽、右对齐。
- * 面板常开不挤占画布；只负责**设参数与发起分析**，结果显示在 Viewer 叠加层
- * 与侧舱「差异候选」里（见 DiffOverlay.vue / DiffCandidatesPanel.vue）。
+ * 面板承载分析参数和候选复核；Viewer 叠加层显示空间结果。
  *
  * 切换方法 / 显示方式不会关闭面板；显示方式 / 羽化只是前端图层的开关，
  * 不会重新发包（见 stores/diff.ts）。
@@ -17,6 +16,7 @@ import DiffColorLegend from './DiffColorLegend.vue';
 import AppIcon from './AppIcon.vue';
 import HoldConfirmButton from './HoldConfirmButton.vue';
 import LayerSwitch from './LayerSwitch.vue';
+import DiffCandidatesPanel from './DiffCandidatesPanel.vue';
 import { isDeveloperMode } from '../lib/developerMode';
 import { differenceSourceLabel } from '../lib/smartCompareLabels';
 
@@ -28,6 +28,21 @@ const entry = ref<HTMLElement | null>(null);
 const panel = ref<HTMLElement | null>(null);
 const panelRight = ref(0);
 const panelMaxHeight = ref<number>();
+const review = ref<HTMLDetailsElement | null>(null);
+const reviewOpen = ref(false);
+
+async function showCandidates(action: 'refine' | 'select') {
+  if (!diff.open) diff.openPanel();
+  reviewOpen.value = true;
+  await nextTick();
+  const candidates = review.value?.querySelector<HTMLElement>('.diff-cand');
+  const control = candidates?.querySelector<HTMLElement>(
+    action === 'refine' ? '[data-diff-refine]:enabled' : '[data-diff-select]:enabled',
+  ) ?? candidates;
+  control?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  control?.focus({ preventScroll: true });
+}
+defineExpose({ showCandidates });
 
 function positionPanel() {
   if (!panel.value || !entry.value) return;
@@ -380,6 +395,11 @@ onBeforeUnmount(() => {
         <details v-if="diff.lastWarnings.length" class="diff-warnings">
           <summary>分析口径说明（{{ diff.lastWarnings.length }}）</summary>
           <p v-for="(w, i) in diff.lastWarnings" :key="i">{{ w }}</p>
+        </details>
+        <details v-if="diff.result" ref="review" data-e2e="diff-review" :open="reviewOpen"
+          @toggle="reviewOpen = ($event.currentTarget as HTMLDetailsElement).open">
+          <summary>复核候选</summary>
+          <DiffCandidatesPanel v-if="reviewOpen" />
         </details>
       </div>
 

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { waterOverlayMatches, type WaterReady } from '../mssWater';
+import { describe, expect, it, vi } from 'vitest';
+import { clipToPanLand, clipToPanWater, waterOverlayMatches, type WaterReady } from '../mssWater';
 
 const result: WaterReady = {
   status: 'ready', version: 'mss-ndwi.v3', usage: 'viewer_preview_only', id: 'water-key', profile: { threshold: 0.3 },
@@ -20,4 +20,32 @@ describe('MSS water overlay', () => {
     const unaligned: WaterReady = { ...result, alignment: { status: 'unaligned', detail: '未完成空间对齐' } };
     expect(waterOverlayMatches(unaligned, 'pan-A', record)).toBe(false);
   });
+});
+
+it('reports the server deadline for land clipping', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ detail: '水陆裁剪超时' }, { status: 504 })));
+  try {
+    await expect(clipToPanLand({ apiBase: '', staticBase: '' }, 'pan-A', 'rev', [],
+      true, new AbortController().signal)).rejects.toThrow('水陆裁剪超时');
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('aborts a stalled water clipping request at the client deadline', async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('fetch', vi.fn((_url: string, options: RequestInit) => new Promise((_resolve, reject) => {
+    const signal = options.signal!;
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  })));
+  try {
+    const request = clipToPanWater({ apiBase: '', staticBase: '' }, 'pan-A', 'rev', null,
+      2, false, new AbortController().signal);
+    const error = expect(request).rejects.toThrow('水陆裁剪超时');
+    await vi.advanceTimersByTimeAsync(95_000);
+    await error;
+  } finally {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
 });

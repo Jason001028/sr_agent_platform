@@ -1189,13 +1189,13 @@ async function main() {
       assert(qs2.total === 1 && qs2.statuses[SC] === 'fixed',
         `GBK 清单解析出 1 行、下半部分读到「已修复」（${qs2.total} 行）`);
       assert(qs2.sourceEncoding === 'gbk', `按 GBK 解码（${qs2.sourceEncoding}）`);
-      assert(qs2.targetPath === '', '刚导入时写回路径是空的（要人自己粘）');
+      assert(qs2.targetPath === '', '刚导入时没有同步目标');
 
       const foot = await page.evaluate(() => {
         const b = document.querySelector('.qc-sync');
         return { path: !!document.querySelector('.qc-path'), disabled: b ? b.disabled : null };
       });
-      assert(foot.path && foot.disabled === true, '页脚有路径输入框，路径为空时「同步」禁用');
+      assert(!foot.path && foot.disabled === true, '页脚省略路径输入，未配置目标时「同步」禁用');
 
       // 粘 W:\ 形态路径 → 同步。什么都不改时写回 == 原文，且必须是**同一个字节序列**：
       // 这一条同时证明「GBK 没被转成 UTF-8」「上半部分逐字保留」「换行符没被改」。
@@ -1263,23 +1263,15 @@ async function main() {
       const qs3 = await page.evaluate(() => window.__viewer.qcState());
       assert(qs3.total === 2,
         `这一份清单解析出 2 行（${qs3.total} —— 与 H 那份不是同一份）`);
-      // 行上的影像类型是补哪一段的**唯一**依据，它得真的从描述里抽出来了（点下去
-      // 之后传什么全看它），所以先在这儿钉一下，别让后面的断言替它背锅。
-      const qcRowText = await page.evaluate(
-        () => [...document.querySelectorAll('.qc-row')]
-          .map((li) => li.textContent.replace(/\s+/g, ' ').trim()));
-      assert(qcRowText.length === 2
-        && qcRowText[0].indexOf('pan') >= 0 && qcRowText[1].indexOf('MSS') >= 0,
-        `两行都从描述里抽出了影像类型（${qcRowText.join(' | ')}）`);
-
-      /** 点清单里某一行（按第一列的名字找）的「打开」按钮 —— 真实 DOM 点击，不走钩子。 */
-      const clickRowOpen = (bare) => page.evaluate((n) => {
-        const row = [...document.querySelectorAll('.qc-row')].find((li) => {
-          const el = li.querySelector('.qc-name');
-          return el && el.textContent.trim() === n;
-        });
+      /** 选中清单行，再从选中项打开影像。 */
+      const clickRowOpen = (bare) => page.evaluate(async (n) => {
+        const qc = document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('qclist');
+        const index = qc.issues.findIndex(issue => issue.name === n);
+        const row = document.querySelectorAll('.qc-row')[index];
         if (!row) return { ok: false, why: '清单里没有这一行' };
-        const btn = row.querySelector('button.qc-mini');
+        if (row.getAttribute('aria-pressed') !== 'true') row.click();
+        await new Promise(requestAnimationFrame);
+        const btn = document.querySelector('.qc-selected button');
         if (!btn) return { ok: false, why: '这一行没有「打开」按钮' };
         if (btn.disabled) return { ok: false, why: '「打开」按钮还是灰的' };
         btn.click();
@@ -2119,32 +2111,16 @@ async function main() {
       assert(Object.keys(qsM.statuses).length === 0 && qsM.done === 0,
         `刚导入时零终态、零跑批账（statuses=${JSON.stringify(qsM.statuses)}）`);
 
-      /* M1. 那颗橘色按钮 */
+      /* M1. 解析阶段的主操作 */
       const mGo = await page.evaluate(() => {
         const b = document.querySelector('.qc-go');
         if (!b) return null;
-        const cs = getComputedStyle(b);
-        const txt = document.querySelector('.qc-go-txt');
-        return { tag: b.tagName, text: b.textContent.trim(), cls: b.className,
-          disabled: b.disabled, title: b.title, bg: cs.backgroundColor, fg: cs.color,
-          line: txt ? txt.textContent.trim() : null };
+        return { tag: b.tagName, text: b.textContent.trim(), primary: b.classList.contains('qc-primary'),
+          disabled: b.disabled, progress: document.querySelector('.qc-segments')?.textContent.trim() };
       });
-      // class 里除了 qc-go 还挂着状态名（`:class="qc.bakeState"`）：待命态是 idle，
-      // 跑着是 running。**独立一个类**是给 e2e 按类找按钮用的（.qc-ob 是隔壁那颗）。
-      assert(mGo && mGo.tag === 'BUTTON' && mGo.text === '一键解析'
-        && mGo.cls.split(/\s+/).includes('qc-go') && mGo.cls.includes('idle'),
+      assert(mGo && mGo.tag === 'BUTTON' && mGo.text === '一键解析' && mGo.primary,
         `导入之后面板上多一颗「一键解析」按钮（${JSON.stringify(mGo)}）`);
-      // 「醒目橘色」是用户那条要求本身，就按**渲染出来的颜色**验：.qc-go 用的是
-      // --notice-job（#C2743A），**刻意不是主题色** —— 主题的青绿已经被
-      // .file-item.active 与「盘阵」那颗小标占了，再借它就没有「这是一颗特别的
-      // 按钮」的意思了。
-      assert(mGo.bg === 'rgb(194, 116, 58)',
-        `按钮底色是那颗橘色令牌（bg=${mGo.bg}）`);
-      assert(mGo.disabled === false, '待命态可点（不是跑到一半留下的禁用态）');
-      assert(mGo.title.includes('逐景') && mGo.title.includes('随时可停'),
-        `提示把丑话说全（${mGo.title.slice(0, 32)}…）`);
-      assert(mGo.line && mGo.line.indexOf('两份 jpg') >= 0,
-        `旁边那行字说清它要干什么（${mGo.line}）`);
+      assert(!mGo.disabled && mGo.progress?.includes('待解析 4'), '待命态可点，进度显示四景待解析');
 
       /* M2. 点一下：先清空，再逐景入列；全程不盖遮罩 */
       const mRecsBefore = await recCount(page);
@@ -2318,29 +2294,23 @@ async function main() {
       const mQcAfter = await page.evaluate(() => window.__viewer.qcState());
       assert(Object.keys(mQcAfter.statuses).length === 0 && mQcAfter.done === 0,
         `失败账没漏进清单（statuses=${JSON.stringify(mQcAfter.statuses)} / 终态 ${mQcAfter.done} 行）`);
-      const mRowDom = await page.evaluate((n) => {
-        const nameOf = (li) => {
-          const el = li.querySelector('.qc-name');
-          return el ? el.textContent.trim() : '';
-        };
-        const row = [...document.querySelectorAll('.qc-row')].find((li) => nameOf(li) === n);
-        const fails = document.querySelector('.qc-fails');
+      const mRowDom = await page.evaluate(async () => {
+        const row = document.querySelector('.qc-row.bake-fail');
+        row?.click();
+        await new Promise(requestAnimationFrame);
         return { red: row ? row.className.includes('bake-fail') : null,
           reds: document.querySelectorAll('.qc-row.bake-fail').length,
-          txt: fails ? fails.textContent.replace(/\s+/g, ' ').trim() : null };
-      }, MB_GONE);
+          summary: document.querySelector('.qc-selected')?.textContent.trim() };
+      });
       assert(mRowDom.red === true && mRowDom.reds === 1,
         `盘上没有的那一行是唯一标红的一行（${mRowDom.reds} 行标红）`);
-      assert(mRowDom.txt && mRowDom.txt.includes(MB_GONE)
-        && mRowDom.txt.includes('解析场景') && mRowDom.txt.includes(MB_GONE + '_MSS'),
-        `面板下方逐条摊开「名字 + 第几步 + 后端原话」（${(mRowDom.txt || '').slice(0, 46)}…）`);
+      assert(mRowDom.summary?.includes('解析失败'), '选中失败行后仍显示解析状态');
 
       /* M6. 点清单一行 → 左侧两张卡橘色点亮 + 上下滚过去（活动图毫发无损） */
       const mRowClick = (n) => page.evaluate((name) => {
-        const row = [...document.querySelectorAll('.qc-row')].find((li) => {
-          const el = li.querySelector('.qc-name');
-          return el && el.textContent.trim() === name;
-        });
+        const qc = document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('qclist');
+        const index = qc.issues.findIndex(issue => issue.name === name);
+        const row = document.querySelectorAll('.qc-row')[index];
         if (!row) return false;
         row.click();
         return true;
@@ -2490,7 +2460,7 @@ async function main() {
         b.click();                                   // 这颗按钮此时等效「停止」
         return { n, st, head, disabled, after: window.__viewer.qcBakeState().state };
       });
-      assert(mStop.n > 0 && mStop.st === 'running' && mStop.head === '停止',
+      assert(mStop.n > 0 && mStop.st === 'running' && mStop.head === '停止解析',
         `第一张卡一落地就按停止（此刻 ${mStop.n} 张、state=${mStop.st}、按钮「${mStop.head}」）`);
       assert(mStop.disabled === false, '跑着的时候这颗按钮可点（点它就是停止）');
       assert(mStop.after === 'stopping',

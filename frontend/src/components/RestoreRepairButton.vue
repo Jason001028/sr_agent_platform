@@ -84,9 +84,13 @@ async function confirmRestore() {
         undo_available: false, version: null,
       });
     } catch { /* The body is already restored; a refresh failure only needs a reopen. */ }
-    viewer.showToast(refreshed
+    const restoreSummary = refreshed
       ? `已恢复现场，超分产物已归档为 ${result.archive}`
-      : `已恢复现场；请重新打开该景刷新画面（归档：${result.archive}）`);
+      : `已恢复现场；请重新打开该景刷新画面（归档：${result.archive}）`;
+    viewer.showToast(restoreSummary);
+    void refresh.refreshCards(undefined, summary => viewer.showToast(`${restoreSummary}；${summary}`)).catch(() => {
+      viewer.showToast(`${restoreSummary}；影像列表刷新失败`);
+    });
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err);
   } finally {

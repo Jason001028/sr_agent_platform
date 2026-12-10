@@ -10,7 +10,7 @@
 import { defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
 import {
-  parseQcList, buildQcDoc, decodeQcBytes, isTerminal, QC_STATUS_LABEL,
+  parseQcList, buildQcDoc, decodeQcBytes, isTerminal, QC_DOC_WORD, QC_STATUS_LABEL,
 } from '../lib/qclist.js';
 import type { QcIssue, QcList, QcStatus, QcEncoding } from '../lib/qclist.js';
 import { loadSrConfig } from '../lib/scene.js';
@@ -35,6 +35,7 @@ interface Persisted {
   enc: QcEncoding;
   text: string;
   statuses: Record<string, QcStatus>;
+  syncedStatuses?: Record<string, QcStatus>;
   /** 写回目标（用户粘的盘阵路径）。老缓存里没有这两个字段，读的时候都得兜底。 */
   path?: string;
   mtime?: number | null;
@@ -51,6 +52,7 @@ export const useQcListStore = defineStore('qclist', () => {
   watch(includeOld, (v) => localStorage.setItem('sr.viewer.qcOld', v ? '1' : '0'));
   /** 逐行状态，按生产全名索引（不在表里 = 还没动过）。 */
   const statuses = ref<Record<string, QcStatus>>({});
+  const syncedStatuses = ref<Record<string, QcStatus>>({});
   /** 导入的文件名 / 原文 / 原编码（写回时要按原编码、原换行符还原）。 */
   const sourceName = ref('');
   // Live successful imports only: restoring history and selecting scenes do not increment it.
@@ -68,6 +70,12 @@ export const useQcListStore = defineStore('qclist', () => {
 
   const issues = computed<QcIssue[]>(() => list.value?.issues ?? []);
   const loaded = computed(() => list.value !== null);
+  function documentStatus(table: Record<string, QcStatus>, name: string) {
+    return QC_DOC_WORD[table[name]];
+  }
+  const unsyncedCount = computed(() => issues.value.filter(({ name }) =>
+    documentStatus(statuses.value, name) !== documentStatus(syncedStatuses.value, name),
+  ).length);
   const observationVersion = ref(0);
   watch([list,statuses,selName],()=>{observationVersion.value++;},{deep:true,flush:'sync'});
   registerViewerObservation('qc_draft',()=>({draft_id:'viewer-qc',version:observationVersion.value,
@@ -108,6 +116,7 @@ export const useQcListStore = defineStore('qclist', () => {
         enc: sourceEncoding.value,
         text: sourceText.value,
         statuses: statuses.value,
+        syncedStatuses: syncedStatuses.value,
         path: targetPath.value,
         mtime: sourceMtime.value,
       };
@@ -138,6 +147,7 @@ export const useQcListStore = defineStore('qclist', () => {
       sourceMtime.value = typeof p.mtime === 'number' ? p.mtime : null;
       // 状态以缓存为准（它含还没同步出去的改动），文件下半部分只作首次导入的起点。
       statuses.value = { ...(p.statuses ?? {}) };
+      syncedStatuses.value = { ...(p.syncedStatuses ?? parsed.statuses) };
       // 生成预览账**不进缓存**：它记的是「这次会话里生成过什么」，刷新后要重新生成就重跑一键解析，
       // 而不是让一份上次会话的旧账挂在新清单上。
       clearBakeLedger();
@@ -157,9 +167,11 @@ export const useQcListStore = defineStore('qclist', () => {
   function importText(name: string, text: string, enc: QcEncoding): boolean {
     const parsed = parseQcList(text);
     if (!parsed.issues.length) return false;
+    bakeAbort?.abort();
     list.value = parsed;
     // 换一份清单 = 以下半部分为准重建状态，不继承上一份的标记（名字多半对不上）。
     statuses.value = { ...parsed.statuses };
+    syncedStatuses.value = { ...parsed.statuses };
     sourceName.value = name;
     sourceText.value = text;
     sourceEncoding.value = enc;
@@ -191,6 +203,7 @@ export const useQcListStore = defineStore('qclist', () => {
     bakeAbort?.abort();
     list.value = null;
     statuses.value = {};
+    syncedStatuses.value = {};
     clearBakeLedger();
     sourceName.value = '';
     sourceText.value = '';
@@ -273,6 +286,7 @@ export const useQcListStore = defineStore('qclist', () => {
   const bakeState = ref<BakeState>('idle');
   const bakeTotal = ref(0);
   const bakeDone = ref(0);
+  const bakeParsed = ref(new Set<string>());
   /** 进度行主文案（`第 3/12 景 · 名字 · ÷4`）。 */
   const bakeNow = ref('');
   /** 跑批已用的秒数（跑着时每秒刷一次，定格在结束那一刻）。 */
@@ -295,6 +309,7 @@ export const useQcListStore = defineStore('qclist', () => {
     bakeState.value = 'idle';
     bakeTotal.value = 0;
     bakeDone.value = 0;
+    bakeParsed.value.clear();
     bakeNow.value = '';
     bakeElapsed.value = 0;
     bakeFails.value = {};
@@ -352,6 +367,7 @@ export const useQcListStore = defineStore('qclist', () => {
 
   async function runBakeAll(): Promise<void> {
     if (!list.value || bakeState.value === 'running' || bakeState.value === 'stopping') return;
+    const currentList = list.value;
     const rows = issues.value;
     if (!rows.length) return;
     const viewer = useViewerStore();
@@ -426,7 +442,14 @@ export const useQcListStore = defineStore('qclist', () => {
           // 已经补齐的卡不归这里管 —— `bakeCardPixels` 自己会标红。
           viewer.failPendingCard(it.name, stage === 'resolve' ? 'resolve' : 'body', reason);
         },
+        onSettled: (it, fail, note) => {
+          if (list.value !== currentList) return;
+          if (fail) bakeFails.value[it.name] = fail;
+          else if (note) bakeNotes.value[it.name] = note;
+          else bakeParsed.value.add(it.name);
+        },
       }, ac.signal);
+      if (list.value !== currentList) return;
       bakeDone.value = report.done;
       bakeFails.value = report.fails;
       bakeNotes.value = report.notes;
@@ -435,14 +458,16 @@ export const useQcListStore = defineStore('qclist', () => {
       // 否则它会继续复用一键解析前的 searched=true 快照。
       scenes.invalidateSearch();
     } catch (e) {
-      bakeState.value = 'stopped';
+      if (list.value === currentList) bakeState.value = 'stopped';
       throw e;
     } finally {
       // 取消 / 异常时没轮到的占位卡：如实写「未开始」，不留一张永远「排队中」的卡。
       viewer.finishPendingCards();
       stopBakeTimer();
-      bakeElapsed.value = Math.round((Date.now() - startedAt) / 1000);
-      bakeNow.value = '';
+      if (list.value === currentList) {
+        bakeElapsed.value = Math.round((Date.now() - startedAt) / 1000);
+        bakeNow.value = '';
+      }
       bakeAbort = null;
     }
   }
@@ -514,6 +539,8 @@ export const useQcListStore = defineStore('qclist', () => {
       viewer.showErr('先填要写回的清单路径 —— 盘阵上那份 .txt 的完整路径');
       return false;
     }
+    const currentList = list.value;
+    const writtenStatuses = { ...statuses.value };
     try {
       const res = await apiWriteQcList(loadSrConfig(), {
         path,
@@ -521,7 +548,10 @@ export const useQcListStore = defineStore('qclist', () => {
         encoding: sourceEncoding.value,
         ...(sourceMtime.value === null ? {} : { mtime: sourceMtime.value }),
       });
-      persist();          // 顺手把用户刚粘的路径存下来，刷新后不用重粘
+      if (list.value === currentList) {
+        syncedStatuses.value = writtenStatuses;
+        persist();
+      }
       // 展示用后端解析后的路径（与 /api/masks 同口径）：用户粘的可能是 W:\ 形态，
       // 而写下去的是它译出来的盘阵路径，回显这个才说明白「到底写进了哪一份」。
       viewer.showToast(
@@ -550,7 +580,7 @@ export const useQcListStore = defineStore('qclist', () => {
 
   return {
     // 状态
-    list, issues, statuses, loaded, counts,
+    list, issues, statuses, loaded, counts, unsyncedCount,
     sourceName, sourceText, coordinateImportRevision, sourceEncoding, selName, selIssue, targetPath,
     // 动作
     importText, importFile, close,
@@ -558,7 +588,7 @@ export const useQcListStore = defineStore('qclist', () => {
     noteSubmitted, noteSubmittedDirs, select, selectForScene,
     output, syncToTarget, setTarget,
     // 一键解析
-    bakeState, bakeTotal, bakeDone, bakeElapsed,
+    bakeState, bakeTotal, bakeDone, bakeParsed, bakeElapsed,
     bakeFails, bakeNotes, bakeFailList, bakeNoteList, bakeHead, bakeLine,
     rowForScene, bakeAll, stopBake, includeOld,
   };

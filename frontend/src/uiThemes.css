@@ -82,6 +82,7 @@
   --compare-trigger-active: #653322;
   --compare-trigger-divider: #F3D5BC66;
   --compare-trigger-focus: #FFF9EF;
+  --quick-check-marker: var(--compare-trigger-bg);
 }
 
 :root[data-ui-theme="indigo"] {
@@ -125,4 +126,5 @@
   --compare-trigger-active: #2C475A;
   --compare-trigger-divider: #BFD2DE80;
   --compare-trigger-focus: #F9FCFF;
+  --quick-check-marker: var(--compare-trigger-bg);
 }

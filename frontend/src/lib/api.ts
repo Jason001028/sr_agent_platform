@@ -1702,6 +1702,15 @@ export async function apiSceneSiblings(
   return (await r.json()) as SceneSiblings;
 }
 
+export async function apiSceneCardStatus(cfg: SrConfig, id: string, signal: AbortSignal): Promise<
+  { exists: false } | { exists: true; name: string; mtfcAdded?: boolean }
+> {
+  const response = await http(apiUrl(cfg, `/api/scenes/${encodeURIComponent(id)}/card-status`), { signal, cache: 'no-store' });
+  const status = await response.json();
+  if (status?.exists === false || (status?.exists === true && typeof status.name === 'string')) return status;
+  throw new Error('无法核对影像卡片状态');
+}
+
 /** 把一类图装成 `fetchSceneJpg` 认的**库行**，好复用现有的取图路径。
  *
  *  `fetchSceneJpg` 只读 `id / name / W / H / hasPreview / previewDiv / jpgUrl /
@@ -1758,7 +1767,8 @@ export async function apiPreparePan(cfg: SrConfig, sceneId: string, revision: st
 
 export async function apiBakeMask(
   cfg: SrConfig,
-  body: { lq_path: string; scene_id?: string; W: number; H: number; polygons: unknown },
+  body: { lq_path: string; scene_id?: string; W: number; H: number; polygons: unknown;
+    water_rows?: readonly (readonly number[])[]; water_source_revision?: string; water_revision?: string },
 ): Promise<MaskBakeResult> {
   const r = await http(apiUrl(cfg, '/api/masks'), {
     method: 'POST',

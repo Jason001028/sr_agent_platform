@@ -9,7 +9,7 @@ import SceneSearchResultCard from './SceneSearchResultCard.vue';
 import AgentBatchReceipt from './AgentBatchReceipt.vue';
 import AgentAnnotationReference from './AgentAnnotationReference.vue';
 import AgentFineTuneDraftCard from './AgentFineTuneDraftCard.vue';
-const props = defineProps<{ planCardRef?: (key: string, index: number, card: InstanceType<typeof AgentRepairPlanCard> | null) => void; projection: AgentActivityProjection; index: number; sessionKey?: string | null; developerMode?: boolean; resolvePlan?: (data: unknown) => unknown }>();
+const props = defineProps<{ planCardRef?: (key: string, index: number, card: InstanceType<typeof AgentRepairPlanCard> | null) => void; projection: AgentActivityProjection; index: number; sessionKey?: string | null; developerMode?: boolean; resolvePlan?: (data: unknown) => unknown; closingTarget?: HTMLElement }>();
 const emit = defineEmits<{ openScene: [item: Record<string, unknown>]; planRevised: [source: unknown, replacement: unknown]; toolCallsUpdated: [] }>();
 function registerPlanCard(key: string, card: Element | ComponentPublicInstance | null) {
   props.planCardRef?.(key, props.index, card as InstanceType<typeof AgentRepairPlanCard> | null);
@@ -25,7 +25,9 @@ function registerPlanCard(key: string, card: Element | ComponentPublicInstance |
         :developer-mode="developerMode"
         @plan-revised="emit('planRevised', step.result?.data, $event)" @tool-calls-updated="emit('toolCallsUpdated')">
         <template #closing="{ text }">
-          <div class="bubble assistant repair-closing" data-e2e="repair-closing-message" role="status">{{ text }}</div>
+          <Teleport :to="closingTarget" :disabled="!closingTarget">
+            <div v-if="closingTarget" class="bubble assistant repair-closing" data-e2e="repair-closing-message" role="status">{{ text }}</div>
+          </Teleport>
         </template>
       </AgentRepairPlanCard>
       <SceneSearchResultCard v-else-if="step.business === 'scenes'" :data="toolPayload(step.result)" :args="(step.args ?? {}) as Record<string, unknown>" status="completed" @open="emit('openScene', $event)" />
@@ -37,11 +39,13 @@ function registerPlanCard(key: string, card: Element | ComponentPublicInstance |
   </div>
 </template>
 <style scoped>
-.tool-presentation { display:grid; gap:8px; min-width:0; width:100%; }
+.tool-presentation { display:grid; min-width:0; width:100%; }
+.tool-presentation > .activity-timeline { margin-block:0; }
 .repair-closing {
   margin-top:14px; width:fit-content; max-width:94%; box-sizing:border-box;
   padding:9px 12px; border:1px solid var(--line); border-radius:12px 12px 12px 4px;
   background:var(--surface-2); color:var(--ink-body); line-height:1.55;
 }
 .tool-result { min-width:0; }
+.tool-result:not(:empty) { padding-block:4px; }
 </style>

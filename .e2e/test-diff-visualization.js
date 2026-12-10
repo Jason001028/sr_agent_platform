@@ -96,6 +96,10 @@ let browser, calls = 0;
         diff.display = 'regions';
       });
       await page.click('.ctx-tab:first-child');
+      await page.waitForSelector('.quick-check');
+      await page.click('[data-e2e="diff-open"]');
+      await page.click('[data-e2e="diff-review"] summary');
+      await page.waitForSelector('.dc-main', { visible: true });
       await page.click('.dc-main');
       await page.waitForSelector('.diff-marker.on');
       assert.equal(await page.evaluate(() => testStores.diff.selectedId), 'r001');
@@ -108,7 +112,7 @@ let browser, calls = 0;
       await page.click('.dc-row.on .dc-act-primary');
       assert.equal(await maskCount(), beforeMask + 1, 'pointer click adds the selected candidate to the mask');
       assert.deepEqual(errors, []);
-      console.log('PASS: right toolbar selects and locates the candidate, then adds it with an explicit click');
+      console.log('PASS: quick check is visible and the difference tool locates and adds the candidate');
       return;
     }
     await page.evaluate(() => {

@@ -20,8 +20,7 @@ vi.mock('../../lib/gpuTelemetry', async importOriginal => ({
 }));
 import ComputePulse from '../ComputePulse.vue';
 
-it('clears a settled batch after 30 seconds even when the snapshot stays attached', async () => {
-  vi.useFakeTimers();
+it('omits batch status and progress while a batch is active, waiting, or finished', async () => {
   const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
   stores.batch = reactive({ snapshot: { goal: { status: 'RUNNING', phase: 'monitoring' },
     counts: { eligible: 1, detected: 1, submitted: 1, verified: 0 } }, isDone: false });
@@ -31,29 +30,29 @@ it('clears a settled batch after 30 seconds even when the snapshot stays attache
   app.mount(host);
   const status = () => host.querySelector('.pulse-toggle-status')?.textContent?.trim();
   try {
-    expect(status()).toBe('运行中');
-    const finished = {
-      goal: { status: 'COMPLETED', phase: 'done', finished_at: Date.now() / 1000 },
-      counts: { eligible: 1, detected: 1, submitted: 1, verified: 1 },
-    };
-    stores.batch.snapshot = finished;
-    stores.batch.isDone = true;
+    host.querySelector<HTMLButtonElement>('.pulse-toggle')!.click();
     await nextTick();
-    expect(status()).toBe('已完成');
-    expect(host.querySelector('.pulse-tracks')).not.toBeNull();
-    await vi.advanceTimersByTimeAsync(29_999);
-    expect(status()).toBe('已完成');
-    await vi.advanceTimersByTimeAsync(1);
-    expect(status()).toBe('空闲');
-    expect(host.querySelector('.pulse-tracks')).toBeNull();
-    stores.batch.snapshot = { ...finished, goal: { ...finished.goal, updated_at: Date.now() / 1000 } };
-    await nextTick();
-    expect(status()).toBe('空闲');
-    expect(stores.batch.snapshot.goal.status).toBe('COMPLETED');
+    for (const [state, phase, done] of [
+      ['RUNNING', 'monitoring', false],
+      ['WAITING_EXTERNAL', 'waiting_review', false],
+      ['WAITING_EXTERNAL', 'waiting_quality_review', false],
+      ['PAUSED', 'paused', false],
+      ['CANCELLED', 'monitoring', false],
+      ['CANCELLED', 'done', true],
+      ['COMPLETED', 'done', true],
+      ['FAILED', 'done', true],
+      ['BLOCKED', 'done', true],
+    ] as const) {
+      stores.batch.snapshot!.goal = { status: state, phase, finished_at: done ? Date.now() / 1000 : null };
+      stores.batch.isDone = done;
+      await nextTick();
+      expect(status(), `${state} / ${phase}`).toBe('空闲');
+      expect(host.querySelector('.pulse-job')?.textContent).toContain('暂无活动作业');
+      expect(host.querySelector('[role="progressbar"]')).toBeNull();
+    }
   } finally {
     app.unmount();
     hidden.mockRestore();
-    vi.useRealTimers();
   }
 });
 
@@ -89,9 +88,8 @@ it('shows a recently completed single SR job until the next job takes priority',
   }
 });
 
-it('filters blocked history while following active SR jobs and batches', async () => {
-  const historical = { goal: { status: 'BLOCKED', phase: 'blocked' } };
-  stores.batch = reactive({ snapshot: historical, isDone: true });
+it('reports queued, running, and recent unknown SR jobs', async () => {
+  stores.batch = reactive({ snapshot: null, isDone: false });
   stores.queue = reactive({ ...stores.queue, tasks: [], error: null });
   const host = document.createElement('div');
   const app = createApp({ render: () => h(ComputePulse, { visible: true }) });
@@ -102,22 +100,17 @@ it('filters blocked history while following active SR jobs and batches', async (
     const status = () => host.querySelector('.pulse-toggle-status')?.textContent?.trim();
     expect(status()).toBe('空闲');
     expect(host.querySelector('.pulse-job')?.textContent).toContain('暂无活动作业');
-    expect(host.querySelector('.pulse-tracks')).toBeNull();
 
     stores.queue.tasks = [{ state: 'PENDING', job_id: 42 }];
     await nextTick();
     expect(status()).toBe('排队中');
     expect(host.querySelector('.pulse-job')?.textContent).toContain('Job #42');
-    expect(stores.batch.snapshot).toEqual(historical);
 
-    stores.batch.snapshot = { goal: { status: 'PAUSED', phase: 'paused' } };
-    stores.batch.isDone = false;
     stores.queue.tasks = [{ state: 'RUNNING', job_id: 43 }];
     await nextTick();
     expect(status()).toBe('运行中');
     expect(host.querySelector('.pulse-job')?.textContent).toContain('Job #43');
 
-    stores.batch.snapshot = historical;
     stores.queue.tasks = [{ state: 'UNKNOWN', job_id: 44, updated_at: Date.now() / 1000 }];
     await nextTick();
     expect(status()).toBe('状态待确认');
@@ -127,15 +120,6 @@ it('filters blocked history while following active SR jobs and batches', async (
     await nextTick();
     expect(status()).toBe('空闲');
 
-    stores.queue.tasks = [];
-    stores.batch.snapshot = { goal: { status: 'WAITING_EXTERNAL', phase: 'waiting_review' },
-      counts: { eligible: 1, detected: 1, submitted: 1, verified: 0 } };
-    stores.batch.isDone = false;
-    await nextTick();
-    expect(status()).toBe('等待掩码复核');
-    expect(host.querySelector('.pulse-tracks')).not.toBeNull();
-    const progress = [...host.querySelectorAll('[role="progressbar"]')];
-    expect(progress.map(row => row.getAttribute('aria-valuenow'))).toEqual(['1', '1', '0']);
   } finally {
     app.unmount();
   }
@@ -156,9 +140,8 @@ it('keeps running SR separate from an unavailable sample and restores exact GPU 
     agent_node: 'node81-135', sr_attribution_known: true,
     nodes: [{ node: 'node81-135', state: 'ok', source: 'nvidia-smi', gpus: [device(0, 24, 11), device(1, 40, 9)] }],
   });
-  stores.batch = reactive({ snapshot: { goal: { status: 'RUNNING', phase: 'dispatching' },
-    counts: { eligible: 1, detected: 1, submitted: 1, verified: 0 } }, isDone: false });
-  stores.queue = reactive({ ...stores.queue, tasks: [], error: null });
+  stores.batch = reactive({ snapshot: null, isDone: false });
+  stores.queue = reactive({ ...stores.queue, tasks: [{ state: 'RUNNING', job_id: 43 }], error: null });
   const host = document.createElement('div');
   const app = createApp({ render: () => h(ComputePulse, { visible: true }) });
   app.mount(host);

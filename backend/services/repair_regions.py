@@ -110,19 +110,30 @@ def consolidate(auto, transforms):
     auto['geometry_policy'] = 'repair-4to6-soft2pct-v1'
 
 
-def group_regions(labels, regions):
+def group_regions(labels, regions, *, cancel_check=None):
     """Pair independent labels only when their actual pixels are locally close."""
     import numpy as np
     from scipy.ndimage import distance_transform_edt
 
-    index = 0
-    remaining = list(regions)
-    while index < len(remaining):
-        first = remaining[index]
+    if not regions:
+        return
+    boxes = np.array([(r.x, r.y, r.x+r.w, r.y+r.h) for r in regions])
+    available = np.ones(len(regions), dtype=bool)
+    for index, first in enumerate(regions):
+        if not available[index]:
+            continue
+        if cancel_check:
+            cancel_check()
         group = [first]
         gap = min(6., max(2., math.sqrt(first.area) * .12))
-        for j in range(index + 1, len(remaining)):
-            other = remaining[j]
+        # Reject distant boxes together. Keep the original rank order and
+        # exact distance checks for boxes that can still form a pair.
+        candidates = boxes[index+1:]
+        x0, y0, x1, y1 = boxes[index]
+        nearby = ((candidates[:, 0] <= x1 + gap) & (candidates[:, 2] >= x0 - gap)
+                  & (candidates[:, 1] <= y1 + gap) & (candidates[:, 3] >= y0 - gap))
+        for j in np.flatnonzero(nearby & available[index+1:]) + index + 1:
+            other = regions[j]
             left, top = min(first.x, other.x), min(first.y, other.y)
             right = max(first.x+first.w, other.x+other.w)
             bottom = max(first.y+first.h, other.y+other.h)
@@ -133,7 +144,7 @@ def group_regions(labels, regions):
             tile = labels[top:bottom, left:right]
             distance = distance_transform_edt(tile != first.label)
             if distance[tile == other.label].min() <= gap:
-                group.append(remaining.pop(j))
+                group.append(other)
+                available[j] = False
                 break
         yield group
-        index += 1

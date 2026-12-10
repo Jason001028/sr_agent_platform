@@ -490,26 +490,23 @@ async function main() {
       assert(await page.evaluate(() => window.__viewer.qcOutput()) === SAMPLE, '拒收后现有清单原封不动');
 
       // DOM：面板真的渲染出来了（钩子绕过 UI，这一条是 UI 那一半的证据）。
-      // 计数与徽标都要 trim：模板里插值两侧的换行会被 Vue 压成单个空格。
-      const dom = await page.evaluate(() => {
-        const c = document.querySelector('.qc-count');
+      const dom = await page.evaluate(async () => {
+        const c = document.querySelector('.qc-progress-head > span');
+        const rows = [...document.querySelectorAll('.qc-list .qc-row')];
+        rows[1].click();
+        await new Promise(requestAnimationFrame);
         return {
           count: c ? c.textContent.trim() : null,
-          rows: document.querySelectorAll('.qc-list .qc-row').length,
-          badges: [...document.querySelectorAll('.qc-badge')].map((e) => e.textContent.trim()),
-          l2: [...document.querySelectorAll('.qc-row .qc-l2')].map((e) => e.textContent.replace(/\s+/g, ' ').trim()),
+          rows: rows.length,
+          statuses: rows.map(row => row.querySelector('.qc-row-status').textContent.trim()),
+          selected: document.querySelector('.qc-selected').textContent.trim(),
+          details: !!document.querySelector('.qc-details'),
         };
       });
-      assert(dom.count === '1/4' && dom.rows === 4, `面板渲染 4 行、计数 ${dom.count}`);
-      assert(dom.badges.length === 1 && dom.badges[0].indexOf('已修复') >= 0,
-        `只有 0006 带状态徽标 (${dom.badges.join(',')})`);
-      // 行列号是 (行, 列)：0020 行必须「行 7300.26」在「列 1737.98」**之前**。
-      // 不比整串：.qc-l2 是 flex，分隔符两侧的空白文本节点编译期就被压掉了，
-      // 逐字比对会假红；顺序 + 三个字段在场才是真正要守的东西。
-      const l2 = dom.l2[1] || '';
-      assert(l2.indexOf('行 7300.26') >= 0 && l2.indexOf('列 1737.98') > l2.indexOf('行 7300.26')
-        && l2.indexOf('pan') > 0 && l2.indexOf('李佳峻') > 0,
-        `0020 行按「行,列」显示坐标与影像类型/责任人「${l2}」`);
+      assert(dom.count === '已处理 0 / 4 景' && dom.rows === 4, `面板渲染 4 行、计数 ${dom.count}`);
+      assert(dom.statuses.filter(status => status === '已修复').length === 1,
+        `只有 0006 显示已修复 (${dom.statuses.join(',')})`);
+      assert(dom.selected.includes('待复核') && !dom.details, '选中影像仅保留状态摘要与打开入口');
 
       // 标记：0020 已修复、0021 驳回、0022 只到「已提交任务」（中间态）
       await page.evaluate(([a, b, c]) => {
@@ -531,16 +528,8 @@ async function main() {
       assert((await page.evaluate(() => window.__viewer.qcOutput())).indexOf('驳回') < 0, '再点一次取消该行状态');
       await page.evaluate((n) => window.__viewer.qcSetStatus(n, 'rejected'), N21);
 
-      // 「未完成」筛选：0022 停在中间态 → 只剩它一行
-      await page.evaluate(() => {
-        [...document.querySelectorAll('.qc-ob')].find((b) => b.textContent.trim() === '未完成').click();
-      });
-      await sleep(120);
-      assert(await page.evaluate(() => document.querySelectorAll('.qc-list .qc-row').length) === 1,
-        '「未完成」只留没出终态的行');
-      await page.evaluate(() => {
-        [...document.querySelectorAll('.qc-ob')].find((b) => b.textContent.trim() === '未完成').click();
-      });
+      const actions = await page.$$eval('.qc-actions > button', buttons => buttons.map(button => button.textContent.trim()));
+      assert(actions.join('|') === 'Agent 协助|关闭清单|同步到 TXT', '三项清单操作集中在同一行');
 
       // 刷新 → 原文与状态都还在（localStorage）
       await page.reload({ waitUntil: 'networkidle0' });

@@ -45,7 +45,6 @@ import { sidebarMotionCount } from '../composables/useSidebarMotion';
 const viewer = useViewerStore();
 provide(sidebarMotionCount, ref(0));
 const pageRoot = ref<HTMLElement | null>(null);
-const contextPanel = ref<InstanceType<typeof ContextPanel> | null>(null);
 let disposePress: (() => void) | undefined;
 let wheelScroll: Lenis | undefined;
 onMounted(() => { if (pageRoot.value) disposePress = installButtonPress(pageRoot.value); });
@@ -97,7 +96,7 @@ onUnmounted(() => {
 <template>
   <div ref="pageRoot" class="viewer-page">
     <EvidenceComparisonBridge />
-    <Toolbar @show-diff-candidates="contextPanel?.showDiffCandidates($event)" />
+    <Toolbar />
     <div class="viewer-body">
       <FileList />
       <TifCanvas>
@@ -115,7 +114,7 @@ onUnmounted(() => {
         <DecodeOverlay />
         <DiffComparisonViews v-if="diff.comparisonView && diff.comparison" />
       </TifCanvas>
-      <ContextPanel ref="contextPanel" />
+      <ContextPanel />
     </div>
     <StatusBar />
     <!-- 挂在页面根（不在 TifCanvas 的 slot 里）：.stage 的 transform 祖先会困住 fixed -->

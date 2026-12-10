@@ -106,8 +106,9 @@ async function run() {
         localStorage.setItem('sr.viewer.ctxTab', 'agent');
       }
     });
+    const batchSnapshot = page.waitForResponse(response => response.url().endsWith('/batch-snapshot') && response.ok());
     await page.goto(base + '/viewer?batch_goal=pulse');
-    await page.waitForFunction(() => document.querySelector('.pulse-toggle-status')?.textContent.trim() === '运行中');
+    await batchSnapshot;
     const layout = () => page.evaluate(() => {
       const rect = selector => {
         const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
@@ -134,8 +135,10 @@ async function run() {
     await new Promise(resolve => setTimeout(resolve, 600));
     assert.equal(polls, 1, 'reopening while sampling keeps the active request');
     releaseFirstSample();
-    await page.waitForFunction(() => document.querySelector('.pulse-tracks')?.textContent.includes('1 / 4'));
     await page.waitForFunction(() => document.querySelector('.pulse-headline strong')?.textContent === '41.6');
+    assert.equal(await page.$eval('.pulse-toggle-status', el => el.textContent.trim()), '空闲');
+    assert.match(await page.$eval('.pulse-job', el => el.textContent), /暂无活动作业/);
+    assert.equal(await page.$('.pulse-tracks'), null);
     await settled();
     const expanded = await layout();
     assert.deepEqual(expanded.stage, initial.stage);
@@ -144,7 +147,6 @@ async function run() {
     assert.equal(expanded.body.y, expanded.tabs.y + expanded.tabs.height);
     assert.ok(expanded.pulse.height > initial.pulse.height);
     assert.equal(expanded.body.y - initial.body.y, expanded.pulse.height - initial.pulse.height);
-    assert.deepEqual(await page.$$eval('.pulse-count', spans => spans.map(span => span.textContent)), ['4 / 4', '3 / 4', '1 / 4']);
     assert.equal(await page.$eval('.pulse-headline strong', el => el.textContent), '41.6');
     const panelHeight = await page.$eval('.pulse-panel', el => el.offsetHeight);
     assert.ok(panelHeight <= 340);
@@ -258,7 +260,7 @@ async function run() {
     await new Promise(resolve => setTimeout(resolve, 2200));
     assert.equal(polls, before);
     batchEnabled = false;
-    queueTasks = [{ task_id: 42, job_id: 75, state: 'RUNNING', params: {},
+    queueTasks = [{ task_id: 42, job_id: 75, state: 'RUNNING', params: { lq_path: '/fixture/scene', mask_path: null },
       started_at: Date.now() / 1000 - 42, finished_at: null }];
     await page.evaluate(() => {
       localStorage.clear();

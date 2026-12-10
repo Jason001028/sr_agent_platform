@@ -1,203 +1,23 @@
 <script setup lang="ts">
-/**
- * RoiToolsTab.vue — 上下文侧舱 [ROI / 工具] tab（阶段6 L1，确定性、纯前端）
- * ------------------------------------------------------------------
- * - ROI 列表：当前文件所有掩码 ROI（编号 / 原图尺度 bbox 尺寸 / 估算面积），
- *   点行选中 → 侧舱显示该 ROI 在「当前显示层（stretch 后 8bit thumb 像素）」的统计；
- *   选中 ROI 由 viewer store 按对象身份维护（TifCanvas 非绘制模式画高亮）。
- * - 统计全走 lib/roiStats.buildStats（与掩码栅格化同源判定；阈值 200/250 模块常量）。
- * - 空态：无图 / 无 ROI 时给操作提示。
- * - 置顶「待修复清单」（QcListPanel）：质检部门给的 .txt 的导入/标记/写回，自成一块，
- *   与本 tab 其余部分没有数据往来（它只借这里的显隐位置）。
- */
-import { computed, onUnmounted, watch } from 'vue';
 import { useViewerStore } from '../stores/viewer';
-import type { RoiStats } from '../lib/roiStats.js';
-import { roiOrigGeom, STAT_HI, STAT_CLIP } from '../lib/roiStats.js';
+import { repairSurfaceScope } from '../lib/agentRepairSettings';
 import QcListPanel from './QcListPanel.vue';
 import CompareListPanel from './CompareListPanel.vue';
-import DiffCandidatesPanel from './DiffCandidatesPanel.vue';
+import ImageQuickCheck from './ImageQuickCheck.vue';
+import RepairScopeSwitch from './RepairScopeSwitch.vue';
 
 const viewer = useViewerStore();
-
-const rec = computed(() => viewer.activeRec);
-const rois = computed(() => rec.value?.maskRois ?? []);
-const selIndex = computed(() => viewer.roiSelIndex());
-const selValid = computed(() => selIndex.value >= 0);
-const selStats = computed(() => (selValid.value ? viewer.roiStats : null));
-
-/* ---------------- 云量估算卡（store.cloudScene/cloudView；threshold 与 ROI 同源） ---------------- */
-const cloudScene = computed(() => viewer.cloudScene);
-const cloudView = computed(() => viewer.cloudView);
-const ROUTE_NAMES: Record<string, string> = {
-  utif: 'UTIF', sparse: '稀疏条带', chunked: '分块',
-  jpg: '盘阵 JPG', img: '本地 JPG',
-};
-const routeLabel = computed(() => {
-  const r = rec.value?.route;
-  return r ? (ROUTE_NAMES[r] ?? r) : '';
-});
-const sampledText = computed(() => {
-  const s = (cloudScene.value?.sampled && cloudScene.value) || (cloudView.value?.sampled && cloudView.value);
-  if (!s) return '';
-  return '行抽样统计（每 ' + s.stride + ' 行取 1 行，覆盖 ' + s.rowsSampled + '/' + s.rowSpan + ' 行）';
-});
-
-/** ROI 几何（原图尺度 bbox + 鞋带面积）；thumb/元数据未就绪 → null。 */
-const rows = computed(() => {
-  const r = rec.value;
-  if (!r) return [];
-  const tw = r.thumb ? r.thumb.width : 0;
-  const th = r.thumb ? r.thumb.height : 0;
-  const list = r.maskRois ?? [];
-  const haveGeom = Boolean(r.W && r.H && tw && th);
-  return list.map((p, i) => {
-    const g = haveGeom ? roiOrigGeom(p, r.W, r.H, tw, th) : null;
-    return { i, g };
-  });
-});
-
-const selGeom = computed(() => {
-  const i = selIndex.value;
-  if (i < 0) return null;
-  return rows.value[i]?.g ?? null;
-});
-
-/* 云量「当前视野」：pan/zoom 停稳后防抖刷新（只刷 cloudView，不重算整景/红叠）。 */
-let cloudTimer: ReturnType<typeof setTimeout> | null = null;
-watch(
-  () => viewer.view,
-  () => {
-    if (!rec.value?.thumb) return;
-    if (cloudTimer) clearTimeout(cloudTimer);
-    cloudTimer = setTimeout(() => { viewer.refreshCloudView(); }, 200);
-  },
-);
-onUnmounted(() => {
-  if (cloudTimer) clearTimeout(cloudTimer);
-});
-
-/* ---------------- 格式化 ---------------- */
-function f1(n: number | null): string {
-  if (n === null || !Number.isFinite(n)) return '—';
-  const v = Math.round(n * 10) / 10;
-  return Number.isInteger(v) ? String(v) : v.toFixed(1);
-}
-function f2p(n: number): string {
-  return (Math.round(n * 10) / 10).toFixed(1);
-}
-function pctText(s: RoiStats | null | undefined, key: 'hiPct' | 'clipPct'): string {
-  return s ? f2p(s[key]) + '%' : '—';
-}
-function pxText(s: RoiStats | null | undefined): string {
-  return s ? s.n.toLocaleString() : '—';
-}
-function areaText(a: number): string {
-  if (a >= 1e6) return (a / 1e6).toFixed(2) + ' Mpx²';
-  if (a >= 1e3) return (a / 1e3).toFixed(1) + ' kpx²';
-  return a + ' px²';
-}
 </script>
 
 <template>
   <div class="rt">
-    <!-- 置顶、不折叠：质检 TXT 是这块标签页的主入口，每次都要看，折起来只会多一次点击。
-         「自动修复」开关也在这一块里（见 QcListPanel 的 .qc-go-row）。 -->
     <QcListPanel />
-
-    <!-- 点选清单（仅对比模式）：都是「一列可以点的图/条目」，点选清单是本次对比的
-         临时成员，放在质检清单之后、差异候选之前。 -->
-    <details v-if="viewer.compareOn" class="tool-group" open><summary>对比工具 · 点选清单</summary><CompareListPanel /></details>
-
-    <!-- 差异候选：与点选清单相邻 —— 同样是「一列可点的区域」，但来自只读分析，
-         点「加入掩码」才写进人工掩码。 -->
-    <DiffCandidatesPanel />
-
-    <!-- 云量估算（阶段6 启发：无真实云掩码时 = 显示层高亮占比估算 + 疑似云区红叠） -->
-    <section>
-      <h4 class="rt-h hrow">
-        <span>云量估算<template v-if="routeLabel"> · {{ routeLabel }}</template></span>
-        <button
-          type="button"
-          class="ob"
-          :class="{ on: viewer.cloudShow }"
-          :disabled="!rec || !rec.thumb"
-          @click="viewer.setCloudShow(!viewer.cloudShow)"
-        >
-          {{ viewer.cloudShow ? '叠加中' : '叠加' }}
-        </button>
-      </h4>
-
-      <p v-if="!rec || !rec.thumb" class="rt-empty">先在左侧打开一张图（或盘阵场景），看整景 / 当前视野疑似云占比。</p>
-      <div v-else>
-        <dl class="st-grid">
-          <div><dt>整景 云≥{{ STAT_HI }}</dt><dd>{{ pctText(cloudScene, 'hiPct') }}</dd></div>
-          <div><dt>当前视野 云≥{{ STAT_HI }}</dt><dd>{{ pctText(cloudView, 'hiPct') }}</dd></div>
-          <div><dt>整景 过曝≥{{ STAT_CLIP }}</dt><dd>{{ pctText(cloudScene, 'clipPct') }}</dd></div>
-          <div><dt>视野 过曝≥{{ STAT_CLIP }}</dt><dd>{{ pctText(cloudView, 'clipPct') }}</dd></div>
-        </dl>
-        <p v-if="cloudScene?.sampled || cloudView?.sampled" class="st-note">{{ sampledText }}</p>
-        <p v-else class="st-note">
-          整景 {{ pxText(cloudScene) }} 像元 · 视野 {{ pxText(cloudView) }} 像元（阈值与 ROI 统计同源）
-        </p>
-        <p class="st-note">
-          当前显示层 Y≥{{ STAT_HI }} 高亮占比估算；PAN 没有真实云掩码，亮雪 / 亮建筑会同样计入，「叠加」红区为疑似云区而非真实云掩码。
-          <template v-if="!cloudScene && !cloudView">（整幅读取失败——超大图受浏览器内存限制，整景/视野暂不可用）</template>
-          <template v-else-if="viewer.cloudShow && !viewer.cloudOverlay">（红叠生成失败，仅数字可见）</template>
-        </p>
-      </div>
-    </section>
-
-    <!-- ROI 列表 -->
-    <section>
-      <h4 class="rt-h">掩码区域<template v-if="rec">（{{ rois.length }}）</template></h4>
-      <p v-if="!rec" class="rt-empty">先在左侧打开一张图（或盘阵场景）。</p>
-      <div v-else-if="!rois.length" class="rt-empty">
-        <p>图上还没有 ROI。点「绘制掩码」用矩形 / 多边形 / 魔棒框选目标区域。</p>
-        <button type="button" class="cbtn" @click="viewer.enterDraw()">开始绘制</button>
-      </div>
-      <ul v-else class="roi-list">
-        <li v-for="row in rows" :key="row.i">
-          <button type="button" class="roi-item" :aria-pressed="selIndex === row.i" @click="viewer.selectRoi(row.i)">
-            <span class="roi-no">#{{ row.i + 1 }}</span>
-            <span class="roi-geom">
-              <template v-if="row.g">{{ row.g.w }}×{{ row.g.h }} px</template>
-              <template v-else>…</template>
-            </span>
-            <span class="roi-area">
-              <template v-if="row.g">{{ areaText(row.g.area) }}</template>
-            </span>
-            <span class="roi-sel" aria-hidden="true">{{ selIndex === row.i ? '✓' : '' }}</span>
-          </button>
-        </li>
-      </ul>
-    </section>
-
-    <!-- 选中 ROI 的确定性统计 -->
-    <section>
-      <h4 class="rt-h">ROI 统计<template v-if="selValid"> · #{{ selIndex + 1 }}</template></h4>
-
-      <div v-if="selValid && selGeom">
-        <p class="st-geom">{{ selGeom.w }}×{{ selGeom.h }} px · 面积 ≈ {{ areaText(selGeom.area) }}</p>
-        <template v-if="selStats && selStats.n > 0">
-          <dl class="st-grid">
-            <div><dt>像元 n</dt><dd>{{ selStats.n.toLocaleString() }}</dd></div>
-            <div><dt>min</dt><dd>{{ f1(selStats.min) }}</dd></div>
-            <div><dt>max</dt><dd>{{ f1(selStats.max) }}</dd></div>
-            <div><dt>mean</dt><dd>{{ f1(selStats.mean) }}</dd></div>
-            <div><dt>std</dt><dd>{{ f1(selStats.std) }}</dd></div>
-            <div><dt>亮像元 ≥{{ STAT_HI }}</dt><dd>{{ f2p(selStats.hiPct) }}%</dd></div>
-            <div><dt>过曝 ≥{{ STAT_CLIP }}</dt><dd>{{ f2p(selStats.clipPct) }}%</dd></div>
-          </dl>
-          <p v-if="selStats.sampled" class="st-note">
-            行抽样统计（每 {{ selStats.stride }} 行取 1 行，覆盖 {{ selStats.rowsSampled }}/{{ selStats.rowSpan }} 行）
-          </p>
-        </template>
-        <p v-else class="rt-empty">该 ROI 内无有效显示像元（空选区 / 全透明）。</p>
-      </div>
-      <p v-else class="rt-empty">未选中 ROI —— 点上方「掩码区域」行看统计。</p>
-    </section>
-
+    <details v-if="viewer.compareOn" class="tool-group" open>
+      <summary>对比工具 · 点选清单</summary>
+      <CompareListPanel />
+    </details>
+    <ImageQuickCheck />
+    <RepairScopeSwitch v-model="repairSurfaceScope" />
   </div>
 </template>
 
@@ -210,59 +30,5 @@ function areaText(a: number): string {
 .rt > * + * { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 12px; }
 .tool-group > summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--ink-sub); }
 .tool-group[open] > summary { color: var(--ink); }
-.rt-h { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--ink); }
-.rt-h.hrow { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
-
-.rt-empty { margin: 0; color: var(--ink-sub); font-size: 12px; line-height: 1.5; }
-.rt-empty p { margin: 0 0 6px; }
-
-.cbtn, .ob {
-  min-height: 32px; padding: 0 10px;
-  border: 1px solid var(--line); border-radius: 6px;
-  background: var(--surface); color: var(--ink-sub);
-  cursor: pointer; font-family: inherit; font-size: 13px; font-weight: 500;
-}
-.cbtn { background: var(--accent-deep); border-color: var(--accent-deep); color: #fff; }
-.cbtn:hover { filter: brightness(.92); }
-
-/* ROI 列表 */
-.roi-list { list-style: none; margin: 0; padding: 0; }
-.roi-list li + li { border-top: 1px solid var(--line); }
-.roi-item {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
-  width: 100%; min-height: 32px; text-align: left;
-  padding: 5px 8px; border: 0; border-inline-start: 2px solid transparent;
-  background: transparent; color: var(--ink); cursor: pointer; font: inherit; font-size: 13px;
-  font-variant-numeric: tabular-nums;
-}
-.roi-item:hover { background: var(--surface); }
-.roi-item[aria-pressed='true'] {
-  border-inline-start-color: var(--accent-deep); background: var(--accent-soft);
-}
-.roi-no { font-weight: 600; color: var(--accent-deep); }
-.roi-geom { flex: 1; }
-.roi-area { color: var(--ink-sub); font-size: 12px; }
-.roi-sel { color: var(--accent-deep); width: 12px; text-align: center; }
-
-/* 影像统计数值按列对齐 */
-.st-geom { margin: 0 0 6px; font-size: 12px; color: var(--ink-sub); }
-.st-grid {
-  margin: 0;
-}
-.st-grid > div {
-  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
-  padding: 3px 0;
-}
-.st-grid dt { font-size: 12px; color: var(--ink-sub); }
-.st-grid dd { margin: 0; font-size: 13px; font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; text-align: right; }
-.st-note { margin: 6px 0 0; font-size: 12px; line-height: 1.5; color: var(--ink-sub); }
-
-/* 云量卡「叠加」开关 */
-.ob:hover:not(:disabled) { border-color: var(--accent-deep); }
-.ob:disabled { opacity: 0.5; cursor: default; }
-.ob.on {
-  background: var(--err-bg); border-color: var(--err-line); color: var(--err); font-weight: 600;
-}
 .rt :is(button, summary):focus-visible { outline: 2px solid var(--accent-deep); outline-offset: 2px; }
-.rt .roi-item:focus-visible { outline-offset: -2px; }
 </style>

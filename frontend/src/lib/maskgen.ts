@@ -15,7 +15,20 @@
 import pako from '../vendor/pako.min.js';
 
 export type Pt = [number, number];
-export type Poly = Pt[];
+export interface WaterRuns {
+  width: number;
+  height: number;
+  bounds: [number, number, number, number];
+  center: Pt;
+  pixels: number;
+  rows: readonly (readonly number[])[];
+}
+export interface WaterSelection extends WaterRuns {
+  sourceRevision: string;
+  waterRevision: string;
+  radius: number;
+}
+export type Poly = Pt[] & { water?: WaterSelection };
 
 export interface RasterRowsOpts {
   adaptivePolygons?: ReadonlySet<number>;
@@ -37,6 +50,7 @@ export interface BuildTiffOpts {
 export interface MergeAsyncOpts {
   onPhase?: (phase: string) => void;
   onProgress?: (f: number) => void;
+  canContinue?: () => boolean;
 }
 
 const EPS = 1e-9;
@@ -78,7 +92,7 @@ const MASK_TXT_HEADER = '＃掩膜中心点坐标（X，Y）\r\n＃掩膜编号�
 export function buildMaskTxt(width: number, height: number, polygons: Poly[]): string {
   const out = [MASK_TXT_HEADER];
   for (let i = 0; i < polygons.length; i++) {
-    const c = polygonCentroid(polygons[i]);
+    const c = polygons[i].water?.center ?? polygonCentroid(polygons[i]);
     out.push((i + 1) + ',' + c[0].toFixed(2) + ',' + c[1].toFixed(2) + '\r\n');
   }
   return out.join('');
@@ -95,6 +109,11 @@ export function rowIntervals(polygons: Poly[], r: number, adaptive?: ReadonlySet
   const all: [number, number][] = [];
   for (let p = 0; p < polygons.length; p++) {
     const poly = polygons[p];
+    if (poly.water) {
+      const row = poly.water.rows[r];
+      if (row) for (let i = 0; i < row.length; i += 2) all.push([row[i], row[i + 1]]);
+      continue;
+    }
     const n = poly.length;
     if (n < 3) continue;                       // 退化多边形不填充（与后端一致）
     if (adaptive?.has(p)) {
@@ -157,6 +176,7 @@ export function rowIntervals(polygons: Poly[], r: number, adaptive?: ReadonlySet
 /** Compare integer pixel unions before replacing editable outlines. */
 export async function sameMaskCoverage(
   width: number, height: number, original: Poly[], merged: Poly[], adaptive?: ReadonlySet<number>,
+  canContinue: () => boolean = () => true,
 ): Promise<boolean> {
   function spans(polys: Poly[], row: number, adaptivePolys?: ReadonlySet<number>) {
     const result: [number, number][] = [];
@@ -178,6 +198,7 @@ export async function sameMaskCoverage(
     }
   }
   for (let row = Math.max(0, first); row <= Math.min(height - 1, last); row++) {
+    if (row % 128 === 0 && !canContinue()) return false;
     const next = spans(merged, row);
     if (next !== spans(original, row) || adaptive?.size && next !== spans(original, row, adaptive)) return false;
     if ((row + 1) % 128 === 0) await new Promise(resolve => setTimeout(resolve, 0));
@@ -740,6 +761,7 @@ export function mergeConnectedAsync(polys: Poly[], w: number, h: number, opts?: 
   }
   return new Promise((resolve, reject) => {
     (function step() {
+      if (opts.canContinue && !opts.canContinue()) { resolve(polys); return; }
       let s: IteratorResult<MergeYield, Poly[]>;
       try { s = g.next(); }
       catch (e) { reject(e); return; }
@@ -750,19 +772,55 @@ export function mergeConnectedAsync(polys: Poly[], w: number, h: number, opts?: 
   });
 }
 
-export async function mergeOverlappingMasks(polys: Poly[], width: number, height: number): Promise<Poly[]> {
+export async function mergeOverlappingMasks(
+  polys: Poly[], width: number, height: number,
+  verify: (original: Poly[], merged: Poly[]) => Promise<boolean>,
+  canContinue: () => boolean = () => true,
+): Promise<Poly[]> {
   const bounds = polys.map(poly => poly.reduce(([left, top, right, bottom], [x, y]) =>
     [Math.min(left, x), Math.min(top, y), Math.max(right, x), Math.max(bottom, y)],
   [Infinity, Infinity, -Infinity, -Infinity]));
-  if (!bounds.some(([left, top, right, bottom], index) => bounds.slice(index + 1).some(([l, t, r, b]) =>
-    left <= r + 1 && l <= right + 1 && top <= b + 1 && t <= bottom + 1))) return polys;
-  const x = Math.max(0, Math.floor(Math.min(...bounds.map(box => box[0]))));
-  const y = Math.max(0, Math.floor(Math.min(...bounds.map(box => box[1]))));
-  const right = Math.min(width - 1, Math.ceil(Math.max(...bounds.map(box => box[2]))));
-  const bottom = Math.min(height - 1, Math.ceil(Math.max(...bounds.map(box => box[3]))));
-  const local = polys.map(poly => poly.map(([px, py]): Pt => [px - x, py - y]));
-  const merged = await mergeConnectedAsync(local, right - x + 1, bottom - y + 1);
-  return merged.map(poly => poly.map(([px, py]): Pt => [px + x, py + y]));
+  const seen = new Set<number>();
+  const result = polys.map(poly => [poly]);
+  // Merging is optional. Keep the original editable masks when doing the
+  // merge would require allocating and scanning too much preview raster.
+  let remainingPixels = 4_000_000;
+  for (let start = 0; start < bounds.length; start++) {
+    if (!canContinue()) return polys;
+    if (!remainingPixels) break;
+    if (seen.has(start)) continue;
+    const group = [start];
+    seen.add(start);
+    for (const index of group) {
+      const [left, top, right, bottom] = bounds[index];
+      for (let i = start + 1; i < bounds.length; i++) {
+        if (seen.has(i)) continue;
+        const [l, t, r, b] = bounds[i];
+        if (left <= r + 1 && l <= right + 1 && top <= b + 1 && t <= bottom + 1) {
+          seen.add(i);
+          group.push(i);
+        }
+      }
+    }
+    if (group.length < 2) continue;
+    const boxes = group.map(i => bounds[i]);
+    const x = Math.max(0, Math.floor(Math.min(...boxes.map(box => box[0]))));
+    const y = Math.max(0, Math.floor(Math.min(...boxes.map(box => box[1]))));
+    const w = Math.min(width - 1, Math.ceil(Math.max(...boxes.map(box => box[2])))) - x + 1;
+    const h = Math.min(height - 1, Math.ceil(Math.max(...boxes.map(box => box[3])))) - y + 1;
+    if (w <= 0 || h <= 0 || w * h > remainingPixels) continue;
+    remainingPixels -= w * h;
+    const original = group.map(i => polys[i]);
+    const local = original.map(poly => poly.map(([px, py]): Pt => [px - x, py - y]));
+    const outlines = await mergeConnectedAsync(local, w, h, { canContinue });
+    if (!outlines.length || outlines.length >= original.length) continue;
+    const merged = outlines.map(poly => poly.map(([px, py]): Pt => [px + x, py + y]));
+    if (canContinue() && await verify(original, merged)) {
+      for (const i of group) result[i] = [];
+      result[start] = merged;
+    }
+  }
+  return result.flat();
 }
 
 /* ---------------- 默认导出（对齐 maskgen.js 的 UMD 返回对象，接口不变） ---------------- */

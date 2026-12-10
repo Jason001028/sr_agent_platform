@@ -188,6 +188,10 @@ function shoelaceArea(p: Poly): number {
 export function roiOrigGeom(
   poly: Poly, W: number, H: number, tw: number, th: number,
 ): RoiGeom {
+  if (poly.water) {
+    const [x0, y0, x1, y1] = poly.water.bounds;
+    return { w: x1 - x0 + 1, h: y1 - y0 + 1, area: poly.water.pixels };
+  }
   if (poly.length < 3 || W <= 0 || H <= 0 || tw <= 0 || th <= 0) {
     return { w: 0, h: 0, area: 0 };
   }

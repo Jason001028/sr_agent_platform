@@ -48,6 +48,36 @@ from PIL import Image, ImageDraw
 
 # 参考格式头两行（全角字符、CRLF）——与 tif_viewer/maskgen.js MASK_TXT_HEADER 一致。
 MASK_TXT_HEADER = "＃掩膜中心点坐标（X，Y）\r\n＃掩膜编号，X坐标，Y坐标\r\n"
+MAX_WATER_RUNS = 1_000_000
+
+
+def water_run_stats(width, height, rows):
+    if not isinstance(rows, list) or len(rows) != height:
+        raise ValueError("水域选区行数与 PAN 高度不一致")
+    left, top, right, bottom = width, height, -1, -1
+    count = sum_x = sum_y = runs = 0
+    for y, row in enumerate(rows):
+        if not isinstance(row, list) or len(row) % 2:
+            raise ValueError("水域选区行格式无效")
+        previous = -1
+        for x0, x1 in zip(row[::2], row[1::2]):
+            runs += 1
+            if runs > MAX_WATER_RUNS:
+                raise ValueError("水域边界过于复杂，超出整景选区预算")
+            if type(x0) is not int or type(x1) is not int or not previous < x0 <= x1 < width:
+                raise ValueError("水域选区坐标无效")
+            previous = x1
+            n = x1 - x0 + 1
+            count += n
+            sum_x += (x0 + x1) * n
+            sum_y += y * n
+        if row:
+            left, right = min(left, row[0]), max(right, row[-1])
+            top, bottom = min(top, y), y
+    if not count:
+        return None
+    return {"bounds": [left, top, right, bottom], "pixels": count,
+            "center": [sum_x / (2 * count), sum_y / count]}
 
 
 def rasterize_polygons(width, height, polygons):
@@ -109,7 +139,7 @@ def write_mask_tif(mask, path):
         temporary.unlink(missing_ok=True)
 
 
-def write_mask_centroid_txt(polygons, path):
+def write_mask_centroid_txt(polygons, path, water_center=None):
     """Write 掩膜中心点坐标 txt in the reference format.
 
     polygons — list of [x, y] vertex lists. One row per polygon (regardless of
@@ -119,6 +149,8 @@ def write_mask_centroid_txt(polygons, path):
     for i, poly in enumerate(polygons):
         cx, cy = polygon_centroid(poly)
         lines.append("{},{:.2f},{:.2f}\r\n".format(i + 1, cx, cy))
+    if water_center is not None:
+        lines.append("{},{:.2f},{:.2f}\r\n".format(len(polygons) + 1, *water_center))
     with open(path, "w", encoding="utf-8", newline="") as f:
         f.write("".join(lines))
 
@@ -142,6 +174,32 @@ def generate_mask(width, height, polygons, tif_path, txt_path):
     write_mask_centroid_txt(polygons, txt_path)
     save_geometry(tif_path,width,height,polygons)
     return mask
+
+
+def generate_water_mask(width, height, polygons, rows, tif_path, txt_path, *, check_source=None):
+    from backend.services.batch_mask import _write_strips
+
+    water = water_run_stats(width, height, rows)
+    if not water:
+        raise ValueError("整景未找到安全水域")
+    target = Path(tif_path)
+    temporary = target.with_name(f'.mask-{uuid.uuid4().hex}.tmp')
+    try:
+        result = _write_strips(
+            temporary, width=width, height=height, rows_per_strip=max(1, min(128, 4_000_000 // width)),
+            candidates=[{"kind": "polygon", "points": [[int(x), int(y)] for x, y in poly]} for poly in polygons],
+            overlay_max_edge=0, overlay_path=None, water_rows=rows)
+        if target.exists():
+            temporary.chmod(stat.S_IMODE(target.stat().st_mode))
+        if check_source:
+            check_source()
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    write_mask_centroid_txt(polygons, txt_path, water["center"])
+    # A vector sidecar cannot describe the raster part of this mask.
+    target.with_suffix(target.suffix + '.geometry.json').unlink(missing_ok=True)
+    return result["foreground_pixels"]
 
 
 def save_geometry(tif_path, width, height, polygons):
@@ -181,7 +239,11 @@ def saved_geometry(path):
 
 if __name__ == "__main__":
     # Usage: python -m backend.services.mask <polygons.json> <out.tif> <out.txt>
-    w, h, polys = load_polygons_json(sys.argv[1])
-    mask = generate_mask(w, h, polys, sys.argv[2], sys.argv[3])
+    data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    w, h, polys = int(data["width"]), int(data["height"]), [p["points"] for p in data["polygons"]]
+    if "water_rows" in data:
+        count = generate_water_mask(w, h, polys, data["water_rows"], sys.argv[2], sys.argv[3])
+    else:
+        count = int(generate_mask(w, h, polys, sys.argv[2], sys.argv[3]).sum())
     print("mask {}x{} roi={}px -> {} / {}".format(
-        w, h, int(mask.sum()), sys.argv[2], sys.argv[3]))
+        w, h, count, sys.argv[2], sys.argv[3]))

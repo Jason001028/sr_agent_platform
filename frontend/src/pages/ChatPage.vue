@@ -36,11 +36,14 @@ import { splitAgentPayload } from '../lib/agentContext.js';
 
 import AgentToolPresentation from '../components/AgentToolPresentation.vue';
 import { useChatScroll } from '../lib/chatScroll';
+import { useRepairClosingTargets } from '../lib/repairClosingTargets';
 import { projectAgentActivity } from '../lib/agentActivity';
 import { reasoningViews, type ReasoningTiming } from '../lib/reasoningTrace';
 
 const chat = useChatStore();
 const toolPresentation = computed(() => projectAgentActivity(chat.messages, chat.sending && !chat.recovery));
+const { hasClosingAnchor, setClosingAnchor, closingTarget } = useRepairClosingTargets(
+  () => chat.messages, toolPresentation, () => chat.sending || !!chat.recovery?.running || !!chat.recovery?.checking);
 const { resolvePlan, revisePlan } = useAgentPlanRevisions(() => chat.sessionId);
 const viewer = useViewerStore();
 const developerMode = ref(false);
@@ -292,7 +295,7 @@ onMounted(() => {
           <p>输入问题，或从查看器添加影像开始。</p>
         </div>
 
-        <div v-for="(m, i) in chat.messages" :key="msgKey(m, i)" class="cp-row" :class="m.role">
+        <div v-for="(m, i) in chat.messages" :key="msgKey(m, i)" class="cp-row agent-message" :class="m.role">
           <!-- user：截图在上，原话在下；纯图消息不渲染空段落 -->
 
           <template v-if="m.role === 'user'">
@@ -306,9 +309,8 @@ onMounted(() => {
           <template v-else-if="m.role === 'assistant'">
             <div v-if="m.isError" class="bubble assistant err">{{ m.content }}</div>
             <template v-else>
-              <ReasoningBlock v-if="m.reasoning && reasoningView(i)"
-                              :expanded-by-default="reasoningView(i)?.expandedByDefault"
-                              :text="reasoningView(i)?.text ?? m.reasoning"
+              <ReasoningBlock v-if="reasoningView(i)"
+                              :text="reasoningView(i)?.text ?? ''"
                               :streaming="reasoningView(i)?.streaming ?? false"
                               :phase="reasoningView(i)?.phase ?? null"
                               :activity="m.streaming ? chat.activity.label : undefined"
@@ -327,8 +329,10 @@ onMounted(() => {
           </template>
 
           <AgentToolPresentation :projection="toolPresentation" :index="i" :session-key="chat.sessionId"
+            :closing-target="closingTarget(i)"
             :developer-mode="developerMode" :resolve-plan="resolvePlan"
             @open-scene="openSearchScene" @plan-revised="revisePlan" @tool-calls-updated="followActivity" />
+          <div v-if="hasClosingAnchor(i)" :ref="el => setClosingAnchor(i, el)" class="repair-closing-anchor" />
         </div>
 
         <GoalClarifications :session-id="chat.sessionId" @updated="!chat.sending && chat.sessionId && chat.loadHistory(chat.sessionId)" />
@@ -513,7 +517,7 @@ onMounted(() => {
   background: var(--err-bg); border-bottom: 1px solid var(--err-line);
 }
 
-.cp-scroll { flex: 1; overflow: auto; padding: 18px; display: flex; flex-direction: column; gap: 10px; background: var(--surface); }
+.cp-scroll { flex: 1; overflow: auto; padding: 18px; display: flex; flex-direction: column; --agent-message-gap:10px; background: var(--surface); }
 .cp-empty { color: var(--ink-sub); font-size: 13px; text-align: center; }
 .cp-loading, .cp-thinking { display: flex; justify-content: center; padding: 12px 0; }
 .cp-feedback { display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--ink-sub); font-size: 12px; }

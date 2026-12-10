@@ -2,7 +2,7 @@
 /**
  * FileListTools.vue — 左侧列表顶栏（只有图标，说明全在 title 里）
  * ------------------------------------------------------------------
- * 六颗键同在一颗内容宽的白色胶囊里：勾选与收藏 / 三种移除 / 撤回，
+ * 列表操作共用一颗内容宽的白色胶囊，
  * 间距一律 4px，不再画竖分隔线（那会让相邻间隔变成两种节奏）。
  * 图标键不写可见文字：一排小键上面再压一行字会把列表顶得很高，而每个动作
  * 在悬停 title 里都有一句完整说明（也兼作 aria-label）。
@@ -14,6 +14,7 @@ import { computed, ref } from 'vue';
 import { useViewerStore } from '../stores/viewer';
 import LayerDisplayMenu from './LayerDisplayMenu.vue';
 import { useQcListStore } from '../stores/qclist';
+import { useImageRefreshStore } from '../stores/imageRefresh';
 import AppIcon from './AppIcon.vue';
 import FavoriteStar from './FavoriteStar.vue';
 import SceneLibrarySandbox from './SceneLibrarySandbox.vue';
@@ -21,6 +22,7 @@ import type { ViewerRec } from '../stores/viewer';
 
 const store = useViewerStore();
 const qc = useQcListStore();
+const imageRefresh = useImageRefreshStore();
 const layersOpen = ref(false);
 
 const favPulseKey = ref(0);
@@ -86,6 +88,9 @@ const undoTitle = computed(() => {
   if (baking.value) return bakeHint;
   return store.canUndo ? `撤回上一次操作：${store.undoLabel}` : '没有可撤回的列表操作';
 });
+const refreshTitle = computed(() => baking.value ? bakeHint
+  : store.refreshingCards ? '正在刷新影像标签'
+  : '刷新影像标签并清除失效卡片');
 function toggleFavorite(): void {
   store.toggleFavorite();
   favPulseKey.value++;
@@ -169,6 +174,12 @@ function toggleFavorite(): void {
       >
         <AppIcon name="undo" :size="16" />
       </button>
+      <button type="button" class="ft-btn ft-refresh" data-e2e="ft-refresh"
+        :disabled="baking || store.refreshingCards || !store.recs.length"
+        :aria-busy="store.refreshingCards" :aria-label="refreshTitle" :title="refreshTitle"
+        @click="imageRefresh.refreshCards(() => !baking)">
+        <AppIcon name="refresh-cw" :size="16" />
+      </button>
       <span class="ft-separator" aria-hidden="true"></span>
       <button type="button" class="ft-btn ft-annotations"
               :class="{ 'annotations-visible': store.overlayMasterVisible }"
@@ -210,6 +221,8 @@ function toggleFavorite(): void {
 /* 三层阴影：近处细而清（1px）、中层过渡（4px）、远处更淡更大（12px）。 */
 .ft-pill {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   align-items: center;
   gap: 4px;
   padding: 4px;
@@ -257,6 +270,10 @@ function toggleFavorite(): void {
   border-color: var(--accent-1);
 }
 .ft-btn:disabled { opacity: .4; cursor: default; }
+@media (prefers-reduced-motion: no-preference) {
+  .ft-refresh[aria-busy="true"] :deep(.app-icon) { animation: ft-rotate .9s linear infinite; }
+  @keyframes ft-rotate { to { transform: rotate(360deg); } }
+}
 .ft-separator{flex:none;width:1px;height:16px;margin:0 3px;background:var(--line,#d8e4df)}
 .ft-btn.ft-annotations{width:32px;height:32px;flex:none;background:var(--surface-2);transition:background-color 150ms,border-color 150ms}
 .ft-btn.ft-annotations.annotations-visible{background:var(--tb-active-bg);border-color:var(--tb-active-border)}

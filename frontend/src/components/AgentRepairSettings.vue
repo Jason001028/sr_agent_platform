@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
-import { agentRepairSettings as settings, MASK_DRAW_NOTES, repairSurfaceScope } from '../lib/agentRepairSettings';
+import { agentRepairSettings as settings, MASK_DRAW_NOTES } from '../lib/agentRepairSettings';
 import LayerSwitch from './LayerSwitch.vue';
 import AppIcon from './AppIcon.vue';
-import RepairScopeSwitch from './RepairScopeSwitch.vue';
 const open=ref(false),root=ref<HTMLElement|null>(null),trigger=ref<HTMLButtonElement|null>(null);
 const strategyNote=computed(()=>MASK_DRAW_NOTES[settings.value.mask_draw_strategy]);
 const panel=ref<HTMLElement|null>(null),position=ref({left:'0px',top:'0px'});
@@ -33,7 +32,6 @@ onBeforeUnmount(()=>document.removeEventListener('pointerdown',outside));
       <button class="setting-row" type="button" role="switch" :aria-checked="settings.auto_approve_mask" data-e2e="agent-auto-approve-mask" @click="settings.auto_approve_mask=!settings.auto_approve_mask">
         <span><b>自动绘制免复核</b><small>开启时，自动生成的掩码通过校验后继续修复；关闭后逐区复核掩码</small></span><LayerSwitch :selected="settings.auto_approve_mask" />
       </button>
-      <RepairScopeSwitch v-model="repairSurfaceScope" />
       <div v-if="settings.water_only" class="method-row">
         <label for="agent-water-safety">岸线安全距离（PAN 像素）</label>
         <select id="agent-water-safety" v-model.number="settings.water_safety_px">

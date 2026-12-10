@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, useId } from 'vue';
 import type { RepairSurfaceScope } from '../lib/agentRepairSettings';
+import AppIcon from './AppIcon.vue';
 
 const options = [
-  { value: 'water', label: '仅修复水面' },
-  { value: 'land', label: '仅修复地物' },
-  { value: 'both', label: '二者兼顾' },
+  { value: 'water', label: '仅修复水面', icon: 'waves-horizontal' },
+  { value: 'land', label: '仅修复地物', icon: 'mountain-snow' },
+  { value: 'both', label: '二者兼顾', icon: 'layers' },
 ] as const;
 const scope = defineModel<RepairSurfaceScope>({ required: true });
 const id = useId();
@@ -15,12 +16,15 @@ const coast = 'M127 -2 C137 6 154 10 148 20 C143 28 120 31 128 42 C135 51 156 48
 
 <template>
   <fieldset class="scope" :data-scope="scope">
-    <legend>修复范围</legend>
+    <legend>自动修复范围</legend>
     <div class="scope-track" :style="{ '--scope-index': selectedIndex }">
       <span class="scope-thumb" aria-hidden="true" />
       <label v-for="option in options" :key="option.value" class="scope-option">
         <input v-model="scope" type="radio" :name="id" :value="option.value">
-        <span class="scope-label">{{ option.label }}</span>
+        <span class="scope-label">
+          <AppIcon :name="option.icon" :size="14" tint />
+          {{ option.label }}
+        </span>
       </label>
     </div>
     <svg class="scope-map" viewBox="0 0 280 80" preserveAspectRatio="none" aria-hidden="true" focusable="false">
@@ -102,6 +106,7 @@ const coast = 'M127 -2 C137 6 154 10 148 20 C143 28 120 31 128 42 C135 51 156 48
   display: flex;
   align-items: center;
   justify-content: center;
+  gap: 4px;
   min-height: 34px;
   border-radius: 5px;
   color: #223b31;

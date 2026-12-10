@@ -280,7 +280,6 @@ _RECOMMENDATIONS = {
     'structure_misalignment': 'review_registration_or_sr_inference',
     'edge_duplication': 'review_registration_or_sr_inference',
     'coverage_gap': 'review_candidate_and_mask_geometry',
-    'seam_artifact': 'review_mask_boundary_and_radiometry',
     'radiometric_bias': 'review_radiometric_match',
     'contrast_mismatch': 'review_radiometric_match',
     'oversharpening': 'review_sr_inference_and_noise',
@@ -322,6 +321,7 @@ def _interpret(result):
             findings.append('blur_regression')
             regressions.append('blur_regression')
         improved |= width['delta'] < -width_limit and not oversharp
+    # Keep boundary measurements as evidence without turning them into QC findings.
     seam = result.get('seam')
     if seam and (seam['longest_run_px'] >= 8 or
                  (seam['longest_run_px'] >= 4 and seam['new_jump_p95_dn'] > seam['tolerance_dn'])):
@@ -329,8 +329,6 @@ def _interpret(result):
         seam['interpretation'] = ('dark_seam' if step is not None and step < -seam['tolerance_dn'] else
                                   'bright_seam' if step is not None and step > seam['tolerance_dn'] else
                                   'local_gradient_change')
-        findings.append('seam_artifact')
-        regressions.append('seam_artifact')
     elif seam:
         seam['interpretation'] = 'no_new_continuous_jump'
     shift = result.get('shift_yx') or (result.get('structure') or {}).get('shift_yx')

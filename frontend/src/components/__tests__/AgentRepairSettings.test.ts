@@ -34,28 +34,21 @@ it('opens one compact panel, saves switches and chooses the inspection instructi
  panel.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await nextTick();
  expect(root.querySelector('button')!.getAttribute('aria-expanded')).toBe('false');
 });
-it('shares the three scope positions and saves the PAN shoreline distance',async()=>{
+it('saves the PAN shoreline distance when the shared scope selects water',async()=>{
+ const saved=()=>JSON.parse(localStorage.getItem(AGENT_REPAIR_SETTINGS_KEY)!);
+ repairSurfaceScope.value='water';await nextTick();
  const trigger=root.querySelector<HTMLButtonElement>('button')!;
  trigger.click();await nextTick();
- const radio=(value:string)=>document.querySelector<HTMLInputElement>(`.scope input[value="${value}"]`)!;
- const saved=()=>JSON.parse(localStorage.getItem(AGENT_REPAIR_SETTINGS_KEY)!);
- expect(radio('both').checked).toBe(true);
- expect(document.querySelector('#agent-water-safety')).toBeNull();
- radio('water').click();await nextTick();
  expect(saved()).toMatchObject({water_only:true,require_mss_land:false});
- expect(document.querySelector('.scope')?.getAttribute('data-scope')).toBe('water');
  const distance=document.querySelector<HTMLSelectElement>('#agent-water-safety')!;
  expect(distance.value).toBe('2');
  distance.value='4';distance.dispatchEvent(new Event('change'));await nextTick();
  expect(saved()).toMatchObject({water_only:true,water_safety_px:4});
  repairSurfaceScope.value='land';await nextTick();
- expect(radio('land').checked).toBe(true);
  expect(saved()).toMatchObject({water_only:false,require_mss_land:true,water_safety_px:4});
- trigger.click();await nextTick();trigger.click();await nextTick();
- expect(radio('land').checked).toBe(true);
- radio('both').click();await nextTick();
+ expect(document.querySelector('#agent-water-safety')).toBeNull();
+ repairSurfaceScope.value='both';await nextTick();
  expect(saved()).toMatchObject({water_only:false,require_mss_land:false});
- expect(radio('both').checked).toBe(true);
 });
 it('defaults the mask drawing strategy to balanced and persists a change',async()=>{
  root.querySelector<HTMLButtonElement>('button')!.click();await nextTick();

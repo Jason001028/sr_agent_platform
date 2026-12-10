@@ -72,8 +72,8 @@ def disk_url_prefix() -> str:
     return os.environ.get("SR_DISK_URL_PREFIX", _DISK_URL_PREFIX)
 
 
-def ensure_within(path: Union[str, Path], root: Path) -> Path:
-    """Validate an absolute candidate path is a file under the whitelist root.
+def ensure_within(path: Union[str, Path], root: Path, *, require_file: bool = True) -> Path:
+    """Validate an absolute candidate path under the whitelist root.
 
     Resolves symlinks (../ 与链接逃逸都过不了 realpath 比较)。Raise
     PathDeniedError otherwise.
@@ -87,7 +87,7 @@ def ensure_within(path: Union[str, Path], root: Path) -> Path:
         raise PathDeniedError("仅接受绝对路径")
     if not _is_within(p, root):
         raise PathDeniedError("路径在白名单之外")
-    if not p.is_file():
+    if require_file and not p.is_file():
         raise PathDeniedError("场景文件不存在")
     return p
 
@@ -117,7 +117,7 @@ def scene_id_abs(abs_path: Union[str, Path]) -> str:
 
 
 def scene_id_to_abs(id_token: str, root: Optional[Path] = None, *,
-                    allow_preview: bool = False) -> Path:
+                    allow_preview: bool = False, require_file: bool = True) -> Path:
     """Resolve an opaque scene id to a whitelisted absolute file path.
 
     两种形态都吃：`~` 前缀 = 绝对路径（走 pathguard 前缀白名单），其余 =
@@ -126,6 +126,8 @@ def scene_id_to_abs(id_token: str, root: Optional[Path] = None, *,
     ``allow_preview=True`` 时，`~` 形态额外接受 `SR_PREVIEW_ROOTS` 之下的路径
     （盘阵外的只读预览源）。**只有查看链路传它** —— 提交、掩码、siblings、清除
     缓存、隐藏仍走默认值，盘阵外的一张 TIFF 换不来那些业务权限。
+
+    ``require_file=False`` 供卡片状态核对使用，路径校验后由调用方区分缺失和访问失败。
     """
     if id_token.startswith(_ABS_ID_PREFIX):
         body = id_token[len(_ABS_ID_PREFIX):]
@@ -139,7 +141,7 @@ def scene_id_to_abs(id_token: str, root: Optional[Path] = None, *,
         if not Path(posix).is_absolute():
             raise PathDeniedError("无效场景 id（非绝对路径）")
         checker = ensure_preview_allowed if allow_preview else ensure_allowed
-        return checker(posix, kind="file")
+        return checker(posix, kind="file" if require_file else "any")
 
     if root is None:
         raise PathDeniedError("盘阵根未配置（SR_SCENES_ROOT）")
@@ -150,7 +152,7 @@ def scene_id_to_abs(id_token: str, root: Optional[Path] = None, *,
         raise PathDeniedError(f"无效场景 id：{e}") from e
     if ".." in rel.split("/"):
         raise PathDeniedError("场景 id 含路径穿越")
-    abs_path = ensure_within(root / rel, root)
+    abs_path = ensure_within(root / rel, root, require_file=require_file)
     return abs_path
 
 

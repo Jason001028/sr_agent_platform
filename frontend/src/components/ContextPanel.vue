@@ -11,7 +11,7 @@
  * 再恢复用户此前的手动状态。localStorage 的 key 与默认值一字未改（见
  * stores/viewer.ts 的 readCtxRailOpen），老用户体验不变。
  */
-import { computed, nextTick, ref, watch, onMounted, onBeforeUnmount } from 'vue';
+import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue';
 import { useViewerStore } from '../stores/viewer';
 import AgentChatTab from './AgentChatTab.vue';
 import AgentBotIcon from './AgentBotIcon.vue';
@@ -25,19 +25,11 @@ const store = useViewerStore();
 const chat = useChatStore();
 const batch = useBatchGoalStore();
 type CtxTab = 'roi' | 'agent';
-function readTab(): CtxTab {
-  try {
-    const saved = localStorage.getItem('sr.viewer.ctxTab');
-    return saved === 'roi' || saved === 'batch' ? 'roi' : 'agent';
-  } catch { return 'agent'; }
-}
-const tab = ref<CtxTab>(readTab());
+/** 刷新页面一律回到 Agent：页签选择不再跨刷新持久化。 */
+const tab = ref<CtxTab>('agent');
 function openAnnotationConversation(){tab.value='agent';}
 onMounted(()=>window.addEventListener('annotation-conversation',openAnnotationConversation));
 onBeforeUnmount(()=>window.removeEventListener('annotation-conversation',openAnnotationConversation));
-watch(tab, value => {
-  try { localStorage.setItem('sr.viewer.ctxTab', value); } catch { /* Optional persistence. */ }
-});
 const shownTab = tab;
 function openBatchTask() { tab.value = 'roi'; store.setCtxRailOpen(true); }
 function openBatchAgent() { tab.value = 'agent'; store.setCtxRailOpen(true); }
@@ -54,17 +46,6 @@ const collapsed = computed({
 const railToggle = ref<HTMLButtonElement>();
 const rail = ref<HTMLElement>();
 useSidebarMotion(rail, () => collapsed.value);
-async function showDiffCandidates(action: 'refine' | 'select') {
-  tab.value = 'roi';
-  store.setCtxRailOpen(true);
-  await nextTick();
-  const candidates = rail.value?.querySelector<HTMLElement>('.diff-cand');
-  const control = candidates?.querySelector<HTMLElement>(action === 'refine'
-    ? '[data-diff-refine]:enabled' : '[data-diff-select]:enabled') ?? candidates;
-  control?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  control?.focus({ preventScroll: true });
-}
-defineExpose({ showDiffCandidates });
 watch(collapsed, value => {
   if (value && rail.value?.contains(document.activeElement)) railToggle.value?.focus();
 });

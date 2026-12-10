@@ -7,7 +7,7 @@
  * 轮廓+简化、魔棒自适应生长/边缘屏障、buildTiff 产物结构。
  */
 import { describe, it, expect } from 'vitest';
-import MaskGen, { mergeConnectedGen } from '../maskgen.js';
+import MaskGen, { mergeConnectedGen, mergeOverlappingMasks, rasterRows, sameMaskCoverage } from '../maskgen.js';
 import type { Poly } from '../maskgen.js';
 import pako from '../../vendor/pako.min.js';
 
@@ -28,6 +28,33 @@ function countOnes(m: Uint8Array): number {
 }
 
 const SQ: Poly = [[2, 2], [7, 2], [7, 7], [2, 7]];   // 方形 [2,2]..[7,7] 边界含入 6×6
+
+it('merges nearby masks locally and retains a distant mask by identity', async () => {
+  const overlap: Poly = SQ.map(([x, y]) => [x + 3, y]);
+  const distant: Poly = SQ.map(([x, y]) => [x + 30_000, y + 30_000]);
+  let checks = 0;
+  const result = await mergeOverlappingMasks([SQ, overlap, distant], 32_768, 32_768, (original, merged) => {
+    expect(original).toEqual([SQ, overlap]);
+    checks++;
+    return sameMaskCoverage(32_768, 32_768, original, merged);
+  });
+  expect(checks).toBe(1);
+  expect(result).toHaveLength(2);
+  expect(result[1]).toBe(distant);
+});
+
+it('exports water pixels by row, including a hole and a one-pixel pool', async () => {
+  const water: Poly = [[0, 0], [5, 0], [5, 3], [0, 3]];
+  water.water = { width: 6, height: 4, bounds: [0, 0, 5, 3], pixels: 9, center: [2, 1],
+    rows: [[0, 3], [0, 0, 3, 3], [0, 1], [5, 5]],
+    sourceRevision: 'source-v1', waterRevision: 'water-v1', radius: 2 };
+  const rows: number[][] = [];
+  await rasterRows(6, 4, [water], {
+    batch: 1, feed: chunk => { rows.push(Array.from(chunk, x => x ? 1 : 0)); },
+  });
+  expect(rows).toEqual([[1, 1, 1, 1, 0, 0], [1, 0, 0, 1, 0, 0], [1, 1, 0, 0, 0, 0], [0, 0, 0, 0, 0, 1]]);
+  expect(MaskGen.buildMaskTxt(6, 4, [water])).toContain('1,2.00,1.00');
+});
 
 describe('polygonCentroid', () => {
   it('三角形', () => {

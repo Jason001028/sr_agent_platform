@@ -28,7 +28,7 @@ vi.mock('../../lib/mssWater', () => ({
   checkPanLand: (...args: unknown[]) => mocks.checkLand(...args),
 }));
 
-import { useDiffStore } from '../diff';
+import { AUTO_DRAW_ANIMATION_MS, useDiffStore } from '../diff';
 import { agentRepairSettings, DEFAULT_AGENT_REPAIR_SETTINGS } from '../../lib/agentRepairSettings';
 import type { DiffResult } from '../../lib/diffLocate';
 import { thumbToOrig } from '../../lib/viewMath';
@@ -371,6 +371,7 @@ function configureAutoViewer() {
   v.enterDraw = vi.fn(() => { v.drawMode = true; });
   v.showToast = vi.fn();
   v.addMaskPolygonBatch = vi.fn(() => true);
+  v.setWaterSelection = vi.fn(() => true);
   v.getRois = vi.fn(() => []);
   mocks.siblings.mockImplementation(async () => ({ items: v.recs.map((r: any) => ({
     id:r.sceneId, exists:true, srcRev:r.srcRev, W:r.W, H:r.H, kind:r.stageKind, tourIdentity:r.tourIdentity,
@@ -502,36 +503,45 @@ describe('automatic polygon staging and identity isolation', () => {
     expect(result.autoDiff.parameter_version).toBe('water-intersection-v1');
   });
 
-  it('draws whole-scene MSS water without a difference result and commits only after review', async () => {
+  it('commits one whole-scene MSS water selection even with drawing approval enabled', async () => {
     configureAutoViewer();
     const d = useDiffStore();
     const v = mocks.viewer;
     agentRepairSettings.value.water_only = true;
+    d.setAutoDrawApproval(true);
     vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
+    const { W, H } = v.recs[0];
+    const selection = { width: W, height: H, bounds: [2, 2, 8, 2], pixels: 7, center: [5, 2],
+      rows: Array.from({ length: H }, (_, y) => y === 2 ? [2, 8] : []) };
     mocks.clip.mockResolvedValue({ policy: 'water-intersection-v1', water_revision: 'mask-v1',
-      validation_asset: 'water.tif', polygons: [{ candidate: 0, points: [[2, 2], [22, 2], [22, 22], [2, 22]] }] });
+      validation_asset: 'water.tif', selection });
     expect(d.result).toBeNull();
     expect(d.autoDrawReason).toBe('');
     expect(await d.autoDraw()).toBe(true);
     expect(mocks.api).not.toHaveBeenCalled();
     expect(mocks.clip.mock.calls[0].slice(3, 6)).toEqual([null, 2, false]);
-    expect(d.autoDrawing?.reviewing).toBe(true);
+    expect(d.autoDrawing).toBeNull();
     expect(v.addMaskPolygonBatch).not.toHaveBeenCalled();
-    await d.reviewAutoRegion(d.autoDrawing!.polygons[0].autoDiff!.region_id, 'approved');
-    expect(v.addMaskPolygonBatch.mock.calls[0][2]).toBe('water:mask-v1:2');
+    expect(v.setWaterSelection).toHaveBeenCalledExactlyOnceWith(v.activeId,
+      { ...selection, sourceRevision: 'v1', waterRevision: 'mask-v1', radius: 2 });
     expect(mocks.checkWater.mock.calls.at(-1)?.[4]).toBe('water.tif');
   });
 
-  it.each(['unaligned', 'empty', 'changed'])('never draws unverified water candidates (%s)', async reason => {
+  it.each(['unaligned', 'empty', 'changed'])('never commits an unavailable whole-scene water selection (%s)', async reason => {
     const d = await readyAuto();
     const v = mocks.viewer;
     agentRepairSettings.value.water_only = true;
     vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
+    const { W, H } = v.recs[0];
+    const selection = { width: W, height: H, bounds: [2, 2, 8, 2], pixels: 7, center: [5, 2],
+      rows: Array.from({ length: H }, (_, y) => y === 2 ? [2, 8] : []) };
     mocks.clip.mockResolvedValue({ policy: 'water-intersection-v1', water_revision: 'mask-v1',
-      polygons: reason === 'empty' ? [] : [{ candidate: 0, points: [[6, 6], [10, 6], [10, 10], [6, 10]] }] });
+      selection: reason === 'empty' ? null : selection });
     if (reason === 'unaligned') mocks.clip.mockRejectedValue(new Error('PAN 水体掩码未对齐'));
     if (reason === 'changed') mocks.checkWater.mockRejectedValue(new Error('PAN 水体掩码已变更'));
     expect(await d.autoDraw()).toBe(false);
+    expect(v.setWaterSelection).not.toHaveBeenCalled();
+    if (reason === 'changed') expect(mocks.checkWater).toHaveBeenCalled();
     expect(v.addMaskPolygonBatch).not.toHaveBeenCalled();
     expect(v.showToast).toHaveBeenCalled();
   });
@@ -597,7 +607,7 @@ describe('automatic polygon staging and identity isolation', () => {
     expect(d.autoDrawing?.polygons).toHaveLength(1);
     expect(mocks.viewer.addMaskPolygonBatch).not.toHaveBeenCalled();
     expect(await d.autoDraw()).toBe(false); // double click
-    await vi.advanceTimersByTimeAsync(3200);
+    await vi.advanceTimersByTimeAsync(AUTO_DRAW_ANIMATION_MS);
     expect(await pending).toBe(true);
     expect(d.autoDrawing).toBeNull();
     expect(d.notice).toContain('自动绘制完成');
@@ -654,7 +664,7 @@ describe('automatic polygon staging and identity isolation', () => {
       if (action === 'cancel') d.cancelAutoDraw();
       if (action === 'draft') mocks.viewer.pendingPts = [[3, 3]];
       if (action === 'reanalyze') await d.analyze();
-      await vi.advanceTimersByTimeAsync(3200);
+      await vi.advanceTimersByTimeAsync(AUTO_DRAW_ANIMATION_MS);
       expect(await pending).toBe(false);
       expect(mocks.viewer.addMaskPolygonBatch).not.toHaveBeenCalled();
     });
@@ -720,7 +730,7 @@ describe('automatic polygon staging and identity isolation', () => {
     vi.useFakeTimers();
     const pending=d.autoDraw(); await Promise.resolve(); await Promise.resolve();
     mocks.siblings.mockResolvedValueOnce({ items:[] });
-    await vi.advanceTimersByTimeAsync(3200);
+    await vi.advanceTimersByTimeAsync(AUTO_DRAW_ANIMATION_MS);
     expect(await pending).toBe(false);
     expect(mocks.viewer.addMaskPolygonBatch).not.toHaveBeenCalled();
   });
@@ -774,13 +784,13 @@ describe('automatic polygon staging and identity isolation', () => {
     const first=d.autoDraw(); await Promise.resolve(); await Promise.resolve();
     let release!: (value: unknown) => void;
     mocks.siblings.mockImplementationOnce(() => new Promise(r => { release=r; }));
-    await vi.advanceTimersByTimeAsync(3200); // old commit is waiting for server
+    await vi.advanceTimersByTimeAsync(AUTO_DRAW_ANIMATION_MS); // old commit is waiting for server
     d.cancelAutoDraw(); expect(await first).toBe(false);
     const second=d.autoDraw(); await Promise.resolve(); await Promise.resolve();
     expect(d.autoDrawing).not.toBeNull();
     release({ items:[] }); await Promise.resolve(); await Promise.resolve();
     expect(d.autoDrawing).not.toBeNull();
-    await vi.advanceTimersByTimeAsync(3200);
+    await vi.advanceTimersByTimeAsync(AUTO_DRAW_ANIMATION_MS);
     expect(await second).toBe(true);
     expect(mocks.viewer.addMaskPolygonBatch).toHaveBeenCalledTimes(1);
   });
@@ -800,6 +810,37 @@ describe('automatic polygon staging and identity isolation', () => {
 });
 
 describe('diff store — 请求与结果身份', () => {
+  it('recalls each image’s quick check and distinguishes zero from no result', async () => {
+    const viewer = mocks.viewer;
+    const diff = useDiffStore();
+    diff.method = 'absdiff';
+    diff.aId = 1;
+    diff.bId = 2;
+    mocks.api.mockResolvedValueOnce(fakeResult({
+      candidateDistribution: [[8, 8, 120]], truncated: true,
+      regionAccounting: { connected: 120, eligible: 120, filtered_min_area: 0 },
+    }));
+    expect(await diff.analyze()).toBe(true);
+    expect(diff.activeQuickCheck).toMatchObject({ total: 120, points: [[0.25, 0.25, 120]] });
+    await viewer.activate(2);
+    expect(diff.activeQuickCheck?.total).toBe(120);
+    await viewer.activate(3);
+    expect(diff.activeQuickCheck).toBeUndefined();
+
+    diff.aId = 2;
+    diff.bId = 3;
+    mocks.api.mockResolvedValueOnce(fakeResult({
+      imageA: { ...fakeResult().imageA, id: 2 }, imageB: { ...fakeResult().imageB, id: 3 }, regions: [],
+    }));
+    expect(await diff.analyze()).toBe(true);
+    expect(diff.activeQuickCheck?.total).toBe(0);
+    await viewer.activate(1);
+    expect(diff.activeQuickCheck?.total).toBe(120);
+    viewer.recs[0].srcRev = 'v2';
+    expect(diff.activeQuickCheck).toBeUndefined();
+    expect(mocks.api).toHaveBeenCalledTimes(2);
+  });
+
   it('analyzes proportional PAN/NOSR at different resolutions without tour certificates', async () => {
     const viewer = mocks.viewer;
     viewer.recs[0].tourIdentity = undefined;
@@ -838,6 +879,26 @@ describe('diff store — 请求与结果身份', () => {
     expect(await diff.analyze()).toBe(true);
     expect(diff.result).not.toBeNull();
     expect(diff.stale).toBe(false);
+  });
+
+  it('aborts SSIM source ROI and keeps the overview when the response arrives late', async () => {
+    const diff = useDiffStore();
+    diff.aId = 1;
+    diff.bId = 2;
+    mocks.api.mockResolvedValueOnce(fakeResult({ method: 'ssim' }));
+    expect(await diff.analyze()).toBe(true);
+    const overview = diff.result!;
+    let finish!: (result: DiffResult) => void;
+    mocks.api.mockReturnValueOnce(new Promise<DiffResult>(resolve => { finish = resolve; }));
+    const pending = diff.refineRegion(overview.regions[0].id);
+    const [, request, signal] = mocks.api.mock.calls.at(-1)!;
+    expect(request.precision).toBe('source-roi');
+    diff.cancelAnalysis();
+    expect(signal.aborted).toBe(true);
+    finish(fakeResult({ method: 'ssim', source: 'source-roi' }));
+    expect(await pending).toBe(false);
+    expect(diff.result).toBe(overview);
+    expect(diff.busy).toBe(false);
   });
 
   it('discards a response when the pair pixels were reloaded in flight', async () => {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import type { ActivityGroup } from '../lib/agentActivity';
+import type { ActivityGroup, ActivityStep } from '../lib/agentActivity';
 import { activityDisclosure, setActivityDisclosure } from '../lib/activityDisclosure';
 import AgentActivityStep from './AgentActivityStep.vue';
 const props = defineProps<{ group: ActivityGroup; sessionKey?: string | null; developerMode?: boolean; keepLatest?: boolean; expandedByDefault?: boolean }>();
@@ -25,27 +25,35 @@ const heading = computed(() => [
   running.value.length && `${running.value.length} 项执行中`,
 ].filter(Boolean).join(' · '));
 function toggle() { setActivityDisclosure(identity.value,!expanded.value); }
+function isVisible(step: ActivityStep) {
+  if (single.value || expanded.value) return true;
+  if (step.state === 'failed') return false;
+  return step.state !== 'success' || !!step.attention
+    || !!(props.keepLatest && !failed.value && !step.inspectionProgress
+      && preference.value !== false && step === props.group.steps.at(-1));
+}
 </script>
 <template>
   <section class="activity-timeline agent-trace" aria-label="工具调用记录" :data-group="group.key">
     <div v-if="!single" class="group-header">
-      <button type="button" class="group-toggle" :aria-expanded="expanded" @click="toggle">
-        <span class="trace-node" :class="{ active: running.length > 0, issue: group.hasIssue ?? Boolean(failed || interrupted || deferred || attention.length) }" aria-hidden="true"></span><span>{{ heading }}</span>
+      <button type="button" class="group-toggle trace-row" :aria-expanded="expanded" @click="toggle">
+        <span class="trace-node" :class="{ active: running.length > 0, issue: group.hasIssue ?? Boolean(failed || interrupted || deferred || attention.length) }" aria-hidden="true"></span>
+        <span class="group-label" :title="heading">{{ heading }}</span>
         <span class="chevron" :class="{ expanded }" aria-hidden="true">›</span>
       </button>
     </div>
     <ol class="steps">
       <AgentActivityStep v-for="step in group.steps" :key="step.key" :step="step" :developer-mode="developerMode"
-        :hidden="!(single || expanded || step.state !== 'success' || step.attention || keepLatest && !step.inspectionProgress && preference !== false && step === group.steps.at(-1))" />
+        :visible="isVisible(step)" />
     </ol>
   </section>
 </template>
 <style scoped>
 .activity-timeline { min-width:0; max-width:100%; margin:4px 0; font-size:12px; color:var(--ink-sub); }
 .group-header { display:flex; align-items:center; flex-wrap:wrap; column-gap:8px; }
-.group-toggle { display:flex; align-items:center; gap:8px; min-height:28px; padding:0; border:0; background:none; color:var(--ink-sub); font:inherit; cursor:pointer; max-width:100%; text-align:left; }
-.chevron { width:14px; flex:0 0 14px; font-size:18px; text-align:center; color:var(--ink-faint); transition:transform 180ms ease; } .chevron.expanded { transform:rotate(90deg); }
+.group-toggle { display:flex; align-items:center; gap:8px; padding:0; border:0; background:none; color:var(--ink-sub); font:inherit; cursor:pointer; max-width:100%; text-align:left; }
+.group-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.chevron { width:14px; flex:0 0 14px; font-size:18px; text-align:center; color:var(--ink-faint); transition:transform var(--motion-live) var(--ease-enter); } .chevron.expanded { transform:rotate(90deg); }
 .steps { position:relative; padding:0; margin:0; min-height:0; list-style:none; }
 .group-toggle:focus-visible { outline:2px solid var(--tb-focus); outline-offset:3px; border-radius:3px; }
-@media(prefers-reduced-motion:reduce) { * { transition:none!important; } }
 </style>

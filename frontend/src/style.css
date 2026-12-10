@@ -27,6 +27,7 @@
   --accent-soft: #E3F1EF;             /* 青绿选中浅底 */
   --accent-deep: #1E7B78;             /* 青绿面上的深文字/可读青绿 */
   --accent-ink: #2C8F8B;              /* 强调文字（青绿里更沉的一档） */
+  --quick-check-marker: var(--accent-deep);
 
   /* ---- Deep Forest × Mist White（2026-10-23）：顶部两层导航各用一套语义 token ----
      品牌主导航（深松绿纯色）与影像工具栏（雾白浅底）是**两层不同**的结构带，
@@ -302,10 +303,16 @@ body {
 
 /* 动效只服务于状态反馈；用户明确关闭动画时，布局和提示立即到位，
    不影响进度数值或加载状态本身。 */
+/* Keep adjacent trace rows flush. Put the transcript spacing on prose and cards. */
+:where([data-agent-transcript] > :not(.agent-message), .agent-message > :not(.agent-trace,.tool-presentation)) {
+  margin-block: calc(var(--agent-message-gap) / 2);
+}
+.repair-closing-anchor:empty{display:none}
 .agent-trace{position:relative;isolation:isolate;font-family:var(--font-sans);font-size:12px;line-height:1.6}
-.agent-trace::before{content:'';position:absolute;z-index:-1;left:6.5px;top:0;bottom:0;width:1px;background:var(--line)}
+.agent-trace::before{content:'';position:absolute;z-index:-1;left:6.5px;top:0;bottom:0;width:1px;background:var(--tb-divider)}
+.trace-row{min-height:36px}
 .trace-node{position:relative;display:inline-grid;place-items:center;width:14px;height:14px;flex:0 0 14px}
-.trace-node::after{content:'';width:7px;height:7px;border-radius:50%;background:var(--ink-faint,#999);box-shadow:0 0 0 3px var(--surface,#fff)}
+.trace-node::after{content:'';width:7px;height:7px;border-radius:50%;background:var(--ink-faint,#999)}
 .trace-node.active::after{background:var(--accent-3,#78bd96)}
 .trace-node.issue::after{background:#b86f60}
 .agent-trace button[aria-expanded]:hover{color:var(--accent-deep)}

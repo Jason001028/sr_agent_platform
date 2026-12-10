@@ -20,7 +20,7 @@ class GeometryConfig:
     excess_review: float = .8
     adjustments: tuple = (0., .5, 1., 1.5)
     max_pixels: int = 4_500_000
-    max_projection_pixels: int = 24_000_000
+    max_projection_pixels: int = 96_000_000
 
 
 CONFIG = GeometryConfig()
@@ -158,7 +158,7 @@ def convex_spans(points, rows):
     return np.floor(left + .5).astype(int), np.ceil(right - .5).astype(int)
 
 
-def verify_export(points, source_height, rasterize, *, config=CONFIG):
+def verify_export(points, source_height, rasterize, *, config=CONFIG, cancel_check=None):
     xmin, xmax = min(p[0] for p in points), max(p[0] for p in points)
     ymin, ymax = min(p[1] for p in points), max(p[1] for p in points)
     width, height = xmax - xmin + 1, ymax - ymin + 1
@@ -166,6 +166,8 @@ def verify_export(points, source_height, rasterize, *, config=CONFIG):
         return "source_export_budget"
     stripe = max(1, min(128, 524288 // width))
     for y in range(ymin, ymax+1, stripe):
+        if cancel_check:
+            cancel_check()
         count = min(stripe, ymax-y+1)
         rows = np.arange(y, y+count)
         left, right = convex_spans(points, rows)

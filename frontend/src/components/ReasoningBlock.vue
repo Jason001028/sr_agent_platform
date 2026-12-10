@@ -5,8 +5,8 @@
  * 只服务当前回合：思考内容不落库，刷新 / 切会话后自然消失（见 api-contract §3.2）。
  *
  * 运行中显示「深度思考中」与三点呼吸；`phase` 离开 `thinking` → streaming
- * 结束即为一个思考阶段，上报真实耗时。完成后自动收起为低对比度灰绿色标题，
- * 用户可手动展开查看已有推理；连续短阶段由 `reasoningTrace.ts` 合并成
+ * 结束即为一个思考阶段，上报真实耗时。标题默认收起，用户可手动展开查看已有推理；
+ * 连续短阶段由 `reasoningTrace.ts` 合并成
  * 「已完成 N 段思考 · 累计 X 秒」。原始推理不再只限开发者模式。
  */
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
@@ -15,7 +15,6 @@ import type { ReasoningTiming } from '../lib/reasoningTrace.js';
 
 const props = defineProps<{
   text: string;
-  expandedByDefault?: boolean;
   activity?: string;
   streaming?: boolean;
   phase?: ChatPhase | null;
@@ -29,10 +28,8 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ timing: [value: ReasoningTiming] }>();
 
-const open = ref(!!props.expandedByDefault);
+const open = ref(false);
 const bodyEl = ref<HTMLElement | null>(null);
-/** 用户手动点过之后，定稿时不再自动收起。 */
-let userToggled = false;
 
 const thinkingActive = computed(() =>
   Boolean(props.streaming && (props.phase === 'thinking' || props.phase == null)));
@@ -103,22 +100,14 @@ watch(() => props.text, async () => {
   if (stick && bodyEl.value) bodyEl.value.scrollTop = bodyEl.value.scrollHeight;
 });
 
-watch(thinkingActive, (now, before) => {
-  if (before && !now && !userToggled && !props.expandedByDefault) open.value = false;
-});
-watch(() => props.expandedByDefault, expanded => {
-  if (expanded && !userToggled) open.value = true;
-});
-
 function toggle(): void {
-  userToggled = true;
   open.value = !open.value;
 }
 </script>
 
 <template>
   <div class="reason agent-trace" :class="thinkingActive ? 'running' : 'done'">
-    <button type="button" class="reason-toggle" :aria-expanded="open"
+    <button type="button" class="reason-toggle trace-row" :aria-expanded="open" :disabled="!text"
             :title="thinkingActive && activity ? activity : undefined" @click="toggle">
       <span class="trace-node" :class="{active:thinkingActive, 'completed-thought': !thinkingActive}" aria-hidden="true"></span>
       <span class="reason-title">{{ title }}</span>
@@ -135,19 +124,17 @@ function toggle(): void {
 <style scoped>
 .reason {
   max-width: 94%;
-  margin-bottom: 6px;          /* 与同一回合的正文气泡留缝（同属一条 assistant 消息） */
   border: 0;
   border-radius: 0;
   background: transparent;
   overflow: hidden;
 }
 .reason-toggle {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 8px;
   max-width: 100%;
   padding: 0;
-  min-height: 28px;
   border: 0;
   background: none;
   font: inherit;
@@ -174,7 +161,6 @@ function toggle(): void {
   transition: color var(--motion-hover) var(--ease-standard);
 }
 .reason.running .reason-title { color: var(--accent-deep); }
-.completed-thought::after { background: var(--ink-faint, #999); box-shadow: none; }
 .reason-body {
   margin: 0;
   padding: 4px 10px 7px 18px;

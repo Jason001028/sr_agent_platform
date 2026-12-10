@@ -24,7 +24,6 @@ export interface ReasoningTiming {
 }
 
 export interface ReasoningView {
-  expandedByDefault?: boolean;
   text: string;
   streaming: boolean;
   phase: ChatPhase | null;
@@ -50,7 +49,7 @@ export function reasoningViews(
   const views = new Map<number, ReasoningView>();
   let run: number[] = [];
 
-  const single = (index: number, expandedByDefault = false): void => {
+  const single = (index: number): void => {
     const timing = timings[keys[index]];
     views.set(index, {
       text: messages[index].reasoning ?? '',
@@ -59,7 +58,6 @@ export function reasoningViews(
       count: timing?.segments ?? 1,
       seconds: timing?.seconds ?? null,
       merged: false,
-      expandedByDefault,
     });
   };
   const shortAndDone = (index: number): boolean => {
@@ -115,10 +113,10 @@ export function reasoningViews(
       flush();
       return;
     }
-    if (message.reasoning) {
+    if (message.reasoning || message.progress?.includes('thinking') || message.streaming && message.phase === 'thinking') {
       if (isRepairTraceTurn(messages, index)) {
         flush();
-        single(index, true);
+        single(index);
         return;
       }
       run.push(index);

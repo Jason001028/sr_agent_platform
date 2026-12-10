@@ -1907,6 +1907,31 @@ class TestMasks(PlatformBase):
         self.assertIn("掩膜".encode("utf-8"), raw)   # 参考格式全角表头
         self.assertIn(b"\r\n", raw)                  # CRLF（read_text 会吞掉）
 
+    def test_bake_water_selection_preserves_holes_and_checks_revision(self):
+        import numpy as np
+        from PIL import Image
+        from backend.services.preview_jpg import scene_dims, source_revision
+
+        client = self.client()
+        row, scene = self._scene_row(client)
+        Image.new("L", (60, 40), 100).save(scene)
+        dims = scene_dims(scene, prefer_tiff=True)
+        width, height = dims["W"], dims["H"]
+        rows = [[] for _ in range(height)]
+        rows[2] = [2, 3, 6, 7]
+        body = {"scene_id": row["id"], "polygons": [], "W": width, "H": height,
+                "water_rows": rows, "water_source_revision": source_revision(scene),
+                "water_revision": "fixture-water"}
+        with mock.patch("backend.services.mss_water.plan_pan_water", return_value=(("fixture-water",), 0)):
+            stale = client.post("/api/masks", json={**body, "water_revision": "stale"})
+            self.assertEqual(stale.status_code, 422, stale.text)
+            response = client.post("/api/masks", json=body)
+        self.assertEqual(response.status_code, 200, response.text)
+        expected = np.zeros((height, width), np.uint8)
+        expected[2, 2:4] = expected[2, 6:8] = 255
+        with Image.open(response.json()["mask_path"]) as mask:
+            np.testing.assert_array_equal(np.asarray(mask), expected)
+
     def test_bake_mask_draft_carries_the_bundle_suffix(self):
         # 预填给队列表单的后缀与提交时将会用到的默认值同源（同一份 SR 配置），
         # 否则操作员看到的和实际产物名会对不上。

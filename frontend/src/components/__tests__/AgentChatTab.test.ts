@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { computed, createApp, h, nextTick, reactive } from 'vue';
-import type { App } from 'vue';
+import { computed, createApp, h, nextTick, reactive, renderSlot } from 'vue';
+import type { App, Slots } from 'vue';
 
 /* 侧舱 Agent tab 的输入区解锁。这里的重点是「没有已加载影像」的场景：点击
  * 质检清单的 Agent协助 后，输入区不该继续被 .at-input-lock 磨砂遮罩盖住。 */
@@ -17,9 +17,19 @@ vi.mock('../GoalClarifications.vue', () => ({ default: { setup: () => () => null
 vi.mock('../AgentRepairPlanCard.vue', () => ({
   default: {
     props: { data: Object },
-    setup(props: { data: { plan_id: string } }, { expose }: { expose: (exposed: object) => void }) {
+    setup(props: { data: { plan_id: string } }, { expose, slots }: {
+      expose: (exposed: object) => void;
+      slots: Slots;
+    }) {
       expose({ taskControl: computed(() => state.control[props.data.plan_id]), togglePause: state.togglePause });
-      return () => h('div', { 'data-plan-id': props.data.plan_id }, '修复计划');
+      return () => [
+        h('div', { 'data-plan-id': props.data.plan_id }, '修复计划'),
+        state.control[props.data.plan_id]?.closing
+          ? renderSlot(slots, 'closing', { text: '本轮修复已停止' }, () => [
+            h('div', { 'data-e2e': 'repair-closing-message' }, '本轮修复已停止'),
+          ])
+          : null,
+      ];
     },
   },
 }));
@@ -58,6 +68,62 @@ beforeEach(() => {
 
 afterEach(() => { app.unmount(); root.remove(); localStorage.removeItem('sr.agent.task-view.v1'); });
 
+it('keeps the same collapsed trace row from thinking phase through preparation', async () => {
+  state.chat.sending = true;
+  state.chat.messages = [
+    { seq: 1, role: 'user', content: '准备修复', repairTrace: true },
+    { seq: null, role: 'assistant', phase: 'thinking', progress: ['thinking'], streaming: true, reasoning: '', content: '' },
+  ];
+  await nextTick();
+  const row = root.querySelector('.reason-toggle');
+  expect(row?.textContent).toContain('深度思考中');
+  expect(row?.getAttribute('aria-expanded')).toBe('false');
+  state.chat.messages[1].phase = 'tool_call';
+  await nextTick();
+  expect(root.querySelector('.reason-toggle')).toBe(row);
+  state.chat.messages[1].reasoning = '准备计划的过程';
+  await nextTick();
+  expect(root.querySelector('.reason-toggle')).toBe(row);
+  state.chat.messages[1].streaming = false;
+  state.chat.messages[1].toolCalls = [{ id: 'p', name: 'prepare_repair', args: {} }];
+  state.chat.activity.pending = [{ id: 'p' }];
+  await nextTick();
+  expect(root.querySelector('.reason-toggle')).toBe(row);
+  expect(root.querySelector('.reason-body')).toBeNull();
+  expect(root.querySelector('.thinking')).toBeNull();
+  expect(root.querySelector('.activity-step')).not.toBeNull();
+});
+
+it('shows the stop notice after repair preparation prose and before the next turn', async () => {
+  state.chat.sending = true;
+  state.control.p = { closing: true };
+  state.chat.messages = [
+    { seq: 1, role: 'user', content: '准备修复' },
+    { seq: 2, role: 'assistant', content: '', toolCalls: [{ id: 'p', name: 'prepare_repair', args: {} }] },
+    { seq: 3, role: 'tool', content: '', toolName: 'prepare_repair', toolCallId: 'p', ok: true,
+      data: { kind: 'repair_plan.v1', plan_id: 'p' } },
+  ];
+  await nextTick();
+  const card = root.querySelector('[data-plan-id=p]')!;
+  expect(card).not.toBeNull();
+  expect(root.querySelector('[data-e2e=repair-closing-message]')).toBeNull();
+  state.chat.messages.push({ seq: 4, role: 'assistant', content: '已经核对修复前的影像。' });
+  await nextTick();
+  expect(root.querySelector('[data-e2e=repair-closing-message]')).toBeNull();
+  state.chat.sending = false;
+  await nextTick();
+  await nextTick();
+  const closing = root.querySelector('[data-e2e=repair-closing-message]')!;
+  const prose = [...root.querySelectorAll('.bubble.assistant')].find(node => node.textContent?.includes('已经核对修复前的影像。'))!;
+  expect(prose.compareDocumentPosition(closing) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(root.querySelector('[data-plan-id=p]')).toBe(card);
+  state.chat.messages.push({ seq: 5, role: 'user', content: '继续追问' });
+  state.chat.sending = true;
+  await nextTick();
+  const next = [...root.querySelectorAll('.bubble.user')].at(-1)!;
+  expect(closing.compareDocumentPosition(next) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
 function handoff(autoSend: boolean): void {
   window.dispatchEvent(new CustomEvent('batch-agent-handoff', { detail: {
     text: '请准备修复计划',
@@ -72,9 +138,10 @@ it('locks the composer while no image is loaded', () => {
   expect(root.querySelector('.at-prompts')).toBeNull();
 });
 
-it('inserts the short GF07 repair draft and keeps user additions before sending', async () => {
+it.each([['JXGF07D03', 'GF07'], ['JL1KF02B04', 'KF02']])(
+  'inserts the short %s repair draft and keeps user additions before sending', async (satellite, series) => {
   const image = { id: 1, name: 'PAN.tif', stageKind: 'input', W: 40, H: 40,
-    sceneId: 'pan', sceneDir: '/scenes/JXGF07D03_scene_PAN', thumb: { width: 40, height: 40 } };
+    sceneId: 'pan', sceneDir: `/scenes/${satellite}_scene_PAN`, thumb: { width: 40, height: 40 } };
   state.viewer.activeRec = image;
   state.viewer.recs = [image];
   state.viewer.recsOrdered = [image];
@@ -86,7 +153,7 @@ it('inserts the short GF07 repair draft and keeps user additions before sending'
   expect(prompt.textContent).toBe('修复并质检');
   prompt.click();
   await nextTick();
-  expect(input.value).toBe('请你开始修复这张GF07图像，最后质检一下修复效果。');
+  expect(input.value).toBe(`请你开始修复这张${series}图像，最后质检一下修复效果。`);
   expect(document.activeElement).toBe(input);
   expect(input.selectionStart).toBe(input.value.length);
   expect(state.chat.send).not.toHaveBeenCalled();

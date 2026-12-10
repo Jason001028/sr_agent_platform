@@ -67,19 +67,15 @@ describe('ReasoningBlock', () => {
     expect(title()).toBe('已完成 3 段思考 · 累计 8 秒');
   });
 
-  it('keeps repair thinking open after streaming ends and respects a manual close', async () => {
-    const { state } = mount({ streaming: true, phase: 'thinking', expandedByDefault: true });
-    expect(root.querySelector('.reason-body')).not.toBeNull();
+  it('keeps thinking collapsed by default during streaming and after completion', async () => {
+    const { state } = mount({ streaming: true, phase: 'thinking' });
+    expect(root.querySelector('.reason-body')).toBeNull();
     expect(root.querySelector('.trace-node.active')).not.toBeNull();
     state.streaming = false;
     await nextTick();
-    expect(root.querySelector('.reason-body')).not.toBeNull();
+    expect(root.querySelector('.reason-body')).toBeNull();
     expect(root.querySelector('.trace-node.completed-thought')).not.toBeNull();
     expect(root.querySelector('.trace-node.active')).toBeNull();
-    root.querySelector<HTMLButtonElement>('.reason-toggle')!.click();
-    state.text = 'final thought';
-    await nextTick();
-    expect(root.querySelector('.reason-body')).toBeNull();
   });
 
   it('auto-collapses on completion and lets the user expand again', async () => {

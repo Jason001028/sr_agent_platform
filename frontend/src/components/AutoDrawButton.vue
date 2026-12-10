@@ -84,7 +84,7 @@ function run() {
       data-press="auto-draw"
       :aria-disabled="drawing"
       :aria-busy="drawing"
-      :title="drawing ? '自动绘制进行中' : diff.autoDrawReason || '将符合条件的区域加入可编辑掩码'"
+      :title="drawing ? diff.autoDrawPhase || '自动绘制进行中' : diff.autoDrawReason || '将符合条件的区域加入可编辑掩码'"
       @click="run"
     >
       <img
@@ -96,7 +96,7 @@ function run() {
         aria-hidden="true"
         @error="readyIconFailed = readyIconFailed || showReadyIcon"
       />
-      {{ diff.autoDrawing?.reviewing ? '待审批' : drawing ? '绘制中…' : '自动绘制' }}
+      {{ diff.autoDrawing?.reviewing && !diff.autoReviewBusy ? '待审批' : drawing ? diff.autoDrawPhase || '绘制中…' : '自动绘制' }}
     </button>
     <button
       v-if="drawing"

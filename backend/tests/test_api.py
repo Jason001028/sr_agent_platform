@@ -104,6 +104,28 @@ class TestScenesFakeFallback(SceneListMixin):
 
 
 class TestScenesDisk(SceneListMixin):
+    def test_card_status_after_backup_moved_back_to_body(self):
+        scene = Path(self._root.name) / "JXGF07A03_TEST_20260101000000_200500001_101_0001_001_L1_PAN"
+        scene.mkdir()
+        (scene / (scene.name + "_meta.xml")).write_text(
+            "<Meta><SolarAzimuth></SolarAzimuth></Meta>", encoding="utf-8")
+        body = scene / "PAN.tif"
+        body.write_bytes(b"repaired")
+        backup = body.with_name("PAN_old_latest.tif")
+        backup.write_bytes(b"original")
+        client = self.client(self._root.name)
+
+        def status(path):
+            scene_id = paths.scene_id(path.relative_to(self._root.name).as_posix())
+            return client.get(f"/api/scenes/{scene_id}/card-status")
+
+        self.assertEqual(status(backup).json(), {"exists": True, "name": backup.name})
+        backup.replace(body)
+        self.assertEqual(status(backup).json(), {"exists": False})
+        self.assertEqual(status(body).json(), {"exists": True, "name": body.name, "mtfcAdded": False})
+        self.assertEqual(status(body.parent / "unavailable" / "PAN.tif").status_code, 503)
+        self.assertEqual(status(body).headers["cache-control"], "no-store")
+
     def test_disk_listing_with_dims_and_jpg_url(self):
         make_scene(self._root.name, "GF07A03_PMS01_20260722125045.tif",
                    320, 640)

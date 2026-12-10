@@ -118,6 +118,48 @@ def test_optional_payload_and_crop_source_transform():
     assert result["autoMask"]["sources"][1]["transform"] == {"scale": [1, 1], "offset": [20, 25]}
 
 
+def test_projection_budget_discards_all_parts_of_an_unfinished_region(monkeypatch):
+    from backend.services import auto_mask_geometry
+    from backend.services.adaptive_polygon import POLICY
+
+    signal = np.zeros((180, 180), bool)
+    signal[10:100, 10:17] = True
+    signal[10:100, 90:97] = True
+    signal[92:100, 10:97] = True
+    signal[110:170, 110:170] = True
+    monkeypatch.setattr(image_diff, "_ssim_map", lambda *_: 1. - signal)
+    uniform = image_diff._b64_png(np.full(signal.shape, 100, np.uint8))
+    spec = {"grayPng": uniform, "sourceWidth": 180, "sourceHeight": 180}
+    body = {
+        "image_a": {**spec, "id": "A"}, "image_b": {**spec, "id": "B"},
+        "method": "ssim", "toneWeight": False, "threshold": .3, "autoMask": True,
+        "autoMaskGeometryPolicy": POLICY, "blur": False, "openKernel": 1, "closeKernel": 1,
+    }
+    full = image_diff.analyze_payload(body)["autoMask"]
+    assert sum("analysis_partition" in p for p in full["polygons"]) > 1
+
+    expired = False
+    project = auto_mask_geometry._adaptive_source_polygon
+
+    def expire_after_first_part(polygon, alternatives, source, evidence, top, left, check):
+        nonlocal expired
+        result = project(polygon, alternatives, source, evidence, top, left, check)
+        if "analysis_partition" in polygon and source["side"] == "B":
+            expired = True
+        return result
+
+    budget = auto_mask_geometry.GeometryBudget(float("inf"))
+    monkeypatch.setattr(budget, "expired_after", lambda _: lambda: expired)
+    monkeypatch.setattr(auto_mask_geometry, "_adaptive_source_polygon", expire_after_first_part)
+    partial = image_diff.analyze_payload({**body, "_geometry_budget": budget})["autoMask"]
+    assert expired
+    assert partial["unprocessed_regions"] == 1
+    assert partial["processed_regions"] + partial["unprocessed_regions"] == partial["total_regions"] == 2
+    assert partial["truncated"]
+    assert len(partial["polygons"]) == 1
+    assert "analysis_partition" not in partial["polygons"][0]
+
+
 @pytest.mark.parametrize("size,offset", [([231, 177], [3, 5]), ([37, 33], [0, 0])])
 def test_noninteger_source_mapping_actual_pil_coverage(size, offset):
     mask = shapes()["crescent"][:80, :100]

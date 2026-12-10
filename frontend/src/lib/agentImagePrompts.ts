@@ -48,12 +48,14 @@ export function agentImagePrompts(active: PromptImage, ordered: readonly PromptI
   if (type === 'mask' || type === 'cloud' || /^(?:cloud|thumb|mask)$/i.test(active.stageLabel ?? '')) return [];
 
   const activeDir = directory(active);
-  const gf07 = [active.card?.row.satellite, pathLeafOf(activeDir), active.verifiedFileName ?? active.name]
-    .some(value => /^(?:JX)?GF07[A-Z0-9]*(?:[_\s.]|$)/i.test(value ?? ''));
-  if (type === 'input' && gf07 && band(active) === 'PAN' && active.sceneId) {
+  const satellite = [active.card?.row.satellite, pathLeafOf(activeDir), active.verifiedFileName ?? active.name]
+    .map(value => /^(?:(?:JX)?(GF07)|(?:JL1)?(KF\d{2}))[A-Z0-9]*(?:[_\s.]|$)/i.exec(value ?? ''))
+    .find(match => match !== null);
+  if (type === 'input' && satellite && band(active) === 'PAN' && active.sceneId) {
+    const series = (satellite[1] ?? satellite[2]).toUpperCase();
     return [{
       label: '修复并质检',
-      text: '请你开始修复这张GF07图像，最后质检一下修复效果。',
+      text: `请你开始修复这张${series}图像，最后质检一下修复效果。`,
     }];
   }
 

@@ -122,7 +122,7 @@ def test_blur_and_ringing_are_separate_risks(tmp_path):
         assert region['conclusion'] == 'regressed'
 
 
-def test_new_irregular_mask_seam_leaves_unchanged_natural_edge_alone(tmp_path):
+def test_irregular_mask_seam_remains_diagnostic_only(tmp_path):
     scene = np.tile(np.r_[np.full(32, 1000), np.full(32, 1400)], (64, 1))
     mask = np.zeros(scene.shape, dtype=np.uint8)
     mask[8:56, 12:40] = 1
@@ -131,7 +131,8 @@ def test_new_irregular_mask_seam_leaves_unchanged_natural_edge_alone(tmp_path):
         folder = tmp_path / name
         folder.mkdir()
         region = _report(folder, scene, scene + offset * mask.astype(int), mask=mask)['regions'][0]
-        assert ('seam_artifact' in region['findings']) == bool(offset)
+        assert 'seam_artifact' not in region['findings']
+        assert 'seam_artifact' not in region['regressions']
         if offset:
             assert region['seam']['interpretation'] == 'dark_seam'
             assert region['seam']['new_jump_p95_dn'] == 14

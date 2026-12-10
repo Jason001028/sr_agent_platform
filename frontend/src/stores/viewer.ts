@@ -22,13 +22,13 @@ import { readTabState, writeTabState } from '../lib/tabState';
  * （语义等价 HTML 各处直接调 render()/renderDraw()）。
  */
 import { defineStore } from 'pinia';
-import { ref, computed, markRaw, nextTick, shallowRef, toRaw, watch } from 'vue';
+import { ref, computed, markRaw, nextTick, shallowReactive, shallowRef, toRaw, watch } from 'vue';
 import {
   probeImage, stretchRgba,
   setSparseMin as setSparseMinLib,
 } from '../lib/tifDecode.js';
 import type { ProbeInfo, BandStats, StretchMode, KitCanvas } from '../lib/tifDecode.js';
-import type { Poly, Pt } from '../lib/maskgen.js';
+import type { Poly, Pt, WaterSelection } from '../lib/maskgen.js';
 import { MaskHistory, replaceAutoGroup } from '../lib/maskHistory';
 import type { OwnedPoly } from '../lib/maskHistory';
 import {
@@ -70,7 +70,7 @@ import {
   apiResolveScene, apiSceneTiffFiles, HttpError, apiBakeMask, apiPreparePan, apiSceneSiblings, fetchSceneJpg, fetchDropSceneJpg,
   siblingRow, nosrItemOf, previewCacheStats, clearPreviewCache, watchPreviewCache,
   apiGetSettings, apiSaveSettings,
-  forgetScenePreviewBlobs,
+  apiSceneCardStatus, forgetScenePreviewBlobs,
 } from '../lib/api.js';
 import type { FineTuneDraft, FineTuneOpenTarget, FineTuneParams, FineTuneRevision, FineTuneTarget } from '../lib/fineTune';
 import { fineTuneCompare as fetchFineTunePair, fineTuneCompareDisplay, FineTuneRequestError, writeFineTune, type FineTuneCompareVersion } from '../lib/fineTune';
@@ -105,7 +105,7 @@ import type { SpotlightMode } from '../lib/spotlight.js';
 import { buildStats, luma, STAT_HI, STAT_MAX_PX } from '../lib/roiStats.js';
 import type { RoiStats } from '../lib/roiStats.js';
 import { downloadBlob } from '../lib/saver.js';
-import { useQueueStore, pathLeafOf, defaultForm, formToSubmit } from './queue.js';
+import { useQueueStore, pathLeafOf, defaultForm, formToSubmit, normDir } from './queue.js';
 import { isAutoSubmissionEnabled, saveAutoSubmission } from '../lib/autoSubmission';
 import router from '../router/index.js';
 
@@ -563,7 +563,18 @@ export const useViewerStore = defineStore('viewer', () => {
   /** 选中 ROI 在「当前显示层」上的确定性统计缓存（stretch/选区变化后由 refresh 重算）。 */
   const roiStats = ref<RoiStats | null>(null);
   /** 云量估算（阶段6 启发卡，同源 buildStats/STAT_HI=200）：整景 / 当前视野 的亮像元统计。 */
-  const cloudScene = ref<RoiStats | null>(null);
+  const sceneCloudCache = shallowReactive(new WeakMap<KitCanvas, {
+    stats: RoiStats;
+    mode: ViewerRec['paintedMode'];
+    version: number | undefined;
+    revision: ViewerRec['srcRev'];
+  }>());
+  function cachedSceneCloud(rec: ViewerRec | null): RoiStats | null {
+    const cached = rec?.thumb ? sceneCloudCache.get(rec.thumb) : undefined;
+    return cached && rec && !rec.stretchPreview && cached.mode === rec.paintedMode
+      && cached.version === rec.displayStretch?.version && cached.revision === rec.srcRev ? cached.stats : null;
+  }
+  const cloudScene = computed(() => cachedSceneCloud(activeRec.value));
   const cloudView = ref<RoiStats | null>(null);
   /** 疑似云区红叠开关（默认关，保持现行为；开启时图上亮云区半透明红）。 */
   const cloudShow = ref(false);
@@ -1328,7 +1339,7 @@ export const useViewerStore = defineStore('viewer', () => {
     const rec = recs.value.find((r) => r.id === id);
     if (rec && rec.thumb) {
       if (doFit) fit();
-      refreshCloudStats();
+      refreshCloudStats(true);
     }
   }
 
@@ -2903,7 +2914,7 @@ export const useViewerStore = defineStore('viewer', () => {
       repaintOnActivate(rec);
       // 分屏（对比）下换图保住用户的缩放与位置，其余情况看全幅；见 fitAfterImageChange。
       fitAfterImageChange(activeSide.value, rec);
-      refreshCloudStats();           // 切回已解码文件 → 云量随新图刷新
+      refreshCloudStats(true);       // 切回已解码文件 → 优先回显已有整景云量
       void maybePrefetchCompare();   // 对比模式里换了另一张 → 可能换了场景
       renderTick.value++;
       return;
@@ -4174,7 +4185,7 @@ export const useViewerStore = defineStore('viewer', () => {
     const selected = rec.maskRois?.[roiSelIndex()];
     return { id: rec.id, scene_id, revision, center,
       viewport: [Math.floor(x0), Math.floor(y0), Math.ceil(x1), Math.ceil(y1)],
-      polygon: selected?.length ? maskExportPoints(rec, selected) : undefined };
+      polygon: selected?.length && !selected.water ? maskExportPoints(rec, selected) : undefined };
   }
 
   const fineTunePublication = ref({ busy: false, refreshing: false, error: '' });
@@ -4240,6 +4251,66 @@ export const useViewerStore = defineStore('viewer', () => {
   }
 
   /* ---------------- 左侧列表：收藏 / 多选 / 批量清理 / 撤回 ---------------- */
+
+  const refreshingCards = ref(false);
+
+  async function refreshCardLabels(canApply: () => boolean, report = showToast): Promise<string[]> {
+    if (refreshingCards.value || !recs.value.length) return [];
+    refreshingCards.value = true;
+    try {
+      const cfg = loadSrConfig();
+      const workspace = workspaceVersion.value;
+      const cards = recs.value.filter(rec => rec.sceneId && !rec.pending && !rec.resolvingSource);
+      const requests = new Map<string, Awaited<ReturnType<typeof apiSceneCardStatus>> | null>();
+      const targets = cards.map(rec => ({ rec, id: rec.sceneId!, revision: rec.srcRev }));
+      const ids = [...new Set(targets.map(target => target.id))];
+      let cursor = 0;
+      await Promise.all([0, 1].map(async () => {
+        while (cursor < ids.length && workspaceVersion.value === workspace && canApply()) {
+          const id = ids[cursor++];
+          try { requests.set(id, await apiSceneCardStatus(cfg, id, AbortSignal.timeout(5000))); }
+          catch { requests.set(id, null); }
+        }
+      }));
+      if (workspaceVersion.value !== workspace || !canApply()) return [];
+
+      const live = new Set(recs.value);
+      const missing = new Set<number>();
+      const mtfc = new Map<string, boolean>();
+      let checked = 0;
+      let unavailable = 0;
+      for (const { rec, id, revision } of targets) {
+        if (!live.has(rec) || rec.sceneId !== id || rec.srcRev !== revision) continue;
+        const status = requests.get(id);
+        if (!status) { unavailable++; continue; }
+        checked++;
+        if (!status.exists) {
+          if (rec.route === 'jpg' || !rec.file.size) missing.add(rec.id);
+          continue;
+        }
+        const dir = rec.sceneDir || rec.lqPath;
+        if (dir) {
+          rec.stageLabel = sceneImageLabel(rec.stageKind, rec.resolvedSuffix ?? rec.card?.meta.stageSuffix,
+            rec.verifiedFileName ?? status.name, dir, rec.viewerRole);
+          if (typeof status.mtfcAdded === 'boolean') mtfc.set(normDir(dir), status.mtfcAdded);
+        }
+      }
+      for (const rec of recs.value) {
+        const added = mtfc.get(normDir(rec.sceneDir || rec.lqPath || ''));
+        if (added !== undefined) rec.mtfcAdded = added;
+      }
+      if (missing.size) {
+        pushUndo(`清除失效影像 ${missing.size} 张`);
+        dropRecs(missing);
+      }
+      report(checked || unavailable
+        ? `已核对 ${checked} 张影像，清除 ${missing.size} 张失效卡片${unavailable ? `，${unavailable} 张暂未核实` : ''}`
+        : '当前没有可核对的服务端影像');
+      return [...mtfc].filter(([, added]) => !added).map(([dir]) => dir);
+    } finally {
+      refreshingCards.value = false;
+    }
+  }
 
   function snapshot(label: string): ListSnapshot {
     const raw = toRaw(recs.value);
@@ -5332,6 +5403,7 @@ export const useViewerStore = defineStore('viewer', () => {
 
   function mapMask(poly: OwnedPoly, map: (x: number, y: number) => Pt): OwnedPoly {
     const mapped: OwnedPoly = poly.map(([x, y]) => map(x, y));
+    if (poly.water) mapped.water = poly.water;
     if (poly.autoDiff) {
       const initial = JSON.parse(poly.autoDiff.initial_points) as Poly;
       mapped.autoDiff = { ...poly.autoDiff, initial_points: JSON.stringify(initial.map(([x, y]) => map(x, y))) };
@@ -5389,7 +5461,7 @@ export const useViewerStore = defineStore('viewer', () => {
   }
 
   function maskExportPoints(rec: ViewerRec, poly: Poly): Poly {
-    return maskInSource(rec, poly).map(point => clampSourcePixel(point, rec.W, rec.H));
+    return mapMask(maskInSource(rec, poly), (x, y) => clampSourcePixel([x, y], rec.W, rec.H));
   }
 
   const preparingPan = new WeakMap<ViewerRec, { revision: string; retry: number }>();
@@ -5438,6 +5510,20 @@ export const useViewerStore = defineStore('viewer', () => {
       void preparePan(rec, rec.sceneId, rec.srcRev, attempt);
     }
   }
+
+  function setWaterSelection(recId: number, water: WaterSelection): boolean {
+    const rec = activeRec.value;
+    if (!rec || rec.id !== recId || !canDrawOn(rec) || merging.value || !rec.thumb
+      || pendingPts.value?.length || pendingRect.value || water.sourceRevision !== rec.srcRev
+      || water.width !== rec.W || water.height !== rec.H) return false;
+    const [x0, y0, x1, y1] = water.bounds;
+    const bounds: Poly = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    bounds.water = markRaw(water);
+    const selected = maskOnPreview(rec, bounds);
+    changeMasks(rec, [...(rec.maskRois ?? []).filter(poly => !poly.water), selected]);
+    selectRoi((rec.maskRois?.length ?? 1) - 1);
+    return true;
+  }
   async function addMaskPolygonBatch(
     recId: number, polys: OwnedPoly[], analysisId: string, canCommit: () => boolean = () => true,
   ): Promise<boolean> {
@@ -5456,19 +5542,14 @@ export const useViewerStore = defineStore('viewer', () => {
       && rec.maskRois === before && JSON.stringify(rec.maskRois) === original
       && !merging.value && !pendingPts.value?.length && !pendingRect.value;
     const next = replaceAutoGroup(before ?? [], polys, analysisId);
-    let final = next;
-    if (next.length > 1) {
-      const merged = await mergeOverlappingMasks(next, thumb.width, thumb.height);
-      if (!stillCurrent()) return false;
-      if (merged.length > 0 && merged.length < next.length) {
-        const adaptive = adaptiveMaskIndices(next);
-        if (await sameMaskCoverage(rec.W, rec.H, next.map(p => maskExportPoints(rec, p)),
-            merged.map(p => maskExportPoints(rec, p)), adaptive)) final = merged;
-      }
-    }
+    const water = next.filter(p => p.water);
+    const vectors = next.filter(p => !p.water);
+    const merged = vectors.length < 2 ? vectors : await mergeOverlappingMasks(vectors, thumb.width, thumb.height,
+      (original, merged) => sameMaskCoverage(rec.W, rec.H, original.map(p => maskExportPoints(rec, p)),
+        merged.map(p => maskExportPoints(rec, p)), adaptiveMaskIndices(original), stillCurrent), stillCurrent);
     // Commit once: even the merged result is one undo operation.
     if (!stillCurrent()) return false;
-    changeMasks(rec, final);
+    changeMasks(rec, [...merged, ...water]);
     return true;
   }
   function redoRoi() {
@@ -5539,7 +5620,7 @@ export const useViewerStore = defineStore('viewer', () => {
     const rois = getRois();
     if (rec && i >= 0 && i < rois.length) {
       selRoi.value = rois[i];
-      roiStats.value = roiStatsOnCanvas(rec, rois[i]);
+      roiStats.value = rois[i].water ? null : roiStatsOnCanvas(rec, rois[i]);
     } else {
       selRoi.value = null;
       roiStats.value = null;
@@ -5560,7 +5641,7 @@ export const useViewerStore = defineStore('viewer', () => {
     if (!rec || !sel) { roiStats.value = null; return; }
     const rois = rec.maskRois || [];
     if (rois.indexOf(sel) < 0) { selRoi.value = null; roiStats.value = null; return; }
-    roiStats.value = roiStatsOnCanvas(rec, sel);
+    roiStats.value = sel.water ? null : roiStatsOnCanvas(rec, sel);
   }
 
   /* ---------------- 云量估算卡（阶段6 启发，纯前端） ---------------- */
@@ -5595,17 +5676,16 @@ export const useViewerStore = defineStore('viewer', () => {
     return statsOnRect(rec, r);
   }
 
-  /** 清空云量四态（切图/删图时随图失效；缓寸分支会在同 tick refreshCloudStats 补回）。 */
+  /** 清空视野统计和叠层，整景统计按缩略图身份回显。 */
   function clearCloud() {
     if (cloudStatsFrame) cancelAnimationFrame(cloudStatsFrame);
     cloudStatsFrame = 0;
-    cloudScene.value = null;
     cloudView.value = null;
     cloudOverlay.value = null;
   }
 
-  /** 开图/换拉伸后重算：整景（+红叠，若开关开）与当前视野。thumb 未就绪 → 四态置空。 */
-  function refreshCloudStats() {
+  /** 开图/换拉伸后更新整景与视野，切回活动图时复用同一显示版本的结果。 */
+  function refreshCloudStats(reuse = false) {
     const rec = activeRec.value;
     const thumb = rec?.thumb;
     if (!rec || !thumb) {
@@ -5613,11 +5693,22 @@ export const useViewerStore = defineStore('viewer', () => {
       return;
     }
     if (cloudStatsFrame) cancelAnimationFrame(cloudStatsFrame);
+    cloudStatsFrame = 0;
+    const cached = reuse && !cloudShow.value ? cachedSceneCloud(rec) : null;
+    if (cached) {
+      cloudView.value = computeCloudView(cached);
+      return;
+    }
+    sceneCloudCache.delete(thumb);
     const update = () => {
       cloudStatsFrame = 0;
       if (activeRec.value?.id !== rec.id || rec.thumb !== thumb) return;
       const sc = buildSceneCloud(rec, cloudShow.value);
-      cloudScene.value = sc.stats;
+      if (sc.stats?.n && !rec.stretchPreview) {
+        sceneCloudCache.set(thumb, {
+          stats: sc.stats, mode: rec.paintedMode, version: rec.displayStretch?.version, revision: rec.srcRev,
+        });
+      }
       cloudOverlay.value = sc.overlay ? markRaw(sc.overlay) : null;
       cloudView.value = computeCloudView(sc.stats);
       if (cloudShow.value) renderTick.value++;
@@ -5627,7 +5718,7 @@ export const useViewerStore = defineStore('viewer', () => {
     } else update();
   }
 
-  /** 仅刷当前视野（pan/zoom 停稳后 RoiToolsTab 防抖调用，不动整景/红叠）。 */
+  /** 仅刷当前视野，不动整景/红叠。 */
   function refreshCloudView() {
     cloudView.value = computeCloudView(cloudScene.value);
   }
@@ -5751,7 +5842,8 @@ export const useViewerStore = defineStore('viewer', () => {
     const rec = activeRec.value;
     if (!rec || !rec.thumb) { showErr('请先打开一张图'); return; }
     const rois = getRois();
-    if (rois.length < 2) { showToast('少于 2 个区域，无需合并'); return; }
+    const vectors = rois.filter(p => !p.water);
+    if (vectors.length < 2) { showToast('少于 2 个多边形区域，无需合并'); return; }
     const tw = rec.thumb.width, th = rec.thumb.height;
     const before = rois.length;
     const owner = rec;   // 捕获：合并期间切图则丢弃结果（同步耗时大，防止写到别的图上）
@@ -5759,7 +5851,7 @@ export const useViewerStore = defineStore('viewer', () => {
     showMask('正在合并重叠（缩略图 ' + tw + '×' + th + '，' + before + ' 个区域）…', '准备中…', true);
     const mergeOverlay = overlay.value;
     try {
-      const merged = await mergeConnectedAsync(rois, tw, th, {
+      const merged = await mergeConnectedAsync(vectors, tw, th, {
         onPhase: (phase) => { mergeOverlay.sub = phase + '…'; },
         onProgress: (fraction) => {
           if (overlay.value === mergeOverlay) updateProgressUI(fraction * 0.98, mergeOverlay.sub);
@@ -5767,7 +5859,7 @@ export const useViewerStore = defineStore('viewer', () => {
       });
       if (activeId.value !== owner.id || overlay.value !== mergeOverlay || owner.maskRois !== rois) return;
       if (!merged.length) { showErr('合并失败：没有可保留的区域'); return; }
-      changeMasks(owner, merged);
+      changeMasks(owner, [...merged, ...rois.filter(p => p.water)]);
       refreshRoiStats();                          // 合并重建对象 → 旧选择失效即清
       pendingPts.value = null; pendingRect.value = null;
       hoverRoi.value = -1; flashRoi.value = -1;
@@ -5776,7 +5868,7 @@ export const useViewerStore = defineStore('viewer', () => {
       // Let the progress bar finish its 200 ms width transition before fading out.
       await new Promise(resolve => setTimeout(resolve, 240));
       if (activeId.value === owner.id && overlay.value === mergeOverlay) {
-        showToast('合并重叠：' + before + ' 个区域 → ' + merged.length + ' 个连通区');
+        showToast('合并重叠：' + before + ' 个区域 → ' + (owner.maskRois?.length ?? 0) + ' 个区域');
       }
     } catch (e) {
       if (activeId.value === owner.id) {
@@ -5792,7 +5884,7 @@ export const useViewerStore = defineStore('viewer', () => {
   function delClick(tx: number, ty: number) {
     const rec = activeRec.value;
     if (!rec) return;
-    const idx = hitRoi(tx, ty, getRois());
+    const idx = hitMask(tx, ty, rec);
     if (idx < 0) return;
     const rois = getRois();
     if (idx >= rois.length) return;
@@ -5810,6 +5902,20 @@ export const useViewerStore = defineStore('viewer', () => {
       flashRoi.value = -1;
       renderTick.value++;
     }, 200);
+  }
+
+  function hitMask(tx: number, ty: number, rec: ViewerRec): number {
+    if (!rec.thumb || tx < 0 || ty < 0 || tx >= rec.thumb.width || ty >= rec.thumb.height) return -1;
+    const [x, y] = clampSourcePixel(thumbToSource(tx, ty, rec.W, rec.H,
+      rec.thumb.width, rec.thumb.height), rec.W, rec.H);
+    return (rec.maskRois ?? []).findIndex(poly => {
+      if (!poly.water) return hitRoi(tx, ty, [poly]) >= 0;
+      const row = poly.water.rows[y];
+      for (let i = 0; row && i < row.length && row[i] <= x; i += 2) {
+        if (x <= row[i + 1]) return true;
+      }
+      return false;
+    });
   }
 
   /** 魔棒选区：预览图 RGBA 颜色容差连通生长 → 洞填充 → Moore 外轮廓 → RDP 简化 → 缩略图坐标 ROI */
@@ -5844,15 +5950,21 @@ export const useViewerStore = defineStore('viewer', () => {
     renderTick.value++;
   }
 
-  function buildMaskJson(): { width: number; height: number; polygons: { label: string; points: Pt[] }[] } | null {
+  function buildMaskJson() {
     const rec = activeRec.value;
     if (!rec) return null;
     const W = rec.W, H = rec.H;
-    const polys = getRois().map((pts, i) => ({
+    const rois = getRois();
+    const polys = rois.filter(p => !p.water).map((pts, i) => ({
       label: 'roi_' + (i + 1),
       points: maskExportPoints(rec, pts),
     }));
-    return { width: W, height: H, polygons: polys };
+    const water = rois.find(p => p.water)?.water;
+    if (water && water.sourceRevision !== rec.srcRev) {
+      showErr('PAN 源版本已变化，请重新生成水域选区');
+      return null;
+    }
+    return { width: W, height: H, polygons: polys, ...(water ? { water_rows: water.rows } : {}) };
   }
 
   function exportMaskJson() {
@@ -5883,6 +5995,9 @@ export const useViewerStore = defineStore('viewer', () => {
     if (!rec || !rec.thumb) { showErr('请先打开一张图'); return; }
     const rois = getRois();
     if (!rois.length) { showErr('还没有任何掩码区域：先「绘制掩码」，用矩形/多边形/魔棒画 ROI'); return; }
+    if (rois.some(p => p.water && p.water.sourceRevision !== rec.srcRev)) {
+      showErr('PAN 源版本已变化，请重新生成水域选区'); return;
+    }
     const W = rec.W, H = rec.H;
     const polys = rois.map(pts => maskExportPoints(rec, pts));
     const base = rec.name.replace(/\.tiff?$/i, '');
@@ -6379,7 +6494,8 @@ export const useViewerStore = defineStore('viewer', () => {
       return false;
     }
     const W = rec.W, H = rec.H;
-    const polys = rois.map(pts => maskExportPoints(rec, pts));
+    const polys = rois.filter(p => !p.water).map(pts => maskExportPoints(rec, pts));
+    const water = rois.find(p => p.water)?.water;
     if (srBusy.value) return false;
     srBusy.value = true;
     const t0 = Date.now();
@@ -6396,6 +6512,8 @@ export const useViewerStore = defineStore('viewer', () => {
       try {
         const res = await apiBakeMask(loadSrConfig(),
           { lq_path: rec.lqPath, W, H, polygons: polys,
+            ...(water ? { water_rows: water.rows, water_source_revision: water.sourceRevision,
+              water_revision: water.waterRevision } : {}),
             ...(rec.serverSourceVerified && rec.sceneId ? { scene_id: rec.sceneId } : {}) });
         rec.serverMaskPath = res.mask_path;
         hideMask();
@@ -6452,7 +6570,8 @@ export const useViewerStore = defineStore('viewer', () => {
 
   function onCanvasMove(p: Pt) {
     if (drawMode.value && drawTool.value === 'del') {
-      const hit = hitRoi(p[0], p[1], getRois());
+      const rec = activeRec.value;
+      const hit = rec ? hitMask(p[0], p[1], rec) : -1;
       if (hit !== hoverRoi.value) { hoverRoi.value = hit; renderTick.value++; }
       return;
     }
@@ -6598,7 +6717,7 @@ export const useViewerStore = defineStore('viewer', () => {
     // 左侧列表工具条：收藏（置顶）/ 多选 / 批量清理 / 撤回
     recsOrdered, favCount, selectMode, selectedIds, isSelected,
     toggleSelectMode, toggleSelected, clearSelection,
-    toggleFavorite, removeRedundant, removeAll, removeSelected,
+    toggleFavorite, removeRedundant, removeAll, removeSelected, refreshingCards, refreshCardLabels,
     canUndo, undoLabel, undo,
     // 一键解析：清空暂存区 + 批量入列的「空卡」 + 点亮联动
     clearRecs, insertSceneCard, bakeCardPixels, litIds, litTick, lightCards, clearLights,
@@ -6611,7 +6730,7 @@ export const useViewerStore = defineStore('viewer', () => {
     insertPendingCards, fillPendingCard, setPendingStatus, failPendingCard, finishPendingCards,
     // 拉伸 / 视图
     setStretch, toggleStretchPreset, activeStretchPreset, setPreviewDiv, setCanvasSize, fit, zoomNative, onWheel, onPan, locatePixel, focusSourceBounds,
-    focusPaneRect, addMaskPolygon, addMaskPolygonBatch, redoRoi, canRedoMask,
+    focusPaneRect, addMaskPolygon, addMaskPolygonBatch, setWaterSelection, redoRoi, canRedoMask,
     // 掩码
     enterDraw, exitDraw, setDrawTool, commitRect, closePolygon, polygonCanCloseAt, undoRoi, clearRois,
     mergeRois, delClick, wandSelect, buildMaskJson, exportMaskJson, genMask,

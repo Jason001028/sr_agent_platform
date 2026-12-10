@@ -169,6 +169,19 @@ def test_viewer_land_clip_uses_execution_pixels_and_revision(execution_scene, tm
     water = [[12, 12], [46, 12], [46, 72], [12, 72]]
     coast = [[12, 12], [112, 12], [112, 72], [12, 72]]
     request = {'source_revision': source_revision(pan), 'adaptive': False, 'candidates': [water, coast]}
+    read_windows = []
+    original_reader = mss_water._mss_row_reader
+
+    def track_reads(page, stream):
+        read = original_reader(page, stream)
+
+        def tracked(row, left, right):
+            read_windows.append((row, left, right))
+            return read(row, left, right)
+
+        return tracked
+
+    monkeypatch.setattr(mss_water, '_mss_row_reader', track_reads)
     with TestClient(create_app()) as client:
         result = client.post(endpoint + '/clip', json=request).json()
         assert result['status'] == 'ready', result
@@ -179,8 +192,21 @@ def test_viewer_land_clip_uses_execution_pixels_and_revision(execution_scene, tm
         assert actual[40, 90] and not np.any(actual & ~safe)
         for shape in shapes:
             assert not np.any(_viewer_pixels(shape, 0, 0, 128, 96) & ~safe)
+        # Preflight can read one full row. Clipping only reads MSS spans
+        # covering the submitted PAN candidates and their shoreline halos.
+        assert any(left > 0 and right < 64 for _, left, right in read_windows)
+        assert all(right - left < 64 for row, left, right in read_windows if row != 0)
         empty = client.post(endpoint + '/clip', json={**request, 'candidates': [water]}).json()
         assert empty['status'] == 'ready' and empty['polygons'] == []
+        import asyncio
+        with monkeypatch.context() as patch:
+            def expired(*args, **kwargs):
+                raise asyncio.TimeoutError()
+
+            patch.setattr(mss_land, 'clip_candidates', expired)
+            timeout = client.post(endpoint + '/clip', json=request)
+            assert timeout.status_code == 504
+            assert '水陆裁剪超时' in timeout.json()['detail']
         revision_url = endpoint + '/' + result['land_revision']
         assert client.head(revision_url).status_code == 200
         profile['shoreline_pan_pixels'] = 4

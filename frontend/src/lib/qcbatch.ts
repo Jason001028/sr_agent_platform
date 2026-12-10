@@ -124,6 +124,7 @@ export interface BakeDeps<T extends BakeRow = BakeRow> {
   nosr(it: T, res: unknown, signal: AbortSignal): Promise<'ok' | 'missing'>;
   old?(it: T, res: unknown, signal: AbortSignal): Promise<void>;
   onProgress?(i: number, n: number, it: T, phase: BakeStage): void;
+  onSettled?(it: T, fail: BakeFail | undefined, note: string | undefined): void;
   /** 某一步失败时立刻回调（在继续下一景之前）—— 占位卡要当场标红，不能等整批跑完。 */
   onFail?(it: T, stage: BakeStage, reason: string): void;
 }
@@ -175,6 +176,7 @@ export async function runSceneBake<T extends BakeRow>(
       fails[it.name] = { stage: 'resolve', reason: errText(e) };
       deps.onFail?.(it, 'resolve', fails[it.name].reason);
       done += 1;             // 解析失败也是一条账（标红 + 记原因），要计入
+      deps.onSettled?.(it, fails[it.name], notes[it.name]);
       continue;
     }
     done += 1;               // 解析成功：这一景的卡从这里开始算落了地
@@ -209,6 +211,7 @@ export async function runSceneBake<T extends BakeRow>(
         if (!fails[it.name]) fails[it.name] = { stage: 'old', reason: errText(e) };
       }
     }
+    if (!signal.aborted) deps.onSettled?.(it, fails[it.name], notes[it.name]);
   }
   return { total, done, stopped: stopped || signal.aborted, fails, notes };
 }

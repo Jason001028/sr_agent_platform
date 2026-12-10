@@ -13,7 +13,7 @@ describe('reasoningViews', () => {
     ['a structured plan', { kind: 'repair_plan.v1', plan_id: 'plan' }, false],
     ['a start receipt from an existing plan', { data: { kind: 'repair_start_receipt.v1' } }, false],
     ['a live Viewer repair handoff before its tools respond', undefined, true],
-  ] as const)('keeps short thinking stages open and in place for %s', (_, data, repairTrace) => {
+  ] as const)('keeps short thinking stages separate and in place for %s', (_, data, repairTrace) => {
     const messages = [
       msg({ role: 'user', repairTrace }),
       msg({ reasoning: 'first thought' }),
@@ -23,8 +23,8 @@ describe('reasoningViews', () => {
     ];
     const views = reasoningViews(messages, keys(messages), { x1: timing(2), x3: timing(3) });
     expect([...views.keys()]).toEqual([1, 3]);
-    expect(views.get(1)).toMatchObject({ text: 'first thought', expandedByDefault: true, merged: false });
-    expect(views.get(3)).toMatchObject({ text: 'second thought', expandedByDefault: true, merged: false });
+    expect(views.get(1)).toMatchObject({ text: 'first thought', merged: false });
+    expect(views.get(3)).toMatchObject({ text: 'second thought', merged: false });
   });
 
   it('merges consecutive short reasoning stages into the last block', () => {

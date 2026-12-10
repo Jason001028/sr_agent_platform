@@ -6,9 +6,13 @@ export interface AutoDiffOrigin {
   reviewed?: boolean;
 }
 export type OwnedPoly = Poly & { autoDiff?: AutoDiffOrigin };
-const signature = (polys: Poly[]) => JSON.stringify(polys.map(p => ({ points: p, origin: (p as OwnedPoly).autoDiff })));
+const signature = (polys: Poly[]) => JSON.stringify(polys.map(p => ({
+  points: p, origin: (p as OwnedPoly).autoDiff,
+  water: p.water && [p.water.sourceRevision, p.water.waterRevision, p.water.radius],
+})));
 const clone = (polys: Poly[]): Poly[] => polys.map(p => {
   const copy: OwnedPoly = p.map(([x, y]) => [x, y]);
+  if (p.water) copy.water = p.water;
   if ((p as OwnedPoly).autoDiff) copy.autoDiff = { ...(p as OwnedPoly).autoDiff! };
   return copy;
 });

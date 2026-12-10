@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { animate } from 'motion';
+import { computed, onScopeDispose, ref, watch } from 'vue';
 import { toolDetails, type ActivityStep } from '../lib/agentActivity';
 import { ACTIVITY_LINE_LIMIT } from '../lib/activityDisplay';
-const props = defineProps<{ step: ActivityStep; developerMode?: boolean }>();
+const props = defineProps<{ step: ActivityStep; visible: boolean; developerMode?: boolean }>();
 const details = computed(() => toolDetails(props.step));
 const stateLabels = {running:'执行中',success:'已完成',failed:'失败',interrupted:'结果未确认',deferred:'本轮未执行'};
 const now = ref(Date.now());
@@ -37,11 +38,49 @@ const lineParts = computed(() => {
     return visible;
   });
 });
+
+let openness = props.visible ? 1 : 0;
+let animation: ReturnType<typeof animate> | undefined;
+function stopFold() {
+  animation?.stop();
+  animation = undefined;
+}
+function fold(element: Element, done: () => void, target: number) {
+  const row = element as HTMLElement;
+  function finish() {
+    openness = target;
+    animation = undefined;
+    delete row.dataset.folding;
+    row.style.removeProperty('grid-template-rows');
+    done();
+  }
+  if (openness === target || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+    finish();
+    return;
+  }
+  // A fractional grid track follows the natural height, including any open details.
+  row.dataset.folding = '';
+  row.style.gridTemplateRows = `${openness}fr`;
+  animation = animate(openness, target, {
+    duration: 0.2,
+    ease: 'easeOut',
+    onUpdate(value) {
+      openness = value;
+      row.style.gridTemplateRows = `${value}fr`;
+    },
+    onComplete: finish,
+  });
+}
+onScopeDispose(stopFold);
 </script>
 <template>
-  <li class="activity-step" :data-state="step.state" :data-attention="!!step.attention">
+  <Transition :css="false"
+    @enter="(element, done) => fold(element, done, 1)"
+    @leave="(element, done) => fold(element, done, 0)"
+    @enter-cancelled="stopFold" @leave-cancelled="stopFold">
+  <li v-show="visible" class="activity-step" :inert.attr="visible ? undefined : true" :data-state="step.state" :data-attention="!!step.attention">
     <details class="step-disclosure">
-      <summary class="step-line">
+      <summary class="step-line trace-row">
         <span class="trace-node" :class="{active:step.state === 'running',issue:step.state === 'failed' || step.state === 'interrupted' || step.state === 'deferred' || step.attention}" :aria-label="step.attention || stateLabels[step.state]" role="img"></span>
         <span class="step-label" :title="fullLine">{{ lineParts[0] }}<span v-if="lineParts[1]" class="step-summary" :title="step.summaryTitle || fullLine">{{ lineParts[1] }}</span><span v-if="lineParts[2]" class="step-duration">{{ lineParts[2] }}</span></span>
         <span class="step-chevron" aria-hidden="true">›</span>
@@ -60,10 +99,12 @@ const lineParts = computed(() => {
       </div>
     </details>
   </li>
+  </Transition>
 </template>
 <style scoped>
-.activity-step { position:relative; min-width:0; list-style:none; font-size:12px; color:var(--ink-sub); }
-.step-line { display:flex; align-items:center; gap:8px; min-height:36px; min-width:0; list-style:none; }
+.activity-step { display:grid; position:relative; min-width:0; list-style:none; font-size:12px; color:var(--ink-sub); }
+.activity-step[data-folding] > .step-disclosure { min-height:0; overflow:clip; }
+.step-line { display:flex; align-items:center; gap:8px; min-width:0; list-style:none; }
 .step-line::-webkit-details-marker { display:none; }
 .step-line:focus-visible { outline:2px solid var(--tb-focus); outline-offset:2px; border-radius:3px; }
 .step-chevron { flex:none; color:var(--ink-faint); font-size:16px; line-height:1; }

@@ -12,7 +12,7 @@
  *
  * 显示方式 / 羽化只改本地的显示画布，不重新发包。
  */
-import { computed, markRaw, ref, shallowRef, watch } from 'vue';
+import { computed, markRaw, ref, shallowReactive, shallowRef, watch } from 'vue';
 import { defineStore } from 'pinia';
 import { materializePreviewPixels, useViewerStore } from './viewer';
 import { loadSrConfig } from '../lib/scene.js';
@@ -52,6 +52,7 @@ interface GridRect { x: number; y: number; w: number; h: number }
 
 const VIEWER_MARKER_MAX = 8;
 const SURFACE_CLIP_CANDIDATE_LIMIT = 256;
+export const AUTO_DRAW_ANIMATION_MS = 480;
 const MASK_COLOR = 'rgb(224,86,50)';
 class AutoMaskSourceChanged extends Error {}
 const MAX_CANVAS_EDGE = ANALYSIS_MAX_EDGE;
@@ -297,6 +298,20 @@ export const useDiffStore = defineStore('diff', () => {
   /* ---------------- 结果 ---------------- */
   const result = shallowRef<DiffResult | null>(null);
   const resultKey = ref('');
+  const quickChecks = shallowReactive(new Map<number, {
+    pixels: string;
+    total: number;
+    points: [number, number, number][];
+  }>());
+  const activeQuickCheck = computed(() => {
+    const id = viewer.activeRec?.id ?? null;
+    const entry = id == null ? undefined : quickChecks.get(id);
+    return entry?.pixels === pixelKey(id) ? entry : undefined;
+  });
+  watch(() => viewer.recs.map(r => r.id), ids => {
+    const openIds = new Set(ids);
+    for (const id of quickChecks.keys()) if (!openIds.has(id)) quickChecks.delete(id);
+  });
   const heatLayer = shallowRef<HTMLCanvasElement | null>(null);
   const maskLayer = shallowRef<HTMLCanvasElement | null>(null);
   const rawMask = shallowRef<HTMLCanvasElement | null>(null);
@@ -704,6 +719,7 @@ export const useDiffStore = defineStore('diff', () => {
     }
   }
   const autoPreparing = ref(false);
+  const autoDrawPhase = ref('');
   const autoSourceError = ref('');
   let autoValidation: AbortController | null = null;
   let autoTimer: ReturnType<typeof setTimeout> | null = null;
@@ -716,6 +732,7 @@ export const useDiffStore = defineStore('diff', () => {
     autoValidation?.abort(); autoValidation = null;
     if (autoTimer !== null) clearTimeout(autoTimer);
     autoTimer = null; autoDrawing.value = null; autoPreparing.value = false;
+    autoDrawPhase.value = '';
     finishReview = null; autoReviewBusy.value = false;
     finishAuto?.(false); finishAuto = null;
   }
@@ -761,6 +778,7 @@ export const useDiffStore = defineStore('diff', () => {
       || auto.analysis_size[1] !== res.analysisGrid.height) return '分析网格不一致，请重新分析';
     if (viewer.pendingPts?.length || viewer.pendingRect) return '请先完成或取消当前手绘草稿';
     const wanted = regionIds ?? selectedRegionIds.value;
+    if (!auto.polygons.length && auto.unprocessed_regions) return '候选尚未生成绘制轮廓，请缩小分析范围后重试';
     if (!auto.polygons.length) return '本次分析没有检测到可绘制的候选';
     if (res.method === 'smart' && !wanted.length) return AUTO_DRAW_GUIDANCE.select;
     const candidates = autoCandidates(wanted);
@@ -768,6 +786,7 @@ export const useDiffStore = defineStore('diff', () => {
       if (res.method === 'smart') return '所选候选没有可绘制的掩码，合并区域需勾选全部成员';
       if (auto.polygons.some(p => p.diagnostics.includes('source_export_budget'))) return '候选超出源像素栅格验证预算，请缩小分析范围';
       if (auto.polygons.some(p => p.diagnostics.includes('source_export_raster_conflict'))) return '候选在两种 TIFF 栅格化中存在像素差异，请手工绘制';
+      if (auto.unprocessed_regions) return '已处理的候选均未通过几何校验，请缩小分析范围后重试';
       return '没有通过覆盖和源坐标验证的候选';
     }
     return '';
@@ -852,13 +871,13 @@ export const useDiffStore = defineStore('diff', () => {
     const waterOnly = agentRepairSettings.value.water_only;
     const landOnly = agentRepairSettings.value.require_mss_land && !waterOnly;
     const directWater = waterOnly && !regionIds;
-    const requireReview = directWater || autoDrawApproval.value;
+    const requireReview = autoDrawApproval.value;
     const res = result.value, auto = res?.autoMask;
     const target = (directWater ? viewer.activeRec : autoTarget.value)!;
     const key = currentKey(), pixels = pixelKey(target.id), epoch = ++autoEpoch;
     const analysisMatches = () => directWater || (result.value === res && !stale.value && currentKey() === key);
-    let analysisId = auto?.analysis_id ?? '';
-    let groupId = `${analysisId}:${target.id}:${auto?.parameter_version}`;
+    const analysisId = auto?.analysis_id ?? '';
+    const groupId = `${analysisId}:${target.id}:${auto?.parameter_version}`;
     const candidates = directWater ? [] : autoCandidates(regionIds ?? selectedRegionIds.value);
     // Explicit region choices (quick add / smart candidate checkboxes) are
     // never narrowed; the strategy governs the whole-image「自动绘制」action.
@@ -873,8 +892,8 @@ export const useDiffStore = defineStore('diff', () => {
     let polygons = strategy === 'fine' ? ranked : limitAutoCandidates(ranked, auto?.polygons ?? [], limit);
     let strategySkipped = ranked.length - polygons.length;
     let validateSurface: ((signal: AbortSignal) => Promise<void>) | undefined;
-    let waterTruncated = false;
     autoPreparing.value = true;
+    autoDrawPhase.value = '核对影像…';
     error.value = ''; notice.value = '';
     const inputs = directWater ? [target] : [res!.imageA.id, res!.imageB.id].map(id => viewer.recs.find(r => r.id === id)!);
     async function validateFiles() {
@@ -916,6 +935,7 @@ export const useDiffStore = defineStore('diff', () => {
       if (epoch !== autoEpoch || !analysisMatches()
         || viewer.pendingPts?.length || viewer.pendingRect) return false;
       if (waterOnly || landOnly) {
+        autoDrawPhase.value = landOnly ? '裁剪陆地区域…' : '裁剪水域…';
         const thumb = target.thumb!;
         const controller = new AbortController();
         autoValidation = controller;
@@ -929,10 +949,26 @@ export const useDiffStore = defineStore('diff', () => {
             validateSurface = signal => checkPanLand(cfg, sceneId, clipped.land_revision, signal);
           } else {
             validateSurface = signal => checkPanWater(cfg, sceneId, clipped.water_revision, signal, clipped.validation_asset);
-            waterTruncated = clipped.truncated === true;
             if (directWater) {
-              analysisId = `water:${clipped.water_revision}:${waterDistance}`;
-              groupId = `${analysisId}:${target.id}`;
+              if (epoch !== autoEpoch || viewer.activeId !== target.id || target.thumb !== thumb) return false;
+              const water = clipped.selection;
+              if (water === undefined) throw new Error('当前服务尚未提供整景水域选区，请更新服务后重试');
+              if (!water) throw new Error('整景未找到符合岸线保护距离的水域');
+              if (water.width !== target.W || water.height !== target.H || water.rows.length !== target.H) {
+                throw new Error('水域选区与 PAN 原图尺寸不一致');
+              }
+              autoDrawPhase.value = '复核影像…';
+              await validateFiles();
+              if (epoch !== autoEpoch || viewer.activeId !== target.id || pixelKey(target.id) !== pixels
+                || target.thumb !== thumb || viewer.pendingPts?.length || viewer.pendingRect) return false;
+              viewer.enterDraw();
+              const ok = viewer.setWaterSelection(target.id, {
+                ...water, sourceRevision: sourceRev, waterRevision: clipped.water_revision, radius: waterDistance,
+              });
+              if (!ok) throw new Error('水域选区未能写入，请重新自动绘制');
+              notice.value = '已生成整景安全水域选区，可一次撤销或重做。';
+              viewer.showToast('已生成整景水域选区');
+              return true;
             }
           }
           const eligible = [...new Set(clipped.polygons.map(p => p.candidate))].sort((a, b) => a - b);
@@ -940,18 +976,17 @@ export const useDiffStore = defineStore('diff', () => {
           const selectedPolygons = new Set(strategy === 'fine' ? eligiblePolygons
             : limitAutoCandidates(eligiblePolygons, auto?.polygons ?? [], limit));
           const selected = new Set(eligible.filter(index => selectedPolygons.has(ranked[index])));
-          strategySkipped = directWater ? 0 : eligible.length - selected.size;
+          strategySkipped = eligible.length - selected.size;
           polygons = clipped.polygons.flatMap(({ candidate, points }, index) => {
             const origin = ranked[candidate]?.autoDiff;
-            if (!directWater && (!selected.has(candidate) || !origin)) return [];
+            if (!selected.has(candidate) || !origin) return [];
             const poly: OwnedPoly = points.map(([x, y]) => sourceToMaskThumb(x, y, target.W, target.H, thumb.width, thumb.height));
             if (points.length < 3 || points.length > 24 || points.some(([x, y], i) => {
               const [tx, ty] = poly[i];
               const [sx, sy] = thumbToOrig(tx, ty, target.W, target.H, thumb.width, thumb.height);
               return sx !== x || sy !== y;
             })) return [];
-            poly.autoDiff = { source: 'auto_diff', analysis_id: analysisId, image_id: target.id, group_id: groupId,
-              needs_review: true, ...origin, region_id: directWater ? `water:${index}` : `${origin!.region_id}:${landOnly ? 'land' : 'water'}:${index}`,
+            poly.autoDiff = { ...origin, region_id: `${origin.region_id}:${landOnly ? 'land' : 'water'}:${index}`,
               parameter_version: clipped.policy, initial_points: JSON.stringify(poly) };
             return [poly];
           });
@@ -961,9 +996,9 @@ export const useDiffStore = defineStore('diff', () => {
         if (epoch !== autoEpoch || !analysisMatches() || target.thumb !== thumb
           || viewer.pendingPts?.length || viewer.pendingRect) return false;
         if (!polygons.length) throw new Error(landOnly ? '经 MSS 校验，候选中没有可绘制的陆地区域'
-          : directWater ? '整景未找到面积足够且可绘制的安全水域'
           : '候选与安全水域求交后，没有满足面积和轮廓要求的可绘制区域');
       }
+      autoDrawPhase.value = '定位绘制区域…';
       autoActivating = true;
       try { if (viewer.activeId !== target.id) await viewer.activate(target.id); }
       finally { autoActivating = false; }
@@ -975,9 +1010,11 @@ export const useDiffStore = defineStore('diff', () => {
         Math.max(...xs)-Math.min(...xs), Math.max(...ys)-Math.min(...ys)], false);
       viewer.enterDraw();
       const before = JSON.stringify(target.maskRois ?? []);
-      const duration = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 0 : 3200;
+      const duration = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 0 : AUTO_DRAW_ANIMATION_MS;
+      autoDrawPhase.value = '绘制中…';
       autoDrawing.value = { imageId: target.id, groupId, polygons, duration, reviewing: false, decisions: {} };
       const commit = async () => {
+        autoDrawPhase.value = '复核影像…';
         try { await validateFiles(); }
         catch (e) {
           if (epoch === autoEpoch) {
@@ -1001,13 +1038,14 @@ export const useDiffStore = defineStore('diff', () => {
         });
         let ok: boolean;
         try {
+          autoDrawPhase.value = '写入掩码…';
           ok = !accepted.length || await viewer.addMaskPolygonBatch(target.id, accepted, analysisId, canCommit);
         } catch (e) {
           if (epoch === autoEpoch) { reportAutoDrawError(e); cancelAutoDraw(); }
           return false;
         }
         if (epoch !== autoEpoch) return false;
-        const skipped = directWater || res?.method === 'smart' ? 0 : (auto?.polygons.length ?? 0) - candidates.length;
+        const skipped = res?.method === 'smart' ? 0 : (auto?.polygons.length ?? 0) - candidates.length;
         if (ok) {
           resultVisible.value = false;
           const summary = requireReview
@@ -1015,7 +1053,7 @@ export const useDiffStore = defineStore('diff', () => {
             : `自动绘制完成：已加入 ${accepted.length} 个区域`;
           const strategyNote = strategySkipped
             ? `；其余 ${strategySkipped} 个按${MASK_DRAW_LABELS[strategy]}策略未绘制` : '';
-          const budgetOmitted = directWater ? 0 : auto?.unprocessed_regions ?? 0;
+          const budgetOmitted = auto?.unprocessed_regions ?? 0;
           const budgetNote = (budgetOmitted ? `；${budgetOmitted} 个检测区域超出几何处理预算` : '')
             + (surfaceOmitted ? `；${surfaceOmitted} 个多边形超出水陆裁剪预算` : '');
           notice.value = `${landOnly ? '已应用 MSS 陆地约束。' : ''}${summary}${skipped ? `；${skipped} 个因覆盖或坐标冲突未绘制` : ''}${strategyNote}${budgetNote}；通过区域已转为可编辑掩码，可整批撤销 / 重做。`;
@@ -1028,6 +1066,7 @@ export const useDiffStore = defineStore('diff', () => {
         return ok;
       };
       const beginReview = async () => {
+        autoDrawPhase.value = '复核影像…';
         try { await validateFiles(); }
         catch (e) {
           if (epoch === autoEpoch) { reportAutoDrawError(e); cancelAutoDraw(); }
@@ -1039,8 +1078,7 @@ export const useDiffStore = defineStore('diff', () => {
           || JSON.stringify(target.maskRois ?? []) !== before) { cancelAutoDraw(); return false; }
         autoDrawing.value = { ...autoDrawing.value, reviewing: true };
         finishReview = commit;
-        const surfaceNote = landOnly ? `MSS 校验后保留 ${polygons.length} 个可绘制区域。`
-          : waterTruncated ? '整景水域较多，本批保留面积最大的 256 个区域。' : '';
+        const surfaceNote = landOnly ? `MSS 校验后保留 ${polygons.length} 个可绘制区域。` : '';
         notice.value = `${surfaceNote}请逐区点击右上角 √ / ×；全部审批后，通过区域将转为普通掩码。`;
         autoPreparing.value = false;
         return true;
@@ -1225,9 +1263,20 @@ export const useDiffStore = defineStore('diff', () => {
     }
     result.value = res;
     resultKey.value = key;
+    cacheQuickCheck(res, key);
     lastWarnings.value = [...(res.warnings ?? [])];
     selectedId.value = null;
     hoveredId.value = null;
+  }
+
+  function cacheQuickCheck(res: DiffResult, key: string) {
+    const points: [number, number, number][] = (res.candidateDistribution
+      ?? res.regions.map(({ centroid: [x, y] }) => [x, y, 1] as const))
+      .map(([x, y, count]) => [...gridPointToThumb(res, x, y, 1, 1), count]);
+    const total = res.regionAccounting?.eligible ?? res.regions.length;
+    const { pa, pb } = JSON.parse(key);
+    if (res.imageA.id != null) quickChecks.set(res.imageA.id, { pixels: pa, total, points });
+    if (res.imageB.id != null) quickChecks.set(res.imageB.id, { pixels: pb, total, points });
   }
 
   /* ---------------- 亮度归因（仅显示层） ---------------- */
@@ -1860,7 +1909,8 @@ export const useDiffStore = defineStore('diff', () => {
           sceneId: b.sceneId, sourceRevision: b.srcRev, pixelKey: pixelKey(b.id),
         },
       };
-      const refinedRes = await apiDiffAnalyze(loadSrConfig(), req);
+      analysisController = new AbortController();
+      const refinedRes = await apiDiffAnalyze(loadSrConfig(), req, analysisController.signal);
       if (seq !== requestSeq || key !== currentKey() || result.value !== res) {
         if (seq === requestSeq) {
           notice.value = '精算期间参数或结果已变更，旧的精算结果已丢弃。';
@@ -1902,6 +1952,7 @@ export const useDiffStore = defineStore('diff', () => {
     baseSnapshot.value = null;
     result.value = snap.result;
     resultKey.value = snap.paramsKey;
+    cacheQuickCheck(snap.result, snap.paramsKey);
     lastWarnings.value = [...(snap.result.warnings ?? [])];
     rawHeat.value = snap.rawHeat;
     toneSource.value = snap.toneSource;
@@ -1918,6 +1969,9 @@ export const useDiffStore = defineStore('diff', () => {
 
   /* ---------------- 清除 ---------------- */
   function clearResults(): void {
+    for (const id of [result.value?.imageA.id, result.value?.imageB.id]) {
+      if (id != null) quickChecks.delete(id);
+    }
     analysisController?.abort(); analysisController = null;
     clearComparison();
     busy.value = false; analysisState.value = '待分析'; savedViews = null;
@@ -2153,7 +2207,7 @@ export const useDiffStore = defineStore('diff', () => {
     nextRegion: (step:number) => { const list=orderedRegions.value; if(!list.length)return;
       const index=list.findIndex(r=>r.id===selectedId.value); void locateRegion(list[(index+step+list.length)%list.length].id); },
     restoreView: () => { for(const p of savedViews??[]) if(viewer.panes.some(q=>q.side===p.side&&q.rec?.id===p.id)) viewer.setPaneView(p.side,{...p.view}); savedViews=null; },
-    autoDrawApproval, setAutoDrawApproval, autoDrawing, autoPreparing, autoDrawReason, autoDrawRefusal, autoDraw, cancelAutoDraw, autoReviewBusy, reviewAutoRegion,
+    autoDrawApproval, setAutoDrawApproval, autoDrawing, autoPreparing, autoDrawPhase, autoDrawReason, autoDrawRefusal, autoDraw, cancelAutoDraw, autoReviewBusy, reviewAutoRegion,
     // 面板
     open, resultVisible, opacity, openPanel, closePanel, busy, error, notice,
     method, sensitivity, scope, display, feather, minAreaPx, advanced, toneWeight,
@@ -2163,7 +2217,7 @@ export const useDiffStore = defineStore('diff', () => {
     analyze, stale, currentKey, resultKey,
     showContinueScene, canContinueScene, continueSceneReason, continuing, continueToNextScene,
     // 结果
-    result, regions, orderedRegions, viewerRegions, selectedRegion, selectedId, hoveredId, precisionReason, alignmentNote, flickerPairReason, selectedRegionIds, toggleRegionSelection, ssimGeometryStatus,
+    result, activeQuickCheck, regions, orderedRegions, viewerRegions, selectedRegion, selectedId, hoveredId, precisionReason, alignmentNote, flickerPairReason, selectedRegionIds, toggleRegionSelection, ssimGeometryStatus,
     selectRegion, hoverRegion, locateRegion, addRegionToMask, openFlicker,
     clearResults, lastWarnings, refined, canRestore, refineRegion, restorePreview,
     // 显示层

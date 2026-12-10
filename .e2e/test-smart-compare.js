@@ -78,11 +78,15 @@ const server=http.createServer((req,res)=>{
     await page.click(autoDraw);
     await page.waitForFunction(() => document.activeElement?.hasAttribute('data-diff-refine'));
     await page.waitForFunction(() => document.querySelector('.toast')?.textContent === '请先完成原图精检');
-    await page.waitForFunction(() => getComputedStyle(document.querySelector('.tools-pane')).opacity === '1');
+    await page.waitForSelector('[data-e2e="diff-review"][open] .diff-cand', {visible:true});
     await screenshot('02-needs-refinement');
+    await page.click('.diff-close');
     await page.waitForSelector('.diff-marker');await page.click('.diff-marker');
     await page.waitForSelector('.diff-popover-card');
+    await page.click('[data-e2e="diff-open"]');
+    await page.waitForSelector('[data-e2e="diff-review"][open] .dc-evidence', {visible:true});
     assert((await page.$eval('.dc-evidence',n=>n.textContent)).includes('未验证'),'missing scene evidence should be explicit');
+    await page.click('.diff-close');
     const refine=await page.$$('.diff-popover-card button');
     let clicked=false;
     for(const x of refine){const t=await x.evaluate(n=>n.textContent);if(t.includes('精算')){await x.click();clicked=true;break;}}
@@ -124,6 +128,8 @@ const server=http.createServer((req,res)=>{
     await screenshot('03-ready');
     await page.click('[aria-label="关闭就绪提示"]');
     await page.waitForSelector('.auto-draw-hint', { hidden: true });
+    if (!(await page.$(checkbox))) await page.click('[data-e2e="diff-open"]');
+    await page.waitForSelector(checkbox, {visible:true});
     await page.click(checkbox);
     await page.click(checkbox);
     await page.waitForSelector(autoDraw + '.ready');

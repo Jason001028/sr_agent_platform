@@ -116,10 +116,10 @@ def load_scene_masks(body, resolve, refs, shape, window=None):
     return masks
 
 
-def bind_metadata(result, specs, refs, reference_side, *, windows=None):
+def bind_metadata(result, specs, refs, reference_side, *, windows=None, cancel_check=None, geometry_budget=None):
     g = result["analysisGrid"]
     from backend.services.auto_mask_geometry import bind_auto_mask
-    bind_auto_mask(result, specs, source_windows=windows)
+    bind_auto_mask(result, specs, source_windows=windows, cancel_check=cancel_check, budget=geometry_budget)
     result["sourceIdentity"] = {"referenceSide": reference_side,
         "images": [{"id": s.get("id"), "sceneId": s.get("sceneId"), "revision": r["revision"],
                     "resource": r["image_key"], "role": r["tourIdentity"]["role"]} for s, r in zip(specs, refs)],
@@ -204,6 +204,7 @@ def analyze_grid(body, resolve):
             auto_mask_geometry_policy=body.get("autoMaskGeometryPolicy"),
             tone_priority=body.get('toneWeight') if type(body.get('toneWeight')) is bool else None,
             cancel_check=check,
+            geometry_budget=body.get('_geometry_budget'),
             smart_options=body.get("smartOptions"), reference_side=reference_side,
             scene_masks=scene_masks,
             scale_a=(refs[0]["width"]/shape[1], refs[0]["height"]/shape[0]),
@@ -225,7 +226,8 @@ def analyze_grid(body, resolve):
         if body.get("roi"):
             result["analysisGrid"].update(fullWidth=shape[1], fullHeight=shape[0],
                 scopeX=result["analysisGrid"]["origin"][0], scopeY=result["analysisGrid"]["origin"][1])
-        bind_metadata(result, specs, refs, reference_side)
+        bind_metadata(result, specs, refs, reference_side, cancel_check=check,
+                      geometry_budget=body.get('_geometry_budget'))
         results[method] = result
         check()
     assert_revisions(paths, refs)

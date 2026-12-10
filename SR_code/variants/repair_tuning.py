@@ -121,7 +121,7 @@ def fit(windows, pivot):
     return brightness, 0, contrast
 
 
-def evaluate(windows, params, pivot, upper, nodata, normalizer):
+def evaluate(windows, params, pivot, upper, nodata, normalizer, *, seam_weight=.20):
     measured = []
     for w in windows:
         values, low, high = repair_sr.compensate_dn(w.raw, w.detail, pivot, *params, 0, upper)
@@ -143,25 +143,28 @@ def evaluate(windows, params, pivot, upper, nodata, normalizer):
         float(np.mean([row[i] for row in measured])) for i in (0, 1, 3, 4, 5, 6))
     seams = [row[2] for row in measured if row[2] is not None]
     seam = float(np.mean(seams)) if seams else None
-    score = (residual + .35 * local + .20 * (seam or 0.) + .65 * noise
+    score = (residual + .35 * local + seam_weight * (seam or 0.) + .65 * noise
              + .30 * overshoot + .25 * texture_loss) / normalizer + 8 * clipping
     return dict(score=score, residual_dn=residual, local_bias_dn=local, seam_dn=seam,
                 noise_growth_proxy_dn=noise, overshoot_proxy_dn=overshoot,
                 texture_loss_proxy_dn=texture_loss, clipped_fraction=clipping)
 
 
-def optimize(train, holdout, current, pivot, upper, nodata=(), checkpoint=lambda: None):
+def optimize(train, holdout, current, pivot, upper, nodata=(), checkpoint=lambda: None, *, seam_weight=.20):
     reference = np.concatenate([w.reference for w in train])
     normalizer = max(8., float(np.subtract(*np.percentile(reference, [75, 25]))) / 4)
     initial = fit(train, pivot)
     bounds = ((-upper, upper), (-100, 100), (-100, 100))
     cache = {}
 
+    def measure(windows, params):
+        return evaluate(windows, params, pivot, upper, nodata, normalizer, seam_weight=seam_weight)
+
     def candidate(params):
         params = tuple(int(np.clip(v, low, high)) for v, (low, high) in zip(params, bounds))
         if params not in cache:
             checkpoint()
-            cache[params] = evaluate(train, params, pivot, upper, nodata, normalizer)
+            cache[params] = measure(train, params)
         return params
 
     def score(params):
@@ -178,7 +181,7 @@ def optimize(train, holdout, current, pivot, upper, nodata=(), checkpoint=lambda
             candidate((center[0] + brightness, max(MIN_AUTO_SHARPNESS, center[1] + sharpness),
                        center[2] + contrast))
     best = min(cache, key=score)
-    validation = {key: evaluate(holdout, params, pivot, upper, nodata, normalizer)
+    validation = {key: measure(holdout, params)
                   for key, params in (('neutral', NEUTRAL), ('current_manual', current), ('recommended', best))}
     baselines = [(validation[key]['score'], params) for key, params in
                  (('neutral', NEUTRAL), ('current_manual', current)) if validation[key]]
@@ -188,8 +191,8 @@ def optimize(train, holdout, current, pivot, upper, nodata=(), checkpoint=lambda
         comparison = min(baselines)[1]
         wins = 0
         for window in holdout:
-            before = evaluate([window], comparison, pivot, upper, nodata, normalizer)
-            after = evaluate([window], best, pivot, upper, nodata, normalizer)
+            before = measure([window], comparison)
+            after = measure([window], best)
             if after is not None and (before is None or after['score'] < before['score']):
                 wins += 1
         improved = wins * 2 >= len(holdout)

@@ -14,7 +14,7 @@ from SR_code.variants import repair_effect_metrics as effect
 
 VERSION = "gf-pan-quality.v1"
 TUNABLE = {"radiometric_bias", "contrast_mismatch", "oversharpening",
-           "blur_regression", "seam_artifact", "clipping", "flat_noise", "radiometric_error"}
+           "blur_regression", "clipping", "flat_noise", "radiometric_error"}
 
 
 def journal_path(config):
@@ -168,7 +168,8 @@ def _recommend(gdal, model, files, reference, qc, read, current, pivot):
     if len(windows) < 2:
         return {"reason": "insufficient_raw_model_samples", "logical_model_bytes": read_bytes}
     params, improved, scores = tune.optimize(
-        [w for i, w in enumerate(windows) if i % 4], windows[::4], current, pivot, upper, nodata)
+        [w for i, w in enumerate(windows) if i % 4], windows[::4], current, pivot, upper, nodata,
+        seam_weight=0.)
     return {"params": params if improved else None, "scores": scores,
             "windows": len(windows), "logical_model_bytes": read_bytes}
 

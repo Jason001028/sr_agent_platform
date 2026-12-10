@@ -13,10 +13,10 @@ let app: App, root: HTMLDivElement, finish: () => void;
 const flush = async () => { await Promise.resolve(); await nextTick(); await Promise.resolve(); };
 beforeEach(() => {
   state.send.mockClear();
-  state.viewer = { showErr: vi.fn(), clearSpotlight: vi.fn(), clearLights: vi.fn() };
+  state.viewer = { recs: [], showErr: vi.fn(), clearSpotlight: vi.fn(), clearLights: vi.fn() };
   state.qc = reactive({ list: {}, coordinateImportRevision: 1, loaded: true,
     issues: [{ name: 'scene', row: null, col: null }], counts: { done: 0, total: 1 },
-    bakeState: 'idle', bakeFails: {}, bakeFailList: [], bakeNoteList: [], targetPath: '',
+    bakeState: 'idle', bakeFails: {}, bakeNotes: {}, bakeParsed: new Set(), targetPath: '',
     rowForScene: () => null, selectForScene: vi.fn(), select: vi.fn(), statusOf: () => undefined,
     bakeAll: vi.fn(() => new Promise<void>(resolve => { finish = resolve; })),
   });
@@ -61,4 +61,47 @@ it('reports unexpected errors and allows retry', async () => {
   expect(state.send).not.toHaveBeenCalled();
   expect(state.viewer.showErr).toHaveBeenCalledWith(expect.stringContaining('offline'));
   expect(root.querySelector<HTMLButtonElement>('.qc-agent')!.disabled).toBe(false);
+});
+
+it('keeps the empty state to one row and reveals the batch on import', async () => {
+  state.qc.loaded = false;
+  await flush();
+  expect(root.querySelector('.qc-content')).toBeNull();
+  expect(root.querySelector('button')?.textContent?.trim()).toBe('导入 TXT');
+  state.qc.loaded = true;
+  await flush();
+  expect(root.querySelector('.qc-progress-head')?.textContent).toContain('0 / 1 景');
+  expect(root.querySelector('.qc-primary')?.textContent?.trim()).toBe('一键解析');
+});
+
+it('shows independent parsing and disposition states without expanding or replacing rows', async () => {
+  const row = root.querySelector('.qc-row')!;
+  expect(row.textContent).toContain('待复核');
+  expect(row.textContent).not.toContain('scene');
+  state.qc.bakeState = 'running';
+  state.qc.bakeNotes = { scene: 'missing' };
+  await flush();
+  expect(root.querySelector('.qc-row')).toBe(row);
+  expect(row.textContent).toContain('缺 NOSR');
+  expect(root.querySelector('.qc-segments')?.textContent).toContain('缺 NOSR 1');
+  expect(root.querySelector('.qc-primary')?.textContent?.trim()).toBe('停止解析');
+  state.qc.bakeState = 'done';
+  await flush();
+  expect(root.querySelector('.qc-primary')).toBeNull();
+  expect(root.querySelector('.qc-agent')?.textContent?.trim()).toBe('Agent 协助');
+});
+
+it('puts only Agent, close, and sync in the light action row', async () => {
+  const buttons = [...root.querySelectorAll<HTMLButtonElement>('.qc-actions > button')];
+  expect(buttons.map(button => button.textContent?.trim())).toEqual(['Agent 协助', '关闭清单', '同步到 TXT']);
+  expect(buttons[2].disabled).toBe(true);
+  state.qc.targetPath = '/fixture/list.txt';
+  state.qc.syncToTarget = vi.fn(async () => true);
+  state.qc.close = vi.fn(() => { state.qc.loaded = false; });
+  await flush();
+  buttons[2].click();
+  expect(state.qc.syncToTarget).toHaveBeenCalledOnce();
+  buttons[1].click();
+  await flush();
+  expect(root.querySelector('.qc-actions')).toBeNull();
 });

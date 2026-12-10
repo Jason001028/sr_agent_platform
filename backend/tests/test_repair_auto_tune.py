@@ -79,6 +79,18 @@ def test_no_gain_and_clipping_are_reported():
     assert not improved
 
 
+def test_quality_auto_tuning_can_exclude_seams_from_the_score():
+    raw = np.full((34, 34), 1200, dtype=np.uint16)
+    sample, _ = window(raw, np.full((16, 16), 1200))
+    seam = sample._replace(exterior=sample.exterior + 80)
+    args = (auto.NEUTRAL, 1200, 4095, (), 8)
+    baseline = auto.evaluate([sample], *args, seam_weight=0.)
+    ignored = auto.evaluate([seam], *args, seam_weight=0.)
+    assert ignored['seam_dn'] == baseline['seam_dn'] + 80
+    assert ignored['score'] == baseline['score']
+    assert auto.evaluate([seam], *args)['score'] > auto.evaluate([sample], *args)['score']
+
+
 def test_sample_limit_is_applied_before_nosr_reads():
     class Band:
         def __init__(self, value):

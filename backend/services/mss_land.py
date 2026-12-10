@@ -196,7 +196,7 @@ def _classify(values, samples, nodata, profile, water_profile, radius, core):
     return classes
 
 
-def clip_candidates(pan_path, source_revision, candidates, adaptive):
+def clip_candidates(pan_path, source_revision, candidates, adaptive, cancel_check=None):
     """Intersect Viewer polygons with the execution classification in PAN windows."""
     from backend.services.water_auto_draw import clip_surface
 
@@ -214,9 +214,12 @@ def clip_candidates(pan_path, source_revision, candidates, adaptive):
     tifffile = mss_water.require_tifffile()
     with tempfile.TemporaryDirectory(prefix='mss-land-clip-') as temporary, ExitStack() as stack:
         staged = Path(temporary)
-        if shutil.disk_usage(staged).free < 4 * mw * mh:
-            raise WaterUnavailable('storage_budget', '陆地裁剪暂存空间不足')
-        ndwi = _read_ndwi(stack, staged, mss_path, (mh, mw), evidence['band_mapping'], plan[4])
+        mss = stack.enter_context(tifffile.TiffFile(mss_path)).pages[0]
+        ndwi_row = mss_water._mss_row_reader(mss, stack.enter_context(mss_path.open('rb')))
+        mss_nodata = mss_water._read_nodata(mss)
+        mapping = evidence['band_mapping']
+        if cancel_check:
+            cancel_check()
         pan = _open_array(stack, tifffile, pan_path, staged, 'pan.raw', (height, width))
         with tifffile.TiffFile(pan_path) as tif:
             nodata = mss_water._read_nodata(tif.pages[0])
@@ -224,12 +227,26 @@ def clip_candidates(pan_path, source_revision, candidates, adaptive):
         def read_safe(x, y, w, h):
             left, top = max(0, x - rx), max(0, y - ry)
             right, bottom = min(width, x + w + rx), min(height, y + h + ry)
-            values = ndwi[np.ix_(rows[top:bottom], cols[left:right])].astype(np.float64)
+            # Match the full NDWI raster exactly, at the MSS pixels reached
+            # by this PAN window and its shoreline halo.
+            source_rows, inverse = np.unique(rows[top:bottom], return_inverse=True)
+            source_cols = cols[left:right]
+            first, last = int(source_cols[0]), int(source_cols[-1]) + 1
+            values = np.empty((len(source_rows), right - left), np.float32)
+            for index, source_row in enumerate(source_rows):
+                if cancel_check and index % 32 == 0:
+                    cancel_check()
+                green, nir = ndwi_row(int(source_row), first, last)
+                ndwi = mss_water.ndwi_window(green, nir, mss_nodata, mapping['gain'], mapping['bias'], plan[4])[0]
+                values[index] = ndwi[source_cols - first]
             core = (slice(y - top, y - top + h), slice(x - left, x - left + w))
-            classes = _classify(values, pan[y:y+h, x:x+w], nodata, evidence['profile'], plan[4], (rx, ry), core)
+            classes = _classify(values[inverse].astype(np.float64), pan[y:y+h, x:x+w], nodata,
+                                evidence['profile'], plan[4], (rx, ry), core)
             return classes == LAND
 
-        polygons = clip_surface(read_safe, width, height, candidates, adaptive, 'land')
+        polygons = clip_surface(read_safe, width, height, candidates, adaptive, 'land', cancel_check=cancel_check)
+    if cancel_check:
+        cancel_check()
     verify(pan_path, evidence)
     return evidence['revision'], polygons
 

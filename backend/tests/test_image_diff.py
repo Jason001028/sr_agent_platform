@@ -27,6 +27,20 @@ def gradient(h=96, w=128):
 
 
 class ArrayAnalysisTest(unittest.TestCase):
+    def test_truncated_candidates_keep_the_complete_spatial_distribution(self):
+        a = np.full((256, 256), 0.1, dtype=np.float32)
+        b = a.copy()
+        for y in range(4, 244, 16):
+            for x in range(4, 244, 16):
+                b[y:y+5, x:x+5] = 0.9
+        out = image_diff.analyze_arrays(
+            a, b, threshold=0.2, blur=False, min_area_px=4,
+        )
+        self.assertTrue(out["truncated"])
+        self.assertEqual(len(out["regions"]), image_diff.MAX_REGIONS)
+        self.assertEqual(sum(n for _, _, n in out["candidateDistribution"]), 225)
+        self.assertEqual(out["regionAccounting"]["eligible"], 225)
+
     def test_identical_images_have_no_regions(self):
         a = gradient()
         out = image_diff.analyze_arrays(a, a.copy())

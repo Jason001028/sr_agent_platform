@@ -176,6 +176,19 @@ export const useImageRefreshStore = defineStore('imageRefresh', () => {
       delete entries.value[Number(id)];
     }
   }
+  let cardRefresh: Promise<void> | undefined;
+  function refreshCards(canApply = () => true, report?: (summary: string) => void): Promise<void> {
+    // A restore can finish while a manual refresh is checking the old files.
+    async function run() {
+      const withoutMtfc = await useViewerStore().refreshCardLabels(canApply, report);
+      for (const directory of withoutMtfc) discardRestoredMtfc(directory);
+    }
+    const pending = cardRefresh ? cardRefresh.then(run, run) : run();
+    cardRefresh = pending;
+    return pending.finally(() => {
+      if (cardRefresh === pending) cardRefresh = undefined;
+    });
+  }
   function onVisibility() { if (document.hidden) warmController?.abort(); else { void scan(true); void warm(); } }
   async function pollRefresh() {
     const viewer = useViewerStore(), queue = useQueueStore();
@@ -201,5 +214,5 @@ export const useImageRefreshStore = defineStore('imageRefresh', () => {
     document.addEventListener('visibilitychange', onVisibility);
   }
   function stop() { active = false; stopWatch?.(); if (poll) clearInterval(poll); warmController?.abort(); document.removeEventListener('visibilitychange', onVisibility); }
-  return { entries, preparing, errors, opening, unreadCount, visibleIds, nearIds, accept, scan, setVisible, open, groupCount, discardRestoredMtfc, start, stop };
+  return { entries, preparing, errors, opening, unreadCount, visibleIds, nearIds, accept, scan, setVisible, open, groupCount, discardRestoredMtfc, refreshCards, start, stop };
 });

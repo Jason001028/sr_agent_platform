@@ -25,7 +25,7 @@ import FineTuneTool from './FineTuneTool.vue';
 import { findProductionImages } from '../lib/viewerImport';
 import { useQueueStore } from '../stores/queue';
 
-const emit = defineEmits<{ showDiffCandidates: [action: 'refine' | 'select'] }>();
+const diffLocate = ref<InstanceType<typeof DiffLocateButton> | null>(null);
 const queue = useQueueStore();
 let queuePulse: Animation | undefined;
 onBeforeUnmount(() => queuePulse?.cancel());
@@ -331,8 +331,8 @@ function onPick(e: Event) {
         生成掩码
       </button>
       <span class="tb-diff-actions">
-        <DiffLocateButton />
-        <AutoDrawButton @show-candidates="emit('showDiffCandidates', $event)" />
+        <DiffLocateButton ref="diffLocate" />
+        <AutoDrawButton @show-candidates="diffLocate?.showCandidates($event)" />
         <button
           type="button"
           class="outbtn"

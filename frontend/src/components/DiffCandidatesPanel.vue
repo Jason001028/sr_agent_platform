@@ -39,7 +39,7 @@ function pad(rank: number): string {
 function geometryNote(region: DiffRegion): string {
   if (region.weightedRank == null || !diff.result?.autoMask) return '';
   const status = diff.ssimGeometryStatus.get(region.rank);
-  if (!status) return diff.result.autoMask.truncated ? '超出几何处理预算' : '无可绘制几何';
+  if (!status) return diff.result.autoMask.truncated ? '尚未生成绘制轮廓' : '无可绘制几何';
   if (status.rejected) return status.ready ? '部分轮廓未通过几何校验' : '未通过几何校验';
   return '';
 }
@@ -83,12 +83,10 @@ function maskRefusal(reg: DiffRegion) {
       >清除</button>
     </h4>
 
-    <p v-if="!diff.result" class="rt-empty">
-      <template v-if="diff.busy">正在分析…</template>
-      <template v-else>顶栏「差异定位」选两张影像并开始分析后，成片变化会列在这里。</template>
-    </p>
+    <p v-if="diff.busy" class="rt-empty" role="status">正在分析…</p>
+    <p v-if="!diff.result && !diff.busy" class="rt-empty">顶栏「差异定位」选两张影像并开始分析后，成片变化会列在这里。</p>
 
-    <template v-else>
+    <template v-if="diff.result">
       <p class="dc-summary">{{ summary }}</p>
       <div v-if="diff.result.method === 'smart'" class="dc-actions">
         <button class="dc-act" @click="diff.nextRegion(-1)">上一异常</button><button class="dc-act" @click="diff.nextRegion(1)">下一异常</button><button class="dc-act" @click="diff.restoreView()">恢复视野</button>
@@ -101,7 +99,7 @@ function maskRefusal(reg: DiffRegion) {
       </p>
       <p v-if="diff.result.autoMask?.unprocessed_regions || diff.result.regionAccounting?.filtered_min_area" class="dc-note">
         <template v-if="diff.result.regionAccounting?.filtered_min_area">{{ diff.result.regionAccounting.filtered_min_area }} 个连通域低于最小面积。 </template>
-        <template v-if="diff.result.autoMask?.unprocessed_regions">{{ diff.result.autoMask.unprocessed_regions }} 个候选超出几何处理预算。</template>
+        <template v-if="diff.result.autoMask?.unprocessed_regions">有 {{ diff.result.autoMask.unprocessed_regions }} 个候选尚未生成绘制轮廓。</template>
       </p>
       <p v-if="diff.refined || diff.result.source === 'source-tiled'" class="dc-refined">
         {{ diff.refined ? '当前仅显示原始 DN ROI 精检范围。' : '补扫保留原始尺度评分，概览轮廓仍需精检。' }}
@@ -136,6 +134,7 @@ function maskRefusal(reg: DiffRegion) {
               <span class="dc-text">
                 <b>{{ reg.diagnostics ? (reg.diagnostics.classification === 'difference_only' ? '差异 · 模糊证据不足' : '疑似模糊 · 待复核') : '差异区域' }}</b>
                 <small>面积 {{ areaText(reg.areaPx) }} px² · 平均强度 {{ reg.meanDiff.toFixed(3) }}</small>
+                <small v-if="reg.contourLimited">轮廓过于复杂，已显示外接框</small>
                 <small v-if="geometryNote(reg)">{{ geometryNote(reg) }}</small>
                 <small v-if="diff.toneWeight && reg.weightedP90 != null">
                   加权 P90 {{ reg.weightedP90.toFixed(3) }} · 原始第 {{ reg.rank }} 名
@@ -195,7 +194,7 @@ function maskRefusal(reg: DiffRegion) {
       <p v-if="diff.stale" class="dc-stale">参数已修改，当前仍是上一次结果；重新分析后更新。此时不能精算或加入掩码。</p>
     </template>
     <p v-if="diff.notice" class="dc-notice">{{ diff.notice }}</p>
-    <p v-if="diff.error" class="dc-err">{{ diff.error }}</p>
+    <p v-if="diff.error" class="dc-err" role="alert">{{ diff.error }}</p>
   </section>
 </template>
 

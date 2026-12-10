@@ -81,6 +81,31 @@ def test_whole_scene_uses_only_safe_water_sorted_by_area(monkeypatch):
     assert not np.any(np.logical_or.reduce(actual) & ~binary_erosion(pixels == 1, np.ones((5, 5), dtype=bool)))
 
 
+def test_whole_water_selection_exports_exact_pixels_across_windows(monkeypatch, tmp_path):
+    from PIL import Image
+    from backend.services.mask import generate_water_mask, rasterize_polygons
+
+    monkeypatch.setattr(water_auto_draw, 'WINDOW', 64)
+    pixels = np.zeros((150, 200), np.uint8)
+    pixels[3:146, 7:185] = 1
+    pixels[38:92, 52:93] = 0
+    pixels[124:135, 119:141] = 255
+    pixels[5:10, 191:196] = 1
+    expected = binary_erosion(pixels == 1, np.ones((5, 5), bool))
+    selection = water_auto_draw.clip(ArrayBand(pixels), 200, 150, None, 2, False, as_runs=True)
+    assert selection['pixels'] == int(expected.sum())
+    assert selection['rows'][100] == [9, 182]
+    assert selection['rows'][7] == [9, 182, 193, 193]
+    manual = [[(0, 0), (2, 0), (2, 4), (0, 4)]]
+    tif, txt = tmp_path / 'mask.tif', tmp_path / 'mask.txt'
+    count = generate_water_mask(200, 150, manual, selection['rows'], tif, txt)
+    expected |= rasterize_polygons(200, 150, manual).astype(bool)
+    with Image.open(tif) as exported:
+        np.testing.assert_array_equal(np.asarray(exported), expected.astype(np.uint8) * 255)
+    assert count == int(expected.sum())
+    assert len(txt.read_text(encoding='utf-8').splitlines()) == 4
+
+
 def test_api_clips_current_pan_product_and_refuses_missing_or_unaligned_product(scene, monkeypatch, tmp_path):
     pytest.importorskip('osgeo.gdal')
     from fastapi.testclient import TestClient

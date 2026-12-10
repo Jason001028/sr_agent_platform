@@ -50,8 +50,8 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   assert.ok(await page.$eval('.at-scroll',e=>e.textContent.includes('Existing conversation')));
   await page.evaluate(()=>{const input=document.querySelector('.at-input');input.value='blocked';input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new KeyboardEvent('keyup',{key:'Enter',bubbles:true}));});
   assert.equal(await page.evaluate(()=>window.sendCount),1);
-  await page.evaluate(()=>document.querySelector('.ctx-tab').click());await page.waitForFunction(()=>localStorage.getItem('sr.viewer.ctxTab')==='roi');await page.reload();await page.waitForSelector('.ctx-tab.on');
-  assert.equal(await page.$eval('.ctx-tab.on',e=>e.textContent.trim()),'\u5de5\u5177\u680f');
+  await page.evaluate(()=>document.querySelector('.ctx-tab').click());await page.waitForFunction(()=>document.querySelector('.ctx-tab.on').textContent.includes('\u5de5\u5177\u680f'));await page.reload();await page.waitForSelector('.ctx-tab.on');
+  assert.ok(await page.$eval('.ctx-tab.on',e=>e.textContent.includes('Agent')));
   await page.evaluate(()=>document.querySelectorAll('.ctx-tab')[1].click());
   await page.evaluate(()=>{window.v=document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('viewer');window.v.setCompareMode('split');});
   await page.waitForFunction(()=>document.querySelector('.ctx-rail').classList.contains('collapsed'));
@@ -59,6 +59,6 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   await page.waitForFunction(()=>!document.querySelector('.ctx-rail').classList.contains('collapsed'));
   await page.click('.ctx-toggle');await page.reload();await page.waitForSelector('.ctx-rail.collapsed');
   assert.ok(await page.$eval('.ctx-tab.on',e=>e.textContent.includes('Agent')));
-  assert.deepEqual(errors,[]);console.log('PASS: default Agent/open, frontend-only greeting, footer-only glass lock, local restriction, scene unlock/relock preserves session/history, Enter guard, persisted tabs/collapse and split restoration.');
+  assert.deepEqual(errors,[]);console.log('PASS: default Agent/open, frontend-only greeting, footer-only glass lock, local restriction, scene unlock/relock preserves session/history, Enter guard, refresh resets to Agent tab, collapse and split restoration.');
  }finally{if(browser)await browser.close();server.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

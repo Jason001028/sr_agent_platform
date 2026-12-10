@@ -1,5 +1,6 @@
 import { joinBase, type SrConfig } from './scene';
-import type { Poly } from './maskgen';
+import type { Poly, WaterRuns } from './maskgen';
+import { withRequestDeadline } from './signals';
 
 export const MSS_WATER_VERSION = 'mss-ndwi.v3';
 
@@ -11,14 +12,31 @@ function landUrl(cfg: SrConfig, sceneId: string) {
   return joinBase(cfg.apiBase, '/api/scenes/' + encodeURIComponent(sceneId) + '/mss-land');
 }
 
+async function requestSurfaceClip(url: string, body: object, signal: AbortSignal, fallback: string) {
+  return withRequestDeadline(95_000, async requestSignal => {
+    try {
+      const response = await fetch(url + '/clip', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: requestSignal,
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) {
+        const result = await response.json().catch(() => null);
+        throw new Error(typeof result?.detail === 'string' ? result.detail : fallback);
+      }
+      return await response.json();
+    } catch (e) {
+      if (requestSignal.reason?.name === 'TimeoutError') {
+        throw new Error('水陆裁剪超时，请缩小分析范围后重试');
+      }
+      throw e;
+    }
+  }, signal);
+}
+
 export async function clipToPanLand(cfg: SrConfig, sceneId: string, sourceRevision: string,
                                     candidates: Poly[], adaptive: boolean, signal: AbortSignal) {
-  const response = await fetch(landUrl(cfg, sceneId) + '/clip', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
-    body: JSON.stringify({ source_revision: sourceRevision, candidates, adaptive }),
-  });
-  if (!response.ok) throw new Error('仅修复地物不可用：陆地裁剪请求失败');
-  const result = await response.json();
+  const result = await requestSurfaceClip(landUrl(cfg, sceneId),
+    { source_revision: sourceRevision, candidates, adaptive }, signal, '仅修复地物不可用：陆地裁剪请求失败');
   if (result.status !== 'ready' || result.policy !== 'land-intersection-v1' || typeof result.land_revision !== 'string') {
     throw new Error('仅修复地物不可用：' + (result.detail || '缺少可信陆地约束'));
   }
@@ -32,18 +50,15 @@ export async function checkPanLand(cfg: SrConfig, sceneId: string, landRevision:
 
 export async function clipToPanWater(cfg: SrConfig, sceneId: string, sourceRevision: string,
                                     candidates: Poly[] | null, radius: number, adaptive: boolean, signal: AbortSignal) {
-  const response = await fetch(waterUrl(cfg, sceneId) + '/clip', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
-    body: JSON.stringify({ source_revision: sourceRevision, candidates, radius, adaptive,
-      ...(candidates === null ? { whole_scene: true } : {}) }),
-  });
-  if (!response.ok) throw new Error('仅修复水面不可用：水域裁剪请求失败');
-  const result = await response.json();
+  const result = await requestSurfaceClip(waterUrl(cfg, sceneId), {
+    source_revision: sourceRevision, candidates, radius, adaptive,
+    ...(candidates === null ? { whole_scene: true, selection_format: 'pan-runs-v1' } : {}),
+  }, signal, '仅修复水面不可用：水域裁剪请求失败');
   if (result.status !== 'ready' || result.policy !== 'water-intersection-v1') {
     throw new Error('仅修复水面不可用：' + (result.detail || '缺少已对齐的 PAN 水体掩码'));
   }
   return result as { policy: string; water_revision: string; validation_asset?: 'pan-water.tif' | 'water.tif';
-    polygons: { candidate: number; points: Poly }[]; truncated?: boolean };
+    polygons: { candidate: number; points: Poly }[]; selection?: WaterRuns | null };
 }
 
 export async function checkPanWater(cfg: SrConfig, sceneId: string, waterRevision: string, signal: AbortSignal,

@@ -2,9 +2,12 @@
 import { expect, it, vi } from 'vitest';
 import { createApp, h, nextTick, reactive } from 'vue';
 
-const state = vi.hoisted(() => ({ viewer: {} as any, eligible: vi.fn(), apply: vi.fn(), discardMtfc: vi.fn() }));
+const state = vi.hoisted(() => ({ viewer: {} as any, eligible: vi.fn(), apply: vi.fn(), discardMtfc: vi.fn(),
+  refreshCards: vi.fn().mockResolvedValue(undefined) }));
 vi.mock('../../stores/viewer', () => ({ useViewerStore: () => state.viewer }));
-vi.mock('../../stores/imageRefresh', () => ({ useImageRefreshStore: () => ({ discardRestoredMtfc: state.discardMtfc }) }));
+vi.mock('../../stores/imageRefresh', () => ({ useImageRefreshStore: () => ({
+  discardRestoredMtfc: state.discardMtfc, refreshCards: state.refreshCards,
+}) }));
 vi.mock('../../lib/repairRestore', () => ({
   repairRestoreEligible: state.eligible, applyRepairRestore: state.apply,
 }));
@@ -57,6 +60,7 @@ it('turns light green with a same-colour icon and restores after confirmation', 
 
     button.click();
     await nextTick();
+    expect(state.refreshCards).not.toHaveBeenCalled();
     const confirm = document.querySelector<HTMLButtonElement>('[data-e2e="restore-confirm"]')!;
     expect(confirm.textContent?.trim()).toBe('确认恢复');
     confirm.click();
@@ -68,6 +72,7 @@ it('turns light green with a same-colour icon and restores after confirmation', 
       token: '', scene_id: 'scene', revision: 'rev-old', undo_available: false, version: null,
     });
     expect(showToast).toHaveBeenCalledWith('已恢复现场，超分产物已归档为 PAN_rejected_20260101000000.tif');
+    expect(state.refreshCards).toHaveBeenCalledTimes(1);
     await vi.waitFor(() => expect(button.disabled).toBe(true));
   } finally {
     Object.assign(HTMLDialogElement.prototype, methods);

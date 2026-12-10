@@ -285,7 +285,7 @@ def _alignment(pan, mss_page, mss_sidecars):
         return unavailable
 
 
-def _mss_rows(page, stream):
+def _mss_row_reader(page, stream):
     width, height = page.imagewidth, page.imagelength
     dtype = page.dtype
     if (page.samplesperpixel != 4 or any(int(sample) in (1, 2) for sample in page.extrasamples)
@@ -312,15 +312,31 @@ def _mss_rows(page, stream):
         raise WaterUnavailable('invalid_raster', 'MSS 存在缺失条带')
     stride = 4 if page.planarconfig == 1 else 1
     row_bytes = width * dtype.itemsize * stride
+    # Check the full readable layout even when the caller samples a window.
+    for plane in ((0,) if stride == 4 else (1, 3)):
+        for strip in range(strips):
+            index = plane * strips + strip
+            needed = min(rows_per_strip, height - strip * rows_per_strip) * row_bytes
+            if needed > page.databytecounts[index] or page.dataoffsets[index] + needed > size:
+                raise WaterUnavailable('invalid_raster', 'MSS 存在截断条带')
     read = partial(read_strip_span, stream, page.dataoffsets, page.databytecounts, file_size=size)
-    for row in range(height):
+    def read_row(row, left, right):
         strip, local = divmod(row, rows_per_strip)
+        offset = local * row_bytes + left * dtype.itemsize * stride
+        length = (right - left) * dtype.itemsize * stride
         if stride == 4:
-            pixels = np.frombuffer(read(strip, local * row_bytes, row_bytes), dtype).reshape(width, 4)
-            yield pixels[:, 1], pixels[:, 3]
-        else:
-            yield tuple(np.frombuffer(read(strip + band * strips, local * row_bytes, row_bytes), dtype)
-                        for band in (1, 3))
+            pixels = np.frombuffer(read(strip, offset, length), dtype).reshape(right - left, 4)
+            return pixels[:, 1], pixels[:, 3]
+        return tuple(np.frombuffer(read(strip + band * strips, offset, length), dtype)
+                     for band in (1, 3))
+
+    return read_row
+
+
+def _mss_rows(page, stream):
+    read = _mss_row_reader(page, stream)
+    for row in range(page.imagelength):
+        yield read(row, 0, page.imagewidth)
 
 
 def _create_tiff(stack, path, shape, dtype, spatial, nodata):

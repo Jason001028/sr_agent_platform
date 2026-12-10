@@ -108,20 +108,29 @@ def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None):
     from backend.api import paths
 
     options = options or {}
+    budget = options.get("_geometry_budget")
     arrays = []
     shape = image_diff.common_grid_shape(*[
         (spec["sourceHeight"], spec["sourceWidth"]) for spec in specs
     ])
-    for path, spec in zip((pan, nosr), specs):
+    for side, path, spec in zip(("a", "b"), (pan, nosr), specs):
         if check:
             check()
+        if budget:
+            budget.mark(f"preview_prepare_{side}")
         if preview_jpg.source_revision(path) != spec.get("sourceRevision"):
             raise contracts.DetectionError("PAN/NOSR 源版本已变化，请重新分析")
         preview = preview_jpg.ensure_preview_jpg(
             path, paths.preview_jpg_for(path, root or paths.scenes_root()),
             div=preview_jpg.LEGACY_PREVIEW_DIV)
+        if check:
+            check()
+        if budget:
+            budget.mark(f"preview_decode_{side}")
         gray, valid = image_diff.load_gray_image(preview["path"])
         arrays.append(image_diff.resize_to(shape, gray, valid))
+    if check:
+        check()
     (a, va), (b, vb) = arrays
     common = np.flatnonzero(va & vb)
     if not common.size:
@@ -157,6 +166,7 @@ def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None):
         ssim_gaussian=options.get("ssimGaussian", False),
         source="preview", auto_mask=True, auto_mask_geometry_policy=adaptive_polygon.POLICY,
         tone_priority=options.get('toneWeight', False) is True, tone_grid=(a, b), cancel_check=check,
+        geometry_budget=budget,
         warnings=["整景 SSIM 使用服务端 1/2 档预览灰度。"])
     gh, gw = shape
     for side, spec in zip(("A", "B"), specs):
@@ -164,7 +174,7 @@ def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None):
             "id", "name", "sourceWidth", "sourceHeight", "thumbWidth", "thumbHeight")},
             "gridWidth": gw, "gridHeight": gh}
     result["analysisGrid"]["mode"] = "preview"
-    bind_auto_mask(result, specs, cancel_check=check)
+    bind_auto_mask(result, specs, cancel_check=check, budget=budget)
     for path, spec in zip((pan, nosr), specs):
         if preview_jpg.source_revision(path) != spec["sourceRevision"]:
             raise contracts.DetectionError("检测期间源影像被替换")

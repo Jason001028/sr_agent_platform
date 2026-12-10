@@ -56,6 +56,7 @@ import { roiOrigGeom } from '../lib/roiStats.js';
 
 import AgentToolPresentation from './AgentToolPresentation.vue';
 import { useChatScroll } from '../lib/chatScroll';
+import { useRepairClosingTargets } from '../lib/repairClosingTargets';
 import { projectAgentActivity } from '../lib/agentActivity';
 import { ACTIVITY_LINE_LIMIT } from '../lib/activityDisplay';
 import { requestAgentRepair, type BatchAgentHandoff } from '../lib/batchHandoff';
@@ -65,6 +66,8 @@ const viewer = useViewerStore();
 const chat = useChatStore();
 onMounted(() => { void chat.restoreSession(); });
 const toolPresentation = computed(() => projectAgentActivity(chat.messages, chat.sending && !chat.recovery));
+const { hasClosingAnchor, setClosingAnchor, closingTarget } = useRepairClosingTargets(
+  () => chat.messages, toolPresentation, () => chat.sending || !!chat.recovery?.running || !!chat.recovery?.checking);
 const { resolvePlan, revisePlan } = useAgentPlanRevisions(() => chat.sessionId);
 const inlinePlanCards = shallowReactive(new Map<string, {
   index: number; card: InstanceType<typeof AgentRepairPlanCard>;
@@ -476,7 +479,7 @@ watch(scrollEl, (el, _, cleanup) => {
           <div class="bubble assistant">你好，我是遥感影像助手。你可以让我检索场景、打开影像或规划处理任务。</div>
         </div>
 
-        <div v-for="(m, i) in chat.messages" :key="msgKey(m, i)" class="at-row" :class="m.role">
+        <div v-for="(m, i) in chat.messages" :key="msgKey(m, i)" class="at-row agent-message" :class="m.role">
           <!-- user：截图在上；原话为空（纯图消息）时不渲染空段 -->
 
           <template v-if="m.role === 'user'">
@@ -497,9 +500,8 @@ watch(scrollEl, (el, _, cleanup) => {
           <template v-else-if="m.role === 'assistant'">
             <div v-if="m.isError" class="bubble assistant err">{{ m.content }}</div>
             <template v-else>
-              <ReasoningBlock v-if="m.reasoning && reasoningView(i)"
-                              :expanded-by-default="reasoningView(i)?.expandedByDefault"
-                              :text="reasoningView(i)?.text ?? m.reasoning"
+              <ReasoningBlock v-if="reasoningView(i)"
+                              :text="reasoningView(i)?.text ?? ''"
                               :streaming="reasoningView(i)?.streaming ?? false"
                               :phase="reasoningView(i)?.phase ?? null"
                               :activity="m.streaming ? chat.activity.label : undefined"
@@ -518,8 +520,10 @@ watch(scrollEl, (el, _, cleanup) => {
           </template>
 
           <AgentToolPresentation :projection="toolPresentation" :index="i" :session-key="chat.sessionId"
+            :closing-target="closingTarget(i)"
             :developer-mode="developerMode" :resolve-plan="resolvePlan" :plan-card-ref="registerInlinePlanCard"
             @open-scene="openSearchScene" @plan-revised="revisePlan" @tool-calls-updated="followActivity" />
+          <div v-if="hasClosingAnchor(i)" :ref="el => setClosingAnchor(i, el)" class="repair-closing-anchor" />
         </div>
 
         <GoalClarifications :session-id="chat.sessionId" @updated="!chat.sending && chat.sessionId && chat.loadHistory(chat.sessionId)" />
@@ -724,7 +728,8 @@ watch(scrollEl, (el, _, cleanup) => {
 .at-scroll {
   flex: 1; min-height: 0; overflow: auto;
   padding: 10px;
-  display: flex; flex-direction: column; gap: 14px;
+  display: flex; flex-direction: column;
+  --agent-message-gap: 14px;
   background: var(--surface);
 }
 .at-empty { color: var(--ink-sub); font-size: 12px; line-height: 1.7; text-align: left; }

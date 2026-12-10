@@ -133,6 +133,19 @@ def test_mask_gap_is_not_tunable():
     assert sr_quality.classify([], ["reference_grid_unverified"])["verdict"] == "INCONCLUSIVE"
 
 
+def test_seam_alone_passes_without_triggering_auto_tune():
+    sample = sr_quality.effect._interpret({
+        "region_id": "r", "window": [0, 0, 16, 16],
+        "seam": {"longest_run_px": 16, "new_jump_p95_dn": 24, "tolerance_dn": 3, "local_step_dn": -24},
+    })
+    assert sample["seam"]["interpretation"] == "dark_seam"
+    assert sample["regressions"] == []
+    result = sr_quality.classify([sample], [])
+    assert result["verdict"] == "PASSED"
+    assert result["findings"] == []
+    assert result["repairability"] == "NONE"
+
+
 def test_report_waits_for_processing_and_does_not_count_review_twice():
     goal = {"checkpoint": {"mode": "production", "pipeline": "repair"}}
 

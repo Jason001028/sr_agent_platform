@@ -155,6 +155,20 @@ const ROWS: BakeRow[] = [{ name: 'a' }, { name: 'b' }, { name: 'c' }];
 const never = new AbortController();
 
 describe('runSceneBake —— 严格按行序、串行', () => {
+  it('publishes each row outcome before resolving the next row', async () => {
+    const seen: string[] = [];
+    const { deps } = harness({
+      resolve: async ({ name }) => {
+        seen.push('resolve ' + name);
+        if (name === 'b') throw new Error('offline');
+      },
+      nosr: async ({ name }) => name === 'a' ? 'missing' : 'ok',
+      onSettled: ({ name }, fail, note) => seen.push(name + ' ' + (fail?.stage ?? (note ? 'missing' : 'ok'))),
+    });
+    await runSceneBake(ROWS, deps, never.signal);
+    expect(seen).toEqual(['resolve a', 'a missing', 'resolve b', 'b resolve', 'resolve c', 'c ok']);
+  });
+
   it('一景三步走完才开下一景，顺序就是 rows 的顺序', async () => {
     const { calls, deps } = harness();
     const r = await runSceneBake(ROWS, deps, never.signal);

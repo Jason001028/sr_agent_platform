@@ -333,7 +333,7 @@ def _regions(mask: np.ndarray, diff: np.ndarray) -> tuple[np.ndarray, list[_Regi
 _MOORE = [(-1, 0), (-1, -1), (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1)]
 
 
-def _trace_outer(m: np.ndarray) -> list[tuple[int, int]]:
+def _trace_outer(m: np.ndarray, check_work=None) -> list[tuple[int, int]]:
     """Moore-Neighbor 外边界追踪，返回像素坐标 ``(x, y)``。
 
     不依赖 OpenCV；只跟踪区域外轮廓。区域中间的孔洞不会被当成外轮廓的一部分。
@@ -353,6 +353,8 @@ def _trace_outer(m: np.ndarray) -> list[tuple[int, int]]:
     poly = [start]
     seen: set[tuple[tuple[int, int], tuple[int, int]]] = set()
     while True:
+        if check_work and len(seen) % 256 == 0:
+            check_work(256)
         di = _MOORE.index((c[0] - b[0], c[1] - b[1]))
         nxt = None
         for k in range(1, 9):
@@ -375,7 +377,7 @@ def _trace_outer(m: np.ndarray) -> list[tuple[int, int]]:
     return poly
 
 
-def _rdp_open(points: list[tuple[int, int]], eps: float) -> list[tuple[int, int]]:
+def _rdp_open(points: list[tuple[int, int]], eps: float, check_work=None) -> list[tuple[int, int]]:
     """开放折线的 RDP 简化（首尾都保留）。"""
     if len(points) < 3:
         return list(points)
@@ -386,6 +388,8 @@ def _rdp_open(points: list[tuple[int, int]], eps: float) -> list[tuple[int, int]
         i0, i1 = stack.pop()
         if i1 <= i0 + 1:
             continue
+        if check_work:
+            check_work(i1 - i0 - 1)
         x0, y0 = points[i0]
         x1, y1 = points[i1]
         dx, dy = x1 - x0, y1 - y0
@@ -403,7 +407,7 @@ def _rdp_open(points: list[tuple[int, int]], eps: float) -> list[tuple[int, int]
     return [points[i] for i in range(len(points)) if keep[i]]
 
 
-def _rdp(points: list[tuple[int, int]], eps: float) -> list[tuple[int, int]]:
+def _rdp(points: list[tuple[int, int]], eps: float, check_work=None) -> list[tuple[int, int]]:
     """闭合多边形 RDP：按离首点最远的顶点拆成两条开放折线分别简化。
 
     不能直接把首点追加成终点再跑开放 RDP —— 首尾重合，基线长度为零，
@@ -416,8 +420,8 @@ def _rdp(points: list[tuple[int, int]], eps: float) -> list[tuple[int, int]]:
     far = max(range(n), key=lambda i: (points[i][0] - x0) ** 2 + (points[i][1] - y0) ** 2)
     if far == 0:                       # 所有点重合
         return [points[0]]
-    first = _rdp_open(points[:far + 1], eps)
-    second = _rdp_open(points[far:] + [points[0]], eps)
+    first = _rdp_open(points[:far + 1], eps, check_work)
+    second = _rdp_open(points[far:] + [points[0]], eps, check_work)
     return first[:-1] + second[:-1]
 
 
@@ -443,7 +447,7 @@ def _bbox_contour(x: int, y: int, w: int, h: int) -> list[list[int]]:
     return [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
 
 
-def _contour_and_holes(labels: np.ndarray, r: _Region):
+def _contour_and_holes(labels: np.ndarray, r: _Region, check_work=None):
     """→ ``(contour, contour_kind, hole_count)``，坐标相对分析网格左上角。
 
     ``contour_kind``：
@@ -455,15 +459,15 @@ def _contour_and_holes(labels: np.ndarray, r: _Region):
     sub = labels[r.y:r.y + r.h, r.x:r.x + r.w] == r.label
     holes = binary_fill_holes(sub) & ~sub
     hole_count = int(ndlabel(holes, structure=np.ones((3, 3), bool))[1]) if holes.any() else 0
-    traced = _trace_outer(sub)
+    traced = _trace_outer(sub, check_work) if check_work else _trace_outer(sub)
     if len(traced) >= 3:
         # 点数有上限：先按 1px 容差保形，超限就逐步放宽容差，不再等距抽点。
         eps = 1.0
-        simplified = _rdp(traced, eps)
+        simplified = _rdp(traced, eps, check_work) if check_work else _rdp(traced, eps)
         limit = float(max(r.w, r.h, 8))
         while len(simplified) > MAX_CONTOUR_POINTS and eps < limit:
             eps *= 2.0
-            simplified = _rdp(traced, eps)
+            simplified = _rdp(traced, eps, check_work) if check_work else _rdp(traced, eps)
         if len(simplified) >= 3:
             contour = [[int(px) + r.x, int(py) + r.y] for px, py in simplified]
             if hole_count:
@@ -472,6 +476,16 @@ def _contour_and_holes(labels: np.ndarray, r: _Region):
                 return contour, "exact", hole_count
             return contour, "approx", hole_count
     return _bbox_contour(r.x, r.y, r.w, r.h), "bbox", hole_count
+
+
+class _ContourBudgetReached(Exception):
+    pass
+
+
+# The contour is for display and manual picking. Auto-mask geometry reads labels.
+_VIEWER_CONTOUR_SECONDS = 3
+_VIEWER_REGION_CONTOUR_SECONDS = .5
+_VIEWER_REGION_CONTOUR_WORK = 500_000
 
 
 def _pick_regions(regions: list[_Region], min_area: int) -> list[_Region]:
@@ -541,6 +555,7 @@ def analyze_arrays(
     tone_priority: Optional[bool] = None,
     tone_grid: Optional[tuple[np.ndarray, np.ndarray]] = None,
     cancel_check=None,
+    geometry_budget=None,
     smart_options: Optional[dict] = None,
     reference_side: Optional[str] = None,
     scene_masks: Optional[dict] = None,
@@ -555,6 +570,8 @@ def analyze_arrays(
     """
     started = time.perf_counter()
     method = _method(method)
+    if geometry_budget:
+        geometry_budget.mark("difference")
     sensitivity = _sensitivity(sensitivity)
     a = np.asarray(a, dtype=np.float32)
     b = np.asarray(b, dtype=np.float32)
@@ -696,9 +713,13 @@ def analyze_arrays(
     if tone_inputs is not None:
         from backend.services.repair_tone import weight_map
 
+        if geometry_budget:
+            geometry_budget.mark("ranking")
         weighted = weight_map(*tone_inputs, valid)
         weighted *= diff
-        for r in kept:
+        for index, r in enumerate(kept):
+            if cancel_check and index % 64 == 0:
+                cancel_check()
             box = np.s_[r.y:r.y+r.h, r.x:r.x+r.w]
             tone_scores[r.label] = float(np.percentile(weighted[box][labels[box] == r.label], 90))
         ordered = sorted(kept, key=lambda r: (-tone_scores[r.label], ranks[r.label]))
@@ -712,9 +733,38 @@ def analyze_arrays(
     scope_px = max(1, int((x1 - x0) * (y1 - y0)))
     out_regions = []
     hole_regions = 0
+    if geometry_budget:
+        geometry_budget.mark("contours")
+    contour_expired = (geometry_budget.expired_after(_VIEWER_CONTOUR_SECONDS)
+                       if geometry_budget and method == "ssim" else None)
+
+    def viewer_contour(region):
+        region_expired = geometry_budget.expired_after(_VIEWER_REGION_CONTOUR_SECONDS)
+        remaining = _VIEWER_REGION_CONTOUR_WORK
+
+        def check_work(units):
+            nonlocal remaining
+            if cancel_check:
+                cancel_check()
+            remaining -= units
+            if remaining < 0 or contour_expired() or region_expired():
+                raise _ContourBudgetReached()
+
+        try:
+            check_work(0)
+            return (*_contour_and_holes(labels, region, check_work), False)
+        except _ContourBudgetReached:
+            return _bbox_contour(region.x, region.y, region.w, region.h), "bbox", None, True
+
     for r in shown:
         rank = ranks[r.label]
-        contour, contour_kind, holes = _contour_and_holes(labels, r)
+        if cancel_check:
+            cancel_check()
+        if contour_expired:
+            contour, contour_kind, holes, limited = viewer_contour(r)
+        else:
+            contour, contour_kind, holes = _contour_and_holes(labels, r)
+            limited = False
         if holes:
             hole_regions += 1
         out_regions.append({
@@ -730,8 +780,11 @@ def analyze_arrays(
             "rankScore": round(float(r.mean_diff * np.sqrt(r.area) * priority_weights.get(r.label,1.)), 4),
             "contour": contour,
             "contourKind": contour_kind,
-            "holes": holes,
         })
+        if limited:
+            out_regions[-1]["contourLimited"] = True
+        else:
+            out_regions[-1]["holes"] = holes
         if tone_inputs is not None:
             out_regions[-1].update(weightedRank=tone_ranks[r.label], weightedP90=tone_scores[r.label])
         if evidence is not None:
@@ -752,6 +805,10 @@ def analyze_arrays(
     if method == "ssim" and _skimage_ssim is None:
         notes.append("未安装 scikit-image，SSIM 使用 SciPy 兜底实现，数值与 skimage 可能略有差异。")
 
+    if cancel_check:
+        cancel_check()
+    if geometry_budget:
+        geometry_budget.mark("encoding")
     diff8 = np.nan_to_num(np.clip(diff, 0.0, 1.0), nan=0.0, posinf=1.0, neginf=0.0)
     mask8 = np.where(final_mask, 255, 0).astype(np.uint8)
 
@@ -794,6 +851,19 @@ def analyze_arrays(
         "warnings": notes,
         "elapsedMs": int(round(took)),
     }
+    if truncated:
+        # Keep the distribution complete even when only the top regions carry contours.
+        # The bounded grid keeps the payload small for very fragmented masks.
+        bins = {}
+        for r in kept:
+            cell = (int(r.cx * 64 / grid_w), int(r.cy * 64 / grid_h))
+            acc = bins.setdefault(cell, [0.0, 0.0, 0])
+            acc[0] += r.cx
+            acc[1] += r.cy
+            acc[2] += 1
+        result["candidateDistribution"] = [
+            [round(x / n, 2), round(y / n, 2), n] for x, y, n in bins.values()
+        ]
     if evidence is not None:
         result["regionSummary"] = {"count": len(kept), "shownCount": len(shown), "truncated": truncated,
             "areaPixels": int(final_mask.sum()), "maxConnectedAreaPixels": max((r.area for r in kept), default=0),
@@ -824,18 +894,28 @@ def analyze_arrays(
         result['weightedDifferenceMap'] = _b64_png(np.rint(np.clip(weighted, 0, 1) * 255).astype(np.uint8))
     if auto_mask:
         from backend.services.auto_mask_geometry import MAX_BATCH_REGIONS, MAX_REGIONS as DEFAULT_GEOMETRY_LIMIT, build_auto_mask
+        if geometry_budget:
+            geometry_budget.mark("geometry")
         try:
             limit = auto_mask_limit if auto_mask_limit is not None else (
                 MAX_BATCH_REGIONS if tone_inputs is not None else DEFAULT_GEOMETRY_LIMIT)
             geometry_regions = _rank_window(primary, secondary, limit) if tone_inputs is not None else kept
+            priority = None
             if tone_inputs is not None:
-                # Geometry grouping remains deterministic when toggling the ranking.
+                if geometry_budget:
+                    # Keep the leaders of both orders available when toggling
+                    # ranking. Spend the rest of the budget in the active order.
+                    priority = {}
+                    for rank, region in enumerate(geometry_regions, 1):
+                        best = min(ranks[region.label], tone_ranks[region.label])
+                        priority[region.label] = (best > 5, best if best <= 5 else rank, rank)
                 geometry_regions = sorted(geometry_regions, key=lambda r: ranks[r.label])
             auto = build_auto_mask(labels, geometry_regions, margin=auto_mask_margin, limit=limit,
-                                   policy=auto_mask_geometry_policy, cancel_check=cancel_check)
+                                   policy=auto_mask_geometry_policy, cancel_check=cancel_check,
+                                   budget=geometry_budget if priority else None, priority=priority)
             if tone_inputs is not None:
-                auto.update(total_regions=len(kept), unprocessed_regions=len(kept)-len(geometry_regions),
-                            truncated=len(kept)>len(geometry_regions))
+                omitted = len(kept) - auto['processed_regions']
+                auto.update(total_regions=len(kept), unprocessed_regions=omitted, truncated=omitted > 0)
                 for polygon in auto['polygons']:
                     seeds = polygon.get('analysis_member_seeds') or polygon.get('analysis_seeds') or [polygon['analysis_seed']]
                     members = [int(labels[y, x]) for x, y in seeds]
@@ -872,7 +952,10 @@ def analyze_payload(payload: dict, *, load_scene=None) -> dict:
         warnings.append("原始 ROI 分析：只在候选区域内按原始分辨率重算，区域外仍是预览结果。")
 
     decoded: list[tuple[np.ndarray, np.ndarray, dict]] = []
+    cancel_check = payload.get("_cancel_check")
     for key, label in (("image_a", "A"), ("image_b", "B")):
+        if cancel_check:
+            cancel_check()
         spec = payload.get(key)
         if not isinstance(spec, dict):
             raise DiffError(f"缺少影像 {label}")
@@ -924,7 +1007,8 @@ def analyze_payload(payload: dict, *, load_scene=None) -> dict:
         auto_mask_margin=payload.get("autoMaskMargin", "standard"),
         auto_mask_geometry_policy=payload.get("autoMaskGeometryPolicy"),
         tone_priority=payload.get('toneWeight') if type(payload.get('toneWeight')) is bool else None,
-        cancel_check=payload.get('_cancel_check'),
+        cancel_check=cancel_check,
+        geometry_budget=payload.get('_geometry_budget'),
         smart_options=payload.get("smartOptions"),
         reference_side=payload.get("referenceSide"),
     )
@@ -956,7 +1040,7 @@ def analyze_payload(payload: dict, *, load_scene=None) -> dict:
         from backend.services.auto_mask_geometry import bind_auto_mask
         try:
             bind_auto_mask(result, (spec_a, spec_b), preview_grid=payload.get("autoMaskGrid"),
-                           cancel_check=payload.get('_cancel_check'))
+                           cancel_check=payload.get('_cancel_check'), budget=payload.get('_geometry_budget'))
         except (ValueError, KeyError, TypeError) as e:
             raise DiffError(str(e)) from e
     return result

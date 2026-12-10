@@ -1,15 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
-import { useBatchGoalStore } from '../stores/batchGoal';
 import { formatDuration, isActiveState, taskElapsed, useQueueStore } from '../stores/queue';
-import { goalStatusLabel } from '../lib/batchUi';
 import type { QueueTask } from '../lib/api';
-import { batchDisplayProgress, displayPercent } from '../lib/batchDisplayProgress';
-import { missionTrackText } from '../lib/batchMission';
 import { fetchGpuTelemetry, memoryGB, type GpuNode, type GpuSample, type GpuTelemetrySnapshot } from '../lib/gpuTelemetry';
 
 const props = defineProps<{ visible: boolean }>();
-const batch = useBatchGoalStore();
 const queue = useQueueStore();
 const open = ref(false);
 const hidden = ref(document.hidden);
@@ -23,86 +18,38 @@ const COMPLETION_SECONDS = 30;
 
 const job = computed(() => queue.tasks.find(row => row.state === 'RUNNING')
   ?? queue.tasks.find(row => isActiveState(row.state)));
-const completedBatch = computed(() => {
-  const current = batch.snapshot;
-  return current && current.goal.status !== 'BLOCKED'
-    && (current.goal.status === 'COMPLETED' || batch.isDone) ? current : null;
-});
-const activeBatch = computed(() => {
-  const current = batch.snapshot;
-  if (!current || completedBatch.value || current.goal.status === 'BLOCKED') return null;
-  return job.value && current.goal.status === 'PAUSED' ? null : current;
-});
-const batchJobs = computed(() => activeBatch.value?.active_jobs?.filter(row =>
-  ['SUBMITTING', 'WAITING_SR', 'VERIFYING'].includes(row.status)) ?? []);
 const unknownJob = computed(() => queue.tasks.find(row => row.state === 'UNKNOWN' && row.finished_at == null
-    && (batchJobs.value.some(item => item.job_id !== null && item.job_id === row.job_id)
-      || (row.updated_at > 0 && queue.serverNowSeconds(now.value) - row.updated_at <= RECENT_UNKNOWN_SECONDS)))
-  ?? batchJobs.value.find(row => row.unknown || row.sr_status === 'UNKNOWN' || row.task_status === 'UNKNOWN'));
+  && row.updated_at > 0 && queue.serverNowSeconds(now.value) - row.updated_at <= RECENT_UNKNOWN_SECONDS));
 const lastCompletedJob = computed(() => queue.tasks.reduce<QueueTask | undefined>((latest, row) => {
   const endedAt = row.finished_at ?? 0;
   if ((row.state === 'COMPLETED' || row.state === 'FAILED') && endedAt > (latest?.finished_at ?? 0)) return row;
   return latest;
 }, undefined));
-const completion = computed(() => {
-  const snapshot = completedBatch.value;
-  const batchTime = snapshot?.goal.finished_at ?? snapshot?.goal.updated_at ?? 0;
-  const task = lastCompletedJob.value;
-  const taskTime = task?.finished_at ?? 0;
-  if (snapshot && batchTime > 0 && batchTime >= taskTime) {
-    return { timestamp: batchTime, batch: snapshot, task: null };
-  }
-  return task ? { timestamp: taskTime, batch: null, task } : null;
-});
 const completionVisible = ref(false);
-watch([completion, hidden, () => queue.serverNowSeconds(performance.now())], ([latest, , serverNow], _, cleanup) => {
-  const remaining = latest ? (latest.timestamp + COMPLETION_SECONDS - serverNow) * 1000 : 0;
+watch([() => lastCompletedJob.value?.finished_at, hidden, () => queue.serverNowSeconds(performance.now())], ([finishedAt, , serverNow], _, cleanup) => {
+  const remaining = finishedAt ? (finishedAt + COMPLETION_SECONDS - serverNow) * 1000 : 0;
   completionVisible.value = remaining > 0;
   if (remaining <= 0) return;
   const timer = window.setTimeout(() => { completionVisible.value = false; }, Math.ceil(remaining));
   cleanup(() => window.clearTimeout(timer));
 }, { immediate: true });
-const recentCompletion = computed(() => completionVisible.value && !job.value && !activeBatch.value && !unknownJob.value
-  ? completion.value : null);
-const displayBatch = computed(() => activeBatch.value ?? recentCompletion.value?.batch);
+const recentCompletion = computed(() => completionVisible.value && !job.value && !unknownJob.value
+  ? lastCompletedJob.value : undefined);
 const jobLabel = computed(() => {
-  const selected = job.value ?? unknownJob.value ?? recentCompletion.value?.task;
+  const selected = job.value ?? unknownJob.value ?? recentCompletion.value;
   if (!selected) return '暂无活动作业';
   return selected.job_id == null ? '单景作业' : `Job #${selected.job_id}`;
 });
 const status = computed(() => {
   if (job.value) return { RUNNING: '运行中', PENDING: '排队中', SUBMITTING: '提交中' }[job.value.state];
   if (unknownJob.value) return '状态待确认';
-  if (activeBatch.value) {
-    const goal = activeBatch.value.goal;
-    return goal.phase === 'waiting_quality_review' ? '等待人工验收'
-      : goal.phase === 'waiting_review' ? '等待掩码复核' : goalStatusLabel(goal.status);
-  }
-  const recent = recentCompletion.value;
-  if (recent) return goalStatusLabel(recent.batch?.goal.status ?? recent.task?.state ?? '');
+  if (recentCompletion.value) return recentCompletion.value.state === 'COMPLETED' ? '已完成' : '失败';
   return queue.error ? '状态待确认' : undefined;
 });
-const running = computed(() => {
-  if (job.value) return job.value.state === 'RUNNING';
-  const goal = activeBatch.value?.goal;
-  return !unknownJob.value && !!goal && !goal.phase?.startsWith('waiting_')
-    && (goal.status === 'RUNNING' || goal.status === 'VERIFYING'
-      || (goal.status === 'WAITING_EXTERNAL'
-        && batchJobs.value.some(row => row.sr_status === 'RUNNING' || row.task_status === 'RUNNING')));
-});
+const running = computed(() => job.value?.state === 'RUNNING');
 const attention = computed(() => !job.value && (!!unknownJob.value
-  || (displayBatch.value ? displayBatch.value.goal.status === 'FAILED'
-    : recentCompletion.value?.task ? recentCompletion.value.task.state === 'FAILED' : !!queue.error)));
+  || (recentCompletion.value ? recentCompletion.value.state === 'FAILED' : !!queue.error)));
 const breathing = computed(() => props.visible && !hidden.value && running.value);
-const tracks = computed(() => {
-  const progress = batchDisplayProgress(displayBatch.value?.counts);
-  return [
-    { label: '检测', track: progress.detection, percent: displayPercent(progress.detection) },
-    { label: '提交', track: progress.submission, percent: displayPercent(progress.submission) },
-    { label: '验收', track: progress.verification, percent: displayPercent(progress.verification) },
-  ];
-});
-const hasTracks = computed(() => !!displayBatch.value && tracks.value.some(row => row.track.applicable && row.track.known));
 const jobDuration = computed(() => {
   if (job.value?.state !== 'RUNNING') return null;
   const elapsed = taskElapsed(job.value, queue.serverNowSeconds(now.value));
@@ -338,20 +285,8 @@ onBeforeUnmount(() => {
       <section id="compute-pulse-panel" class="pulse-panel" aria-label="服务器计算监控详情">
         <section class="pulse-section">
           <h3>SR 任务</h3>
-          <div v-if="hasTracks" class="pulse-tracks">
-            <div v-for="row in tracks" :key="row.label" class="pulse-track">
-              <span>{{ row.label }}</span>
-              <span class="pulse-rail" role="progressbar" :aria-label="row.label"
-                :aria-valuemin="0" :aria-valuemax="row.percent === null ? undefined : row.track.total"
-                :aria-valuenow="row.percent === null ? undefined : Math.min(row.track.total, row.track.done)"
-                :aria-valuetext="missionTrackText(row.track)">
-                <i :class="{ complete: row.percent === 100 }" :style="{ width: `${row.percent ?? 0}%` }" />
-              </span>
-              <span class="pulse-count">{{ missionTrackText(row.track) }}</span>
-            </div>
-          </div>
-          <div v-else class="pulse-job">
-            <span>{{ displayBatch ? (displayBatch.counts?.eligible === 0 ? '暂无待处理目标' : '批次进度待确认') : jobLabel }}</span>
+          <div class="pulse-job">
+            <span>{{ jobLabel }}</span>
             <span v-if="jobDuration">已运行 {{ jobDuration }}</span>
           </div>
         </section>
@@ -543,30 +478,12 @@ onBeforeUnmount(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.pulse-tracks { display: grid; gap: 5px; margin-top: 5px; }
-.pulse-track {
-  display: grid;
-  grid-template-columns: 30px minmax(0, 1fr) minmax(52px, 9ch);
-  align-items: center;
-  gap: 9px;
-  font-size: 12px;
-  line-height: 1.25;
-}
-.pulse-count { text-align: right; white-space: nowrap; }
-.pulse-rail, .pulse-bar {
+.pulse-bar {
   display: flex;
   overflow: hidden;
   border-radius: 999px;
   background: var(--bar-free);
 }
-.pulse-rail { height: 5px; }
-.pulse-rail i {
-  height: 100%;
-  border-radius: inherit;
-  background: #43a78c;
-  transition: width var(--motion-batch-progress) var(--ease-spotlight);
-}
-.pulse-rail i.complete { background: #176355; }
 .pulse-job { margin-top: 7px; color: var(--pulse-muted); font-size: 12px; }
 .pulse-headline {
   display: flex;
@@ -662,6 +579,6 @@ onBeforeUnmount(() => {
 @media (prefers-reduced-motion: reduce) {
   .pulse-dot, .pulse-dot.live { animation: none; }
   .pulse-fold,
-  .pulse-toggle, .pulse-chevron, .pulse-rail i, .pulse-tooltip { transition: none; }
+  .pulse-toggle, .pulse-chevron, .pulse-tooltip { transition: none; }
 }
 </style>

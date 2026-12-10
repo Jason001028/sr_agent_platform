@@ -10,9 +10,9 @@ import { reduceChatSse, type ChatMsg } from '../../stores/chat';
 let app: App | undefined, el: HTMLDivElement;
 const group = (states: ActivityState[]): ActivityGroup => ({key:'stable',steps:states.map((state,n)=>({key:`s${n}`,name:'read_tool_result',label:'读取工具结果',args:{secret:'params'},callId:`id${n}`,callIndex:1,state,summary:state === 'failed' ? '结果读取失败，任务状态以业务卡片为准' : '执行完成',business:null}))});
 async function flush() { await nextTick(); await new Promise(resolve=>setTimeout(resolve,240)); await nextTick(); }
-function mount(states: ActivityState[]) {
+function mount(states: ActivityState[], keepLatest = false) {
   el=document.createElement('div'); document.body.append(el);
-  const state=reactive({group:group(states),sessionKey:'s',developerMode:false});
+  const state=reactive({group:group(states),sessionKey:'s',developerMode:false,keepLatest});
   app=createApp(()=>h(AgentActivityTimeline,state)); app.mount(el); return state;
 }
 afterEach(()=>{app?.unmount();el?.remove();activityDisclosure.clear();});
@@ -28,9 +28,9 @@ it('limits the summary to 32 characters and preserves the full text in details',
 });
 it('collapses successful groups and expands exact steps on demand', async()=>{
   mount(['success','success']); await flush();
-  expect(el.textContent).toContain('已完成 2 项操作'); expect(el.querySelectorAll('li:not([hidden])')).toHaveLength(0);
+  expect(el.textContent).toContain('已完成 2 项操作'); expect(el.querySelectorAll('li:not([inert])')).toHaveLength(0);
   el.querySelector<HTMLButtonElement>('button')!.click(); await flush();
-  expect(el.querySelectorAll('li')).toHaveLength(2); expect(el.querySelector('pre')).toBeNull();
+  expect(el.querySelectorAll('li:not([inert])')).toHaveLength(2); expect(el.querySelector('pre')).toBeNull();
 });
 it('auto-collapses on completion but never overrides a manual expansion or close', async()=>{
   const state=mount(['success','running']); await flush();
@@ -45,13 +45,18 @@ it('auto-collapses on completion but never overrides a manual expansion or close
   expect(el.querySelector('button')?.getAttribute('aria-expanded')).toBe('false');
   expect(el.querySelector('[data-state=running]')).not.toBeNull();
 });
-it('pins failures and unknown outcomes when collapsed instead of inventing green checks', async()=>{
-  mount(['success','failed','interrupted']); await flush();
-  expect(el.querySelectorAll('li:not([hidden])')).toHaveLength(2);
-  expect(el.querySelector('button')?.textContent).toContain('1 项失败 · 1 项结果未确认');
-  expect(el.textContent).toContain('结果读取失败');
-  expect(el.querySelector('.state-icon.success')).toBeNull();
-  expect(el.querySelector('[data-state=interrupted]')).not.toBeNull();
+it('folds success and failure together while leaving unknown outcomes visible', async () => {
+  mount(['failed', 'interrupted', 'success'], true);
+  const toggle = el.querySelector<HTMLButtonElement>('.group-toggle')!;
+  const visible = () => Array.from(el.querySelectorAll<HTMLLIElement>('li'))
+    .filter(row => row.style.display !== 'none').map(row => row.dataset.state);
+  expect(toggle.textContent).toContain('已完成 1 项操作 · 1 项失败 · 1 项结果未确认');
+  expect(visible()).toEqual(['interrupted']);
+  toggle.click(); await flush();
+  expect(visible()).toEqual(['failed', 'interrupted', 'success']);
+  expect(el.querySelector('[data-state=failed]')?.textContent).toContain('结果读取失败');
+  toggle.click(); await flush();
+  expect(visible()).toEqual(['interrupted']);
 });
 it('retains user preference after history replacement and scopes it to the session', async()=>{
   const state=mount(['success','success']); await flush();
@@ -102,6 +107,6 @@ it('keeps a successful query that found blocked scenes visible in a folded group
   state.group = { key: 'stable', steps };
   return nextTick().then(() => {
     expect(el.querySelector('.group-toggle')?.getAttribute('aria-expanded')).toBe('false');
-    expect(el.querySelector('li:not([hidden])')?.textContent).toContain('2 景受阻');
+    expect(el.querySelector('li:not([inert])')?.textContent).toContain('2 景受阻');
   });
 });

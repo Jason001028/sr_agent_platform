@@ -87,6 +87,7 @@ export interface DiffRegion {
   /** `exact` = 实际外边界；`outer` = 区域含孔洞只给外边界；
    *  `bbox` = 回退外接矩形（不得直接当精确区域加入掩码）。 */
   contourKind?: 'exact' | 'outer' | 'approx' | 'bbox';
+  contourLimited?: boolean;
   /** 区域内被外边界围住的孔洞数量；>0 时不能按单多边形直接写掩码。 */
   holes?: number;
   /** 已按原始分辨率重算过（只更新了该区域的统计与轮廓）。 */
@@ -169,6 +170,7 @@ export interface DiffResult {
   binaryMask: string;
   regions: DiffRegion[];
   regionAccounting?: { connected: number; eligible: number; filtered_min_area: number };
+  candidateDistribution?: [x: number, y: number, count: number][];
   truncated: boolean;
   coverage: { validPixels: number; gridPixels: number; validRatio: number };
   parameters: DiffParameters;
