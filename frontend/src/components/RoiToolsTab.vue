@@ -5,6 +5,7 @@ import QcListPanel from './QcListPanel.vue';
 import CompareListPanel from './CompareListPanel.vue';
 import ImageQuickCheck from './ImageQuickCheck.vue';
 import RepairScopeSwitch from './RepairScopeSwitch.vue';
+import MessageCenter from './MessageCenter.vue';
 
 const viewer = useViewerStore();
 </script>
@@ -18,6 +19,7 @@ const viewer = useViewerStore();
     </details>
     <ImageQuickCheck />
     <RepairScopeSwitch v-model="repairSurfaceScope" />
+    <MessageCenter />
   </div>
 </template>
 

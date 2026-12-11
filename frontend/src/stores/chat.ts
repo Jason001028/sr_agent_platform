@@ -11,7 +11,7 @@ import { startActivity, advanceActivity } from '../lib/chatActivity';
  * 并发回合由服务端 409 兜底；UI 发送中禁按钮。
  */
 import { captureViewerContext } from '../lib/viewerContext.js';
-import { agentRepairSettings, type AgentRepairSettings } from '../lib/agentRepairSettings';
+import { agentRepairSettings, agentRepairSettingsForAgent, type AgentRepairSettings } from '../lib/agentRepairSettings';
 import { defineStore } from 'pinia';
 import { computed, ref, onScopeDispose, watch } from 'vue';
 import { readTabState, writeTabState } from '../lib/tabState';
@@ -565,7 +565,7 @@ export const useChatStore = defineStore('chat', () => {
     const viewerContext = {
       ...captureViewerContext(pending.length),
       ...(options ? { roi: null } : {}),
-      agent_repair_settings: { ...(options?.repairSettings ?? agentRepairSettings.value) },
+      agent_repair_settings: agentRepairSettingsForAgent(options?.repairSettings ?? agentRepairSettings.value),
     };
     if (!options) pendingImages.value = [];
     activity.value = startActivity(pending.length > 0, /User source ROI|Source Pixel ROI/.test(text));

@@ -53,7 +53,6 @@ flowchart TD
     V -->|条件缺失，内部上下文说明原因| R
     R -->|暂时模型错误| T[RETRY_WAIT]
     T --> R
-    R -->|NEEDS_APPROVAL| P[PAUSED]
     R -->|确定失败 / Goal 总预算耗尽| F[FAILED]
     R -->|不可安全恢复的副作用| B[BLOCKED]
     W -->|UNKNOWN| B

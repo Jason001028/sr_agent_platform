@@ -6,7 +6,7 @@
  * 预览下采样档位拖动条 / 绘制掩码 toggle / 生成掩码 / 提交 SR。
  * 最小原型删去了 HTML 的「输出目录」三态按钮与「自动JPG」勾选（前端不再导出 JPG）。
  */
-import { computed, ref, nextTick, onBeforeUnmount } from 'vue';
+import { computed, ref, nextTick, onBeforeUnmount, onMounted } from 'vue';
 import { useViewerStore } from '../stores/viewer';
 import { useQcListStore } from '../stores/qclist';
 import CoordinateInput from './CoordinateInput.vue';
@@ -28,7 +28,17 @@ import { useQueueStore } from '../stores/queue';
 const diffLocate = ref<InstanceType<typeof DiffLocateButton> | null>(null);
 const queue = useQueueStore();
 let queuePulse: Animation | undefined;
-onBeforeUnmount(() => queuePulse?.cancel());
+
+/** 消息中心「下一步」入口：打开候选清单并定位到精检 / 勾选，副作用与按钮点击一致。 */
+function showRequestedCandidates(event: Event) {
+  const action = (event as CustomEvent).detail;
+  if (action === 'refine' || action === 'select') diffLocate.value?.showCandidates(action);
+}
+onMounted(() => window.addEventListener('show-diff-candidates', showRequestedCandidates));
+onBeforeUnmount(() => {
+  window.removeEventListener('show-diff-candidates', showRequestedCandidates);
+  queuePulse?.cancel();
+});
 function submissionAccepted(_id: number, fresh: boolean) {
   if (!fresh || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
   const entry = document.querySelector<HTMLAnchorElement>('.nav-links a[href="/queue"]');

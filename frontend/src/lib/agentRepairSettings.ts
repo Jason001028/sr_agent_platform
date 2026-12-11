@@ -59,3 +59,8 @@ export const repairSurfaceScope = computed<RepairSurfaceScope>({
   },
 });
 watch(agentRepairSettings,value=>{try{localStorage.setItem(AGENT_REPAIR_SETTINGS_KEY,JSON.stringify(value));}catch{/* Keep current tab settings. */}},{deep:true,flush:'sync'});
+
+/** Agent 自动修复固定水陆都修、检测方法 SSIM：工具栏的自动掩码范围只约束 Viewer 自动绘制。 */
+export function agentRepairSettingsForAgent(settings: AgentRepairSettings): AgentRepairSettings {
+  return { ...settings, water_only: false, require_mss_land: false, detection_method: 'ssim' };
+}

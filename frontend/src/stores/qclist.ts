@@ -24,6 +24,7 @@ import type { BakeFail } from '../lib/qcbatch.js';
 import { pathLeafOf } from './queue.js';
 import { useViewerStore } from './viewer.js';
 import { useScenesStore } from './scenes.js';
+import { useMessageCenterStore } from './messageCenter';
 import { registerViewerObservation } from '../lib/viewerContext';
 import { throwIfAborted } from '../lib/signals';
 
@@ -192,6 +193,7 @@ export const useQcListStore = defineStore('qclist', () => {
       // 写回时带过去让后端拦住「导入之后别人又改了一版」。
       sourceMtime.value = file.lastModified / 1000;
       persist();
+      useMessageCenterStore().showReceipt('已导入 TXT：' + file.name, 'import-txt');
       return true;
     }
     useViewerStore().showErr('「' + file.name + '」里没解析出问题行，没敢拿它替换当前清单');
@@ -554,8 +556,9 @@ export const useQcListStore = defineStore('qclist', () => {
       }
       // 展示用后端解析后的路径（与 /api/masks 同口径）：用户粘的可能是 W:\ 形态，
       // 而写下去的是它译出来的盘阵路径，回显这个才说明白「到底写进了哪一份」。
-      viewer.showToast(
+      useMessageCenterStore().showReceipt(
         '已同步至 ' + res.path + '（' + res.encoding.toUpperCase() + '，' + res.bytes + ' 字节）',
+        'qc-sync',
       );
       return true;
     } catch (e) {

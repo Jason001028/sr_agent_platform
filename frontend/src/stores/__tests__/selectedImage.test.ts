@@ -26,6 +26,7 @@ import { sourceFingerprint } from '../../lib/local_preview';
 import { decodeLocalFile } from '../../lib/localDecodeWorker';
 import { browserKit } from '../../lib/browserKit';
 import { useViewerStore } from '../viewer';
+import { useMessageCenterStore } from '../messageCenter';
 
 let app: App, root: HTMLDivElement;
 const dir = '/DiskArray/selected-scene';
@@ -377,7 +378,7 @@ it('reopens a queued drop for an explicitly selected type outside the preference
   store.confirmImportPanel(['input', 'old'], true);
   await vi.waitFor(() => expect(store.recs.map(rec => rec.sceneId)).toEqual([first, first + '_old', second]));
   expect(store.importPanel).toBeNull();
-  expect(store.toast).toBe('已导入 1 张');
+  expect(useMessageCenterStore().receipt?.text).toBe('已导入 1 张');
   expect(JSON.parse(localStorage.getItem(IMPORT_TYPES_KEY)!)).toEqual({ types: ['input', 'old'], serials: ['production', 'nonProduction'] });
   store.setSettingsOpen(true);
   await vi.waitFor(() => expect(root.textContent).toContain('导入偏好'));

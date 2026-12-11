@@ -94,7 +94,8 @@ def _prepare(ctx, scope, mode, strategy, detection_method, mask_policy, title,
         if ctx.preferences:
             kwargs.update(tone_weight=ctx.preferences['tone_weight'],skip_completed=ctx.preferences['skip_completed'])
             kwargs['auto_approve_mask'] = ctx.preferences.get('auto_approve_mask')
-            if mask_policy == 'auto' and ctx.preferences.get('require_mss_land') is False:
+            # Agent 自动修复默认水陆都修；只有显式 require_mss_land=True 才启用 MSS 陆地约束。
+            if mask_policy == 'auto' and ctx.preferences.get('require_mss_land') is not True:
                 mask_policy = 'auto_diff'
         if mode != 'production':
             return err('Agent 协助与自动修复统一使用真实修复（production），不支持新建演示计划。')
@@ -282,6 +283,7 @@ _PREPARE_DESC = (
     "消息中的资源引用仅用于观察与规划，不授予任意文件访问权限。"
     "返回 plan_id、targets、strategy、mode、execution 与 confirmation_required；"
     "targets 含 total/excluded/applicable/items/unresolved，items 每项含 item_id/ordinal/name/scene_ref/status；不存在 targets.ids。"
+    "Agent 自动修复默认水陆都修（mask_policy 按 auto_diff 处理），不执行 MSS 可信陆地校验，也不生成水面掩码。"
     "如返回 land_constraint_unavailable，读取 blocking 中的具体原因；受阻计划不能确认或启动。"
     "可提示使用 Viewer 自动绘制并核对、保存掩码。仅在用户明确选择后，使用已有掩码另建当前景计划。"
     "归档结果读取 /data/targets/items；启动仅需 plan_id 和版本，不需要逐景提取 ID。"
@@ -345,7 +347,7 @@ _PREPARE_PARAMS = {
         },
         "mask_policy": {
             "type": "string", "enum": ["auto", "existing"], "default": "auto",
-            "description": "掩码来源：auto 使用现有检测与 MaskBuilder，existing 复用已保存且服务端校验过的人工掩码（仅单景）。",
+            "description": "掩码来源：auto 使用现有检测与 MaskBuilder，按水陆都修处理（不启用 MSS 可信陆地校验）；existing 复用已保存且服务端校验过的人工掩码（仅单景）。",
         },
         "title": {"type": "string", "description": "可选的任务标题，最长 200 字；省略时按目标数量生成。"},
     },

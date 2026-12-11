@@ -2587,7 +2587,8 @@ def create_app() -> FastAPI:
         try:
             return await _surface_clip(request, draw_water)
         except WaterUnavailable as exc:
-            return {'status': 'unavailable', 'detail': str(exc)}
+            # 与陆地裁剪一致地回 reason，前端据 execution_profile 识别「缺少 Profile」。
+            return {'status': 'unavailable', 'reason': exc.code, 'detail': str(exc)}
         except (PathDeniedError, scene_resolve.SceneLookupError, OSError):
             return {'status': 'unavailable', 'detail': '无法读取 PAN 或同景 MSS 水体掩膜'}
 

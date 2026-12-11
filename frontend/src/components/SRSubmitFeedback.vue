@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onBeforeUnmount, nextTick } from 'vue';
+import { computed, ref, onBeforeUnmount, nextTick } from 'vue';
 import '../styles/task-feedback.css';
 import AppIcon from './AppIcon.vue';
 import type { QueueSubmitResult } from '../lib/api';
@@ -19,11 +19,18 @@ let timers: ReturnType<typeof setTimeout>[] = [];
 let closeTimer: ReturnType<typeof setTimeout> | undefined;
 const hovered = ref(false);
 const focused = ref(false);
+const statusDismissed = ref(false);
+const statusVisible = computed(() => !statusDismissed.value
+  && (state.value === 'error' || state.value === 'unknown'));
 const compactMotionMs = 240;
 const locked = () => state.value === 'submitting' || state.value === 'unknown'
   || (props.compact && state.value === 'accepted');
 const later = (fn: () => void, ms: number) => { timers.push(setTimeout(() => { if (!disposed) fn(); }, ms)); };
 function close() { visible.value = false; clearTimeout(closeTimer); }
+function dismissStatus() {
+  statusDismissed.value = true;
+  if (state.value === 'error') { state.value = 'idle'; message.value = ''; }
+}
 function scheduleClose() {
   clearTimeout(closeTimer);
   if (!hovered.value && !focused.value) closeTimer = setTimeout(close, 6000);
@@ -40,6 +47,7 @@ async function run() {
   if (props.disabled || locked()) return;
   timers.forEach(clearTimeout); timers = []; close();
   const startedAt = Date.now();
+  statusDismissed.value = false;
   state.value = 'submitting'; message.value = '';
   try {
     const r = await props.submit();
@@ -88,8 +96,12 @@ window.addEventListener('scroll', positionCard, true);
         </span>
       </button>
     </span>
-    <span class="sr-status" :class="{ 'sr-status-visible': state === 'error' || state === 'unknown' }"
-      role="status" aria-live="polite">{{ message }}</span>
+    <span class="sr-status" :class="{ 'sr-status-visible': statusVisible }"
+      :role="state === 'error' ? 'alert' : 'status'" aria-live="polite">
+      <span class="sr-status-text">{{ message }}</span>
+      <button v-if="compact && statusVisible" type="button" class="sr-status-close"
+        aria-label="关闭提交提示" title="关闭" @click="dismissStatus">×</button>
+    </span>
     <button v-if="state === 'unknown'" class="sr-link" @click="emit('query')">查询已有任务状态 →</button>
     <Teleport to="body">
       <Transition name="task-feedback">
@@ -120,7 +132,11 @@ window.addEventListener('scroll', positionCard, true);
 .sr-compact .sr-submit.submitting { width: 32px; border-radius: 50%; }
 .sr-compact .sr-submit.accepted { background: #287858; color: #fff; opacity: 1; }
 .sr-compact .sr-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.sr-compact .sr-status-visible { position: fixed; right: 18px; bottom: 110px; width: min(320px, calc(100vw - 36px)); height: auto; clip-path: none; padding: 12px; border-radius: 8px; background: var(--surface); border: 1px solid var(--warn-line); z-index: 2000; }
+.sr-compact .sr-status-visible { position: fixed; right: 18px; bottom: 110px; width: min(320px, calc(100vw - 36px)); height: auto; clip-path: none; padding: 12px; border-radius: 8px; background: var(--surface); border: 1px solid var(--warn-line); z-index: 2000; display: flex; align-items: flex-start; gap: 8px; }
+.sr-status-text { min-width: 0; overflow-wrap: anywhere; }
+.sr-status-close { flex: none; width: 20px; height: 20px; margin: -2px -4px -2px 0; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--ink-sub); font: inherit; font-size: 16px; line-height: 1; cursor: pointer; }
+.sr-status-close:hover { background: var(--tb-hover); color: var(--ink); }
+.sr-status-close:focus-visible { outline: 2px solid var(--tb-focus); outline-offset: 1px; }
 .sr-submit:disabled:not(.submitting):not(.unknown) { opacity: .55; cursor: not-allowed; }
 .sr-receipt { max-height: calc(100vh - 24px); overflow-y: auto; }
 .sr-submit { width: 142px; height: 36px; border: 1px solid transparent; border-radius: 9px; background: var(--tb-primary); color: white; font-family: inherit; font-size: 13px; font-weight: 600; cursor: pointer; transition: background var(--motion-sr-morph) var(--ease-sr), color var(--motion-sr-morph), transform 110ms ease-out; }

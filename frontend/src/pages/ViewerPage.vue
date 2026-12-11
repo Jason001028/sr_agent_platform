@@ -35,6 +35,7 @@ import DiffComparisonViews from '../components/DiffComparisonViews.vue';
 import DecodeOverlay from '../components/DecodeOverlay.vue';
 import ContextPanel from '../components/ContextPanel.vue';
 import NoticeModal from '../components/NoticeModal.vue';
+import MessageCenterPrompt from '../components/MessageCenterPrompt.vue';
 import SettingsPanel from '../components/SettingsPanel.vue';
 import StatusBar from '../components/StatusBar.vue';
 import { useViewerStore } from '../stores/viewer.js';
@@ -119,6 +120,7 @@ onUnmounted(() => {
     <StatusBar />
     <!-- 挂在页面根（不在 TifCanvas 的 slot 里）：.stage 的 transform 祖先会困住 fixed -->
     <NoticeModal />
+    <MessageCenterPrompt />
     <SettingsPanel />
   </div>
 </template>

@@ -284,6 +284,33 @@ it('keeps the Agent assist plan and follow-up in the conversation even with a le
   expect(root.querySelector('.agent-task-pane')).toBeNull();
 });
 
+it('shows a blocked plan explanation as a native assistant bubble', async () => {
+  state.chat.messages = [
+    { seq: 1, role: 'user', content: '准备修复计划' },
+    { seq: 2, role: 'assistant', content: '', toolCalls: [{ id: 'p', name: 'prepare_repair', args: {} }] },
+    { seq: 3, role: 'tool', content: '', toolCallId: 'p', toolName: 'prepare_repair', ok: true,
+      data: { kind: 'repair_plan.v1', plan_id: 'p', status: 'BLOCKED' } },
+    { seq: 4, role: 'assistant', content: '**修复计划已生成**，但缺少可信陆地约束，需要处理后再确认。' },
+  ];
+  await nextTick();
+  const bubble = [...root.querySelectorAll('.bubble.assistant')]
+    .find(node => node.textContent?.includes('缺少可信陆地约束'));
+  expect(bubble).toBeTruthy();
+});
+
+it('still folds ready plan commentary instead of duplicating it beside the card', async () => {
+  state.chat.messages = [
+    { seq: 1, role: 'user', content: '准备修复计划' },
+    { seq: 2, role: 'assistant', content: '', toolCalls: [{ id: 'p', name: 'prepare_repair', args: {} }] },
+    { seq: 3, role: 'tool', content: '', toolCallId: 'p', toolName: 'prepare_repair', ok: true,
+      data: { kind: 'repair_plan.v1', plan_id: 'p', status: 'READY' } },
+    { seq: 4, role: 'assistant', content: '**修复计划已就绪**，请确认后启动。' },
+  ];
+  await nextTick();
+  expect([...root.querySelectorAll('.bubble.assistant')]
+    .some(node => node.textContent?.includes('修复计划已就绪'))).toBe(false);
+});
+
 it('uses the composer button to pause and resume the default Agent assist card', async () => {
   handoff(true);
   state.chat.messages = [

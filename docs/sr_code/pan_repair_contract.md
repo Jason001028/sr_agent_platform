@@ -125,8 +125,8 @@ python -m pytest backend/tests/test_pan_repair.py backend/tests/test_run_sr.py b
 
 ## 5. P1 可信陆地自动修复
 
-查看器设置中的「MSS 可信陆地校验」默认关闭。新建自动计划在关闭时冻结 `mask_policy=auto_diff`，直接使用差异掩码，仍需用户确认及生产执行预检。
-开启校验时，生产自动计划要求服务端设置 `SR_MSS_EXEC_PROFILE`，指向 API 和 SR worker 都可读取的 JSON 文件。
+查看器设置中的「MSS 可信陆地校验」只约束 Viewer 自动绘制，默认关闭。Agent 自动修复默认水陆都修，新建计划冻结 `mask_policy=auto_diff`，直接使用差异掩码，不依赖 `SR_MSS_EXEC_PROFILE`，仍需用户确认及生产执行预检。
+显式要求可信陆地时，生产计划要求服务端设置 `SR_MSS_EXEC_PROFILE`，指向 API 和 SR worker 都可读取的 JSON 文件。
 Profile 包含 `profile_id`、实景验收记录 `verification_ref`、`satellite`、`sensor`、
 `registration_method`、`land_threshold`、`water_threshold`、`shoreline_pan_pixels`
 和 `registration_error_pan_pixels`。距离按目标 PAN 像素计。两个阈值之间保留不确定类。

@@ -5,11 +5,12 @@ import type { App } from 'vue';
 import { createPinia } from 'pinia';
 
 const state = vi.hoisted(() => ({
-  chat: {} as any, batch: {} as any, viewer: {} as any, playback: {} as any,
+  chat: {} as any, batch: {} as any, viewer: {} as any, playback: {} as any, diff: {} as any,
 }));
 vi.mock('../../stores/chat', () => ({ useChatStore: () => state.chat }));
 vi.mock('../../stores/batchGoal', () => ({ useBatchGoalStore: () => state.batch }));
 vi.mock('../../stores/batchPlayback', () => ({ useBatchPlaybackStore: () => state.playback }));
+vi.mock('../../stores/diff', () => ({ useDiffStore: () => state.diff }));
 vi.mock('../../stores/viewer', () => ({ useViewerStore: () => state.viewer }));
 vi.mock('../../stores/scenes', () => ({ useScenesStore: () => ({ openQuiet: vi.fn() }) }));
 vi.mock('../../lib/viewerContext', () => ({
@@ -97,6 +98,7 @@ beforeEach(() => {
   }));
   state.chat = reactive({ sessionId: 's', newSession: vi.fn(), error: '' });
   state.playback = reactive({ presentation: null });
+  state.diff = { openPanel: vi.fn() };
   state.batch = {
     goalId: null, snapshot: null,
     attach: vi.fn().mockResolvedValue(true),
@@ -950,4 +952,144 @@ it('explains the land constraint block and keeps the production start unavailabl
   expect(root.querySelector('[data-e2e=repair-land-block]')?.textContent).toContain('缺少可信执行级配准');
   expect(root.textContent).toContain('差异定位 → 自动绘制');
   expect(root.querySelector('[data-e2e=repair-plan-start]')).toBeNull();
+});
+
+const planWith = (over: Record<string, unknown>) => plan(over);
+it.each<[string, Record<string, unknown>, string]>([
+  ['READY', {}, '[data-e2e=repair-plan-start]'],
+  ['CONFIRMED', { status: 'CONFIRMED' }, '[data-e2e=repair-plan-start]'],
+  ['BLOCKED execution_profile', {
+    status: 'BLOCKED',
+    execution: { allowed: false, mode: 'production', reason: '可信陆地约束不可用' },
+    blocking: [{ code: 'land_constraint_unavailable', reason: 'execution_profile',
+      message: '缺少适用且经验证的 MSS 执行 Profile' }],
+  }, '[data-e2e=repair-plan-reprepare]'],
+  ['BLOCKED registration_required', {
+    status: 'BLOCKED',
+    execution: { allowed: false, mode: 'production', reason: '可信陆地约束不可用' },
+    blocking: [{ code: 'land_constraint_unavailable', reason: 'registration_required',
+      message: 'MSS 与 PAN 缺少可信执行级配准' }],
+  }, '[data-e2e=repair-plan-auto-draw]'],
+  ['BLOCKED no_items', {
+    status: 'BLOCKED',
+    blocking: [{ code: 'no_items', message: '清单没有可执行的目标项' }],
+  }, '[data-e2e=repair-plan-return-workspace]'],
+  ['BLOCKED mask_unavailable', {
+    status: 'BLOCKED',
+    blocking: [{ code: 'mask_unavailable', message: '人工掩码不存在' }],
+  }, '[data-e2e=repair-plan-reprepare]'],
+  ['SKIPPED', { status: 'SKIPPED' }, '[data-e2e=repair-plan-skipped]'],
+  ['EXPIRED', { status: 'EXPIRED' }, '[data-e2e=repair-plan-reprepare]'],
+  ['SUPERSEDED', { status: 'SUPERSEDED' }, '[data-e2e=repair-plan-reprepare]'],
+  ['READY execution blocked', {
+    execution: { allowed: false, mode: 'production', reason: '工作目录不可写' },
+  }, '[data-e2e=repair-plan-reprepare]'],
+])('keeps an executable exit for %s plans', async (_label, over, selector) => {
+  const current = planWith(over);
+  vi.mocked(apiRepairStatus).mockResolvedValue(status({ plan: current }) as never);
+  await mount(current);
+  expect(root.querySelector(selector)).not.toBeNull();
+  expect(root.querySelector('.plan-body')?.textContent?.trim()).toBeTruthy();
+  if (_label.startsWith('BLOCKED') || ['SKIPPED', 'EXPIRED', 'SUPERSEDED'].includes(_label)
+      || _label === 'READY execution blocked') {
+    expect(root.textContent).not.toContain('确认并启动');
+  }
+});
+
+it('keeps an owner action on a started plan with a linked Goal', async () => {
+  const current = plan({ status: 'STARTED', goal_id: 'g1' });
+  vi.mocked(apiRepairStatus).mockResolvedValue(status({
+    plan: current,
+    goal: { goal_id: 'g1', status: 'RUNNING', phase: 'dispatching', monitoring_done: false },
+    counts: counts(),
+  }) as never);
+  await mount(current);
+  expect(root.querySelector('[data-e2e=repair-stop-task]')).not.toBeNull();
+  expect(root.querySelector('[data-e2e=repair-plan-start]')).toBeNull();
+});
+
+it('labels the historical demo exit as a production re-prepare', async () => {
+  const demo = plan({ mode: 'demo', execution: { allowed: true, mode: 'demo', reason: null } });
+  vi.mocked(apiRepairStatus).mockResolvedValue(status({ plan: demo }) as never);
+  await mount(demo);
+  const button = root.querySelector('[data-e2e=repair-plan-reprepare]');
+  expect(button?.textContent).toContain('重新准备 production');
+});
+
+it('re-prepares a blocked plan without excluding unrelated conflicts and replaces the card', async () => {
+  const blocked = plan({ status: 'BLOCKED', blocking: [{ code: 'mask_unavailable', message: '人工掩码不存在' }] });
+  vi.mocked(apiRepairStatus).mockResolvedValue(status({ plan: blocked }) as never);
+  const next = plan({ status: 'READY', version: 2, plan_id: 'plan_' + 'b'.repeat(24) });
+  await mount(blocked);
+  vi.mocked(apiPrepareRepair).mockResolvedValue(next as never);
+  vi.mocked(apiRepairStatus).mockResolvedValue(status({ plan: next }) as never);
+  root.querySelector<HTMLButtonElement>('[data-e2e=repair-plan-reprepare]')!.click();
+  await flush();
+  expect(apiPrepareRepair).toHaveBeenCalledWith(expect.objectContaining({
+    manifest_ref: blocked.manifest_ref, exclusions: [], mode: 'production',
+  }));
+  expect(apiStartRepair).not.toHaveBeenCalled();
+  expect(root.textContent).toContain('待确认');
+});
+
+it('opens the Viewer diff panel from a registration block without changing the mask scope', async () => {
+  const blocked = plan({
+    status: 'BLOCKED',
+    execution: { allowed: false, mode: 'production', reason: '可信陆地约束不可用' },
+    blocking: [{ code: 'land_constraint_unavailable', reason: 'registration_required',
+      message: 'MSS 与 PAN 缺少可信执行级配准' }],
+  });
+  vi.mocked(apiRepairStatus).mockResolvedValue(status({ plan: blocked }) as never);
+  await mount(blocked);
+  root.querySelector<HTMLButtonElement>('[data-e2e=repair-plan-auto-draw]')!.click();
+  await flush();
+  expect(router.push).toHaveBeenCalledWith('/viewer');
+  expect(state.diff.openPanel).toHaveBeenCalledTimes(1);
+});
+
+it('shows task-link-missing for a started plan with no recoverable Goal', async () => {
+  const current = plan({ status: 'STARTED' });
+  vi.mocked(apiRepairStatus).mockResolvedValue(status({ plan: current, goal: null }) as never);
+  await mount(current);
+  const missing = root.querySelector('[data-e2e=repair-task-link-missing]');
+  expect(missing?.textContent).toContain('任务关联缺失');
+  expect(missing?.querySelector('[data-e2e=repair-task-reload]')).not.toBeNull();
+  expect(missing?.querySelector('[data-e2e=repair-plan-reprepare]')).not.toBeNull();
+});
+
+it.each(['RUNNING', 'WAITING_EXTERNAL', 'VERIFYING', 'RETRY_WAIT', 'PAUSED', 'WAITING_USER'])(
+  'keeps an owner action for %s goals', async goalStatus => {
+    vi.mocked(apiRepairStatus).mockResolvedValue(status({
+      plan: plan({ status: 'STARTED' }),
+      goal: { goal_id: 'g1', status: goalStatus, phase: 'dispatching', monitoring_done: false },
+      counts: counts(),
+    }) as never);
+    await mount(plan({ status: 'STARTED' }));
+    expect(root.querySelector('[data-e2e=repair-stop-task]')).not.toBeNull();
+    expect(root.querySelector('[data-e2e=repair-task-actions]')).not.toBeNull();
+  });
+
+it('falls back to a truthful close-out when a terminal goal never reports monitoring_done', async () => {
+  vi.useFakeTimers();
+  try {
+    state.batch = reactive({ ...state.batch });
+    vi.mocked(apiRepairStatus).mockResolvedValue(status({
+      plan: plan({ status: 'STARTED' }),
+      goal: { goal_id: 'g1', status: 'FAILED', phase: 'done' },
+      counts: counts({ failed: 2 }), progress: progress(0),
+    }) as never);
+    const mounted = mount(plan({ status: 'STARTED' }));
+    await vi.advanceTimersByTimeAsync(120);
+    await mounted;
+    expect(root.querySelector('[data-e2e=agent-repair-task]')?.getAttribute('data-stage')).toBe('running');
+    expect(root.textContent).toContain('收尾中');
+    await vi.advanceTimersByTimeAsync(5000);
+    await nextTick();
+    expect(root.querySelector('[data-e2e=agent-repair-task]')?.getAttribute('data-stage')).toBe('done');
+    expect(root.querySelector('[data-e2e=repair-closing-message]')?.textContent).toContain('收尾未完成');
+    expect(root.querySelector('[data-e2e=repair-plan-reprepare]')).not.toBeNull();
+    expect(root.textContent).not.toContain('收尾中');
+  } finally {
+    vi.useRealTimers();
+  }
 });

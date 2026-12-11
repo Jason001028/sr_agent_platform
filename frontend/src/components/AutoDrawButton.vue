@@ -2,11 +2,60 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { AUTO_DRAW_GUIDANCE, useDiffStore } from '../stores/diff';
 import { useViewerStore } from '../stores/viewer';
+import type { ViewerRec } from '../stores/viewer';
+import { useMessageCenterStore } from '../stores/messageCenter';
 import { agentRepairSettings } from '../lib/agentRepairSettings';
+import {
+  autoDrawBlockedMessage, messageGroupLabel, type MessageAction,
+} from '../lib/messageCenter';
 
 const emit = defineEmits<{ showCandidates: [action: 'refine' | 'select'] }>();
 const diff = useDiffStore();
 const viewer = useViewerStore();
+const messageCenter = useMessageCenterStore();
+
+/** 自动绘制被前置条件挡住时的消息文案与下一步入口；五种 guidance 之外仍走原 toast。 */
+const AUTO_DRAW_BLOCKED: Record<string, { reason: string; nextStep: string; action: MessageAction }> = {
+  [AUTO_DRAW_GUIDANCE.analyze]: {
+    reason: '自动绘制需要先完成差异定位。',
+    nextStep: '打开差异定位并完成分析后，再点自动绘制。',
+    action: { kind: 'diff-panel', label: '打开差异定位' },
+  },
+  [AUTO_DRAW_GUIDANCE.refine]: {
+    reason: '当前差异结果来自智能比较，需要先完成原图精检。',
+    nextStep: '在候选清单里完成原图精检后重试。',
+    action: { kind: 'diff-candidates', label: '完成原图精检', value: 'refine' },
+  },
+  [AUTO_DRAW_GUIDANCE.select]: {
+    reason: '智能比较结果需要先勾选修复区域。',
+    nextStep: '在候选清单里勾选要绘制的区域后重试。',
+    action: { kind: 'diff-candidates', label: '勾选修复区域', value: 'select' },
+  },
+  [AUTO_DRAW_GUIDANCE.stale]: {
+    reason: '差异分析结果已过期。',
+    nextStep: '重新执行差异分析后再绘制。',
+    action: { kind: 'diff-panel', label: '重新执行分析' },
+  },
+  [AUTO_DRAW_GUIDANCE.mismatch]: {
+    reason: '当前影像与分析结果不匹配。',
+    nextStep: '切换到与结果匹配的影像，或重新分析后再绘制。',
+    action: { kind: 'diff-panel', label: '打开差异定位' },
+  },
+};
+
+function messageGroup() {
+  const rec = viewer.activeRec as ViewerRec | null;
+  const groupKey = (rec ? viewer.imageGroupKey(rec.sceneDir) : '') || rec?.sceneDir || rec?.lqPath || rec?.name || 'current';
+  const ordinal = rec ? viewer.sceneOrdinalOf(rec) : 0;
+  return { groupKey, groupLabel: messageGroupLabel(groupKey, ordinal) };
+}
+
+/** 原有的副作用：按类型打开差异面板或触发候选选择。 */
+function applyGuidanceSideEffects(reason: string) {
+  if (reason === AUTO_DRAW_GUIDANCE.analyze || reason === AUTO_DRAW_GUIDANCE.stale) diff.openPanel();
+  if (reason === AUTO_DRAW_GUIDANCE.refine) emit('showCandidates', 'refine');
+  if (reason === AUTO_DRAW_GUIDANCE.select) emit('showCandidates', 'select');
+}
 const drawing = computed(() => diff.autoPreparing || !!diff.autoDrawing);
 const ready = computed(() => !diff.autoDrawReason);
 const iconBase = `${import.meta.env.BASE_URL}icon/`;
@@ -59,11 +108,18 @@ function run() {
   if (drawing.value) return;
   const reason = diff.autoDrawReason;
   if (reason) {
+    const blocked = AUTO_DRAW_BLOCKED[reason];
+    if (blocked) {
+      messageCenter.report(autoDrawBlockedMessage({
+        ...messageGroup(), title: reason,
+        reason: blocked.reason, nextStep: blocked.nextStep, action: blocked.action,
+      }));
+      applyGuidanceSideEffects(reason);
+      return;
+    }
     guidanceToast = reason;
     viewer.showToast(reason);
-    if (reason === AUTO_DRAW_GUIDANCE.analyze || reason === AUTO_DRAW_GUIDANCE.stale) diff.openPanel();
-    if (reason === AUTO_DRAW_GUIDANCE.refine) emit('showCandidates', 'refine');
-    if (reason === AUTO_DRAW_GUIDANCE.select) emit('showCandidates', 'select');
+    applyGuidanceSideEffects(reason);
     return;
   }
   used = true;

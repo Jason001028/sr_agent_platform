@@ -21,6 +21,22 @@ it('folds prose only when the same user turn contains a real plan', () => {
   expect(isRepairPlanCommentary([messages[3]],0)).toBe(false);
 });
 
+it('folds ready plan prose but keeps blocked, expired, superseded and skipped turns visible', () => {
+  const turn = (status: string): ChatMsg[] => [
+    {seq:1,role:'user',content:'prepare'},
+    {seq:2,role:'assistant',content:'',toolCalls:[{id:'p',name:'prepare_repair',args:{}}]},
+    {seq:3,role:'tool',toolName:'prepare_repair',content:'',
+      data:{kind:'repair_plan.v1',plan_id:'p',status}},
+    {seq:4,role:'assistant',content:'**修复计划已就绪**，请确认。'},
+  ];
+  for (const status of ['READY','CONFIRMED','STARTED']) {
+    expect(isRepairPlanCommentary(turn(status),3)).toBe(true);
+  }
+  for (const status of ['BLOCKED','EXPIRED','SUPERSEDED','SKIPPED']) {
+    expect(isRepairPlanCommentary(turn(status),3)).toBe(false);
+  }
+});
+
 it('coalesces result reads within one turn without merging different turns', () => {
   const messages: ChatMsg[] = [
     {seq:1,role:'assistant',content:'',toolCalls:[{id:'a',name:'read_tool_result',args:{}}]},

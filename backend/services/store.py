@@ -2345,12 +2345,17 @@ class Store:
                         and old.get("confirmation_expires_at")
                         and float(old["confirmation_expires_at"]) > now):
                     return old
+                prepared_status = plan.get("status") or "READY"
                 if (old["status"] in {"READY", "BLOCKED", "SKIPPED"}
+                        and old["status"] == prepared_status
                         and float(old.get("expires_at") or 0) > now
                         and _repair_plan_content_key(old)
                         == _repair_plan_content_key(plan)):
                     # Repeating the same prepare is not a new revision; this
-                    # keeps a plan card and the Agent tool result stable.
+                    # keeps a plan card and the Agent tool result stable.  A
+                    # changed verdict (e.g. BLOCKED after an admin fixes the
+                    # execution gate) is a new revision, not an idempotent
+                    # repeat, or the card could never leave the blocked state.
                     return old
             # Re-preparing the same plan binding is a new plan revision: the
             # old confirmation must not survive a refresh.  Content changes

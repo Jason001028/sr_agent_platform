@@ -12,6 +12,11 @@ function landUrl(cfg: SrConfig, sceneId: string) {
   return joinBase(cfg.apiBase, '/api/scenes/' + encodeURIComponent(sceneId) + '/mss-land');
 }
 
+/** 保留后端 WaterUnavailable 的结构化原因，供消息中心识别「缺少 Profile」。 */
+function surfaceError(message: string, reason?: unknown): Error {
+  return Object.assign(new Error(message), typeof reason === 'string' ? { reason } : {});
+}
+
 async function requestSurfaceClip(url: string, body: object, signal: AbortSignal, fallback: string) {
   return withRequestDeadline(95_000, async requestSignal => {
     try {
@@ -21,7 +26,7 @@ async function requestSurfaceClip(url: string, body: object, signal: AbortSignal
       });
       if (!response.ok) {
         const result = await response.json().catch(() => null);
-        throw new Error(typeof result?.detail === 'string' ? result.detail : fallback);
+        throw surfaceError(typeof result?.detail === 'string' ? result.detail : fallback, result?.reason);
       }
       return await response.json();
     } catch (e) {
@@ -38,7 +43,7 @@ export async function clipToPanLand(cfg: SrConfig, sceneId: string, sourceRevisi
   const result = await requestSurfaceClip(landUrl(cfg, sceneId),
     { source_revision: sourceRevision, candidates, adaptive }, signal, '仅修复地物不可用：陆地裁剪请求失败');
   if (result.status !== 'ready' || result.policy !== 'land-intersection-v1' || typeof result.land_revision !== 'string') {
-    throw new Error('仅修复地物不可用：' + (result.detail || '缺少可信陆地约束'));
+    throw surfaceError('仅修复地物不可用：' + (result.detail || '缺少可信陆地约束'), result.reason);
   }
   return result as { policy: string; land_revision: string; polygons: { candidate: number; points: Poly }[] };
 }
@@ -55,7 +60,7 @@ export async function clipToPanWater(cfg: SrConfig, sceneId: string, sourceRevis
     ...(candidates === null ? { whole_scene: true, selection_format: 'pan-runs-v1' } : {}),
   }, signal, '仅修复水面不可用：水域裁剪请求失败');
   if (result.status !== 'ready' || result.policy !== 'water-intersection-v1') {
-    throw new Error('仅修复水面不可用：' + (result.detail || '缺少已对齐的 PAN 水体掩码'));
+    throw surfaceError('仅修复水面不可用：' + (result.detail || '缺少已对齐的 PAN 水体掩码'), result.reason);
   }
   return result as { policy: string; water_revision: string; validation_asset?: 'pan-water.tif' | 'water.tif';
     polygons: { candidate: number; points: Poly }[]; selection?: WaterRuns | null };

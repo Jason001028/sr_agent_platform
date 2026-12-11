@@ -45,10 +45,30 @@ export function isRepairTraceTurn(messages: readonly ChatMsg[], index: number): 
   });
 }
 
+/** Plan states whose explanation carries information the card does not show. */
+const UNFOLDED_PLAN_STATUSES = new Set(['BLOCKED', 'EXPIRED', 'SUPERSEDED', 'SKIPPED']);
+
+/** Latest structured plan status in the same user turn; prose is never parsed. */
+function turnPlanStatus(messages: readonly ChatMsg[], index: number): string | null {
+  let start = index, end = index + 1;
+  while (start > 0 && messages[start - 1].role !== 'user') start--;
+  while (end < messages.length && messages[end].role !== 'user') end++;
+  let status: string | null = null;
+  for (const message of messages.slice(start, end)) {
+    if (message.role !== 'tool') continue;
+    const plan = repairPlanData(message.data);
+    if (plan?.status) status = plan.status;
+  }
+  return status;
+}
+
 export function isRepairPlanCommentary(messages: ChatMsg[], index: number): boolean {
   const message = messages[index];
   if (!message || message.role !== 'assistant' || message.isError) return false;
   const planning = message.toolCalls?.some(call => call.name === 'prepare_repair')
     || /^\s*(?:[*#]+\s*)?(?:自动)?修复计划(?:已就绪|已准备|已生成|准备就绪)/.test(message.content ?? '');
-  return !!planning && hasRepairPlanInTurn(messages, index);
+  if (!planning || !hasRepairPlanInTurn(messages, index)) return false;
+  // A blocked / expired / superseded / skipped plan needs its explanation in
+  // the transcript: the card alone cannot say why there is no way forward.
+  return !UNFOLDED_PLAN_STATUSES.has(turnPlanStatus(messages, index) ?? '');
 }

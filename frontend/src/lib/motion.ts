@@ -4,6 +4,10 @@ export const VIEW_FIT_MS = 160;
 export const VIEW_RESET_MS = 140;
 export const VIEW_HISTORY_MS = 250;
 
+/** 消息中心中央提示「飞入右栏」的总时长；落位后图标轻弹单独计。 */
+export const MESSAGE_FLY_MS = 480;
+export const MESSAGE_FLY_BOUNCE_MS = 220;
+
 /** 批量入列的整段错峰窗口；单卡淡入 `CARD_ENTER_MS` 已含在内。
  *  `CARD_ENTER_MS` 与 style.css 的 `--motion-fade` 同值 —— 两边只许一起改，
  *  motion.test.ts 会读 style.css 把这条等式钉住。 */

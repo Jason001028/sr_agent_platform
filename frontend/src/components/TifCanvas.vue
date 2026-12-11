@@ -21,6 +21,7 @@ import DiffOverlay from './DiffOverlay.vue';
 import AutoMaskOverlay from './AutoMaskOverlay.vue';
 import { computed, inject, nextTick, ref, onMounted, onBeforeUnmount, watch } from 'vue';
 import { useViewerStore } from '../stores/viewer';
+import { useMessageCenterStore } from '../stores/messageCenter';
 import { drawDiffSource } from '../lib/diffRender';
 import { useDiffStore } from '../stores/diff';
 import type { Pane } from '../stores/viewer';
@@ -35,6 +36,7 @@ import type { Poly, WaterRuns, Pt } from '../lib/maskgen';
 import { sidebarMotionCount } from '../composables/useSidebarMotion';
 
 const store = useViewerStore();
+const messages = useMessageCenterStore();
 const diff = useDiffStore();
 const qc = useQcListStore();
 const stageRef = ref<HTMLDivElement | null>(null);
@@ -811,7 +813,7 @@ async function copyCoordinate() {
     } catch { /* The browser may disable both clipboard APIs. */ }
     finally { input.remove(); }
   }
-  store.showToast(copied ? `已复制坐标 ${text}` : `复制失败，坐标为 ${text}`);
+  messages.showReceipt(copied ? `坐标已复制 ${text}` : `复制失败，坐标为 ${text}`, 'copy-coordinate');
 }
 
 /** 拖放位置归哪一格。compare 关闭 → null（全窗口都是拖放目标，位置不参与决策）。 */

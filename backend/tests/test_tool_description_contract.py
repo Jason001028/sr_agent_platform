@@ -83,7 +83,7 @@ SCHEMAS = {
         'scope': {'type': 'string', 'enum': ['current', 'selection', 'workspace', 'draft'], 'default': 'workspace'},
         'mode': {'type': 'string', 'enum': ['production'], 'default': 'production'},
         'strategy': {'type': 'string', 'enum': ['automatic', 'review'], 'default': 'automatic'},
-        'detection_method': {'type': 'string', 'enum': ['absdiff', 'ssim', 'smart'], 'default': 'ssim'},
+        'detection_method': {'type': 'string', 'enum': ['ssim'], 'default': 'ssim'},
         'mask_policy': {'type': 'string', 'enum': ['auto', 'existing'], 'default': 'auto'},
         'title': {'type': 'string'}}, []),
     'start_repair': ({'plan_id': {'type': 'string', 'minLength': 1},

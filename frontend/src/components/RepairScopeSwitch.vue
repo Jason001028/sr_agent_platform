@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, useId } from 'vue';
-import type { RepairSurfaceScope } from '../lib/agentRepairSettings';
+import { agentRepairSettings, type RepairSurfaceScope } from '../lib/agentRepairSettings';
 import AppIcon from './AppIcon.vue';
 
 const options = [
@@ -16,7 +16,7 @@ const coast = 'M127 -2 C137 6 154 10 148 20 C143 28 120 31 128 42 C135 51 156 48
 
 <template>
   <fieldset class="scope" :data-scope="scope">
-    <legend>自动修复范围</legend>
+    <legend>自动掩码范围</legend>
     <div class="scope-track" :style="{ '--scope-index': selectedIndex }">
       <span class="scope-thumb" aria-hidden="true" />
       <label v-for="option in options" :key="option.value" class="scope-option">
@@ -26,6 +26,12 @@ const coast = 'M127 -2 C137 6 154 10 148 20 C143 28 120 31 128 42 C135 51 156 48
           {{ option.label }}
         </span>
       </label>
+    </div>
+    <div v-if="scope === 'water'" class="scope-water-safety">
+      <label :for="`${id}-safety`">岸线安全距离（PAN 像素）</label>
+      <select :id="`${id}-safety`" v-model.number="agentRepairSettings.water_safety_px">
+        <option v-for="distance in 16" :key="distance" :value="distance">{{ distance }}</option>
+      </select>
     </div>
     <svg class="scope-map" viewBox="0 0 280 80" preserveAspectRatio="none" aria-hidden="true" focusable="false">
       <defs>
@@ -62,7 +68,7 @@ const coast = 'M127 -2 C137 6 154 10 148 20 C143 28 120 31 128 42 C135 51 156 48
   min-inline-size: 0;
   margin: 0;
   padding: 7px 8px 8px;
-  border: 1px solid #cedfd5;
+  border: 1px solid var(--line);
   border-radius: 10px;
 }
 .scope legend {
@@ -74,18 +80,18 @@ const coast = 'M127 -2 C137 6 154 10 148 20 C143 28 120 31 128 42 C135 51 156 48
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   padding: 3px;
-  border: 1px solid #cbded3;
+  border: 1px solid var(--line);
   border-radius: 8px;
-  background: #eaf1ec;
+  background: var(--accent-soft);
 }
 .scope-thumb {
   position: absolute;
   inset: 3px auto 3px 3px;
   width: calc((100% - 6px) / 3);
   border-radius: 5px;
-  background: #245747;
+  background: var(--accent-deep);
   transform: translateX(calc(var(--scope-index) * 100%));
-  transition: transform 180ms ease-out;
+  transition: transform var(--motion-layer-switch) var(--ease-standard);
   pointer-events: none;
 }
 .scope-option {
@@ -109,18 +115,38 @@ const coast = 'M127 -2 C137 6 154 10 148 20 C143 28 120 31 128 42 C135 51 156 48
   gap: 4px;
   min-height: 34px;
   border-radius: 5px;
-  color: #223b31;
+  color: var(--ink);
   font-size: 11px;
   line-height: 1;
   white-space: nowrap;
   pointer-events: none;
 }
-.scope-option:hover .scope-label { background: #214f3d0c; }
-.scope-option input:checked + .scope-label { color: #f7fcf8; }
+.scope-option:hover .scope-label { background: color-mix(in srgb, var(--accent-deep) 8%, transparent); }
+.scope-option input:checked + .scope-label { color: var(--surface); }
 .scope-option input:focus-visible + .scope-label {
-  outline: 2px solid #1b6956;
+  outline: 2px solid var(--tb-focus);
   outline-offset: 2px;
 }
+.scope-water-safety {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  color: var(--tb-muted);
+  font-size: 11px;
+}
+.scope-water-safety select {
+  min-width: 84px;
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+}
+.scope-water-safety select:focus-visible { outline: 2px solid var(--tb-focus); outline-offset: 2px; }
 .scope-map {
   display: block;
   width: 100%;
@@ -131,7 +157,7 @@ const coast = 'M127 -2 C137 6 154 10 148 20 C143 28 120 31 128 42 C135 51 156 48
 }
 .scope-water, .scope-land {
   filter: saturate(1) brightness(1);
-  transition: filter 200ms ease-out;
+  transition: filter var(--motion-live) var(--ease-standard);
 }
 .scope[data-scope="water"] .scope-land,
 .scope[data-scope="land"] .scope-water { filter: saturate(.14) brightness(.53); }

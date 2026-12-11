@@ -68,8 +68,13 @@ it('keeps the empty state to one row and reveals the batch on import', async () 
   await flush();
   expect(root.querySelector('.qc-content')).toBeNull();
   expect(root.querySelector('button')?.textContent?.trim()).toBe('导入 TXT');
+  expect(root.querySelector('.qc-title-text')?.textContent?.trim()).toBe('质检 TXT 清单');
+  expect(root.querySelector('.qc-title-mark svg')).not.toBeNull();
+  expect(root.querySelector('.qc-ob-icon svg')).not.toBeNull();
   state.qc.loaded = true;
   await flush();
+  expect(root.querySelector('.qc-title-text')?.textContent?.trim()).toBe('质检 TXT 清单');
+  expect(root.querySelector('.qc-ob')?.textContent?.trim()).toBe('换清单');
   expect(root.querySelector('.qc-progress-head')?.textContent).toContain('0 / 1 景');
   expect(root.querySelector('.qc-primary')?.textContent?.trim()).toBe('一键解析');
 });

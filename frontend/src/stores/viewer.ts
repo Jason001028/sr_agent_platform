@@ -107,6 +107,10 @@ import type { RoiStats } from '../lib/roiStats.js';
 import { downloadBlob } from '../lib/saver.js';
 import { useQueueStore, pathLeafOf, defaultForm, formToSubmit, normDir } from './queue.js';
 import { isAutoSubmissionEnabled, saveAutoSubmission } from '../lib/autoSubmission';
+import {
+  messageGroupLabel, missingMaskMessage, missingSceneMessage, unlinkedImageMessage,
+} from '../lib/messageCenter';
+import { useMessageCenterStore } from './messageCenter';
 import router from '../router/index.js';
 
 export type DrawTool = 'rect' | 'polygon' | 'wand' | 'del';
@@ -431,6 +435,8 @@ function saveCtxRailOpen(open: boolean): void {
 }
 
 export const useViewerStore = defineStore('viewer', () => {
+  /** 消息中心：卡堆登记与临时回执。 */
+  const messages = useMessageCenterStore();
   /* ---------------- 状态 ---------------- */
   const recs = ref<ViewerRec[]>([]);
   /** 当前左侧临时工作区版本；清空/刷新后旧 Agent 上下文立即失效。 */
@@ -2220,6 +2226,14 @@ export const useViewerStore = defineStore('viewer', () => {
     return n;
   }
 
+  /** 消息中心里的影像组身份：同组同缺项只留一条；未关联文件退回文件名。 */
+  function messageGroupFor(rec: ViewerRec | null | undefined) {
+    const groupKey = (rec ? imageGroupKey(rec.sceneDir) : '') || rec?.sceneDir || rec?.lqPath
+      || rec?.name || 'current';
+    const ordinal = rec ? sceneOrdinalOf(rec) : 0;
+    return { groupKey, groupLabel: messageGroupLabel(groupKey, ordinal) };
+  }
+
   /* ---------------- 点亮（右侧清单行 → 左侧卡片） ---------------- */
 
   /** 被「点亮」的卡片 id（《待修复清单》里点中某一行时落下来的那一景）。
@@ -2602,7 +2616,7 @@ export const useViewerStore = defineStore('viewer', () => {
     try {
       const count = await review.commit?.(selection);
       if (reviewImport !== review) return;
-      if (count !== undefined) showToast('已导入 ' + count + ' 张');
+      if (count !== undefined) messages.showReceipt('已导入 ' + count + ' 张', 'import-images');
       finishImportPanel(true);
     } catch (error) {
       if (reviewImport !== review) return;
@@ -2706,7 +2720,7 @@ export const useViewerStore = defineStore('viewer', () => {
           }, selection => commitImportBatch(cards, selection, true));
           if (!confirmed || request.signal.aborted) return;
         } else if (smart) {
-          showToast('已导入 ' + (saved ? commitImportBatch(cards, saved, false) : 0) + ' 张');
+          messages.showReceipt('已导入 ' + (saved ? commitImportBatch(cards, saved, false) : 0) + ' 张', 'import-images');
         }
         for (const { row, resolved } of batch.directPan) {
           if (request.signal.aborted) return;
@@ -4069,7 +4083,7 @@ export const useViewerStore = defineStore('viewer', () => {
       await activate(rec.id, side, origin);
       await warmZoom(rec);                 // 遮罩仍盖着：把首次缩放的代价在这里付掉
       hideMask(); busy.value = false;
-      showToast('已打开盘阵场景「' + meta.name + '」（掩码按元数据 ' + meta.W + '×' + meta.H + ' 换算）');
+      messages.showReceipt('已打开盘阵场景「' + meta.name + '」（掩码按元数据 ' + meta.W + '×' + meta.H + ' 换算）', 'open-scene');
     } catch (e) {
       // 解不开就整条撤掉：留一条空壳 rec 在列表里，点它只会再失败一次。
       const i = recs.value.indexOf(rec);
@@ -5994,7 +6008,13 @@ export const useViewerStore = defineStore('viewer', () => {
     const rec = activeRec.value;
     if (!rec || !rec.thumb) { showErr('请先打开一张图'); return; }
     const rois = getRois();
-    if (!rois.length) { showErr('还没有任何掩码区域：先「绘制掩码」，用矩形/多边形/魔棒画 ROI'); return; }
+    if (!rois.length) {
+      messages.report(missingMaskMessage({
+        ...messageGroupFor(rec), trigger: 'generate',
+      }));
+      showErr('还没有任何掩码区域：先「绘制掩码」，用矩形/多边形/魔棒画 ROI');
+      return;
+    }
     if (rois.some(p => p.water && p.water.sourceRevision !== rec.srcRev)) {
       showErr('PAN 源版本已变化，请重新生成水域选区'); return;
     }
@@ -6015,7 +6035,7 @@ export const useViewerStore = defineStore('viewer', () => {
       hideMask();
       downloadBlob(new Blob([tif as Uint8Array<ArrayBuffer>], { type: 'image/tiff' }), base + '_mask.tif');
       downloadBlob(new Blob([txt], { type: 'text/plain;charset=utf-8' }), base + '_mask.txt');
-      showToast('已生成 mask.tif + mask.txt（' + polys.length + ' 区域，分辨率 ' + W + '×' + H + '）');
+      messages.showReceipt('已生成 mask.tif + mask.txt（' + polys.length + ' 区域，分辨率 ' + W + '×' + H + '）', 'mask-generate');
     } catch (e) {
       hideMask();
       showErr('生成掩码失败：' + ((e instanceof Error ? e.message : e) as string));
@@ -6042,8 +6062,10 @@ export const useViewerStore = defineStore('viewer', () => {
     // 判据是「这张图有没有盘阵目录」，不是「它是怎么打开的」：盘阵 JPG 场景与
     // 反推关联上的本地 TIF 都能提交；纯本地文件（没有 lqPath）不行。
     if (!rec || !rec.lqPath) {
-      showErr('提交 SR 需要盘阵目录：请到「场景库」页打开该场景，'
-        + '或让本地文件按文件名反推关联（文件名里要有成像时间戳）');
+      messages.report(missingSceneMessage({
+        ...messageGroupFor(rec), trigger: 'submit', recId: rec?.id,
+        canLink: !!rec && !rec.sceneId && /\.tiff?$/i.test(rec.file.name),
+      }));
       return;
     }
     if (srBusy.value) return;
@@ -6059,7 +6081,7 @@ export const useViewerStore = defineStore('viewer', () => {
       }
     }
     useQueueStore().setSrDraft(rec.lqPath, rec.serverMaskPath ?? null);
-    showToast('已带入目录 ' + rec.lqPath + '，去「任务管理」确认后提交 SR');
+    messages.showReceipt('已带入目录 ' + rec.lqPath + '，去「任务管理」确认后提交 SR', 'sr-draft');
     try { await router.push('/queue'); } finally { srBusy.value = false; }
   }
 
@@ -6352,11 +6374,10 @@ export const useViewerStore = defineStore('viewer', () => {
       }
       r.linkNote = err instanceof Error ? err.message : String(err);
       if (imageKindOf(r.file) === 'jpg') {
-        // 拖 jpg 进来的人多半就是冲着这个场景目录来的，而失败原因往往是后端那
-        // 一长串「哪个目录、缺什么」，toast 六秒既看不完也留不住 —— 改弹窗。
-        // 后端那句已经点明了「这份 jpg 的名字认不出一景」，这里补上入口的形状。
-        showModal('这张 JPG 没有关联到盘阵目录', r.linkNote,
-          '它仍按本地图片打开了，只是没有盘阵目录、不能提交 SR。能拖进来关联的 jpg 是'
+        // 拖 jpg 进来的人多半就是冲着这个场景目录来的。失败原因往往是后端那一长串
+        // 「哪个目录、缺什么」，toast 六秒既看不完也留不住 —— 登记到消息中心，
+        // 中央提示只放「未关联盘阵目录 / 影像名」，长文与原文留在「查看详情」里。
+        const hint = '它仍按本地图片打开了，只是没有盘阵目录、不能提交 SR。能拖进来关联的 jpg 是'
           + '这一景的场景显示件（<目录名>.jpg）、它的中间产物（SC 场景是 '
           + '<目录名>_<suffix>.jpg），以及平台自己生成的那份预览'
           + '（<栅格 stem>_preview.jpg）—— 都在场景目录里，且同级要有同名栅格；'
@@ -6364,7 +6385,10 @@ export const useViewerStore = defineStore('viewer', () => {
           + 'RC 场景（目录里的输入影像叫 PAN.tif）的产物叫 PAN_<suffix>.jpg，上次的产物'
           + '叫 <产物名>_NOSR —— 这两个名字里没有成像时刻，先打开那一景再拖进来才'
           + '认得出（平台照当前场景目录点同级栅格）。先到「场景库」页打开该场景，'
-          + '再拖一次即可；也可以直接用同场景芯片切到产物。');
+          + '再拖一次即可；也可以直接用同场景芯片切到产物。';
+        messages.report(unlinkedImageMessage({
+          ...messageGroupFor(r), name: r.name, reason: r.linkNote, hint,
+        }));
       } else {
         r.preferLocalTiff = e instanceof HttpError && (e.status === 409
           || (e.detail as { code?: string } | undefined)?.code === 'tiff_unlinked');
@@ -6447,10 +6471,10 @@ export const useViewerStore = defineStore('viewer', () => {
         // 中间产物：如实说清它与本体的关系。此处**不能**说「可以提交 SR 了」——
         // 这一条的 lqPath 已被服务端置空（见 resolve 的 kind 分岔），提交按钮是
         // 灰的，说了就是空头支票。
-        showToast('已关联盘阵场景 ' + res.resolved.dir + '（' + r.stageLabel
-          + ' 是中间产物，仅用于对比，不作修复；修复请打开本体）');
+        messages.showReceipt('已关联盘阵场景 ' + res.resolved.dir + '（' + r.stageLabel
+          + ' 是中间产物，仅用于对比，不作修复；修复请打开本体）', 'link-scene');
       } else {
-        showToast('已关联盘阵目录 ' + res.resolved.dir + '，可以提交 SR 了');
+        messages.showReceipt('已关联盘阵目录 ' + res.resolved.dir + '，可以提交 SR 了', 'link-scene');
       }
       return true;
     } catch (e) {
@@ -6463,7 +6487,7 @@ export const useViewerStore = defineStore('viewer', () => {
       // 措辞对三条来源都成立：无伴随件的 .tif 那条是生成预览失败；拖 jpg 那条要么是这份
       // 本地文件解不动（本地解码也失败，所以不说「改用本地解码」），要么是它被判
       // 「服务端那份更清晰」后服务端生成失败了 —— 两种情况都是「装载像素失败」。
-      if (r.serverSourceVerified) showToast('已保留盘阵关联，正在从本地 TIFF 生成预览');
+      if (r.serverSourceVerified) messages.showReceipt('已保留盘阵关联，正在从本地 TIFF 生成预览', 'link-scene');
       else showErr('关联到盘阵目录 ' + res.resolved.dir + ' 了，但装载像素失败：'
         + (e instanceof Error ? e.message : String(e)) + ' —— 仍按本地文件查看');
       return false;
@@ -6485,11 +6509,17 @@ export const useViewerStore = defineStore('viewer', () => {
       showErr(stageRefusal(rec.stageLabel ?? '产物')); return false;
     }
     if (!rec.lqPath) {
-      showErr('这张图没有盘阵目录，掩码无处可写 —— 请先到「场景库」页打开对应场景');
+      messages.report(missingSceneMessage({
+        ...messageGroupFor(rec), trigger: 'mask', recId: rec.id,
+        canLink: !rec.sceneId && /\.tiff?$/i.test(rec.file.name),
+      }));
       return false;
     }
     const rois = getRois();
     if (!rois.length) {
+      messages.report(missingMaskMessage({
+        ...messageGroupFor(rec), trigger: 'write',
+      }));
       showErr('还没有任何掩码区域：先「绘制掩码」，用矩形/多边形/魔棒画 ROI');
       return false;
     }
@@ -6517,8 +6547,8 @@ export const useViewerStore = defineStore('viewer', () => {
             ...(rec.serverSourceVerified && rec.sceneId ? { scene_id: rec.sceneId } : {}) });
         rec.serverMaskPath = res.mask_path;
         hideMask();
-        showToast('掩码已写入盘阵：' + res.mask_path
-          + '（' + ((Date.now() - t0) / 1000).toFixed(1) + 's）—— 现在可以提交 SR 了');
+        messages.showReceipt('掩码已写入盘阵：' + res.mask_path
+          + '（' + ((Date.now() - t0) / 1000).toFixed(1) + 's）—— 现在可以提交 SR 了', 'mask-write');
       } finally {
         window.clearInterval(tick);
       }

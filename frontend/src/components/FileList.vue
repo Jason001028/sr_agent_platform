@@ -176,6 +176,13 @@ async function submitLink() {
   catch (e) { linkError.value=e instanceof Error ? e.message : String(e); }
   finally { linking.value=false; }
 }
+/** 消息中心的「关联盘阵目录」入口：打开与卡片上「关联场景」相同的对话框。 */
+function openRequestedSource(event: Event) {
+  const id = Number((event as CustomEvent).detail);
+  if (Number.isInteger(id)) startLink(id);
+}
+onMounted(() => window.addEventListener('open-link-source', openRequestedSource));
+onUnmounted(() => window.removeEventListener('open-link-source', openRequestedSource));
 const chat = useChatStore();
 const demoPaused = ref(false);
 const demoHovered = ref(false);

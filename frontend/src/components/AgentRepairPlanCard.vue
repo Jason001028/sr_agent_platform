@@ -14,6 +14,7 @@ import { isDeveloperMode } from '../lib/developerMode.js';
 import { useBatchGoalStore } from '../stores/batchGoal';
 import { useBatchPlaybackStore } from '../stores/batchPlayback';
 import { useChatStore } from '../stores/chat';
+import { useDiffStore } from '../stores/diff';
 import { useRepairLaunchStore } from '../stores/repairLaunch';
 import AgentTodoList from './AgentTodoList.vue';
 import HoldConfirmButton from './HoldConfirmButton.vue';
@@ -41,6 +42,7 @@ const props = defineProps<{ data: unknown; autoStart?: boolean; developerMode?: 
 const emit = defineEmits<{ planRevised: [plan: RepairPlan]; toolCallsUpdated: [] }>();
 const developerMode = computed(() => props.developerMode ?? isDeveloperMode());
 const chat = useChatStore();
+const diff = useDiffStore();
 const batch = useBatchGoalStore();
 const repairLaunch = useRepairLaunchStore();
 const playback = useBatchPlaybackStore();
@@ -178,9 +180,23 @@ const monitorDone = computed<boolean | null>(() => {
 });
 const settled = computed(() => !!goal.value
   && terminalMission(goalStatus.value) && monitorDone.value === true);
+/* A terminal Goal whose Monitor marker never arrives (older row, read failure,
+ * or a stuck cancellation) must not sit on “收尾中” forever.  After a short
+ * grace period render the terminal state truthfully instead. */
+const terminalUnsettled = computed(() => !!goal.value
+  && terminalMission(goalStatus.value) && monitorDone.value !== true);
+const settleGracePassed = ref(false);
+let settleTimer: ReturnType<typeof setTimeout> | null = null;
+watch([goalStatus, monitorDone], ([status, done]) => {
+  if (settleTimer != null) { clearTimeout(settleTimer); settleTimer = null; }
+  settleGracePassed.value = false;
+  if (!terminalMission(status) || done === true) return;
+  settleTimer = setTimeout(() => { settleTimer = null; settleGracePassed.value = true; }, 4000);
+}, { immediate: true });
+const finalizationIncomplete = computed(() => terminalUnsettled.value && settleGracePassed.value);
 /** SR computation is done even when the batch is waiting for human quality review. */
 const resultReady = computed(() => {
-  if (settled.value) return true;
+  if (settled.value || finalizationIncomplete.value) return true;
   const c = counts.value;
   return phase.value === 'waiting_quality_review' && !!c
     && c.in_flight_sr === 0 && c.detection_pending === 0;
@@ -192,9 +208,15 @@ const hasInlineResult = computed(() => stage.value === 'done'
 const closingMessage = computed(() => {
   if (stage.value !== 'done' || plan.value?.mode !== 'production') return '';
   const reference = '具体请查看上方修复结果卡片。';
-  if (goalStatus.value === 'CANCELLED') return '本轮修复已取消，已处理影像和中止记录' + reference;
+  const unfinished = '后台收尾未完成，可查看任务记录或重新准备计划。';
+  if (goalStatus.value === 'CANCELLED') {
+    return '本轮修复已取消，已处理影像和中止记录' + reference + (finalizationIncomplete.value ? unfinished : '');
+  }
   if (goalStatus.value === 'FAILED' || goalStatus.value === 'BLOCKED') {
-    return '本轮修复已停止，失败或受阻的影像' + reference;
+    return '本轮修复已停止，失败或受阻的影像' + reference + (finalizationIncomplete.value ? unfinished : '');
+  }
+  if (finalizationIncomplete.value) {
+    return '本轮修复已到终态，但未收到后台监控完成标记；可查看任务记录或重新准备计划。';
   }
   if (!settled.value) return '本轮自动修复已结束，待审核影像' + reference;
   return '本轮修复处理已结束，逐景结果和质检记录请查看上方修复结果卡片。';
@@ -271,6 +293,29 @@ const landBlock = computed(() => conflicts.value.find(row => row.code === 'land_
 const otherConflicts = computed(() => conflicts.value.filter(r => r !== firstConflict.value));
 const firstConflictLabel = computed(() => [firstConflict.value?.name, firstConflict.value?.filename].filter(Boolean).join(' · '));
 const canExclude = computed(() => conflicts.value.some(r => r.code === 'pan_backup_exists' && r.scene_ref && Number.isInteger(r.line)));
+const hasBlockingCode = (code: string) => conflicts.value.some(row => row.code === code);
+const reprepareLabel = computed(() => plan.value?.mode !== 'production' ? '重新准备 production' : '重新准备');
+/** Reason-specific copy and the only safe alternative for a land block. */
+const landGuidance = computed(() => {
+  if (!landBlock.value) return null;
+  if (landBlock.value.reason === 'execution_profile') return {
+    title: '缺少 MSS 执行 Profile',
+    text: '服务端尚未配置 SR_MSS_EXEC_PROFILE，无法生成可信陆地约束。请管理员配置并验证 Profile 后重新准备计划。',
+    autoDraw: false,
+  };
+  if (landBlock.value.reason === 'registration_required') return {
+    title: '本景不满足内嵌 GeoTIFF 网格配准',
+    text: '该景的 MSS 与 PAN 缺少可信执行级配准。仍可在 Viewer 使用「差异定位 → 自动绘制」生成掩码；核对并保存后，可按单景使用已有掩码另建计划。',
+    autoDraw: true,
+  };
+  return {
+    title: '',
+    text: '可在 Viewer 使用「差异定位 → 自动绘制」生成掩码；核对并保存后，可按单景使用已有掩码另建计划。',
+    autoDraw: true,
+  };
+});
+/** A started plan whose Goal binding was lost or could not be read. */
+const taskLinkMissing = computed(() => planStatus.value === 'STARTED' && !goalId.value && !goal.value);
 const copyNotice = ref('');
 const primaryFeedback = computed(() => preparing.value ? '正在重新准备…'
   : action.value === 'starting' ? (runningLaunch.value?.automatic ? '正在自动启动…' : '正在确认并启动…')
@@ -281,13 +326,14 @@ async function copyConflictPath() {
   try { await navigator.clipboard.writeText(firstConflict.value?.conflict_path || firstConflict.value?.scene_ref || ''); copyNotice.value = '已复制路径'; }
   catch { copyNotice.value = '复制失败，请手动选择路径复制'; }
 }
-async function excludeConflicts() {
+/** Re-run preparation for the same frozen manifest; never starts SR. */
+async function reprepare(extraExclusions: { line: number; reason: string }[] = []) {
   const p = plan.value;
-  if (!p || preparing.value || !canExclude.value || !chat.sessionId) return;
+  if (!p || preparing.value || !chat.sessionId) return;
   preparing.value = true; error.value = '';
   try {
     const next = await apiPrepareRepair({ session_id: chat.sessionId, manifest_ref: p.manifest_ref,
-      exclusions: [...(p.exclusions ?? []), ...conflicts.value.filter(r => r.code === 'pan_backup_exists' && r.scene_ref && Number.isInteger(r.line)).map(r => ({ line: r.line!, reason: '已有 PAN 备份' }))],
+      exclusions: [...(p.exclusions ?? []), ...extraExclusions],
       mode: 'production', strategy: p.strategy_policy ?? 'automatic',
       detection_method: (p.strategy.detection_method === 'existing' ? 'absdiff' : p.strategy.detection_method) as 'absdiff' | 'ssim' | 'smart',
       mask_policy: p.mask_policy ?? (p.mask?.policy === 'existing' ? 'existing' : 'auto'), mask_path: p.mask?.path,
@@ -300,6 +346,19 @@ async function excludeConflicts() {
   } catch (e) { error.value = e instanceof Error ? e.message : String(e); }
   finally { preparing.value = false; }
 }
+async function excludeConflicts() {
+  if (!canExclude.value) return;
+  await reprepare(conflicts.value.filter(r => r.code === 'pan_backup_exists' && r.scene_ref && Number.isInteger(r.line))
+    .map(r => ({ line: r.line!, reason: '已有 PAN 备份' })));
+}
+/** Open the Viewer diff panel; the scope switch stays untouched. */
+async function openAutoDraw() {
+  await router.push('/viewer');
+  diff.openPanel();
+}
+async function returnToWorkspace() {
+  await router.push('/viewer');
+}
 const canAct = computed(() => {
   const current = plan.value;
   return stage.value === 'plan' && !!current
@@ -311,7 +370,7 @@ const stateLabel = computed(() => {
   if (stage.value === 'plan') {
     if (plan.value?.mode !== 'production') return '历史演示计划';
     if (planStatus.value === 'BLOCKED') return conflicts.value.length ? `${conflicts.value.length} 项冲突` : '待处理冲突';
-    if (planStatus.value === 'SKIPPED') return '已跳过';
+    if (planStatus.value === 'SKIPPED') return '无需修复';
     if (planStatus.value === 'EXPIRED' || planStatus.value === 'SUPERSEDED') return '已失效';
     if (!plan.value?.execution?.allowed) return '暂不可执行';
     if (props.autoStart && !confirmed.value) return '计划已就绪';
@@ -635,6 +694,7 @@ onBeforeUnmount(() => {
   statusGen++;
   document.removeEventListener('visibilitychange', onVisibility);
   if (refreshTimer != null) clearTimeout(refreshTimer);
+  if (settleTimer != null) clearTimeout(settleTimer);
 });
 </script>
 <template>
@@ -667,12 +727,18 @@ onBeforeUnmount(() => {
         <strong class="conflict-title">{{ firstConflict?.code === 'pan_backup_exists' ? '检测到已有 PAN 备份' : landBlock ? '生产自动修复受阻' : '计划待处理' }}</strong>
         <template v-if="landBlock">
           <p class="warn" data-e2e="repair-land-block">{{ landBlock.message || plan.execution.reason || '可信陆地约束不可用' }}</p>
-          <p class="note">仍可在 Viewer 使用「差异定位 → 自动绘制」生成掩码。核对并保存后，可按单景使用已有掩码另建计划。</p>
+          <p v-if="landGuidance?.title" class="conflict-name" data-e2e="repair-land-reason">{{ landGuidance.title }}</p>
+          <p class="note">{{ landGuidance?.text }}</p>
         </template>
         <p v-if="firstConflictLabel" class="conflict-name" :title="firstConflictLabel">{{ firstConflictLabel }}</p>
         <div class="actions">
           <span v-if="firstConflict?.scene_ref" class="folder-action"><ExplorerButton :directory="firstConflict.scene_ref" label="定位文件夹" /></span>
           <button v-if="firstConflict?.conflict_path || firstConflict?.scene_ref" @click="copyConflictPath">复制路径</button>
+          <button v-if="!canExclude || planStatus !== 'BLOCKED'" data-e2e="repair-plan-reprepare" :disabled="preparing || !synchronized || !chat.sessionId" @click="reprepare()">
+            {{ preparing ? '正在重新准备…' : reprepareLabel }}
+          </button>
+          <button v-if="landGuidance?.autoDraw" data-e2e="repair-plan-auto-draw" @click="openAutoDraw">在 Viewer 自动绘制</button>
+          <button v-if="hasBlockingCode('no_items')" data-e2e="repair-plan-return-workspace" @click="returnToWorkspace">返回工作区</button>
         </div>
         <p v-if="copyNotice" role="status">{{ copyNotice }}</p>
         <div class="conflict-details">
@@ -686,6 +752,15 @@ onBeforeUnmount(() => {
             <p v-if="row.message">{{ row.message }}</p>
           </li>
         </ul>
+      </div>
+      <div v-if="planStatus === 'SKIPPED'" class="conflict-section" data-e2e="repair-plan-skipped">
+        <strong class="conflict-title">无需修复</strong>
+        <p>全部目标景已有 PAN 备份，已跳过，不会提交任何作业。</p>
+        <div class="actions">
+          <button data-e2e="repair-plan-reprepare" :disabled="preparing || !synchronized || !chat.sessionId" @click="reprepare()">
+            {{ preparing ? '正在重新准备…' : reprepareLabel }}
+          </button>
+        </div>
       </div>
       <div class="plan-footer"><button class="list-link" data-e2e="repair-targets-open" aria-haspopup="dialog" @click="openTargets">查看目标清单 · {{ plan.targets.total }} 景</button></div>
       <div v-if="canExclude && planStatus === 'BLOCKED'" class="actions plan-actions"><button class="primary" data-e2e="repair-plan-exclude" :aria-busy="preparing" :disabled="preparing || !synchronized" @click="excludeConflicts"><Transition name="button-label" mode="out-in"><span :key="primaryFeedback">{{ primaryFeedback }}</span></Transition></button></div>
@@ -702,6 +777,16 @@ onBeforeUnmount(() => {
 
     <section v-else key="execution" class="execution-body"
       :aria-label="stage === 'done' ? '修复结果' : '修复进度'">
+      <div v-if="taskLinkMissing" class="conflict-section" data-e2e="repair-task-link-missing">
+        <strong class="conflict-title">任务关联缺失</strong>
+        <p>计划已标记为已启动，但没有读到关联的后台任务。</p>
+        <div class="actions">
+          <button data-e2e="repair-task-reload" :disabled="preparing" @click="refreshStatus">重新读取任务状态</button>
+          <button data-e2e="repair-plan-reprepare" :disabled="preparing || !synchronized || !chat.sessionId" @click="reprepare()">
+            {{ preparing ? '正在重新准备…' : reprepareLabel }}
+          </button>
+        </div>
+      </div>
       <BatchResultReport v-if="hasInlineResult" :key="goalId" :snapshot="linkedSnapshot"
         :repair-goal-id="goalId" :version="linkedSnapshot?.goal.last_seq ?? status?.goal?.version"
         embedded @ready="emit('toolCallsUpdated')" />
@@ -743,7 +828,7 @@ onBeforeUnmount(() => {
       </AgentTodoList>
       <BatchProgressTracks :counts="counts" :demo="plan.mode !== 'production'" />
       </section>
-      <template v-if="stage === 'done' && !hasInlineResult">
+      <template v-if="stage === 'done' && !hasInlineResult && (settled || !!counts)">
         <dl class="result-counts">
           <div><dt>{{ plan.mode === 'production' ? '修复产物' : '演示验证' }}</dt><dd>{{ productCount }}</dd></div>
           <div><dt>无需修复</dt><dd>{{ counts?.no_issue ?? 0 }}</dd></div>
@@ -757,9 +842,13 @@ onBeforeUnmount(() => {
         已请求取消；已接收的{{ plan.mode === 'production' ? ' SR ' : '演示' }}作业仍由后台监控到终态。
       </p>
       <p v-if="error" class="warn">{{ error }}</p>
+      <button v-if="error && !synchronized" class="list-link" data-e2e="repair-task-reload" @click="refreshStatus">重新读取任务状态</button>
       <p v-if="controlNotice" class="note" role="status">{{ controlNotice }}</p>
-      <div v-if="canTogglePause || canStop || needsMaskReview || stage === 'done' && (resultItem || reviewTarget)"
+      <div v-if="canTogglePause || canStop || needsMaskReview || finalizationIncomplete || stage === 'done' && (resultItem || reviewTarget)"
         class="actions" data-e2e="repair-task-actions">
+        <button v-if="finalizationIncomplete" data-e2e="repair-plan-reprepare" :disabled="preparing || !synchronized || !chat.sessionId" @click="reprepare()">
+          {{ preparing ? '正在重新准备…' : reprepareLabel }}
+        </button>
         <button v-if="canTogglePause" class="pause-task" :disabled="!!pausePending || cancelBusy || batch.controlBusy" @click="togglePause">
           {{ pauseLabel }}
         </button>

@@ -36,6 +36,8 @@ import { visibleThumbRect, sourceToMaskThumb, thumbToOrig } from '../lib/viewMat
 import type { OwnedPoly } from '../lib/maskHistory';
 import { agentRepairSettings, MASK_DRAW_LABELS, MASK_DRAW_LIMITS, type MaskDrawStrategy } from '../lib/agentRepairSettings';
 import { checkPanLand, checkPanWater, clipToPanLand, clipToPanWater } from '../lib/mssWater';
+import { messageGroupLabel, missingProfileDetail, missingWaterProfileMessage } from '../lib/messageCenter';
+import { useMessageCenterStore } from './messageCenter';
 import type { AutoMaskPolygon } from '../lib/diffLocate';
 import type { ViewerRec } from './viewer';
 
@@ -259,6 +261,7 @@ interface Snapshot {
 
 export const useDiffStore = defineStore('diff', () => {
   const viewer = useViewerStore();
+  const messages = useMessageCenterStore();
 
   /* ---------------- 参数 ---------------- */
   const open = ref(false);
@@ -736,6 +739,12 @@ export const useDiffStore = defineStore('diff', () => {
     finishReview = null; autoReviewBusy.value = false;
     finishAuto?.(false); finishAuto = null;
   }
+  /** 消息中心里的影像组身份：同组同缺项只留一条；拿不到组序号时退回目录末段。 */
+  function waterProfileGroup(rec: ViewerRec | null | undefined) {
+    const groupKey = rec?.sceneDir || rec?.lqPath || (rec ? `#${rec.id}` : 'current');
+    const ordinal = rec ? viewer.sceneOrdinalOf?.(rec) ?? 0 : 0;
+    return { groupKey, groupLabel: messageGroupLabel(groupKey, ordinal) };
+  }
   const autoTarget = computed(() => {
     const res = result.value;
     if (!res) return null;
@@ -928,7 +937,20 @@ export const useDiffStore = defineStore('diff', () => {
     function reportAutoDrawError(cause: unknown) {
       error.value = cause instanceof Error ? cause.message : String(cause);
       if (cause instanceof AutoMaskSourceChanged) autoSourceError.value = error.value;
-      viewer.showToast(error.value);
+      // 仅修复水面时，水面裁剪明确回报缺少 Profile：本次绘制尚未开始，
+      // 登记到消息中心并保留记录；是否放行仍由上面的业务校验决定。
+      // 这一类改由中央提示呈现，不再叠一条重复的 toast。
+      let inMessageCenter = false;
+      if (agentRepairSettings.value.water_only && !autoDrawing.value) {
+        const detail = missingProfileDetail(cause);
+        if (detail) {
+          messages.report(missingWaterProfileMessage({
+            ...waterProfileGroup(target), detail,
+          }));
+          inMessageCenter = true;
+        }
+      }
+      if (!inMessageCenter) viewer.showToast(error.value);
     }
     try {
       await validateFiles();
@@ -967,7 +989,7 @@ export const useDiffStore = defineStore('diff', () => {
               });
               if (!ok) throw new Error('水域选区未能写入，请重新自动绘制');
               notice.value = '已生成整景安全水域选区，可一次撤销或重做。';
-              viewer.showToast('已生成整景水域选区');
+              messages.showReceipt('已生成整景水域选区', 'water-selection');
               return true;
             }
           }
@@ -1057,7 +1079,7 @@ export const useDiffStore = defineStore('diff', () => {
           const budgetNote = (budgetOmitted ? `；${budgetOmitted} 个检测区域超出几何处理预算` : '')
             + (surfaceOmitted ? `；${surfaceOmitted} 个多边形超出水陆裁剪预算` : '');
           notice.value = `${landOnly ? '已应用 MSS 陆地约束。' : ''}${summary}${skipped ? `；${skipped} 个因覆盖或坐标冲突未绘制` : ''}${strategyNote}${budgetNote}；通过区域已转为可编辑掩码，可整批撤销 / 重做。`;
-          viewer.showToast(accepted.length ? `已将 ${accepted.length} 个区域加入可编辑掩码` : summary);
+          messages.showReceipt(accepted.length ? `已将 ${accepted.length} 个区域加入可编辑掩码` : summary, 'auto-draw');
         } else {
           notice.value = '';
           reportAutoDrawError(new Error('本批掩码未能写入，请重新开始自动绘制'));

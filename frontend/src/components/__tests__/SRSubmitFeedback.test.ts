@@ -2,7 +2,7 @@
 import { createApp, nextTick } from 'vue';
 import { expect, it, vi } from 'vitest';
 import SRSubmitFeedback from '../SRSubmitFeedback.vue';
-import type { QueueSubmitResult } from '../../lib/api';
+import { HttpError, type QueueSubmitResult } from '../../lib/api';
 
 it('locks the toolbar button until the real receipt and compact transition are ready', async () => {
   vi.useFakeTimers();
@@ -35,5 +35,31 @@ it('locks the toolbar button until the real receipt and compact transition are r
     app.unmount();
     root.remove();
     vi.useRealTimers();
+  }
+});
+
+it('dismisses a compact submission error instead of leaving the panel stuck', async () => {
+  const submit = vi.fn(() => Promise.reject(new HttpError(422, '该目录缺少掩码文件：/x/mask.tif')));
+  const root = document.createElement('div');
+  document.body.append(root);
+  const app = createApp(SRSubmitFeedback, { compact: true, submit });
+  app.mount(root);
+  try {
+    const button = root.querySelector<HTMLButtonElement>('.sr-submit')!;
+    button.click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await nextTick();
+    const status = root.querySelector<HTMLElement>('.sr-status')!;
+    expect(status.classList.contains('sr-status-visible')).toBe(true);
+    expect(status.textContent).toContain('提交失败');
+    const close = status.querySelector<HTMLButtonElement>('.sr-status-close')!;
+    close.click();
+    await nextTick();
+    expect(status.classList.contains('sr-status-visible')).toBe(false);
+    expect(button.disabled).toBe(false);
+    expect(status.textContent?.trim()).toBe('');
+  } finally {
+    app.unmount();
+    root.remove();
   }
 });

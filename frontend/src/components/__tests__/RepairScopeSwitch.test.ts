@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it } from 'vitest';
 import { createApp, h, nextTick, ref, type App } from 'vue';
 import RepairScopeSwitch from '../RepairScopeSwitch.vue';
-import type { RepairSurfaceScope } from '../../lib/agentRepairSettings';
+import { agentRepairSettings, DEFAULT_AGENT_REPAIR_SETTINGS, type RepairSurfaceScope } from '../../lib/agentRepairSettings';
 
 let app: App | undefined;
 let root: HTMLDivElement;
@@ -20,6 +20,10 @@ function mount(initial: RepairSurfaceScope) {
   app.mount(root);
   return scope;
 }
+
+beforeEach(() => {
+  agentRepairSettings.value = { ...DEFAULT_AGENT_REPAIR_SETTINGS };
+});
 
 afterEach(() => {
   app?.unmount();
@@ -46,4 +50,18 @@ it('emits the chosen scope', async () => {
   root.querySelector<HTMLInputElement>('input[value="water"]')!.click();
   await nextTick();
   expect(scope.value).toBe('water');
+});
+
+it('shows the shoreline distance only for the water auto-mask scope', async () => {
+  mount('both');
+  await nextTick();
+  expect(root.querySelector('.scope-water-safety')).toBeNull();
+  root.querySelector<HTMLInputElement>('input[value="water"]')!.click();
+  await nextTick();
+  const select = root.querySelector<HTMLSelectElement>('.scope-water-safety select')!;
+  expect(select.value).toBe('2');
+  select.value = '5';
+  select.dispatchEvent(new Event('change'));
+  await nextTick();
+  expect(agentRepairSettings.value.water_safety_px).toBe(5);
 });

@@ -29,6 +29,7 @@ vi.mock('../../lib/mssWater', () => ({
 }));
 
 import { AUTO_DRAW_ANIMATION_MS, useDiffStore } from '../diff';
+import { useMessageCenterStore } from '../messageCenter';
 import { agentRepairSettings, DEFAULT_AGENT_REPAIR_SETTINGS } from '../../lib/agentRepairSettings';
 import type { DiffResult } from '../../lib/diffLocate';
 import { thumbToOrig } from '../../lib/viewMath';
@@ -544,6 +545,28 @@ describe('automatic polygon staging and identity isolation', () => {
     if (reason === 'changed') expect(mocks.checkWater).toHaveBeenCalled();
     expect(v.addMaskPolygonBatch).not.toHaveBeenCalled();
     expect(v.showToast).toHaveBeenCalled();
+  });
+
+  it('registers a missing water profile in the message center without drawing', async () => {
+    const d = await readyAuto();
+    const v = mocks.viewer;
+    agentRepairSettings.value.water_only = true;
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
+    mocks.clip.mockRejectedValue(Object.assign(
+      new Error('仅修复水面不可用：缺少适用且经验证的 MSS 执行 Profile'),
+      { reason: 'execution_profile' },
+    ));
+    const messages = useMessageCenterStore();
+    expect(await d.autoDraw()).toBe(false);
+    expect(messages.messages).toHaveLength(1);
+    expect(messages.messages[0].title).toBe('缺少水面修复 Profile');
+    expect(messages.messages[0].reason).toContain('MSS 执行 Profile');
+    expect(messages.pendingCount).toBe(1);
+    expect(messages.promptId).toBe(messages.messages[0].id);
+    expect(d.autoDrawing).toBeNull();
+    expect(v.addMaskPolygonBatch).not.toHaveBeenCalled();
+    expect(v.setWaterSelection).not.toHaveBeenCalled();
+    expect(v.showToast).not.toHaveBeenCalled();
   });
 
   it.each(['PAN-A', 'PAN-B', 'both-missing'])('draws confirmed input without a tour certificate (%s)', async mode => {

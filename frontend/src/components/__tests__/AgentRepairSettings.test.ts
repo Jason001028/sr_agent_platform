@@ -34,19 +34,15 @@ it('opens one compact panel, saves switches and chooses the inspection instructi
  panel.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await nextTick();
  expect(root.querySelector('button')!.getAttribute('aria-expanded')).toBe('false');
 });
-it('saves the PAN shoreline distance when the shared scope selects water',async()=>{
+it('keeps the shared auto-mask scope out of the agent settings panel',async()=>{
  const saved=()=>JSON.parse(localStorage.getItem(AGENT_REPAIR_SETTINGS_KEY)!);
  repairSurfaceScope.value='water';await nextTick();
  const trigger=root.querySelector<HTMLButtonElement>('button')!;
  trigger.click();await nextTick();
  expect(saved()).toMatchObject({water_only:true,require_mss_land:false});
- const distance=document.querySelector<HTMLSelectElement>('#agent-water-safety')!;
- expect(distance.value).toBe('2');
- distance.value='4';distance.dispatchEvent(new Event('change'));await nextTick();
- expect(saved()).toMatchObject({water_only:true,water_safety_px:4});
- repairSurfaceScope.value='land';await nextTick();
- expect(saved()).toMatchObject({water_only:false,require_mss_land:true,water_safety_px:4});
  expect(document.querySelector('#agent-water-safety')).toBeNull();
+ repairSurfaceScope.value='land';await nextTick();
+ expect(saved()).toMatchObject({water_only:false,require_mss_land:true});
  repairSurfaceScope.value='both';await nextTick();
  expect(saved()).toMatchObject({water_only:false,require_mss_land:false});
 });

@@ -167,7 +167,6 @@ def _tool_control(tc, result):
         o.value: o
         for o in (
             Outcome.CONTINUE,
-            Outcome.NEEDS_APPROVAL,
             Outcome.RETRYABLE_ERROR,
             Outcome.FAILED,
             Outcome.BLOCKED,
@@ -694,7 +693,6 @@ def _process(state, claimed, lease):
             Outcome.WAITING_EXTERNAL: "WAITING_EXTERNAL",
             Outcome.NEEDS_CLARIFICATION: "WAITING_USER",
             Outcome.COMPLETED_CANDIDATE: "VERIFYING",
-            Outcome.NEEDS_APPROVAL: "PAUSED",
             Outcome.RETRYABLE_ERROR: "RETRY_WAIT",
             Outcome.FAILED: "FAILED",
             Outcome.BLOCKED: "BLOCKED",

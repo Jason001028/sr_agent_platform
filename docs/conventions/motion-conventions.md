@@ -63,6 +63,12 @@
 | `CARD_STEP_MS` | 300 | 逐条固定间隔（不随份数摊薄） |
 | `CARD_STAGGER_MAX` | 6 | 窗口内能排满步长的条数，其后的卡不做入场动画 |
 | `CARD_ENTER_MS` | 120 | 单卡淡入（与 `--motion-fade` 同值） |
+| `MESSAGE_FLY_MS` | 480 | 消息中心中央提示飞入右栏的总时长 |
+| `MESSAGE_FLY_BOUNCE_MS` | 220 | 落位后目标行状态图标的轻弹 |
+
+消息中心飞行动效（`MessageCenterPrompt.vue`）：点「知道了」先量提示卡片与右栏目标图标的实际位置，提示立即关闭；独立固定外壳按 `MESSAGE_FLY_MS` 沿短弧飞入，起步沿飞行方向拉宽 16%、压扁 18%，文字在前 28% 内淡出，末端缩进图标后按 `MESSAGE_FLY_BOUNCE_MS` 轻弹一次。飞行层不接收指针事件；目标不可见或减少动态效果时只关提示、保留记录。卡堆收起时目标回退到顶部优先卡的状态图标。
+
+消息中心卡堆与回执：卡堆只露出优先卡，其余消息以纸边错位；悬浮时纸边错位加大，过渡用 `--motion-hover` + `--ease-standard`。临时回执单条停留 4000ms（`RECEIPT_LINGER_MS`）后以 `--motion-fade` + `--ease-standard` 淡出；悬浮或键盘焦点在回执内暂停计时，离开后按剩余时间续走。回执不入堆、不计数、不播放飞入。
 
 CSS 变量无法在 `requestAnimationFrame` 循环里读取，故前两项以常量维护；曲线用 `viewMath.ts` 的 `easeOutCubic`，等价 `cubic-bezier(0.33, 1, 0.68, 1)`。
 
@@ -82,6 +88,8 @@ CSS 变量无法在 `requestAnimationFrame` 循环里读取，故前两项以常
 | 加载旋转 | `--motion-spin` + `--ease-linear` |
 | 思考点 | `--motion-think` + `--ease-loop` |
 | 运行状态指示灯（环形呼吸） | `--motion-breathe` + `--ease-loop` |
+| 消息中心卡堆悬浮错开纸边 | `--motion-hover` + `--ease-standard` |
+| 消息中心临时回执进 / 出 | `--motion-fade` + `--ease-standard` |
 | 查看器双击适配 / 分屏回正 | `VIEW_FIT_MS` / `VIEW_RESET_MS` + `easeOutCubic` |
 
 ## 4. 边界

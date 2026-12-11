@@ -25,6 +25,8 @@ import type { QcIssue } from '../lib/qclist';
 import { sceneNameCandidates } from '../lib/qcbatch';
 import { requestAgentRepair } from '../lib/batchHandoff';
 import { agentRepairSettings } from '../lib/agentRepairSettings';
+import fileTextIcon from '../../icon/file-text.svg?raw';
+import uploadIcon from '../../icon/upload.svg?raw';
 
 const viewer = useViewerStore();
 const qc = useQcListStore();
@@ -250,9 +252,13 @@ watch(
 <template>
   <section class="qc-sec" aria-label="质检 TXT 清单">
     <div class="qc-h">
-      <h4 class="qc-title">质检 TXT 清单</h4>
+      <h4 class="qc-title">
+        <span class="qc-title-mark" aria-hidden="true" v-html="fileTextIcon"></span>
+        <span class="qc-title-text">质检 TXT 清单</span>
+      </h4>
       <button type="button" class="qc-ob" @click="fileInput?.click()">
-        {{ qc.loaded ? '换清单' : '导入 TXT' }}
+        <span class="qc-ob-icon" aria-hidden="true" v-html="uploadIcon"></span>
+        <span>{{ qc.loaded ? '换清单' : '导入 TXT' }}</span>
       </button>
       <input ref="fileInput" type="file" accept=".txt,text/plain" hidden @change="onPick">
     </div>
@@ -323,8 +329,22 @@ watch(
 
 <style scoped>
 .qc-sec { min-width: 0; color: var(--ink); }
-.qc-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.qc-title { margin: 0; font-size: 13px; font-weight: 650; }
+.qc-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.qc-title { display: flex; align-items: center; gap: 8px; margin: 0; min-width: 0; font-size: 13px; font-weight: 650; }
+.qc-title-mark {
+  display: grid; place-items: center; flex: none; width: 26px; height: 26px;
+  border-radius: 7px; background: var(--accent-soft); color: var(--accent-deep);
+}
+.qc-title-mark :deep(svg) { display: block; width: 16px; height: 16px; }
+.qc-title-text { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.qc-sec .qc-ob {
+  display: inline-flex; align-items: center; flex: none; gap: 5px; white-space: nowrap;
+  transition: background var(--motion-hover) var(--ease-standard), border-color var(--motion-hover) var(--ease-standard);
+}
+.qc-sec .qc-ob:hover:enabled { background: var(--accent-soft); color: var(--accent-deep); }
+.qc-sec .qc-ob:active:enabled { background: var(--tb-hover); }
+.qc-ob-icon { display: inline-flex; flex: none; width: 14px; height: 14px; }
+.qc-ob-icon :deep(svg) { display: block; width: 14px; height: 14px; }
 .qc-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 9px; margin-top: 7px; animation: qc-content-in 180ms var(--ease-enter) both; }
 @keyframes qc-content-in {
   from { opacity: 0; transform: translateY(4px); }

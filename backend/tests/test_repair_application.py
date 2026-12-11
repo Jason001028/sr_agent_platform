@@ -98,7 +98,7 @@ class RepairApplicationTest(unittest.TestCase):
         with mock.patch('backend.services.run_sr.submit_run_sr',side_effect=AssertionError('must not submit')):
             result=registry.get('prepare_repair').run(detection_method='absdiff')
         self.assertTrue(result['ok'],result)
-        plan=result['data'];self.assertEqual(plan['strategy']['detection_method'],'smart')
+        plan=result['data'];self.assertEqual(plan['strategy']['detection_method'],'ssim')
         self.assertTrue(plan['tone_weight']);self.assertEqual(len(plan['skipped_completed']),1)
         manifest=batch_manifest.load_manifest(plan['manifest_ref'])
         self.assertEqual(len(manifest['items']),1)
@@ -305,6 +305,18 @@ class RepairApplicationTest(unittest.TestCase):
                                    session_id="s1", plan_version=2)
         self.assertTrue(started["goal"]["goal_id"])
 
+    def test_reprepare_upgrades_a_blocked_verdict_to_ready(self):
+        # An admin fixing the execution gate must be able to re-prepare the
+        # same binding: a same-content BLOCKED plan may not be returned as-is.
+        scene_dir, inp = self.scene(16)
+        plan = self.prepared((scene_dir, inp))
+        self.store.update_repair_plan_status(
+            plan["plan_id"], "BLOCKED", "test_block")
+        again = self.prepared((scene_dir, inp))
+        self.assertEqual(again["plan_id"], plan["plan_id"])
+        self.assertEqual(again["version"], 2)
+        self.assertEqual(again["status"], "READY")
+
     def test_lost_start_response_recovers_the_same_goal(self):
         scene_dir, inp = self.scene(15)
         plan = self.prepared((scene_dir, inp))
@@ -474,7 +486,7 @@ class RepairApplicationTest(unittest.TestCase):
         workspace = self.workspace(scene)
         snapshot = validate_snapshot({
             "version": 1, "workspace": workspace,
-            "agent_repair_settings": {"require_mss_land": False, "detection_method": "absdiff",
+            "agent_repair_settings": {"detection_method": "ssim",
                                       "confirm_before_start": False, "auto_approve_mask": True},
         })
         registry = bind_registry(
@@ -485,6 +497,7 @@ class RepairApplicationTest(unittest.TestCase):
             self.assertTrue(reply["ok"], reply)
             plan = reply["data"]
             self.assertEqual(plan["mask_policy"], "auto_diff")
+            self.assertEqual(plan["strategy"]["detection_method"], "ssim")
             self.assertEqual(plan["strategy"]["mask_draw"], "balanced")
             self.assertEqual(plan["launch_policy"], "auto")
             self.assertIs(plan["auto_approve_mask"], True)

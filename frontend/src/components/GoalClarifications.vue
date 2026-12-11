@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { apiSessionGoals, apiRespondClarification, loadSrConfig } from '../lib/api.js';
 import type { GoalClarification } from '../lib/api.js';
 
@@ -9,6 +9,8 @@ const items = ref<(GoalClarification & { goalStatus: string })[]>([]);
 const texts = ref<Record<string, string>>({});
 const busy = ref<string | null>(null);
 const error = ref('');
+const loaded = ref(false);
+const waitingUser = ref(false);
 let epoch = 0;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let controller: AbortController | undefined;
@@ -40,6 +42,8 @@ async function refresh(expected: number): Promise<void> {
     const rows = goals.map(g => (g.clarifications || []).map(c => ({ ...c, goalStatus: g.status })));
     if (expected !== epoch || serial !== refreshSerial) return;
     items.value = rows.flat();
+    loaded.value = true;
+    waitingUser.value = goals.some(g => g.status === 'WAITING_USER');
     if (error.value.startsWith('任务状态加载失败：')) error.value = '';
     const next = goals.map(g => `${g.goal_id}:${g.version}`).join('|');
     if (signature !== next) {
@@ -47,12 +51,23 @@ async function refresh(expected: number): Promise<void> {
       if (goals.length) emit('updated');
     }
   } catch (e) {
-    if (expected === epoch && !signal.aborted) error.value = '任务状态加载失败：' + String(e);
+    if (expected === epoch && !signal.aborted) {
+      loaded.value = false;
+      error.value = '任务状态加载失败：' + String(e);
+    }
   }
 }
 
 function pending(item: typeof items.value[number]): boolean {
   return item.status === 'PENDING' && item.goalStatus === 'WAITING_USER';
+}
+
+/** A Goal waits for the user but no answerable clarification was returned. */
+const missingClarification = computed(() => loaded.value && waitingUser.value
+  && !items.value.some(item => pending(item)));
+
+function retry(): void {
+  if (props.sessionId) void refresh(epoch);
 }
 
 async function submit(item: typeof items.value[number], option?: string): Promise<void> {
@@ -72,6 +87,7 @@ async function submit(item: typeof items.value[number], option?: string): Promis
     // All status changes come from the committed server response.
     items.value = items.value.map(c => c.clarification_id === item.clarification_id
       ? { ...response.clarification, goalStatus: response.goal.status } : c);
+    waitingUser.value = response.goal.status === 'WAITING_USER';
     emit('updated');
   } catch (e) {
     if (expected === epoch) {
@@ -91,6 +107,8 @@ watch(() => props.sessionId, () => {
   texts.value = {};
   busy.value = null;
   error.value = '';
+  loaded.value = false;
+  waitingUser.value = false;
   signature = '';
   const poll = async () => {
     await refresh(expected);
@@ -103,7 +121,7 @@ onBeforeUnmount(() => { epoch++; clearTimeout(timer); controller?.abort(); });
 </script>
 
 <template>
-  <section v-if="items.length || error" class="goal-clarifications" aria-label="任务澄清">
+  <section v-if="items.length || error || missingClarification" class="goal-clarifications" aria-label="任务澄清">
     <article v-for="item in items" :key="item.clarification_id" class="clarification-card" :data-status="item.status">
       <div class="clarification-status">{{ busy === item.clarification_id ? '正在提交回答…' : item.status === 'ANSWERED' ? '已回答' : pending(item) ? '等待补充信息' : '已失效' }}</div>
       <p class="clarification-question">{{ item.question }}</p>
@@ -120,6 +138,10 @@ onBeforeUnmount(() => { epoch++; clearTimeout(timer); controller?.abort(); });
       <p v-else-if="item.answer" class="clarification-answer">{{ item.options.find(o => o.id === item.answer?.selected_option_id)?.label }} {{ item.answer.answer_text }}</p>
     </article>
     <p v-if="error" class="clarification-error" role="alert">{{ error }}</p>
+    <p v-else-if="missingClarification" class="clarification-missing" data-e2e="clarification-missing" role="alert">
+      任务正在等待补充信息，但没有读到可回答的问题。
+      <button type="button" @click="retry">重新读取</button>
+    </p>
   </section>
 </template>
 
@@ -135,4 +157,6 @@ onBeforeUnmount(() => { epoch++; clearTimeout(timer); controller?.abort(); });
 .clarification-form textarea { box-sizing: border-box; width: 100%; resize: vertical; border: 1px solid var(--border, #d8dde5); border-radius: 7px; padding: 8px; font: inherit; }
 .clarification-answer { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .clarification-error { font-size: 12px; color: #b42318; }
+.clarification-missing { font-size: 12px; color: var(--muted, #697386); }
+.clarification-missing button { margin-left: 6px; padding: 2px 8px; border: 1px solid var(--border, #d8dde5); border-radius: 6px; background: var(--surface, #fff); color: inherit; cursor: pointer; font: inherit; }
 </style>
