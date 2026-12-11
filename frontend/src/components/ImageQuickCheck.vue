@@ -171,7 +171,7 @@ watch([canvas, view, source, () => rec.value?.paintedMode,
 
 <style scoped>
 .quick-check { container-type: inline-size; display: grid; gap: 8px; min-width: 0; }
-h4 { margin: 0; color: var(--ink); font-size: 13px; font-weight: 650; }
+h4 { margin: 0; color: var(--ink); font-size: var(--text-title, 13px); font-weight: 650; }
 .quick-check-body {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -186,7 +186,7 @@ h4 { margin: 0; color: var(--ink); font-size: 13px; font-weight: 650; }
   width: clamp(46px, 17cqw, 64px);
   aspect-ratio: 4 / 3;
   overflow: hidden;
-  border-radius: 6px;
+  border-radius: 8px;
   background: var(--surface-3);
   flex: none;
 }
@@ -213,8 +213,8 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; filter: contra
 .metric { min-width: 0; }
 dt {
   color: var(--ink-sub);
-  font-size: 11px;
-  font-size: clamp(9px, 3cqw, 11px);
+  font-size: var(--text-meta, 11px);
+  font-size: clamp(10px, 3.2cqw, 11px);
   line-height: 1.3;
   white-space: nowrap;
   overflow: hidden;

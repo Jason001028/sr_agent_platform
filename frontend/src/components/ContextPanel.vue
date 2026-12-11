@@ -139,8 +139,7 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
 .ctx-toggle:focus-visible { outline: 2px solid var(--tb-focus); outline-offset: -2px; }
 
 .ctx-rail {
-  --tools-gutter: 16px;
-  --tools-line: #dce2e7;
+  --tools-gutter: var(--rail-gutter, 12px);
   --rail-width: var(--viewer-sidebar-width, min(400px, 74vw));
   width: calc(var(--rail-width) * var(--sidebar-openness, 1));
   position: relative;
@@ -153,7 +152,7 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
   position: absolute;
   inset: 0 auto 0 0;
   width: 1px;
-  background: var(--tools-line);
+  background: var(--line);
   pointer-events: none;
 }
 .ctx-rail.collapsed { --sidebar-openness: 0; }
@@ -173,7 +172,7 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
   flex: none;
   display: flex;
   padding: 0 var(--tools-gutter);
-  border-bottom: 1px solid var(--tools-line);
+  border-bottom: 1px solid var(--line);
   background: var(--surface);
 }
 .ctx-tab {
@@ -187,7 +186,7 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
   border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--ink-sub);
-  font-size: 14px;
+  font-size: var(--text-panel, 14px);
   font-weight: 600;
   font-family: inherit;
   cursor: pointer;
@@ -212,15 +211,15 @@ const toggleTitle = () => (collapsed.value ? '展开上下文侧舱' : '收起�
 .fine-tune-compare-entry {
   align-self: flex-start;
   flex: none;
-  margin: 8px var(--tools-gutter) 4px;
+  margin: var(--space-2, 8px) var(--tools-gutter) 0;
   min-height: 32px;
   padding: 6px 11px;
   border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--surface-1);
+  border-radius: 8px;
+  background: var(--surface);
   color: var(--ink-sub);
   font: inherit;
-  font-size: 13px;
+  font-size: var(--text-title, 13px);
   cursor: pointer;
 }
 .fine-tune-compare-entry:hover, .fine-tune-compare-entry[aria-pressed='true'] {

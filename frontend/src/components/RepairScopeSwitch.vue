@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, useId } from 'vue';
-import { agentRepairSettings, type RepairSurfaceScope } from '../lib/agentRepairSettings';
+import type { RepairSurfaceScope } from '../lib/agentRepairSettings';
 import AppIcon from './AppIcon.vue';
 
 const options = [
@@ -26,12 +26,6 @@ const coast = 'M127 -2 C137 6 154 10 148 20 C143 28 120 31 128 42 C135 51 156 48
           {{ option.label }}
         </span>
       </label>
-    </div>
-    <div v-if="scope === 'water'" class="scope-water-safety">
-      <label :for="`${id}-safety`">岸线安全距离（PAN 像素）</label>
-      <select :id="`${id}-safety`" v-model.number="agentRepairSettings.water_safety_px">
-        <option v-for="distance in 16" :key="distance" :value="distance">{{ distance }}</option>
-      </select>
     </div>
     <svg class="scope-map" viewBox="0 0 280 80" preserveAspectRatio="none" aria-hidden="true" focusable="false">
       <defs>
@@ -67,13 +61,14 @@ const coast = 'M127 -2 C137 6 154 10 148 20 C143 28 120 31 128 42 C135 51 156 48
 .scope {
   min-inline-size: 0;
   margin: 0;
-  padding: 7px 8px 8px;
+  padding: 8px 10px 10px;
   border: 1px solid var(--line);
   border-radius: 10px;
 }
 .scope legend {
   padding: 0 4px;
-  font-weight: 600;
+  font-size: var(--text-title, 13px);
+  font-weight: 650;
 }
 .scope-track {
   position: relative;
@@ -113,10 +108,10 @@ const coast = 'M127 -2 C137 6 154 10 148 20 C143 28 120 31 128 42 C135 51 156 48
   align-items: center;
   justify-content: center;
   gap: 4px;
-  min-height: 34px;
+  min-height: 32px;
   border-radius: 5px;
   color: var(--ink);
-  font-size: 11px;
+  font-size: var(--text-body, 12.5px);
   line-height: 1;
   white-space: nowrap;
   pointer-events: none;
@@ -127,32 +122,12 @@ const coast = 'M127 -2 C137 6 154 10 148 20 C143 28 120 31 128 42 C135 51 156 48
   outline: 2px solid var(--tb-focus);
   outline-offset: 2px;
 }
-.scope-water-safety {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: 8px;
-  color: var(--tb-muted);
-  font-size: 11px;
-}
-.scope-water-safety select {
-  min-width: 84px;
-  height: 28px;
-  padding: 0 6px;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  background: var(--surface);
-  color: var(--ink);
-  font: inherit;
-}
-.scope-water-safety select:focus-visible { outline: 2px solid var(--tb-focus); outline-offset: 2px; }
 .scope-map {
   display: block;
   width: 100%;
   height: 80px;
-  margin-top: 8px;
-  border-radius: 6px;
+  margin-top: var(--space-2, 8px);
+  border-radius: 8px;
   overflow: hidden;
 }
 .scope-water, .scope-land {
@@ -163,6 +138,7 @@ const coast = 'M127 -2 C137 6 154 10 148 20 C143 28 120 31 128 42 C135 51 156 48
 .scope[data-scope="land"] .scope-water { filter: saturate(.14) brightness(.53); }
 @media (max-width: 360px) {
   .scope { padding-inline: 5px; }
+  .scope-label { font-size: var(--text-meta, 11px); }
 }
 @media (prefers-reduced-motion: reduce) {
   .scope-thumb, .scope-water, .scope-land { transition: none; }

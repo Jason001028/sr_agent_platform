@@ -52,16 +52,13 @@ it('emits the chosen scope', async () => {
   expect(scope.value).toBe('water');
 });
 
-it('shows the shoreline distance only for the water auto-mask scope', async () => {
+it('keeps the shoreline distance fixed and hides its control', async () => {
   mount('both');
   await nextTick();
   expect(root.querySelector('.scope-water-safety')).toBeNull();
   root.querySelector<HTMLInputElement>('input[value="water"]')!.click();
   await nextTick();
-  const select = root.querySelector<HTMLSelectElement>('.scope-water-safety select')!;
-  expect(select.value).toBe('2');
-  select.value = '5';
-  select.dispatchEvent(new Event('change'));
-  await nextTick();
-  expect(agentRepairSettings.value.water_safety_px).toBe(5);
+  expect(root.querySelector('.scope-water-safety')).toBeNull();
+  expect(root.querySelector('select')).toBeNull();
+  expect(agentRepairSettings.value.water_safety_px).toBe(16);
 });

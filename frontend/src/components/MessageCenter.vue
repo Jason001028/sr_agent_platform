@@ -201,14 +201,14 @@ function clear(id: string) {
   place-items: center;
   width: 26px;
   height: 26px;
-  border-radius: 7px;
+  border-radius: 8px;
   background: var(--accent-soft);
   color: var(--accent-deep);
 }
 .mc-head h4 {
   margin: 0;
   color: var(--ink);
-  font-size: 13px;
+  font-size: var(--text-title, 13px);
   font-weight: 650;
   line-height: 1.2;
 }
@@ -244,7 +244,7 @@ function clear(id: string) {
   --paper-step: 6px;
   --paper-inset: 5px;
   position: relative;
-  margin-top: 10px;
+  margin-top: var(--space-2, 8px);
 }
 .mc-stack:hover { --paper-step: 9px; --paper-inset: 8px; }
 .mc-paper {
@@ -311,7 +311,7 @@ function clear(id: string) {
   max-width: 100%;
   overflow: hidden;
   color: var(--ink);
-  font-size: 12px;
+  font-size: var(--text-body, 12.5px);
   font-weight: 600;
   line-height: 1.4;
   text-overflow: ellipsis;
@@ -335,7 +335,7 @@ function clear(id: string) {
   margin-top: 1px;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: 8px;
   background: transparent;
   color: var(--ink-sub);
   font: inherit;
@@ -350,8 +350,8 @@ function clear(id: string) {
   grid-column: 1 / -1;
   display: grid;
   gap: 5px;
-  margin-top: 7px;
-  padding-top: 7px;
+  margin-top: var(--space-2, 8px);
+  padding-top: var(--space-2, 8px);
   border-top: 1px solid var(--line);
   color: var(--ink-sub);
   font-size: 11px;
@@ -367,18 +367,18 @@ function clear(id: string) {
 .mc-action {
   padding: 3px 9px;
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 8px;
   background: var(--surface-2);
   color: var(--accent-deep);
   font: inherit;
-  font-size: 11px;
+  font-size: var(--text-body, 12.5px);
   line-height: 1.5;
   cursor: pointer;
   transition: background-color var(--motion-hover) var(--ease-standard),
     border-color var(--motion-hover) var(--ease-standard);
 }
 .mc-action:hover { background: var(--accent-soft); border-color: var(--accent-deep); }
-.mc-empty { margin: 10px 0 0; color: var(--ink-faint); font-size: 12px; line-height: 1.6; }
+.mc-empty { margin: var(--space-2, 8px) 0 0; color: var(--ink-faint); font-size: var(--text-body, 12.5px); line-height: 1.6; }
 .mc :is(button):focus-visible { outline: 2px solid var(--accent-deep); outline-offset: 2px; }
 .mc:focus-visible { outline: 2px solid var(--accent-deep); outline-offset: 4px; }
 @media (max-width: 360px) {

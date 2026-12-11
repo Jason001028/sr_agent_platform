@@ -28,7 +28,9 @@ export interface AgentRepairSettings {
   auto_play_preview: boolean;
 }
 export const AGENT_REPAIR_SETTINGS_KEY = 'sr.agent.repair-settings.v1';
-export const DEFAULT_AGENT_REPAIR_SETTINGS: AgentRepairSettings = {inspection_only:false,detection_method:'ssim',mask_draw_strategy:'balanced',tone_weight:true,skip_completed:true,require_mss_land:false,water_only:false,water_safety_px:2,confirm_before_start:false,auto_approve_mask:true,auto_play_preview:true};
+/** 岸线安全距离固定 16 PAN 像素：该项不再提供界面入口，旧 localStorage 值一律归一到 16。 */
+export const WATER_SAFETY_PX = 16;
+export const DEFAULT_AGENT_REPAIR_SETTINGS: AgentRepairSettings = {inspection_only:false,detection_method:'ssim',mask_draw_strategy:'balanced',tone_weight:true,skip_completed:true,require_mss_land:false,water_only:false,water_safety_px:WATER_SAFETY_PX,confirm_before_start:false,auto_approve_mask:true,auto_play_preview:true};
 export function normalizeAgentRepairSettings(value: Partial<AgentRepairSettings> = {}): AgentRepairSettings {
   const defaults=DEFAULT_AGENT_REPAIR_SETTINGS;
   return {inspection_only:typeof value.inspection_only==='boolean'?value.inspection_only:defaults.inspection_only,
@@ -39,8 +41,7 @@ export function normalizeAgentRepairSettings(value: Partial<AgentRepairSettings>
     skip_completed:typeof value.skip_completed==='boolean'?value.skip_completed:defaults.skip_completed,
     require_mss_land:value.require_mss_land===true&&value.water_only!==true,
     water_only:value.water_only===true,
-    water_safety_px:typeof value.water_safety_px==='number'&&Number.isInteger(value.water_safety_px)
-      &&value.water_safety_px>=1&&value.water_safety_px<=16?value.water_safety_px:defaults.water_safety_px,
+    water_safety_px:WATER_SAFETY_PX,
     confirm_before_start:typeof value.confirm_before_start==='boolean'?value.confirm_before_start:defaults.confirm_before_start,
     auto_approve_mask:typeof value.auto_approve_mask==='boolean'?value.auto_approve_mask:defaults.auto_approve_mask,
     auto_play_preview:typeof value.auto_play_preview==='boolean'?value.auto_play_preview:defaults.auto_play_preview};

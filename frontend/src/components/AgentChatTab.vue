@@ -604,7 +604,7 @@ watch(scrollEl, (el, _, cleanup) => {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 0 8px;
+  padding: 0 var(--rail-gutter, 12px);
   border-bottom: 1px solid var(--line);
   background: var(--surface);
 }
@@ -650,7 +650,7 @@ watch(scrollEl, (el, _, cleanup) => {
 .at-menu {
   position: absolute;
   z-index: 41;
-  left: 8px;
+  left: var(--rail-gutter, 12px);
   top: 30px;
   width: 238px;
   max-height: calc(100% - 38px);
@@ -665,7 +665,7 @@ watch(scrollEl, (el, _, cleanup) => {
 .at-menu-cap {
   flex: none;
   padding: 7px 10px 4px;
-  font-size: 10.5px;
+  font-size: var(--text-meta, 11px);
   font-weight: 600;
   color: var(--ink-faint);
 }
@@ -689,7 +689,7 @@ watch(scrollEl, (el, _, cleanup) => {
   border-radius: 6px;
   background: none;
   color: var(--ink-sub);
-  font-size: 11.5px;
+  font-size: var(--text-body, 12.5px);
   font-family: inherit;
   text-align: left;
   cursor: pointer;
@@ -705,34 +705,34 @@ watch(scrollEl, (el, _, cleanup) => {
   background: var(--warn-bg);
   color: var(--warn);
   font-family: inherit;
-  font-size: 9.5px;
+  font-size: 10px;
   font-weight: 600;
 }
-.at-sess-time { flex: none; font-size: 10.5px; color: var(--ink-faint); }
+.at-sess-time { flex: none; font-size: var(--text-meta, 11px); color: var(--ink-faint); }
 
 .at-err {
   flex: none; margin: 0; padding: 6px 10px; font-size: 11px; color: var(--err);
   background: var(--err-bg); border-bottom: 1px solid var(--err-line);
 }
 
-.at-input-lock { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: 7px; padding: 16px; background: rgba(244, 248, 246, .25); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); border: 1px solid rgba(185, 204, 196, .28); border-radius: 10px 10px 0 0; }
+.at-input-lock { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: 7px; padding: var(--space-3, 12px); background: rgba(244, 248, 246, .25); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); border: 1px solid rgba(185, 204, 196, .28); border-radius: 10px 10px 0 0; }
 .at-foot { position: relative; }
 .at-foot.locked { min-height: 132px; display: grid; align-items: end; }
-.at-welcome { display: flex; align-items: flex-start; gap: 10px; padding: 10px 2px; }
-.at-welcome .bubble { flex: 1; min-width: 0; margin: 0; line-height: 1.8; font-size: 13px; }
-.at-desc { margin: 0; font-size: 12.5px; color: var(--ink); font-weight: 600; }
+.at-welcome { display: flex; align-items: flex-start; gap: 10px; padding: var(--space-2, 8px) 0; }
+.at-welcome .bubble { flex: 1; min-width: 0; margin: 0; line-height: 1.8; font-size: var(--text-body, 12.5px); }
+.at-desc { margin: 0; font-size: var(--text-body, 12.5px); color: var(--ink); font-weight: 600; }
 .at-reason {
-  margin: 0; font-size: 12px; color: var(--ink-sub); line-height: 1.7;
+  margin: 0; font-size: var(--text-body, 12.5px); color: var(--ink-sub); line-height: 1.7;
 }
 
 .at-scroll {
   flex: 1; min-height: 0; overflow: auto;
-  padding: 10px;
+  padding: var(--space-3, 12px);
   display: flex; flex-direction: column;
   --agent-message-gap: 14px;
   background: var(--surface);
 }
-.at-empty { color: var(--ink-sub); font-size: 12px; line-height: 1.7; text-align: left; }
+.at-empty { color: var(--ink-sub); font-size: var(--text-body, 12.5px); line-height: 1.7; text-align: left; }
 .at-empty p { margin: 4px 0; }
 .at-hint { color: var(--ink-faint); font-size: 11px; }
 .at-thinking { display: flex; justify-content: center; padding: 6px 0; }
@@ -754,7 +754,7 @@ watch(scrollEl, (el, _, cleanup) => {
 }
 .ctx-dev > summary {
   cursor: pointer; user-select: none;
-  font-size: 10.5px; font-weight: 600; color: var(--ink-sub);
+  font-size: var(--text-meta, 11px); font-weight: 600; color: var(--ink-sub);
 }
 .ctx-dev[open] > summary { margin-bottom: 4px; }
 .ctx-body {
@@ -857,7 +857,7 @@ watch(scrollEl, (el, _, cleanup) => {
   border-radius: var(--r-ctrl);
   color: var(--ink);
   font: inherit;
-  font-size: 12px;
+  font-size: var(--text-body, 12.5px);
   line-height: 18px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -889,7 +889,7 @@ watch(scrollEl, (el, _, cleanup) => {
 .cbtn {
   flex: none; height: 30px; padding: 0 12px;
   border: none; border-radius: var(--r-ctrl);
-  background: var(--accent-grad); color: #fff; cursor: pointer; font-size: 12px;
+  background: var(--accent-grad); color: #fff; cursor: pointer; font-size: var(--text-body, 12.5px);
   font-weight: 500; font-family: inherit;
   transition: filter var(--motion-hover) var(--ease-standard);
 }
