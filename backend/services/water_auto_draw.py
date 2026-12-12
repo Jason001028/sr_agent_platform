@@ -2,7 +2,9 @@
 import heapq
 import logging
 import math
+import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from scipy.ndimage import binary_erosion, find_objects, label, minimum_filter
@@ -231,7 +233,7 @@ def _find(parent, index):
     return root
 
 
-def _whole_water_selection(band, width, height, radius, cancel_check):
+def _whole_water_selection(band, width, height, radius, cancel_check, *, read_stripe=None):
     """Exact PAN water runs. radius=0 is the P0 fast path: no shoreline inset.
 
     Reads one full-width stripe per call instead of 1024-wide windows. With
@@ -239,6 +241,7 @@ def _whole_water_selection(band, width, height, radius, cancel_check):
     path) disappears; with radius>0 it stays only as a stripe-sized filter.
     """
     rows = []
+    read = read_stripe or band.ReadAsArray
     runs = 0
     started = time.monotonic()
     read_ms = rows_ms = 0.0
@@ -256,7 +259,7 @@ def _whole_water_selection(band, width, height, radius, cancel_check):
         top = max(0, y - radius)
         bottom = min(height, y + h + radius)
         read_started = time.monotonic()
-        pixels = band.ReadAsArray(0, top, width, bottom - top)
+        pixels = read(0, top, width, bottom - top)
         read_ms += (time.monotonic() - read_started) * 1000
         if pixels is None or np.any((pixels != 0) & (pixels != 1) & (pixels != 255)):
             raise WaterUnavailable('invalid_water_mask', '仅修复水面不可用：PAN 水体掩膜无效')
@@ -322,9 +325,23 @@ def clip_product(plan, alignment, candidates, radius, adaptive, cancel_check=Non
                 if reference is None or (reference.RasterXSize, reference.RasterYSize) != (width, height):
                     raise WaterUnavailable('invalid_water_mask', 'PAN 原图尺寸已改变，请重新自动绘制')
                 try:
-                    grid = RpcWaterGrid(gdal, pan, mss, plan[1] / 'water.tif', alignment.get('sc_registration'))
+                    args = (gdal, pan, mss, plan[1] / 'water.tif', alignment.get('sc_registration'))
+                    grid = RpcWaterGrid(*args)
                     if grid.height != alignment['assumed_height_m']:
                         raise GridUnavailable('RPC 假设高程已改变')
+                    workers = min(4, os.cpu_count() or 1)
+                    if as_runs and grid._band_transformer is not None and width * height >= 2_000_000 and workers > 1:
+                        # GDAL transformers cannot be shared across concurrent calls.
+                        grids = [grid] + [RpcWaterGrid(*args) for _ in range(workers - 1)]
+                        with ThreadPoolExecutor(max_workers=workers) as pool:
+                            def read_stripe(x, y, w, h):
+                                cuts = [y + i*h//workers for i in range(workers + 1)]
+                                parts = [pool.submit(g.ReadAsArray, x, a, w, b-a)
+                                         for g, a, b in zip(grids, cuts, cuts[1:]) if b > a]
+                                return np.concatenate([part.result() for part in parts])
+
+                            return _whole_water_selection(grid, width, height, radius, cancel_check,
+                                                          read_stripe=read_stripe)
                     return clip(grid, width, height, candidates, radius, adaptive, cancel_check, as_runs=as_runs)
                 except GridUnavailable as exc:
                     raise WaterUnavailable('invalid_water_mask', str(exc)) from exc

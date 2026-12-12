@@ -1,5 +1,7 @@
-import { selectNativeWand, type NativeWandRequest } from './wandGeometry';
+import { selectNativeWand } from './wandGeometry';
+import { selectRectBlock } from './rectBlockSelection';
+import type { SelectionRequest } from './wandWorker';
 
-self.onmessage = ({ data }: MessageEvent<NativeWandRequest>) => {
-  self.postMessage(selectNativeWand(data));
+self.onmessage = ({ data }: MessageEvent<SelectionRequest>) => {
+  self.postMessage(data.rectBlock ? selectRectBlock(data) : selectNativeWand(data));
 };

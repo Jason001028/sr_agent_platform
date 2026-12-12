@@ -6,7 +6,7 @@
  * （pointer-events:none，与 viewCanvas 同几何）。渲染由 store.renderTick 驱动
  * （HTML 各处直接调 render()/renderDraw() → Vue watch renderTick 后重绘，语义等价）。
  *
- * 事件：wheel 缩放、mousedown/move/up（绘制模式分派 rect/polygon/wand/del，否则平移）、
+ * 事件：wheel 缩放、mousedown/move/up（绘制模式分派 rect/polygon/wand/rectBlock/del，否则平移）、
  * dblclick（drawMode→closePolygon，否则 fit）、contextmenu（drawMode→closePolygon）、
  * window keydown（Esc/Enter）、window dragover/drop（文件拖入；.txt 走待修复清单）。
  */
@@ -751,7 +751,7 @@ function onWheel(e: WheelEvent) {
 
 function onPointerDown(e: PointerEvent) {
   if (e.pointerType !== 'mouse' || e.button !== 0 || spaceHeld.value || !store.drawMode
-      || (store.drawTool !== 'wand' && store.drawTool !== 'del')) return;
+      || (store.drawTool !== 'wand' && store.drawTool !== 'rectBlock' && store.drawTool !== 'del')) return;
   // Chromium preserves fractional CSS coordinates on PointerEvent, but
   // quantizes the following compatibility MouseEvent. preventDefault in
   // onMouseDown suppresses that second event for this gesture.
@@ -793,7 +793,7 @@ function onMouseDown(e: MouseEvent) {
   // 切到不可绘制的产物侧被 store 拒绝时，也不能把那一侧的点击写进活动影像。
   if (store.drawMode && !pointerInActivePane(e)) return;
   const p = mousePos(e);
-  if (store.activeRec?.thumb && store.onCanvasDownDraw(p, e.detail, store.drawTool === 'wand' || store.drawTool === 'del'
+  if (store.activeRec?.thumb && store.onCanvasDownDraw(p, e.detail, store.drawTool === 'wand' || store.drawTool === 'rectBlock' || store.drawTool === 'del'
     ? pointerSource(e, store.activeRec, store.view, store.activePaneRect()) : undefined)) return;   // 仅完整 DN 可绘制
   if (store.viewAnimating) store.stopViewAnim();
   dragging.value = true;

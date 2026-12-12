@@ -160,15 +160,20 @@ class RpcWaterGrid:
             row, col = np.divmod(np.arange(start, min(result.size, start + 32768)), out_w)
             points = np.column_stack((x + (col + .5) * w / out_w, y + (row + .5) * h / out_h))
             sc_points = sc.inverse(points, self.registration)
-            inside = np.flatnonzero(np.isfinite(sc_points).all(axis=1) &
-                                    (sc_points >= 0).all(axis=1) & (sc_points < (sw, sh)).all(axis=1))
+            # Bounds also exclude NaN and infinities. Avoid per-point reductions
+            # and copying the coordinates of entirely interior batches.
+            u, v = sc_points.T
+            inside = np.flatnonzero((u >= 0) & (u < sw) & (v >= 0) & (v < sh))
             if not inside.size:
                 continue
-            pixels = self._mss_points(sc_points[inside])
-            valid = (np.isfinite(pixels).all(axis=1) &
-                     (pixels >= 0).all(axis=1) & (pixels < (width, height)).all(axis=1))
-            sx, sy = pixels[valid].astype(np.int64).T
-            result[row[inside[valid]], col[inside[valid]]] = values[sy, sx]
+            pixels = self._mss_points(sc_points if inside.size == len(sc_points) else sc_points[inside])
+            mx, my = pixels.T
+            valid = (mx >= 0) & (mx < width) & (my >= 0) & (my < height)
+            if inside.size == len(sc_points) and valid.all():
+                result.ravel()[start:start + inside.size] = values[my.astype(np.intp), mx.astype(np.intp)]
+            else:
+                sx, sy = pixels[valid].astype(np.intp).T
+                result.ravel()[start + inside[valid]] = values[sy, sx]
         return result
 
     def ReadAsArray(self, x, y, w, h, out_w=None, out_h=None):

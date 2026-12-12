@@ -15,6 +15,36 @@ class ArrayBand:
         return self.data[y:y+h, x:x+w]
 
 
+def test_parallel_rpc_rows_match_serial_with_shoreline_and_short_tail(tmp_path, monkeypatch):
+    pytest.importorskip('osgeo.gdal')
+    from backend.services import rpc_water_preview
+
+    width, height = 2000, 1001
+    pixels = np.ones((height, width), dtype=np.uint8)
+    pixels[245:530, 300:800] = 0
+    pixels[970:, 900:1100] = 255
+    pan = tmp_path / 'PAN.tif'
+    tifffile.imwrite(pan, pixels)
+    plan = ('revision', tmp_path, (pan, None))
+    alignment = dict(status='rpc_ready', width=width, height=height, assumed_height_m=0)
+
+    class Grid(ArrayBand):
+        registration = {'verified': True}
+        _band_transformer = object()
+        height = 0
+
+        def __init__(self, *args):
+            super().__init__(pixels)
+
+    monkeypatch.setattr(rpc_water_preview, 'RpcWaterGrid', Grid)
+    for radius in (0, 3):
+        monkeypatch.setattr(water_auto_draw.os, 'cpu_count', lambda: 1)
+        serial = water_auto_draw.clip_product(plan, alignment, None, radius, False, as_runs=True)
+        monkeypatch.setattr(water_auto_draw.os, 'cpu_count', lambda: 4)
+        parallel = water_auto_draw.clip_product(plan, alignment, None, radius, False, as_runs=True)
+        assert parallel == serial
+
+
 FULL = [[0, 0], [127, 0], [127, 111], [0, 111]]
 
 

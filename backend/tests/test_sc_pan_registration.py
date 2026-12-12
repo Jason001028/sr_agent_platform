@@ -79,12 +79,33 @@ def test_registration_cache_tracks_both_pans_and_rejects_unverified(tmp_path, mo
     assert len(calls) == 2
 
 
-def test_pan_registration_beats_independent_axis_scaling(monkeypatch, tmp_path):
+def test_flat_sc_cells_still_reject_registration(monkeypatch):
+    cv = pytest.importorskip('cv2')
+
+    class Flat:
+        RasterXSize = RasterYSize = 2000
+
+    monkeypatch.setattr(sc, '_match', lambda *_: None)
+    monkeypatch.setattr(sc, '_overview', lambda *_: np.zeros((200, 200), np.uint8))
+    with pytest.raises(GridUnavailable, match='精匹配有效 0 个，至少需要 12 个'):
+        sc._fit_registration(cv, Flat(), Flat(), np.array([[0., 0.], [1., 0.], [0., 1.]]))
+
+
+@pytest.mark.parametrize('sparse', [False, True])
+def test_pan_registration_beats_independent_axis_scaling(monkeypatch, tmp_path, sparse):
     cv = pytest.importorskip('cv2')
     post = np.random.default_rng(89).integers(0, 255, (820, 1040), dtype=np.uint8)
     post = cv.GaussianBlur(post, (0, 0), 1.6)
+    if sparse:
+        # Grid centres are flat water, with textured features elsewhere in each cell.
+        post = np.full((2400, 2400), 128, dtype=np.uint8)
+        rng = np.random.default_rng(12)
+        for y in range(10, 2400, 240):
+            for x in range(10, 2400, 240):
+                patch = rng.integers(0, 255, (68, 68), dtype=np.uint8)
+                post[y:y+68, x:x+68] = cv.GaussianBlur(patch, (0, 0), 1.2)
     truth = np.array([[1.11, -.065, 94], [.04, 1.12, 51]])
-    pre = cv.warpAffine(post, truth, (1300, 1100))
+    pre = cv.warpAffine(post, truth, (2800, 2900) if sparse else (1300, 1100))
 
     class Raster:
         RasterCount = 1

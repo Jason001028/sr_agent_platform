@@ -24,6 +24,7 @@ export type MessageKind =
   | 'missing-scene'
   | 'missing-mask'
   | 'wand-too-complex'
+  | 'rect-rejected'
   | 'morphology-stages';
 
 /** 卡堆顺序：越小越优先（默认露出的那张）。同类型内按最近更新排序。 */
@@ -34,6 +35,7 @@ export const MESSAGE_PRIORITY: Record<MessageKind, number> = {
   'missing-scene': 3,
   'missing-mask': 4,
   'wand-too-complex': 4,
+  'rect-rejected': 4,
   'morphology-stages': 5,
 };
 
@@ -227,6 +229,21 @@ export function missingMaskMessage(input: {
     promptText: '',
     prompt: false,
     actions: [{ kind: 'draw-mask', label: '开始绘制' }],
+  };
+}
+
+export function rectRejectedMessage(input: {
+  groupKey: string;
+  groupLabel: string;
+  reason: string;
+  detail: MessageDetail;
+}): MessageDraft {
+  return {
+    id: 'rect-rejected:' + input.groupKey, kind: 'rect-rejected', title: '未添加矩形块',
+    groupLabel: input.groupLabel, reason: input.reason,
+    nextStep: '请在矩形内部重新点击，或使用手动矩形。',
+    prompt: false, promptText: '',
+    actions: [{ kind: 'copy-detail', label: '复制诊断' }], detail: input.detail,
   };
 }
 

@@ -45,6 +45,7 @@ const MESSAGE_ICONS: Record<MessageKind, string> = {
   'missing-scene': 'map-pinned',
   'missing-mask': 'vector-polygon',
   'wand-too-complex': 'vector-polygon',
+  'rect-rejected': 'scan-search',
   'morphology-stages': 'layers',
 };
 

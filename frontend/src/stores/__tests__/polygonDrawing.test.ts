@@ -14,7 +14,7 @@ import { useMessageCenterStore } from '../messageCenter';
 import { missingMaskMessage } from '../../lib/messageCenter';
 import type { OwnedPoly } from '../../lib/maskHistory';
 import { fitView, nativePreviewScale, paneRasterTransform, thumbToOrig } from '../../lib/viewMath';
-import { rowIntervals } from '../../lib/maskgen';
+import { rasterMask, rowIntervals } from '../../lib/maskgen';
 let store: ReturnType<typeof useViewerStore>, root: HTMLDivElement, canvas: HTMLCanvasElement;
 let app: ReturnType<typeof createApp>;
 const fills: string[] = [];
@@ -46,8 +46,8 @@ beforeEach(async () => {
 });
 afterEach(() => { app.unmount(); root.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-it('uses the fractional pointerdown location for a wand click', () => {
-  store.setDrawTool('wand');
+it.each(['wand','rectBlock'] as const)('uses the fractional pointerdown location for %s', tool => {
+  store.setDrawTool(tool);
   const down = vi.spyOn(store, 'onCanvasDownDraw').mockReturnValue(true);
   const event = new MouseEvent('pointerdown', { clientX: 26.75, clientY: 38.25, bubbles: true, cancelable: true });
   Object.defineProperty(event, 'pointerType', { value: 'mouse' });
@@ -55,6 +55,110 @@ it('uses the fractional pointerdown location for a wand click', () => {
   expect(event.defaultPrevented).toBe(true);
   expect(down).toHaveBeenCalledOnce();
   expect(down.mock.calls[0][2]).toEqual([22.5, 55]);
+});
+
+it('selects a native rectangle, exports every pixel across split views and undoes one ROI', async () => {
+  const W = 1031, H = 519, tw = 257, th = 129;
+  const dn = new Uint16Array(W * H).fill(1000);
+  const rec = store.activeRec!;
+  Object.assign(rec, { W, H, probe: markRaw({ W, H, image: { readRasters: async () => dn } }) });
+  rec.thumb!.width = tw;
+  rec.thumb!.height = th;
+  store.recs.push({ ...rec, id: 2, maskRois: [] });
+  store.compareMode = 'split';
+  store.paneA = 2;
+  store.paneB = 1;
+  store.activeSide = 'B';
+  store.setDrawTool('rectBlock');
+  const messages = useMessageCenterStore();
+  await store.genMask();
+  await store.wandSelect(0, 0, [512, 250]);
+  expect(store.getRois()).toHaveLength(0);
+  const card = messages.messages.find(m => m.kind === 'rect-rejected')!;
+  expect(JSON.parse(card.detail!.raw!)).toMatchObject({ seed: [512, 250], reason: 'weak' });
+  const expected = new Uint8Array(W * H);
+  for (let y = 130; y <= 375; y++) {
+    expected.fill(1, y * W + 300, y * W + 714);
+    dn.fill(42000, y * W + 300, y * W + 714);
+  }
+  dn[250 * W + 512] = 20;
+  const { rect } = store.panes[1];
+  for (const dpr of [1, 1.5, 2, 3.5]) {
+    vi.stubGlobal('devicePixelRatio', dpr);
+    const view = fitView(tw, th, rect.w, rect.h);
+    store.setPaneView('B', view);
+    const t = paneRasterTransform(view, tw, th, W, H, rect, 1);
+    click(rect.x + t.ox + 512.5 * t.x, rect.y + t.oy + 250.5 * t.y);
+    await vi.waitFor(() => expect(store.getRois()).toHaveLength(1));
+    const polygons = store.buildMaskJson()!.polygons.map(p => p.points);
+    expect(polygons).toEqual([[[300, 130], [713, 130], [713, 375], [300, 375]]]);
+    expect(rasterMask(polygons, W, H).every((v, i) => v === expected[i])).toBe(true);
+    expect(store.recs[1].maskRois).toHaveLength(0);
+    expect(messages.pendingCount).toBe(0);
+    store.undoRoi();
+    expect(store.getRois()).toHaveLength(0);
+  }
+});
+
+it('maps a stitched raw-window rectangle back to the original PAN grid', async () => {
+  const W = 5103, H = 129;
+  const tileSource = markRaw({
+    asset: { id: 'test', sourceRev: 'v1' },
+    info: { width: W, height: H, band: 1, tileSize: 512, sourceVersion: 'v1', rasterVersion: 'v1' }
+  });
+  Object.assign(store.activeRec!, { W, H, tileSource, srcRev: 'v1' });
+  const expected = new Uint8Array(W * H);
+  for (let y = 20; y <= 90; y++) expected.fill(1, y * W + 4001, y * W + 4202);
+  const windows: number[] = [];
+  vi.stubGlobal('fetch', async (url: string) => {
+    const query = new URL(url, 'http://localhost').searchParams;
+    const [x, y, width, height] = ['x', 'y', 'width', 'height'].map(k => Number(query.get(k)));
+    windows.push(x);
+    const dn = Uint16Array.from({ length: width * height }, (_, i) =>
+      expected[(y + Math.floor(i / width)) * W + x + i % width] ? 40272 : 2000);
+    const header = { x, y, width, height, band: 1, sourceVersion: 'v1', rasterVersion: 'v1', dtype: '<u2', dnBytes: dn.byteLength };
+    return new Response(dn, { headers: { 'X-SR-Raster-Window': JSON.stringify(header) } });
+  });
+  store.setDrawTool('rectBlock');
+  await store.wandSelect(0, 0, [4096.5, 60.5]);
+  expect(windows).toEqual(expect.arrayContaining([1007, 4096]));
+  const polygons = store.buildMaskJson()!.polygons.map(p => p.points);
+  expect(polygons).toEqual([[[4001, 20], [4201, 20], [4201, 90], [4001, 90]]]);
+  expect(rasterMask(polygons, W, H).every((v, i) => v === expected[i])).toBe(true);
+});
+
+it('does not export a truncated ROI at a dark stripe inside the 4096-column window', async () => {
+  const W = 4500, H = 321;
+  const dn = new Uint16Array(4096 * H).fill(1100);
+  for (let y = 40; y <= 280; y++) {
+    dn.fill(42000, y * 4096 + 40, (y + 1) * 4096);
+    dn.fill(1200, y * 4096 + 4084, y * 4096 + 4089);
+  }
+  const readRasters = vi.fn(async () => dn);
+  Object.assign(store.activeRec!, { W, H, probe: markRaw({ W, H, image: { readRasters } }) });
+  store.setDrawTool('rectBlock');
+  await store.wandSelect(0, 0, [200, 160]);
+  expect(readRasters).toHaveBeenCalledWith(expect.objectContaining({ window: [0, 0, 4096, H] }));
+  expect(store.getRois()).toHaveLength(0);
+  expect(store.buildMaskJson()!.polygons).toEqual([]);
+});
+
+it('discards superseded and cancelled rectangle reads', async () => {
+  const W = 80, H = 80;
+  const pending: ((dn: Uint16Array) => void)[] = [];
+  const image = { readRasters: () => new Promise<Uint16Array>(resolve => pending.push(resolve)) };
+  Object.assign(store.activeRec!, { W, H, probe: markRaw({ W, H, image }) });
+  store.setDrawTool('rectBlock');
+  const old = store.wandSelect(0, 0, [30, 30]);
+  const next = store.wandSelect(0, 0, [33, 33]);
+  const dn = Uint16Array.from({ length: W * H }, (_, i) => i % W >= 10 && i % W < 70 && i >= 800 && i < 5600 ? 700 : 100);
+  pending[0](dn);
+  await old;
+  expect(store.getRois()).toHaveLength(0);
+  store.setDrawTool('wand');
+  pending[1](dn);
+  await next;
+  expect(store.getRois()).toHaveLength(0);
 });
 
 it('keeps the diagnostic in a single message card after a fragmented wand selection', async () => {

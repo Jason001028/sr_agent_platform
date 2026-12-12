@@ -10,7 +10,7 @@ import numpy as np
 from backend.services.pan_water_grid import GridUnavailable
 from backend.services.spatial_identity import resource_identity
 
-VERSION = 'sc-pan.v1'
+VERSION = 'sc-pan.v2'
 GDAL_OPTIONS = {'GDAL_GEOREF_SOURCES': 'INTERNAL', 'GDAL_PAM_ENABLED': 'NO'}
 
 
@@ -190,9 +190,26 @@ def _fit_registration(cv, pre, post, metadata):
              for j in range(10) for i in range(10)]
     train = [p for i, j, p in sites if (i+j) % 2 == 0]
 
-    def matches(points, refine):
+    corners = None
+
+    def textured_site(point):
+        # Keep training and held-out cells disjoint. Only inspect the SC image.
+        nonlocal corners
+        if corners is None:
+            corners = cv.cornerMinEigenVal(_overview(post, 1536), blockSize=5)
+        scale = np.asarray(corners.shape[::-1]) / post_size
+        margin = np.asarray(post_size) * .04
+        x, y = np.floor((point - margin) * scale).astype(int)
+        right, bottom = np.ceil((point + margin) * scale).astype(int)
+        _, strength, _, location = cv.minMaxLoc(corners[y:bottom, x:right])
+        if strength > 0:
+            return (np.array([x, y]) + location + .5) / scale
+
+    def matches(points, refine, stage):
         pairs = []
-        for point in points:
+        missed = []
+
+        def match(point):
             local = model
             coarse = _match(cv, pre, post, model, point, 4)
             if coarse is None and metadata is None:
@@ -200,20 +217,32 @@ def _fit_registration(cv, pre, post, metadata):
             if refine and coarse is not None:
                 local = model.copy()
                 local[:, 2] += coarse[1] - model @ np.r_[coarse[0], 1]
-            result = _match(cv, pre, post, local, point, 1) if refine else coarse
+            return _match(cv, pre, post, local, point, 1) if refine else coarse
+
+        for point in points:
+            result = match(point)
             if result is not None:
                 pairs.append(result)
+            else:
+                missed.append(point)
         if len(pairs) < 12:
-            raise GridUnavailable('SC 配准缺少足够的局部匹配点')
+            for point in missed:
+                candidate = textured_site(point)
+                if candidate is not None:
+                    result = match(candidate)
+                    if result is not None:
+                        pairs.append(result)
+        if len(pairs) < 12:
+            raise GridUnavailable(f'SC 配准缺少足够的局部匹配点（{stage}有效 {len(pairs)} 个，至少需要 12 个）')
         return np.ascontiguousarray(np.asarray(pairs).transpose(1, 0, 2))
 
     if metadata is None:
-        src, dst = matches(train, False)
+        src, dst = matches(train, False, '粗匹配')
         fitted, inlier = cv.estimateAffine2D(src, dst, ransacReprojThreshold=12)
         if fitted is not None and inlier.sum() >= 12:
             model = fitted
-    src, dst = matches(train, True)
-    control, observed = matches([p for i, j, p in sites if (i+j) % 2], True)
+    src, dst = matches(train, True, '精匹配')
+    control, observed = matches([p for i, j, p in sites if (i+j) % 2], True, '独立验证')
     quadrants = (control[:, 0] > post_size[0]/2) + 2*(control[:, 1] > post_size[1]/2)
     covered = (np.min(np.bincount(quadrants, minlength=4)) >= 3
                and np.all(np.ptp(control, axis=0) >= np.asarray(post_size)*.65))

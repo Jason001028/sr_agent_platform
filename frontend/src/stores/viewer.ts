@@ -109,12 +109,12 @@ import { downloadBlob } from '../lib/saver.js';
 import { useQueueStore, pathLeafOf, defaultForm, formToSubmit, normDir } from './queue.js';
 import { isAutoSubmissionEnabled, saveAutoSubmission } from '../lib/autoSubmission';
 import {
-  messageGroupLabel, missingMaskMessage, missingMaskMessageId, missingSceneMessage, unlinkedImageMessage, wandTooComplexMessage,
+  messageGroupLabel, missingMaskMessage, missingMaskMessageId, missingSceneMessage, unlinkedImageMessage, wandTooComplexMessage, rectRejectedMessage,
 } from '../lib/messageCenter';
 import { useMessageCenterStore } from './messageCenter';
 import router from '../router/index.js';
 
-export type DrawTool = 'rect' | 'polygon' | 'wand' | 'del';
+export type DrawTool = 'rect' | 'polygon' | 'wand' | 'rectBlock' | 'del';
 
 /** 一条解码记录（HTML rec 直译；thumb/src/stats 为 markRaw 重字段） */
 export interface ViewerRec {
@@ -5977,12 +5977,15 @@ export const useViewerStore = defineStore('viewer', () => {
   }
 
   let wandRead: AbortController | undefined;
-  watch(wandTol, () => wandRead?.abort(), { flush: 'sync' });
+  watch(wandTol, () => { if (drawTool.value !== 'rectBlock') wandRead?.abort(); }, { flush: 'sync' });
+  watch(activeRec, () => wandRead?.abort(), { flush: 'sync' });
 
   /** Segment a native pixel window and commit its verified geometry as one undo step. */
   async function wandSelect(tx: number, ty: number, sourcePoint?: Pt) {
     const rec = activeRec.value;
-    if (!rec?.thumb) { showErr('魔棒不可用'); return; }
+    const rectBlock = drawTool.value === 'rectBlock';
+    const label = rectBlock ? '选择矩形块' : '魔棒';
+    if (!rec?.thumb) { showErr(label + '不可用'); return; }
     const thumb = rec.thumb as unknown as HTMLCanvasElement;
     const { W, H } = rec;
     const sourceAtClick = sourcePoint ?? thumbToDisplaySource(tx, ty, thumb.width, thumb.height, W, H);
@@ -6045,16 +6048,34 @@ export const useViewerStore = defineStore('viewer', () => {
       if (!current()) return;
       result = await runNativeWand({ dn, width: w, height: h, seed: [sx - x0, sy - y0],
         tolerance: tol, edge: WAND_EDGE, noData,
-        openEdges,
+        openEdges, rectBlock,
       }, request.signal);
     } catch (error) {
-      if (current()) showErr('魔棒处理失败：' + (error instanceof Error ? error.message : String(error)));
+      if (current()) showErr(label + '处理失败：' + (error instanceof Error ? error.message : String(error)));
       return;
     } finally {
       if (wandRead === request) wandRead = undefined;
     }
     if (!current()) return;
     if (!result) { showErr('未选中区域'); return; }
+    if (result.strategy === 'rect-rejected') {
+      const reason = {
+        weak: '未找到可靠的水平和垂直矩形边界',
+        ambiguous: '矩形边界归属不明确或存在多个候选范围',
+        nodata: '点击位置或候选矩形内存在无效像素',
+        'window-edge': '未找到完整边界，矩形可能超出原图读取窗口',
+      }[result.reason];
+      messages.report(rectRejectedMessage({
+        ...messageGroupFor(rec), reason, detail: {
+          body: '原图种子 (' + sx + ', ' + sy + ')，已检查 ' + result.diagnostics.evaluated + ' 组候选',
+          hint: '候选坐标相对读取窗口，四边依次为左、上、右、下。',
+          raw: JSON.stringify({ seed, reader, viewport, window: { x:x0, y:y0, width:w, height:h, openEdges },
+            reason: result.reason, ...result.diagnostics }, null, 2),
+        },
+      }));
+      showErr(reason + '，请换点或使用手动矩形');
+      return;
+    }
     if (result.strategy === 'incomplete') {
       showErr(result.reason === 'window-edge'
         ? '选区延伸到原图读取窗口之外。请分区选择'
@@ -6088,7 +6109,10 @@ export const useViewerStore = defineStore('viewer', () => {
     const polygons = result.polygons.map(poly => maskOnPreview(rec, mapMask(poly, (x, y) => [x + x0, y + y0])));
     changeMasks(rec, [...before, ...polygons]);
     selectRoi(before.length);
-    showToast('魔棒已添加选区（' + polygons.length + ' 个区域，容差 ' + tol + '）');
+    if (result.strategy === 'rect-block') {
+      messages.dismiss('rect-rejected:' + messageGroupFor(rec).groupKey);
+      showToast('已选择矩形块（' + result.width + ' × ' + result.height + '，' + result.width * result.height + ' 像素）');
+    } else showToast('魔棒已添加选区（' + polygons.length + ' 个区域，容差 ' + tol + '）');
   }
 
   function buildMaskJson() {
@@ -6755,7 +6779,7 @@ export const useViewerStore = defineStore('viewer', () => {
   }
 
   /* ---------------- 画布事件路由（TifCanvas 绑定） ---------------- */
-  /** mousedown 在绘制模式下的分派：rect 起框 / polygon 加点 / wand 调 wandSelect / del 调 delClick */
+  /** 绘制模式分派：rect 起框 / polygon 加点 / wand 与 rectBlock 读取原图 / del 删除 */
   function onCanvasDownDraw(p: Pt, clickCount = 1, sourcePoint?: Pt): boolean {
     if (!drawMode.value) return false;
     // 兜底：绘制期间活动侧被换成了不可绘制的图（拖放落格、清单点选、盘阵栏都能换）。
@@ -6770,7 +6794,7 @@ export const useViewerStore = defineStore('viewer', () => {
     }
     if (drawTool.value === 'rect') {
       pendingRect.value = { x0: p[0], y0: p[1], x1: p[0], y1: p[1] };
-    } else if (drawTool.value === 'wand') {
+    } else if (drawTool.value === 'wand' || drawTool.value === 'rectBlock') {
       void wandSelect(p[0], p[1], sourcePoint);
       return true;
     } else if (drawTool.value === 'del') {

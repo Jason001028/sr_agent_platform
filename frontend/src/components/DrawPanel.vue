@@ -2,7 +2,7 @@
 /**
  * DrawPanel.vue — 掩码绘制浮动面板（tif-viewer.html #drawPanel 直译）
  * ------------------------------------------------------------------
- * 矩形/多边形/魔棒/删除 + 容差 input + 合并重叠/撤销/清空/导出掩码JSON/完成 + ROI 计数。
+ * 矩形/多边形/魔棒/选择矩形块/删除 + 魔棒容差 + 合并重叠/撤销/清空/导出掩码JSON/完成 + ROI 计数。
  * 合并期间禁用按钮（merging 守卫）；面板随 drawMode 显隐。
  */
 import { computed } from 'vue';
@@ -48,8 +48,16 @@ const target = computed(() => {
       :class="{ on: store.drawTool === 'wand' }"
       @click="store.setDrawTool('wand')"
     >魔棒</button>
-    <span class="lbl">容差</span>
-    <input v-model.number="store.wandTol" type="number" min="0" max="255" />
+    <button
+      type="button"
+      :class="{ on: store.drawTool === 'rectBlock' }"
+      title="单击矩形内部，沿水平和垂直边界选择整块区域"
+      @click="store.setDrawTool('rectBlock')"
+    >选择矩形块</button>
+    <template v-if="store.drawTool === 'wand'">
+      <span class="lbl">容差</span>
+      <input v-model.number="store.wandTol" type="number" min="0" max="255" />
+    </template>
     <button
       type="button"
       :class="{ on: store.drawTool === 'del' }"

@@ -25,6 +25,7 @@ const TOOL_LABEL: Record<DrawTool, string> = {
   rect: '矩形选区',
   polygon: '多边形选区',
   wand: '魔棒选区',
+  rectBlock: '选择矩形块',
   del: '删除 ROI',
 };
 
