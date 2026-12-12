@@ -41,11 +41,15 @@ export type DiffFeather = 'off' | 'light' | 'medium';
 
 export const ANALYSIS_MAX_EDGE = 2048;
 
+/** 与后端 `image_diff.REGION_RANK_AREA_EXPONENT` 同值；区域排序分 = 强度 × 面积^γ。
+ *  0.65 等价于 intensity^0.35 × total^0.65，兼顾平均强度与差异总量。 */
+export const REGION_RANK_AREA_EXPONENT = 0.65;
+
 /** 与后端 `backend/services/image_diff.py::THRESHOLD_PRESETS` 同值；
  *  前端只用它做「自动阈值」的占位提示，真正的判定永远在后端。 */
 export const DIFF_THRESHOLD_PRESETS: Record<DiffMethod, Record<DiffSensitivity, number>> = {
   absdiff: { low: 0.32, standard: 0.24, high: 0.07 },
-  ssim: { low: 0.36, standard: 0.25, high: 0.18 },
+  ssim: { low: 0.27, standard: 0.19, high: 0.14 },
   smart: { low: 0.7, standard: 0.5, high: 0.3 },
 };
 
@@ -61,8 +65,8 @@ export interface DiffAdvanced {
 
 export const DEFAULT_ADVANCED: DiffAdvanced = {
   blur: true,
-  openKernel: 3,
-  closeKernel: 5,
+  openKernel: 5,
+  closeKernel: 7,
   threshold: null,
   ssimWindow: 7,
   ssimGaussian: false,
@@ -141,6 +145,20 @@ export interface DiffParameters {
   backend?: string;
 }
 
+export interface MorphologyStageStats {
+  pixels: number;
+  components: number;
+}
+
+/** 开发者模式的形态学阶段计数；只在请求带 debugMorphology 时返回。 */
+export interface MorphologyStages {
+  parameters: { threshold: number; openKernel: number; closeKernel: number; minAreaPx: number };
+  raw: MorphologyStageStats;
+  opened: MorphologyStageStats;
+  closed: MorphologyStageStats;
+  final: MorphologyStageStats;
+}
+
 export interface DiffResult {
   sourceIdentity?: { referenceSide: 'A' | 'B'; registration: string;
     images: {id: number | null; sceneId: string; revision: string; resource: string; role: string}[] };
@@ -174,6 +192,7 @@ export interface DiffResult {
   truncated: boolean;
   coverage: { validPixels: number; gridPixels: number; validRatio: number };
   parameters: DiffParameters;
+  morphologyStages?: MorphologyStages;
   warnings: string[];
   elapsedMs: number;
 }
@@ -198,6 +217,8 @@ export interface DiffRequest {
   referenceSide?: 'A' | 'B';
   compare?: boolean;
   autoMask?: boolean;
+  debugMorphology?: boolean;
+  supplementStrongSsim?: boolean;
   autoMaskMargin?: 'tight' | 'standard' | 'loose';
   autoMaskGeometryPolicy?: 'adaptive-4to6-v1' | 'repair-4to6-soft2pct-v1';
   autoMaskGrid?: { width: number; height: number; x: number; y: number };
@@ -242,6 +263,13 @@ export interface AutoMaskGeometry {
   analysis_size: [number, number]; polygons: AutoMaskPolygon[];
   sources: AutoMaskSource[]; truncated: boolean; elapsed_ms: number;
   unprocessed_regions?: number;
+  supplemental?: {
+    polygons: AutoMaskPolygon[];
+    attempted: number;
+    added: number;
+    elapsed_ms: number;
+    stop_reason: 'candidates_exhausted' | 'time_limit' | 'draw_limit' | 'attempt_limit';
+  };
 }
 
 export interface GridPlan {

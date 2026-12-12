@@ -34,6 +34,8 @@ jsonschema>=4.17,<4.18
 # 智能差异定位（/api/diff/analyze）的计算后端。形态学、连通域、真实轮廓追踪、
 # 重采样与 NoData 处理都固定走 SciPy，必须安装；不要只在开发机上装。
 scipy>=1.10,<2
+# GF07 SC 前后 PAN 多尺度影像配准。保留 NumPy 1.x GDAL 环境兼容性。
+opencv-python-headless>=4.8,<4.12
 # 可选：SSIM 走 skimage.metrics.structural_similarity(full=True)。缺省时使用
 # 本仓库的 SciPy 等效实现，结果里 parameters.backend 会标明实际实现。
 #   scikit-image>=0.21

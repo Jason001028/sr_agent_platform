@@ -7,8 +7,9 @@
  * 坐标系约定（与 HTML 一致）：
  *   - 缩略图坐标 (tx,ty)：预览画布（rec.thumb）的像素坐标，0 ≤ tx < tw。
  *   - 屏幕坐标 (x,y)：查看格局部 CSS 像素，client 坐标先减去画布和格的原点。
- *   - Canvas 背板像素：当前按 CSS 尺寸 1:1 分配，由 TifCanvas 的 resize 接线。
- *   - 原图坐标 (ox,oy)：原始 TIF 像素坐标（x=列、y=行）。
+ *   - Canvas 背板像素：影像层按受限 DPR 分配，Viewer 变换使用 CSS 像素。
+ *   - 原图显示坐标：像素边界网格。索引 (x,y) 的像素中心是 (x+.5,y+.5)。
+ *   - Mask 栅格坐标：整数顶点代表像素中心索引，四周边界包含在栅格化中。
  *   - view = { scale, ox, oy }：缩略图 → 屏幕的仿射变换（HTML 全局 `view`）。
  */
 import type { Pt, Poly } from './maskgen.js';
@@ -39,6 +40,22 @@ export function rasterTransform(view: ViewState, tw: number, th: number, width: 
   const cx = paneWidth / 2, cy = paneHeight / 2;
   return { x: pixel, y: pixel, ox: cx - (cx - view.ox) * pixel / scale.x,
     oy: cy - (cy - view.oy) * pixel / scale.y };
+}
+
+/** The same pane transform drives tiles, overview fallback and pointer mapping. */
+export function paneRasterTransform(view: ViewState, tw: number, th: number, width: number, height: number,
+  rect: PaneRect, dpr: number) {
+  const t = rasterTransform(view, tw, th, width, height, rect.w, rect.h, dpr);
+  if (Math.abs(view.scale / nativePreviewScale(tw, th, width, height, dpr) - 1) <= 1e-9) {
+    t.ox = Math.round((rect.x + t.ox) * dpr) / dpr - rect.x;
+    t.oy = Math.round((rect.y + t.oy) * dpr) / dpr - rect.y;
+  }
+  return t;
+}
+
+/** Display coordinates are pixel edges. A cell [x,x+1) has index x. */
+export function sourcePixelAt([x, y]: Pt, width: number, height: number): Pt | null {
+  return x >= 0 && x < width && y >= 0 && y < height ? [Math.floor(x), Math.floor(y)] : null;
 }
 
 /** At one device pixel per original pixel, L0 is always eligible. */
@@ -95,7 +112,7 @@ export function thumbToOrig(tx: number, ty: number, W: number, H: number, tw: nu
   return clampSourcePixel(thumbToSource(tx, ty, W, H, tw, th), W, H);
 }
 
-/** Continuous source coordinates for endpoint-aligned sampling and MASK export. */
+/** Legacy endpoint-aligned Mask storage to continuous pixel-centre indices. */
 export function thumbToSource(tx: number, ty: number, W: number, H: number, tw: number, th: number): Pt {
   return [tw <= 1 ? 0 : tx * (W - 1) / (tw - 1), th <= 1 ? 0 : ty * (H - 1) / (th - 1)];
 }
@@ -362,6 +379,39 @@ export function pointInPoly(x: number, y: number, poly: Poly): boolean {
     if (((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) inside = !inside;
   }
   return inside;
+}
+
+/** Find the closest point on the part of the polygon visible in the viewport. */
+export function nearestVisiblePolygonPoint(poly: Poly, viewport: [number, number, number, number], center: Pt) {
+  const cx = Math.min(viewport[2] - 1, Math.max(viewport[0], center[0]));
+  const cy = Math.min(viewport[3] - 1, Math.max(viewport[1], center[1]));
+  if (pointInPoly(cx, cy, poly)) return { point: [cx, cy] as Pt, distance: 0 };
+  let nearest = Infinity;
+  let point: Pt | undefined;
+  for (let i = 0; i < poly.length; i++) {
+    const [x, y] = poly[i], [ex, ey] = poly[(i + 1) % poly.length];
+    const dx = ex - x, dy = ey - y;
+    let start = 0, end = 1;
+    for (const [at, delta, low, high] of [[x, dx, viewport[0], viewport[2] - 1], [y, dy, viewport[1], viewport[3] - 1]]) {
+      if (delta === 0) {
+        if (at < low || at > high) end = -1;
+      } else {
+        const a = (low - at) / delta, b = (high - at) / delta;
+        start = Math.max(start, Math.min(a, b));
+        end = Math.min(end, Math.max(a, b));
+      }
+    }
+    if (start > end) continue;
+    const projection = ((cx - x) * dx + (cy - y) * dy) / (dx * dx + dy * dy || 1);
+    const t = Math.max(start, Math.min(end, projection));
+    const px = x + dx * t, py = y + dy * t;
+    const distance = Math.hypot(cx - px, cy - py);
+    if (distance < nearest) {
+      nearest = distance;
+      point = [px, py];
+    }
+  }
+  return point ? { point, distance: nearest } : null;
 }
 
 /* 命中检测（HTML `hitRoi`）：返回第一个包含点 (x,y) 的 ROI 下标，-1=无 */

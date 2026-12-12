@@ -17,6 +17,7 @@ import { useDiffStore } from '../stores/diff';
 import { useViewerStore } from '../stores/viewer';
 import { useMessageCenterStore } from '../stores/messageCenter';
 import type { MessageAction, MessageKind, MessageRecord } from '../lib/messageCenter';
+import { copyText } from '../lib/clipboard';
 import AppIcon from './AppIcon.vue';
 import MessageReceipt from './MessageReceipt.vue';
 
@@ -43,6 +44,8 @@ const MESSAGE_ICONS: Record<MessageKind, string> = {
   'unlinked-image': 'image',
   'missing-scene': 'map-pinned',
   'missing-mask': 'vector-polygon',
+  'wand-too-complex': 'vector-polygon',
+  'morphology-stages': 'layers',
 };
 
 watch(() => store.messages.length, count => {
@@ -50,7 +53,7 @@ watch(() => store.messages.length, count => {
 });
 
 /** 下一步入口：复用现有组件能力，不在消息里另写一套业务。 */
-function runAction(action: MessageAction) {
+async function runAction(action: MessageAction, message: MessageRecord) {
   switch (action.kind) {
     case 'diff-panel': diff.openPanel(); break;
     case 'diff-candidates':
@@ -61,6 +64,11 @@ function runAction(action: MessageAction) {
       window.dispatchEvent(new CustomEvent('open-link-source', { detail: Number(action.value) }));
       break;
     case 'draw-mask': viewer.enterDraw(); break;
+    case 'copy-detail':
+      if (!message.detail?.raw) break;
+      if (await copyText(message.detail.raw)) store.showReceipt('诊断已复制', 'copy-message-diagnostic');
+      else showDetail(message);
+      break;
   }
 }
 
@@ -179,7 +187,7 @@ function clear(id: string) {
                 :key="action.kind + action.label"
                 type="button"
                 class="mc-action"
-                @click="runAction(action)"
+                @click="runAction(action, message)"
               >{{ action.label }}</button>
               <button v-if="message.detail" type="button" class="mc-action" @click="showDetail(message)">查看详情</button>
             </div>

@@ -41,6 +41,8 @@ const rpcAlignment = computed(() => {
   const alignment = ready.value?.alignment;
   return alignment?.status === 'rpc_preview' || alignment?.status === 'rpc_ready' ? alignment : null;
 });
+// RPC 的整景 PNG 长边最多 1024 像素。概览被放大时改为按当前视口取样。
+const rpcOverviewEdge = 1024;
 
 async function load() {
   const id = active.value?.sceneId;
@@ -72,13 +74,17 @@ const paneLayers = computed(() => {
     const image = overlayPaneRect({ source_width: rec.W, source_height: rec.H },
       rec.thumb.width, rec.thumb.height, view, { ...rect, x: 0, y: 0 });
     const sx = image.width / rec.W, sy = image.height / rec.H;
-    const x = Math.max(0, Math.floor(-image.left / sx / 128) * 128);
-    const y = Math.max(0, Math.floor(-image.top / sy / 128) * 128);
-    const w = Math.min(rec.W, Math.ceil((rect.w - image.left) / sx / 128) * 128) - x;
-    const h = Math.min(rec.H, Math.ceil((rect.h - image.top) / sy / 128) * 128) - y;
-    const detail = rpcAlignment.value && Math.min(sx, sy) >= .75
-      && w > 0 && h > 0 && w <= 2048 && h <= 2048
-      ? { url: assetBase.value + `rpc-window.png?x=${x}&y=${y}&w=${w}&h=${h}`,
+    const native = Math.min(sx, sy) >= .75;
+    const step = Math.max(1, Math.min(32, 2 ** Math.floor(Math.log2(1 / Math.max(sx, sy)))));
+    const snap = 128 * step;
+    const x = Math.max(0, Math.floor(-image.left / sx / snap) * snap);
+    const y = Math.max(0, Math.floor(-image.top / sy / snap) * snap);
+    const w = Math.min(rec.W, Math.ceil((rect.w - image.left) / sx / snap) * snap) - x;
+    const h = Math.min(rec.H, Math.ceil((rect.h - image.top) / sy / snap) * snap) - y;
+    const detail = rpcAlignment.value && (native || Math.max(image.width, image.height) > rpcOverviewEdge)
+      && w > 0 && h > 0 && w <= 2048 * step && h <= 2048 * step
+      ? { url: assetBase.value + `rpc-window.png?x=${x}&y=${y}&w=${w}&h=${h}` + (step > 1 ? `&step=${step}` : ''),
+          step,
           left: image.left + x * sx, top: image.top + y * sy, width: w * sx, height: h * sy }
       : null;
     return [{ side, rect, image, detail }];
@@ -87,6 +93,7 @@ const paneLayers = computed(() => {
 const detailUrls = computed(() => paneLayers.value.map(pane => pane.detail?.url || '').join('|'));
 const requestedDetails = ref<string[]>([]);
 const loadedDetails = ref<Record<string, boolean>>({});
+const visibleDetail = computed(() => paneLayers.value.find(pane => pane.detail && loadedDetails.value[pane.detail.url])?.detail);
 watch(detailUrls, (urls, _previous, onCleanup) => {
   if (!urls) {
     requestedDetails.value = [];
@@ -130,8 +137,11 @@ watch(detailUrls, (urls, _previous, onCleanup) => {
         <span v-if="matching && rpcAlignment" role="status">
           RPC 映射 · 假设高程 {{ rpcAlignment.assumed_height_m }} m · {{ rpcAlignment.status === 'rpc_ready' ? '可用于水面绘制' : '岸线待核验' }}
         </span>
+        <span v-if="matching && rpcAlignment?.sc_registration">
+          SC 配准 · {{ rpcAlignment.sc_registration.control_count }} 个验证点 · P95 {{ rpcAlignment.sc_registration.residual_pan_pixels.p95.toFixed(2) }} px
+        </span>
         <span v-if="matching && rpcAlignment && visible">
-          {{ paneLayers.some(pane => pane.detail && loadedDetails[pane.detail.url]) ? '原像素叠加' : '概览叠加' }}
+          {{ visibleDetail ? (visibleDetail.step === 1 ? '原像素叠加' : '视口叠加') : '概览叠加' }}
         </span>
         <span>NDWI ≥ {{ ready.profile.threshold }}（参考阈值）</span>
         <a :href="assetBase + 'ndwi.tif'">NDWI</a>

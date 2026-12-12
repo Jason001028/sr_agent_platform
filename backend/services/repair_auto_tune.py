@@ -66,6 +66,15 @@ def read_windows(pixels, flags, meta, nosr, grid, gdal, checkpoint=lambda: None)
 
 def reference_source(binding):
     fine_tune.assert_binding(binding)
+    if binding.receipt is None:
+        named = (scene_search.repair_nosr_path(binding.body.parent), scene_search.nosr_path_for(binding.body))
+        nosr_path = next((path for path in named if path.is_file()), None)
+        if nosr_path is None:
+            raise fine_tune.FineTuneConflict('当前场景没有可校验的 NOSR，可继续手动调参')
+        nosr_path = ensure_allowed(nosr_path, kind='file')
+        if nosr_path == binding.body:
+            raise fine_tune.FineTuneConflict('NOSR 与当前 PAN 指向同一文件，可继续手动调参')
+        return nosr_path, repair_sr.pan_identity(nosr_path)
     receipt = json.loads(binding.receipt.read_text(encoding='utf-8'))
     if not receipt.get('nosr') or not receipt.get('nosr_signature'):
         raise fine_tune.FineTuneConflict('原 SR 回执缺少可核验的 NOSR 版本')

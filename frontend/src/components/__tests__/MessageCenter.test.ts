@@ -6,7 +6,7 @@ import MessageCenter from '../MessageCenter.vue';
 import { useMessageCenterStore } from '../../stores/messageCenter';
 import {
   autoDrawBlockedMessage, missingMaskMessage, missingSceneMessage, missingWaterProfileMessage,
-  unlinkedImageMessage,
+  unlinkedImageMessage, wandTooComplexMessage,
 } from '../../lib/messageCenter';
 
 const mocks = vi.hoisted(() => ({
@@ -99,6 +99,25 @@ it('expands one card in the open stack to reveal reason and next step', async ()
   expect(detail).toContain('原因');
   expect(detail).toContain('服务端未配置水面修复 Profile');
   expect(detail).toContain('下一步');
+});
+
+it('copies the wand diagnostic and keeps its card in the stack', async () => {
+  const raw = JSON.stringify({ reason: 'too-complex', source: { seed: [12, 34] } });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  try {
+    store.report(wandTooComplexMessage({ groupKey: 'scene-01', groupLabel: '影像组 01', limit: 2048,
+      detail: { body: '初始选区 3500 px', hint: '', raw } }));
+    store.dismissPrompt();
+    await nextTick();
+    await openFirstDetail();
+    const button = [...root.querySelectorAll<HTMLButtonElement>('.mc-action')].find(el => el.textContent === '复制诊断');
+    expect(button).toBeDefined();
+    button!.click();
+    await vi.waitFor(() => expect(store.receipt?.text).toBe('诊断已复制'));
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(raw);
+    expect(store.pendingCount).toBe(1);
+  } finally { vi.unstubAllGlobals(); }
 });
 
 it('clears only the chosen row and promotes the next priority card', async () => {

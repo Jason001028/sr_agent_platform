@@ -83,6 +83,29 @@ it.each(['rpc_preview', 'rpc_ready'])('labels an %s overview and shows the nativ
   expect(element.textContent).toContain('概览叠加');
 });
 
+it('requests a sampled PAN window when a zoomed overview is coarser than the display', async () => {
+  const originalPane = viewer.panes[0];
+  const large = { ...record, W: 8000, H: 4000, thumb: { width: 2000, height: 1000 } };
+  viewer.activeRec = large;
+  viewer.panes[0] = { ...originalPane, rec: large, rect: { ...originalPane.rect, w: 800, h: 400 },
+    view: { ox: -300, oy: -180, scale: 1 } };
+  try {
+    await nextTick();
+    await analyze({ ...doc, alignment: { status: 'rpc_ready', method: 'paired_rpc_nearest',
+      width: large.W, height: large.H, assumed_height_m: 198.5 } });
+    await vi.waitFor(() => expect(element.querySelector('img[src*="rpc-window.png"]')).not.toBeNull());
+    const detail = element.querySelector<HTMLImageElement>('img[src*="rpc-window.png"]')!;
+    expect(detail.getAttribute('src')).toContain('?x=1024&y=512&w=3584&h=2048&step=4');
+    expect([detail.style.left, detail.style.top, detail.style.width, detail.style.height])
+      .toEqual(['-44px', '-52px', '896px', '512px']);
+    detail.dispatchEvent(new Event('load'));
+    await nextTick();
+    expect(element.textContent).toContain('视口叠加');
+  } finally {
+    viewer.panes[0] = originalPane;
+  }
+});
+
 it('offers a retry when the native-grid asset expires after analysis', async () => {
   const result = { ...doc, alignment: { status: 'unaligned', detail: '未完成空间对齐' } };
   await analyze(result);

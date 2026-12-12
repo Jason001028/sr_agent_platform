@@ -227,7 +227,8 @@ def _write_ifd(stream, ifd_offset, width, height, rows_per_strip,
 
 
 def _write_strips(path, *, width, height, candidates, rows_per_strip,
-                  overlay_max_edge, overlay_path, water_rows=None):
+                  overlay_max_edge, overlay_path, water_rows=None, water_pixels=None,
+                  timings=None):
     if overlay_path is not None:
         scale = max(1, math.ceil(max(width, height) / overlay_max_edge))
         overlay_width = max(1, math.ceil(width / scale))
@@ -239,30 +240,52 @@ def _write_strips(path, *, width, height, candidates, rows_per_strip,
         scale = 1
         overlay_width = overlay_height = 0
         overlay = None
-    foreground = 0
+    # Only validated, water-only rows have a known foreground count before rasterization.
+    pure_water = water_pixels is not None
+    foreground = water_pixels if pure_water else 0
+    empty_strips = {}
     offsets = []
     counts = []
+    started = time.perf_counter()
+    rasterize_sec = compress_sec = 0.0
     with open(path, "wb") as stream:
         # Classic little-endian TIFF header; the IFD offset is patched later.
         stream.write(b"II" + struct.pack("<H", 42) + struct.pack("<I", 0))
         for start in range(0, height, rows_per_strip):
             strip_height = min(rows_per_strip, height - start)
-            image = _strip_image(width, strip_height, candidates, start)
-            if water_rows is not None:
-                draw = ImageDraw.Draw(image)
-                for local, row in enumerate(water_rows[start:start + strip_height]):
-                    for x0, x1 in zip(row[::2], row[1::2]):
-                        draw.line((x0, local, x1, local), fill=contracts.FOREGROUND_VALUE)
-            raw = image.tobytes()
-            if len(raw) != strip_height * width:
-                raise MaskError("条带字节数与尺寸不一致")
-            arr = np.frombuffer(raw, dtype=np.uint8)
-            foreground += int(np.count_nonzero(arr))
-            if overlay is not None:
-                for overlay_y, row in _overlay_rows(
-                        arr, width, start, strip_height, scale, overlay_width):
-                    overlay[overlay_y] = np.maximum(overlay[overlay_y], row)
-            compressed = zlib.compress(raw, 9)
+            rows = None if water_rows is None else water_rows[start:start + strip_height]
+            empty = pure_water and not any(rows)
+            compressed = empty_strips.get(strip_height) if empty else None
+            if compressed is None:
+                raster_started = time.perf_counter()
+                if pure_water:
+                    pixels = np.zeros((strip_height, width), dtype=np.uint8)
+                    for local, row in enumerate(rows):
+                        for x0, x1 in zip(row[::2], row[1::2]):
+                            pixels[local, x0:x1 + 1] = contracts.FOREGROUND_VALUE
+                    raw = pixels.reshape(-1)
+                else:
+                    image = _strip_image(width, strip_height, candidates, start)
+                    if rows is not None:
+                        draw = ImageDraw.Draw(image)
+                        for local, row in enumerate(rows):
+                            for x0, x1 in zip(row[::2], row[1::2]):
+                                draw.line((x0, local, x1, local), fill=contracts.FOREGROUND_VALUE)
+                    raw = image.tobytes()
+                    if len(raw) != strip_height * width:
+                        raise MaskError("条带字节数与尺寸不一致")
+                    arr = np.frombuffer(raw, dtype=np.uint8)
+                    foreground += int(np.count_nonzero(arr))
+                    if overlay is not None:
+                        for overlay_y, row in _overlay_rows(
+                                arr, width, start, strip_height, scale, overlay_width):
+                            overlay[overlay_y] = np.maximum(overlay[overlay_y], row)
+                compress_started = time.perf_counter()
+                rasterize_sec += compress_started - raster_started
+                compressed = zlib.compress(raw, 9)
+                compress_sec += time.perf_counter() - compress_started
+                if empty:
+                    empty_strips[strip_height] = compressed
             offsets.append(stream.tell())
             counts.append(len(compressed))
             stream.write(compressed)
@@ -275,8 +298,15 @@ def _write_strips(path, *, width, height, candidates, rows_per_strip,
             raise MaskError("掩码超过经典 TIFF 4GB 上限，需 BigTIFF")
         _write_ifd(stream, ifd_offset, width, height, rows_per_strip,
                    offsets, counts, _COMPRESSION_DEFLATE)
+        tiff_bytes = stream.tell()
         stream.seek(4)
         stream.write(struct.pack("<I", ifd_offset))
+    if timings is not None:
+        # The remainder includes open/write/close plus per-strip TIFF bookkeeping.
+        timings.update(rasterize_ms=round(rasterize_sec * 1000),
+                       compress_ms=round(compress_sec * 1000),
+                       tiff_io_ms=round((time.perf_counter() - started - rasterize_sec - compress_sec) * 1000),
+                       tiff_bytes=tiff_bytes, strips=len(offsets))
     if overlay is not None:
         Image.fromarray(overlay).save(overlay_path, format="PNG")
     return {

@@ -374,6 +374,7 @@ function configureAutoViewer() {
   v.addMaskPolygonBatch = vi.fn(() => true);
   v.setWaterSelection = vi.fn(() => true);
   v.getRois = vi.fn(() => []);
+  v.bakeMaskToServer = vi.fn(async () => true);
   mocks.siblings.mockImplementation(async () => ({ items: v.recs.map((r: any) => ({
     id:r.sceneId, exists:true, srcRev:r.srcRev, W:r.W, H:r.H, kind:r.stageKind, tourIdentity:r.tourIdentity,
   })) }));
@@ -405,6 +406,37 @@ async function readyAuto() {
 }
 
 describe('automatic polygon staging and identity isolation', () => {
+  it.each(['fine', 'balanced'] as const)('applies the strong SSIM supplement only in %s when eligible', async strategy => {
+    const d = await readyAuto();
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
+    d.setAutoDrawApproval(false);
+    agentRepairSettings.value.mask_draw_strategy = strategy;
+    const auto = d.result!.autoMask!;
+    const primary = auto.polygons[0];
+    const points: typeof primary.points = [[22, 22], [28, 22], [28, 28], [22, 28]];
+    auto.supplemental = {
+      attempted: 1, added: 1, elapsed_ms: 15, stop_reason: 'candidates_exhausted',
+      polygons: [{ ...primary, region_id: 'strong-small', points,
+        source_polygons: [{ ...primary.source_polygons[0], points }] }],
+    };
+    expect(await d.autoDraw()).toBe(true);
+    const commit = mocks.viewer.addMaskPolygonBatch;
+    expect(commit).toHaveBeenCalledTimes(1);
+    const ids = commit.mock.calls[0][1].map((p: { autoDiff: { region_id: string } }) => p.autoDiff.region_id);
+    expect(ids).toEqual(strategy === 'fine' ? ['region1', 'strong-small'] : ['region1']);
+    if (strategy === 'fine') expect(d.notice).toContain('强差异补画 1 个');
+  });
+
+  it('commits the mask without writing the scene directory automatically', async () => {
+    const d = await readyAuto();
+    const v = mocks.viewer;
+    v.recs[0].lqPath = '/production/scene';
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
+
+    expect(await d.autoDraw()).toBe(true);
+    expect(v.bakeMaskToServer).not.toHaveBeenCalled();
+  });
+
   it('uses the same weighted rank for the candidate list and efficient drawing, retaining all parts', async () => {
     const d = await readyAuto();
     vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
@@ -485,23 +517,22 @@ describe('automatic polygon staging and identity isolation', () => {
     expect(mocks.viewer.addMaskPolygonBatch).not.toHaveBeenCalled();
   });
 
-  it('publishes only clipped polygons using source-grid coordinates and rechecks the water revision', async () => {
+  it('uses the whole-scene water selection even when a candidate id is supplied', async () => {
     const d = await readyAuto();
     const v = mocks.viewer;
     agentRepairSettings.value.water_only = true;
-    agentRepairSettings.value.water_safety_px = 3;
     vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
-    const clipped = [[6, 6], [10, 6], [11, 10], [6, 11]];
-    mocks.clip.mockResolvedValue({ policy: 'water-intersection-v1', water_revision: 'mask-v1', validation_asset: 'water.tif',
-      polygons: [{ candidate: 0, points: clipped }] });
+    const { W, H } = v.recs[0];
+    const selection = { width: W, height: H, bounds: [2, 2, 8, 2], pixels: 7, center: [5, 2],
+      rows: Array.from({ length: H }, (_, y) => y === 2 ? [2, 8] : []) };
+    mocks.clip.mockResolvedValue({ policy: 'water-intersection-v1', water_revision: 'mask-v1',
+      validation_asset: 'water.tif', selection });
     expect(await d.autoDraw(['region1'])).toBe(true);
-    expect(mocks.clip.mock.calls[0].slice(3, 6)).toEqual([[[[4, 4], [15, 4], [15, 15], [4, 15]]], 3, false]);
-    expect(mocks.checkWater.mock.calls[0][2]).toBe('mask-v1');
-    expect(mocks.checkWater.mock.calls[0][4]).toBe('water.tif');
-    const result = v.addMaskPolygonBatch.mock.calls[0][1][0];
-    const { W, H, thumb } = v.recs[0];
-    expect(result.map(([x, y]: [number, number]) => thumbToOrig(x, y, W, H, thumb.width, thumb.height))).toEqual(clipped);
-    expect(result.autoDiff.parameter_version).toBe('water-intersection-v1');
+    // 水体已经是逐像素分类，候选 id 不再把水体矢量化裁剪成多边形。
+    expect(mocks.clip.mock.calls[0].slice(3, 6)).toEqual([null, 0, false]);
+    expect(v.setWaterSelection).toHaveBeenCalledExactlyOnceWith(v.activeId,
+      { ...selection, sourceRevision: 'v1', waterRevision: 'mask-v1', radius: 0 });
+    expect(v.addMaskPolygonBatch).not.toHaveBeenCalled();
   });
 
   it('commits one whole-scene MSS water selection even with drawing approval enabled', async () => {
@@ -520,11 +551,11 @@ describe('automatic polygon staging and identity isolation', () => {
     expect(d.autoDrawReason).toBe('');
     expect(await d.autoDraw()).toBe(true);
     expect(mocks.api).not.toHaveBeenCalled();
-    expect(mocks.clip.mock.calls[0].slice(3, 6)).toEqual([null, 2, false]);
+    expect(mocks.clip.mock.calls[0].slice(3, 6)).toEqual([null, 0, false]);
     expect(d.autoDrawing).toBeNull();
     expect(v.addMaskPolygonBatch).not.toHaveBeenCalled();
     expect(v.setWaterSelection).toHaveBeenCalledExactlyOnceWith(v.activeId,
-      { ...selection, sourceRevision: 'v1', waterRevision: 'mask-v1', radius: 2 });
+      { ...selection, sourceRevision: 'v1', waterRevision: 'mask-v1', radius: 0 });
     expect(mocks.checkWater.mock.calls.at(-1)?.[4]).toBe('water.tif');
   });
 
@@ -1206,6 +1237,42 @@ describe('diff store — 同景收口', () => {
   });
 });
 
+it('开发者模式下整景 SSIM 将阶段计数更新到同一张消息卡片', async () => {
+  vi.stubGlobal('localStorage', { getItem: (key: string) => key === 'sr.developerMode.local' ? '1' : null });
+  const pan = sceneRec(1, 'PAN.tif', '/scenes/A', 'input', 'PAN');
+  const nosr = sceneRec(2, 'PAN_NOSR.tif', '/scenes/A', 'nosr', 'NOSR');
+  nosr.W = nosr.H = 16;
+  mocks.viewer.recs = [pan, nosr];
+  mocks.viewer.activeRec = pan;
+  const diff = useDiffStore();
+  agentRepairSettings.value.mask_draw_strategy = 'fine';
+  diff.aId = pan.id;
+  diff.bId = nosr.id;
+  const messages = useMessageCenterStore();
+  const stages = {
+    parameters: { threshold: 0.19, openKernel: 5, closeKernel: 7, minAreaPx: 64 },
+    raw: { components: 4, pixels: 160 },
+    opened: { components: 3, pixels: 140 },
+    closed: { components: 2, pixels: 150 },
+    final: { components: 1, pixels: 100 },
+  };
+  mocks.api.mockResolvedValueOnce(fakeResult({ method: 'ssim', morphologyStages: stages }));
+  expect(await diff.analyze()).toBe(true);
+  expect(mocks.api.mock.calls[0][1]).toMatchObject({
+    precision: 'workbench-ssim', debugMorphology: true, supplementStrongSsim: true,
+  });
+  expect(messages.topMessage).toMatchObject({ kind: 'morphology-stages', occurrences: 1 });
+  expect(messages.prompt).toBeNull();
+
+  mocks.api.mockResolvedValueOnce(fakeResult({
+    method: 'ssim',
+    morphologyStages: { ...stages, final: { components: 0, pixels: 0 } },
+  }));
+  expect(await diff.analyze()).toBe(true);
+  expect(messages.messages).toHaveLength(1);
+  expect(messages.topMessage).toMatchObject({ occurrences: 2, reason: expect.stringContaining('最终 0 块') });
+});
+
 describe('diff store — 延续到下一景', () => {
   function twoSceneViewer() {
     const v = mocks.viewer;
@@ -1421,6 +1488,19 @@ describe('diff store — 亮度归因权重', () => {
     expect(diff.orderedRegions.map((r) => r.id)).toEqual(['r001', 'r002']);
     expect(diff.viewerRegions.map((r) => r.id)).toEqual(['r001', 'r002']);
     expect(diff.regions.map((r) => r.id)).toEqual(['r001', 'r002']); // 原始顺序不变
+  });
+
+  it('没有 rankScore 时按平均强度 × 面积^0.65 回退排序', () => {
+    const res = fakeResult();
+    res.regions = [
+      { ...res.regions[0], id: 'small', rank: 1, rankScore: undefined as any, meanDiff: 0.9, areaPx: 256 },
+      { ...res.regions[0], id: 'large', rank: 2, rankScore: undefined as any, meanDiff: 0.16, areaPx: 4096 },
+    ];
+    const diff = useDiffStore();
+    diff.result = res;
+    expect(diff.toneWeight).toBe(true);
+    // 0.9×256^0.65 ≈ 33.08 < 0.16×4096^0.65 ≈ 35.68
+    expect(diff.orderedRegions.map(r => r.id)).toEqual(['large', 'small']);
   });
 
   it('默认重建加权热力图层，关闭后重建未加权图层', async () => {

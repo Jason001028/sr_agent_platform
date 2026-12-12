@@ -160,6 +160,37 @@ it('uses the selected ROI to anchor original-mask tuning without limiting it to 
   expect(store.fineTuneMaskTarget()?.center).toEqual([32, 16]);
 });
 
+it('targets the nearest visible drawn mask for compression repair without requiring a disk mask', async () => {
+  const store = useViewerStore();
+  store.setCanvasSize(640, 480);
+  await store.openSceneJpg({ name: 'PAN', W: 64, H: 32, sceneId: 'pan', srcRev: 'rev', lqPath: null }, new Blob(['jpeg']));
+  expect(store.compressionBlockSelection().target).toBeUndefined();
+  expect(store.compressionBlockSelection([[28, 12, 9, 9]]).target?.polygon).toEqual([[28, 12], [36, 12], [36, 20], [28, 20]]);
+  store.activeRec!.maskRois = [[[0, 0], [.5, 0], [0, .5]], [[1, 0], [2, 0], [2, 1], [1, 1]]];
+  store.selectRoi(0);
+  expect(store.compressionBlockSelection().target).toMatchObject({
+    id: store.activeId, scene_id: 'pan', revision: 'rev', compression_block: true,
+    polygon: [[21, 0], [42, 0], [42, 31], [21, 31]],
+  });
+  store.view = { scale: 1, ox: -1000, oy: -1000 };
+  expect(store.compressionBlockSelection().target).toBeUndefined();
+});
+
+it('opens compression repair for a large hand-drawn mask on a linked GF07 PAN', async () => {
+  const store = useViewerStore();
+  store.setCanvasSize(640, 480);
+  await store.openSceneJpg({ name: 'PAN.tif', W: 30000, H: 15000, sceneId: 'gf07-pan',
+    srcRev: 'rev', lqPath: '/scenes/GF07B04_fixture', stageKind: 'input' }, new Blob(['control JPEG']));
+  const rec = store.activeRec!;
+  rec.maskRois = [[[1, 0], [2, 0], [2, 1], [1, 1]]];
+  const { target } = store.compressionBlockSelection();
+  expect(target).toMatchObject({ scene_id: 'gf07-pan', revision: 'rev', compression_block: true });
+  expect(target!.polygon![1][0] - target!.polygon![0][0]).toBeGreaterThan(1280);
+  expect(target!.center[0]).toBeGreaterThanOrEqual(target!.polygon![0][0]);
+  rec.srcRev = null;
+  expect(store.compressionBlockSelection()).toEqual({ reason: '请关联服务端可修复的 PAN 原图' });
+});
+
 it('opens a verified new PAN without JPEG and keeps the matching native tile source', async () => {
   const store = useViewerStore();
   store.setCanvasAttached(true);

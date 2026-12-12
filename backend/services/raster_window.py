@@ -161,6 +161,9 @@ class SparseStrips:
         return cls(dtype, scalars.get(_TAG_RPS) or probe["H"], offsets, lengths)
 
     def read(self, path, info, x, y, w, h, ow, oh, *, checkpoint=None):
+        # Native windows can be selected by NumPy. TIFF byte offsets must use
+        # Python integer arithmetic even when those coordinates were int32.
+        x, y, w, h, ow, oh = map(int, (x, y, w, h, ow, oh))
         itemsize = self.dtype.itemsize
         rows = y + (2 * np.arange(oh) + 1) * h // (2 * oh)
         cols = (2 * np.arange(ow) + 1) * w // (2 * ow)
@@ -189,6 +192,36 @@ class SparseStrips:
                 values = np.frombuffer(data, self.dtype)
                 out[i] = values if w == ow else values[indices]
         return out
+
+    def read_contiguous_rows(self, stream, width, y, height, *, checkpoint):
+        """Read whole rows when their bytes form one verified on-disk interval."""
+        row_bytes = width * self.dtype.itemsize
+        first, first_row = divmod(y, self.rows_per_strip)
+        last, last_row = divmod(y+height-1, self.rows_per_strip)
+        if last >= min(len(self.offsets), len(self.lengths)):
+            return None
+        start = end = None
+        for strip in range(first, last+1):
+            if (strip-first) % 256 == 0:
+                checkpoint()
+            offset, count = int(self.offsets[strip]), int(self.lengths[strip])
+            row0 = first_row if strip == first else 0
+            row1 = last_row+1 if strip == last else self.rows_per_strip
+            start_byte, end_byte = offset+row0*row_bytes, offset+row1*row_bytes
+            if offset <= 0 or end_byte > offset+count or (end is not None and start_byte != end):
+                return None
+            if start is None:
+                start = start_byte
+            end = end_byte
+        stream.seek(start)
+        pixels = np.empty((height, width), dtype=self.dtype)
+        data = memoryview(pixels.view(np.uint8)).cast('B')
+        for index in range(0, len(data), 4*1024*1024):
+            checkpoint()
+            chunk = data[index:index+4*1024*1024]
+            if stream.readinto(chunk) != len(chunk):
+                raise RasterReadError("Truncated TIFF strip")
+        return pixels
 
 
 @dataclass

@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from functools import partial
+from importlib.metadata import PackageNotFoundError, version
 from itertools import chain
 from pathlib import Path
 
@@ -468,6 +469,8 @@ def require_tifffile():
 
 def plan_pan_water(pan):
     from backend.services.raster_window import RasterUnavailable, _gdal
+    from backend.services import sc_pan_registration as sc
+    from backend.services.pan_water_grid import GridUnavailable
 
     try:
         radius = int(os.environ.get('SR_PAN_WATER_SHORELINE_RADIUS', '0'))
@@ -480,13 +483,28 @@ def plan_pan_water(pan):
         rasterio = _gdal().VersionInfo()
     except RasterUnavailable:
         rasterio = 'unavailable'
+    spatial_inputs = list(paths[:2])
+    sc_runtime = []
+    if sc.requires_registration(paths[0]):
+        try:
+            reference = sc.reference_path(paths[0])
+        except GridUnavailable:
+            pass  # Keep the native MSS preview available while SC is missing.
+        else:
+            spatial_inputs.append(reference)
+            sources['sc_pan'] = {'name': reference.name, **resource_identity(reference)}
+            try:
+                sc_runtime.append(version('opencv-python-headless'))
+            except PackageNotFoundError:
+                sc_runtime.append('opencv-python-headless-unavailable')
     sidecars = []
-    for path in paths[:2]:
+    for path in spatial_inputs:
         for entry in sorted(set(_sidecars(path))):
             stat = entry.lstat()
             sidecars.append((path.name, entry.name, stat.st_size, stat.st_mtime_ns, stat.st_ino))
     proj = [os.environ.get(name) for name in ('PROJ_LIB', 'PROJ_DATA')] if sidecars else []
-    key = hashlib.sha256(json.dumps([key, 'pan-rpc-window-v2', radius, rasterio, sidecars, proj]).encode()).hexdigest()
+    key = hashlib.sha256(json.dumps([key, 'pan-rpc-window-v3', sc.VERSION, sources.get('sc_pan'),
+                                    radius, rasterio, sidecars, proj, *sc_runtime]).encode()).hexdigest()
     return (key, output.with_name(key), paths, sources, profile), radius
 
 
@@ -523,6 +541,7 @@ def generate_water(plan, pan_radius=None):
             raise WaterUnavailable('invalid_raster', '无法按原始 MSS 网格读取或编码 TIFF') from exc
         if pan_radius is not None:
             from backend.services.pan_water_grid import GridUnavailable, render_pan_water
+            from backend.services import sc_pan_registration as sc
             try:
                 with tifffile.TiffFile(pan) as tif:
                     if not len(tif.pages):
@@ -536,8 +555,9 @@ def generate_water(plan, pan_radius=None):
                     if orientation != 1 or mss_orientation != 1:
                         raise GridUnavailable('影像像素方向与 Viewer 网格不一致')
                 if _sidecars(pan) or external_spatial_metadata(sources['mss']):
-                    from backend.services.rpc_water_preview import render
-                    png, alignment = render(pan, mss, staged / 'water.tif', size)
+                    from backend.services.rpc_water_preview import render, load_registration
+                    registration = (load_registration(pan, output.parent) if sc.requires_registration(pan) else None)
+                    png, alignment = render(pan, mss, staged / 'water.tif', size, registration=registration)
                     (staged / 'overlay.png').write_bytes(png)
                 else:
                     alignment = render_pan_water(pan, staged, pan_radius)

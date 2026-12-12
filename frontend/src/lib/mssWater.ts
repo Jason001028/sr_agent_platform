@@ -1,8 +1,31 @@
 import { joinBase, type SrConfig } from './scene';
 import type { Poly, WaterRuns } from './maskgen';
 import { withRequestDeadline } from './signals';
+import { sourceScale, type ViewState } from './viewMath';
 
 export const MSS_WATER_VERSION = 'mss-ndwi.v3';
+
+export function drawPanWaterRuns(ctx: Pick<CanvasRenderingContext2D, 'fillRect'>, water: WaterRuns,
+                                 view: ViewState, thumbWidth: number, thumbHeight: number,
+                                 width: number, height: number) {
+  const { x: sx, y: sy } = sourceScale(view, thumbWidth, thumbHeight, water.width, water.height);
+  if (!(sx > 0 && sy > 0)) return;
+  const { ox, oy } = view;
+  // Run indices are inclusive. The background raster occupies pixel edges [0, W] × [0, H].
+  const first = Math.max(0, Math.ceil(oy + water.bounds[1] * sy - .5));
+  const last = Math.min(height, Math.ceil(oy + (water.bounds[3] + 1) * sy - .5));
+  for (let y = first; y < last;) {
+    const sourceRow = Math.floor((y + .5 - oy) / sy);
+    const next = Math.min(last, Math.max(y + 1, Math.ceil(oy + (sourceRow + 1) * sy - .5)));
+    const row = water.rows[sourceRow];
+    for (let i = 0; row && i < row.length; i += 2) {
+      const left = Math.max(0, Math.ceil(ox + row[i] * sx - .5));
+      const right = Math.min(width, Math.ceil(ox + (row[i + 1] + 1) * sx - .5));
+      if (right > left) ctx.fillRect(left, y, right - left, next - y);
+    }
+    y = next;
+  }
+}
 
 function waterUrl(cfg: SrConfig, sceneId: string) {
   return joinBase(cfg.apiBase, '/api/scenes/' + encodeURIComponent(sceneId) + '/mss-water');
@@ -27,6 +50,9 @@ async function requestSurfaceClip(url: string, body: object, signal: AbortSignal
       if (!response.ok) {
         const result = await response.json().catch(() => null);
         throw surfaceError(typeof result?.detail === 'string' ? result.detail : fallback, result?.reason);
+      }
+      if (response.status === 202) {
+        return { status: 'processing', retryAfter: Math.max(1, Number(response.headers.get('Retry-After')) || 2) };
       }
       return await response.json();
     } catch (e) {
@@ -54,11 +80,22 @@ export async function checkPanLand(cfg: SrConfig, sceneId: string, landRevision:
 }
 
 export async function clipToPanWater(cfg: SrConfig, sceneId: string, sourceRevision: string,
-                                    candidates: Poly[] | null, radius: number, adaptive: boolean, signal: AbortSignal) {
-  const result = await requestSurfaceClip(waterUrl(cfg, sceneId), {
+                                    candidates: Poly[] | null, radius: number, adaptive: boolean, signal: AbortSignal,
+                                    onProcessing?: () => void) {
+  const body = {
     source_revision: sourceRevision, candidates, radius, adaptive,
-    ...(candidates === null ? { whole_scene: true, selection_format: 'pan-runs-v1' } : {}),
-  }, signal, '仅修复水面不可用：水域裁剪请求失败');
+    ...(candidates === null ? { whole_scene: true, selection_format: 'pan-runs-v1', deferred: true } : {}),
+  };
+  const url = waterUrl(cfg, sceneId);
+  const fallback = '仅修复水面不可用：水域裁剪请求失败';
+  let result = await requestSurfaceClip(url, body, signal, fallback);
+  while (result.status === 'processing' && candidates === null) {
+    onProcessing?.();
+    await withRequestDeadline(result.retryAfter * 1000,
+      waitSignal => new Promise<void>(resolve => waitSignal.addEventListener('abort', () => resolve(), { once: true })),
+      signal);
+    result = await requestSurfaceClip(url, body, signal, fallback);
+  }
   if (result.status !== 'ready' || result.policy !== 'water-intersection-v1') {
     throw surfaceError('仅修复水面不可用：' + (result.detail || '缺少已对齐的 PAN 水体掩码'), result.reason);
   }
@@ -82,7 +119,8 @@ export interface WaterReady {
   sources: { pan: { preview_revision: string } };
   assets?: string[];
   alignment: { status: 'unaligned'; detail: string }
-    | { status: 'rpc_preview' | 'rpc_ready'; method: 'paired_rpc_nearest'; width: number; height: number; assumed_height_m: number; detail: string }
+    | { status: 'rpc_preview' | 'rpc_ready'; method: 'paired_rpc_nearest'; width: number; height: number; assumed_height_m: number; detail: string;
+        sc_registration?: { control_count: number; residual_pan_pixels: { median: number; p95: number; max: number } } }
     | { status: 'aligned'; width: number; height: number; method: 'exact_embedded_geotiff_footprint' | 'gdal_affine_nearest' };
 }
 

@@ -68,7 +68,8 @@ def _render(gdal, pan, target, radius):
     options = gdal.WarpOptions(resampleAlg='near', srcNodata=255, dstNodata=255,
                                errorThreshold=0, warpMemoryLimit=64,
                                transformerOptions=['SRC_METHOD=GEOTRANSFORM', 'DST_METHOD=GEOTRANSFORM'],
-                               warpOptions=['INIT_DEST=NO_DATA', 'SKIP_NOSOURCE=NO'])
+                               warpOptions=['INIT_DEST=NO_DATA', 'SKIP_NOSOURCE=NO',
+                                            'NUM_THREADS=ALL_CPUS'])
     if not gdal.Warp(output, source, options=options):
         raise GridUnavailable('最近邻映射失败')
     band = output.GetRasterBand(1)

@@ -1,8 +1,8 @@
 """Bounded native-DN preview and transactional publication of PAN fine-tunes."""
 from __future__ import annotations
 
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -44,12 +44,13 @@ def published_body(source):
 @dataclass(frozen=True)
 class Binding:
     body: Path
-    mask: Path
+    mask: Path | None
     identity: list
-    mask_identity: list
-    receipt: Path
-    receipt_identity: list
-    task_id: int
+    mask_identity: list | None
+    receipt: Path | None
+    receipt_identity: list | None
+    task_id: int | None
+    polygon_only: bool = False
 
 
 def repository(body):
@@ -73,7 +74,7 @@ def read_state(body):
 def bind(store, body, state):
     identity = repair_sr.pan_identity(body)
     saved = state['current']
-    if saved and identity != saved['identity']:
+    if saved and (identity != saved['identity'] or saved['task_id'] is None):
         saved = None
     rows = [store.get_sr_task_by_id(saved['task_id'])] if saved else store.list_completed_sr_tasks_for_scene(body.parent)
     for task in rows:
@@ -125,10 +126,17 @@ def bind(store, body, state):
     raise FineTuneConflict('找不到与正式 PAN 版本匹配的已完成局部 SR 和有效掩码，请重新绑定有效修复掩码')
 
 
+def bind_compression_block(store, body, state):
+    try:
+        return replace(bind(store, body, state), polygon_only=True)
+    except FineTuneConflict:
+        return Binding(body, None, repair_sr.pan_identity(body), None, None, None, None, polygon_only=True)
+
+
 def assert_binding(binding):
     changes = ((binding.body, binding.identity), (binding.mask, binding.mask_identity),
                (binding.receipt, binding.receipt_identity))
-    if any(repair_sr.pan_identity(path) != identity for path, identity in changes):
+    if any(path is not None and repair_sr.pan_identity(path) != identity for path, identity in changes):
         raise FineTuneConflict('PAN、掩码或 SR 回执已变化，请重新打开微调')
 
 
@@ -201,7 +209,7 @@ def crop_box(size, region, padding=0):
     return left, top, right - left, bottom - top
 
 
-def polygon_region(size, polygon):
+def polygon_region(size, polygon, *, anchor=None):
     if len(polygon) < 3 or len(polygon) > 512 or any(
             len(point) != 2 or any(type(v) is not int for v in point)
             or not (0 <= point[0] < size[0] and 0 <= point[1] < size[1]) for point in polygon):
@@ -209,9 +217,15 @@ def polygon_region(size, polygon):
     xs, ys = zip(*polygon)
     x, y = min(xs), min(ys)
     w, h = max(xs) - x + 1, max(ys) - y + 1
-    if not 1 <= w <= MAX_REGION_EDGE or not 1 <= h <= MAX_REGION_EDGE:
+    if w <= MAX_REGION_EDGE and h <= MAX_REGION_EDGE:
+        return x, y, w, h
+    if anchor is None:
         raise ValueError(f'请选择边长不超过 {MAX_REGION_EDGE} 像素的局部 ROI')
-    return x, y, w, h
+    cx, cy = anchor
+    width, height = min(w, MAX_REGION_EDGE), min(h, MAX_REGION_EDGE)
+    left = min(max(x, cx - width // 2), x + w - width)
+    top = min(max(y, cy - height // 2), y + h - height)
+    return left, top, width, height
 
 
 def polygon_pixels(region, polygon):
@@ -321,21 +335,29 @@ def edit_region(mask, size, center, polygon):
 
 def frozen_window(binding, center, polygon):
     assert_binding(binding)
-    with raster(binding.body) as pan, raster(binding.mask) as mask:
+    polygon_only = getattr(binding, 'polygon_only', False)
+    if polygon_only and not polygon:
+        raise ValueError('请选择一个可见的压缩块掩码')
+    with raster(binding.body) as pan, (nullcontext() if polygon_only else raster(binding.mask)) as mask:
         spec = properties(pan)
         size = spec['size']
-        region, complete = edit_region(mask, size, center, polygon)
+        if polygon_only:
+            region = polygon_region(size, polygon, anchor=center)
+            left, top, width, height = region
+            complete = all(left <= x < left + width and top <= y < top + height for x, y in polygon)
+        else:
+            region, complete = edit_region(mask, size, center, polygon)
         box = crop_box(size, region, CONTEXT)
         x, y, w, h = box
         rx, ry, rw, rh = region
         band = pan.GetRasterBand(1)
         pixels = array(band, box)
         valid = valid_pixels(band, box, _gdal(), pixels)
-        native = native_mask(mask, box, size)
+        native = polygon_pixels(box, polygon) if polygon_only else native_mask(mask, box, size)
         flags = valid.astype(np.uint8) * VALID | native.astype(np.uint8) * MASK
         core = np.s_[ry - y:ry - y + rh, rx - x:rx - x + rw]
         included = valid[core] & native[core]
-        if polygon:
+        if polygon and not polygon_only:
             included &= polygon_pixels(region, polygon)
         flags[core] |= included.astype(np.uint8) * SELECTED
         if not included.any():
@@ -408,10 +430,15 @@ def copy_full(src, dst):
 
 
 def write_crop(candidate, box, data):
+    write_crops(candidate, [(box, data)])
+
+
+def write_crops(candidate, patches):
     with raster(candidate, update=True) as dst:
         band = dst.GetRasterBand(1)
-        if band.WriteArray(data, box[0], box[1]) not in (None, 0):
-            raise ValueError('微调候选写入失败')
+        for box, data in patches:
+            if band.WriteArray(data, box[0], box[1]) not in (None, 0):
+                raise ValueError('微调候选写入失败')
         for key in tuple(band.GetMetadata()):
             if key.startswith('STATISTICS_'):
                 band.SetMetadataItem(key, None)
@@ -424,19 +451,23 @@ def write_crop(candidate, box, data):
 
 
 def verify_tiff(before, candidate, box, expected):
+    verify_crops(before, candidate, [(box, expected)])
+
+
+def verify_crops(before, candidate, patches):
     with raster(before) as src, raster(candidate) as dst:
         if properties(src) != properties(dst):
             raise ValueError('候选 TIFF 的尺寸、位深、地理参考或元数据发生变化')
         width, height = src.RasterXSize, src.RasterYSize
         first, second = src.GetRasterBand(1), dst.GetRasterBand(1)
-        bx, by, bw, bh = box
         for y in range(0, height, 256):
             for x in range(0, width, BLOCK):
                 w, h = min(BLOCK, width - x), min(256, height - y)
                 want = array(first, (x, y, w, h))
-                left, top, right, bottom = max(x, bx), max(y, by), min(x + w, bx + bw), min(y + h, by + bh)
-                if left < right and top < bottom:
-                    want[top-y:bottom-y, left-x:right-x] = expected[top-by:bottom-by, left-bx:right-bx]
+                for (bx, by, bw, bh), expected in patches:
+                    left, top, right, bottom = max(x, bx), max(y, by), min(x + w, bx + bw), min(y + h, by + bh)
+                    if left < right and top < bottom:
+                        want[top-y:bottom-y, left-x:right-x] = expected[top-by:bottom-by, left-bx:right-bx]
                 if not np.array_equal(want, array(second, (x, y, w, h))):
                     raise ValueError('候选 TIFF 包含计划外的 DN 变化')
                 if not first.GetMaskFlags() & _gdal().GMF_ALL_VALID:
@@ -492,9 +523,9 @@ def recover(body, state):
         raise FineTuneConflict('正式路径已切换，独立备份版本无法核验')
     try:
         with raster(body) as published, raster(backup) as previous:
-            if properties(published) != properties(previous) or digest(
-                array(published.GetRasterBand(1), pending['box'])
-            ) != pending['digest']:
+            checks = pending.get('patch_checks') or [(pending['box'], pending['digest'])]
+            if properties(published) != properties(previous) or any(
+                    digest(array(published.GetRasterBand(1), box)) != expected for box, expected in checks):
                 raise ValueError('正式 TIFF 发布后未通过校验')
     except (OSError, RuntimeError, ValueError):
         if repair_sr.pan_identity(backup) != pending['backup_identity']:
@@ -517,7 +548,27 @@ def describe(body, state):
     return {'revision': source_revision(body), 'undo_available': active is not None, 'version': active}
 
 
-def transact(binding, center, polygon, params, *, undo=False):
+def prepare_block_patches(binding, blocks, params):
+    if not binding.polygon_only or not 2 <= len(blocks) <= 16:
+        raise ValueError('请选择 2–16 个压缩块')
+    patches = []
+    changed = 0
+    for center, polygon in blocks:
+        pixels, flags, meta = frozen_window(binding, center, polygon)
+        adjusted = adjust(pixels, flags, meta, params)
+        count = int(np.count_nonzero(adjusted != pixels))
+        if not count:
+            continue
+        x, y, w, h = meta['region']
+        if any(x < bx+bw and bx < x+w and y < by+bh and by < y+h for (bx, by, bw, bh), _ in patches):
+            raise ValueError('选中块的修复窗口重叠，请分批应用')
+        ox, oy = meta['box'][:2]
+        patches.append(((x, y, w, h), adjusted[y-oy:y-oy+h, x-ox:x-ox+w].copy()))
+        changed += count
+    return patches, changed
+
+
+def transact(binding, center, polygon, params, *, undo=False, blocks=None):
     body = binding.body
     with repair_sr.repair_run_directory(body.parent / 'Debug', body):
         folder = repository(body)
@@ -530,6 +581,8 @@ def transact(binding, center, polygon, params, *, undo=False):
         assert_binding(binding)
         if state['current'] and state['current']['identity'] != binding.identity:
             state['active'] = None
+        patch_checks = None
+        region = None
         if undo:
             previous = next((event for event in reversed(state['events'])
                              if event['action'] == 'apply' and event['id'] == state['active']), None)
@@ -540,9 +593,16 @@ def transact(binding, center, polygon, params, *, undo=False):
                     or restore.is_symlink() or repair_sr.pan_identity(restore) != previous['backup_identity']):
                 raise FineTuneConflict('备份文件版本已变化，无法撤销')
             box = previous['box']
+        elif blocks is not None:
+            patches, changed = prepare_block_patches(binding, blocks, params)
+            if not changed:
+                return {**describe(body, state), 'changed': 0}
+            box = patches[0][0]
+            patch_checks = [(window, digest(values)) for window, values in patches]
         else:
             pixels, flags, meta = frozen_window(binding, center, polygon)
             box = meta['box']
+            region = meta['region']
             adjusted = adjust(pixels, flags, meta, params)
             changed = int(np.count_nonzero(adjusted != pixels))
             if not changed:
@@ -556,13 +616,15 @@ def transact(binding, center, polygon, params, *, undo=False):
             'id': version, 'action': 'undo' if undo else 'apply', 'recorded_at': time.time(),
             'parent': state['active'], 'next_active': previous['parent'] if undo else version,
             'task_id': binding.task_id, 'receipt_identity': binding.receipt_identity,
-            'receipt_path': str(binding.receipt), 'source_path': str(body),
-            'mask_identity': binding.mask_identity, 'mask_path': str(binding.mask),
+            'receipt_path': str(binding.receipt) if binding.receipt is not None else None, 'source_path': str(body),
+            'mask_identity': binding.mask_identity, 'mask_path': str(binding.mask) if binding.mask is not None else None,
             'old_signature': repair_sr.signature(body), 'candidate_signature': None, 'backup_signature': None,
             'candidate': candidate.name, 'backup': backup.name, 'box': box,
-            'parameters': params, 'region': None if undo else meta['region'], 'polygon': polygon,
+            'parameters': params, 'region': region, 'polygon': polygon,
             'changed': None if undo else changed,
         }
+        if blocks is not None:
+            pending['blocks'] = blocks
         state['pending'] = pending
         save(body, state)
         try:
@@ -575,6 +637,12 @@ def transact(binding, center, polygon, params, *, undo=False):
                     if properties(dst) != properties(src) or not same_bytes(restore, candidate):
                         raise ValueError('撤销候选校验失败')
                     adjusted = array(dst.GetRasterBand(1), box)
+                    if previous.get('patch_checks'):
+                        patch_checks = [(window, digest(array(dst.GetRasterBand(1), window)))
+                                        for window, _ in previous['patch_checks']]
+            elif blocks is not None:
+                write_crops(candidate, patches)
+                verify_crops(backup, candidate, patches)
             else:
                 write_crop(candidate, box, adjusted)
                 verify_tiff(backup, candidate, box, adjusted)
@@ -589,7 +657,10 @@ def transact(binding, center, polygon, params, *, undo=False):
             sync_file(candidate)
             pending.update(candidate_signature=repair_sr.signature(candidate),
                            backup_signature=repair_sr.signature(backup),
-                           backup_identity=repair_sr.pan_identity(backup), digest=digest(adjusted))
+                           backup_identity=repair_sr.pan_identity(backup),
+                           digest=patch_checks[0][1] if patch_checks else digest(adjusted))
+            if patch_checks:
+                pending['patch_checks'] = patch_checks
             save(body, state)
             assert_binding(binding)
             if (repair_sr.signature(candidate) != pending['candidate_signature']

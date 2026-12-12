@@ -89,7 +89,7 @@ export interface ViewerHook {
   thumbToOrig: typeof thumbToOrig;
   getRois: () => ReturnType<ReturnType<typeof useViewerStore>['getRois']>;
   genMask: () => Promise<void>;
-  wandSelect: (sx: number, sy: number) => void;
+  wandSelect: (sx: number, sy: number) => Promise<void>;
   maskGen: typeof MaskGen;
   setSparseMin: (n: number) => void;
   // 掩码直接驱动（等效画布点击路径，浏览器回归用；HTML 钩子没有，因 HTML 无对应测试）

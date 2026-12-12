@@ -24,20 +24,24 @@ import { useViewerStore } from '../stores/viewer';
 import { useMessageCenterStore } from '../stores/messageCenter';
 import { drawDiffSource } from '../lib/diffRender';
 import { useDiffStore } from '../stores/diff';
+import { useStructuredCorruption } from '../stores/structuredCorruption';
 import type { Pane } from '../stores/viewer';
 import { useQcListStore } from '../stores/qclist';
-import { easeOutCubic, mouseToThumb, thumbToScreen, thumbToDisplaySource, clampSourcePixel, paneAtX, sourceScale, nativePreviewScale } from '../lib/viewMath';
+import { easeOutCubic, thumbToScreen, paneRasterTransform, sourcePixelAt, paneAtX, sourceScale, nativePreviewScale } from '../lib/viewMath';
+import { copyText } from '../lib/clipboard';
 import { useWheelZoomMotion } from '../lib/wheelZoomMotion';
 import { TileRenderer } from '../lib/tileRenderer';
 import { withTileDisplay } from '../lib/tileSource';
 import type { TilePane } from '../lib/tileScheduler';
 import { dropSideAt } from '../lib/compare';
 import type { Poly, WaterRuns, Pt } from '../lib/maskgen';
+import { drawPanWaterRuns } from '../lib/mssWater';
 import { sidebarMotionCount } from '../composables/useSidebarMotion';
 
 const store = useViewerStore();
 const messages = useMessageCenterStore();
 const diff = useDiffStore();
+const corruption = useStructuredCorruption();
 const qc = useQcListStore();
 const stageRef = ref<HTMLDivElement | null>(null);
 const viewCanvasRef = ref<HTMLCanvasElement | null>(null);
@@ -49,11 +53,27 @@ const spaceHeld = ref(false);
 const polygonCompleted = ref(false);
 let completionTimer: ReturnType<typeof setTimeout> | null = null;
 let panButton: number | null = null;
+let inspectionClick: Pt | null = null;
 let suppressDoubleClick = false;
 let pointerEvent: MouseEvent | null = null;
 let frame = 0;
 let presentationPending = true;
 let dpr = 1;
+
+function paneTransform(rec: NonNullable<Pane['rec']>, view: Pane['view'], rect: Pane['rect']) {
+  const basis = (rec.thumb ?? rec.progressivePreview)!;
+  return paneRasterTransform(view, basis.width, basis.height, rec.W || basis.width, rec.H || basis.height, rect, dpr);
+}
+
+function previewView(rec: NonNullable<Pane['rec']>, view: Pane['view'], rect: Pane['rect']) {
+  const basis = (rec.thumb ?? rec.progressivePreview)!;
+  const W = rec.W || basis.width, H = rec.H || basis.height;
+  if (Math.abs(view.scale / nativePreviewScale(basis.width, basis.height, W, H, dpr) - 1) > 1e-9) {
+    return { ox: view.ox, oy: view.oy, x: view.scale, y: view.scale };
+  }
+  const t = paneTransform(rec, view, rect);
+  return { ox: t.ox, oy: t.oy, x: t.x * W / basis.width, y: t.y * H / basis.height };
+}
 const tileRenderer = new TileRenderer(() => scheduleRender(), source => {
   const pair = store.fineTuneCompareSources;
   if (pair && (source.key === pair.before.key || source.key === pair.after.key)) {
@@ -199,12 +219,17 @@ function applyResize() {
   const dc = drawCanvasRef.value;
   if (!stage || !vc || !dc) return;
   const w = stage.clientWidth, h = stage.clientHeight;
+  const oldDpr = dpr;
   dpr = Math.min(window.devicePixelRatio || 1, 2);
   const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
-  if (vc.width === pw && vc.height === ph && dc.width === w && dc.height === h) return;
-  vc.width = pw; vc.height = ph;
-  dc.width = w; dc.height = h;
-  store.setCanvasSize(w, h);
+  const resized = dc.width !== w || dc.height !== h;
+  if (vc.width === pw && vc.height === ph && !resized && oldDpr === dpr) return;
+  if (vc.width !== pw || vc.height !== ph) { vc.width = pw; vc.height = ph; }
+  if (resized) {
+    dc.width = w; dc.height = h;
+    store.setCanvasSize(w, h);
+  }
+  renderDraw();
   scheduleRender(true);
 }
 
@@ -344,7 +369,9 @@ function render(now: number) {
   }
   ctx.resetTransform();
   ctx.clearRect(0, 0, vc.width, vc.height);
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const backingX = dc.width ? vc.width / dc.width : dpr;
+  const backingY = dc.height ? vc.height / dc.height : dpr;
+  ctx.setTransform(backingX, 0, 0, backingY, 0, 0);
   let animate = false;
   let renderedLod = '';
   let nativeDetail: typeof store.nativeDetail = waitingForNative ? 'loading' : null;
@@ -366,14 +393,15 @@ function render(now: number) {
     const source = displaySource as unknown as CanvasImageSource;
     const layer = diff.layerFor(rec);
     const hasBase = !tileBase?.source.info.displayProfiles || tileBase.hasOverview || tileBase.hasJpegFallback;
+    const t = previewView(rec, p.view, p.rect);
     const showBase = hasBase && !tileRenderer.covers(key);
     if (showBase) {
       ctx.save();
       ctx.beginPath();
       ctx.rect(p.rect.x, p.rect.y, p.rect.w, p.rect.h);
       ctx.clip();
-      ctx.translate(p.rect.x + p.view.ox, p.rect.y + p.view.oy);
-      ctx.scale(p.view.scale, p.view.scale);
+      ctx.translate(p.rect.x + t.ox, p.rect.y + t.oy);
+      ctx.scale(t.x, t.y);
       ctx.imageSmoothingEnabled = rec.tileDisplay !== 'binary' && (tileBase?.hasJpegFallback || p.view.scale < 4);
       if (tiled) {
         const start = overviewStarts.get(rec) ?? (previous && previous.rec !== rec ? now - 160 : now);
@@ -381,10 +409,10 @@ function render(now: number) {
         ctx.globalAlpha = immediate || tileBase.hasJpegFallback || rec.tileDisplay === 'binary'
           ? 1 : easeOutCubic((now - start) / 160);
         animate ||= ctx.globalAlpha < 1;
-        const x = Math.max(0, -p.view.ox / p.view.scale);
-        const y = Math.max(0, -p.view.oy / p.view.scale);
-        const w = Math.min(basis.width, (p.rect.w - p.view.ox) / p.view.scale) - x;
-        const h = Math.min(basis.height, (p.rect.h - p.view.oy) / p.view.scale) - y;
+        const x = Math.max(0, -t.ox / t.x);
+        const y = Math.max(0, -t.oy / t.y);
+        const w = Math.min(basis.width, (p.rect.w - t.ox) / t.x) - x;
+        const h = Math.min(basis.height, (p.rect.h - t.oy) / t.y) - y;
         if (w > 0 && h > 0) ctx.drawImage(source, x, y, w, h, x, y, w, h);
       } else if (rec.progressivePreview) ctx.drawImage(source, 0, 0, basis.width, basis.height);
       else drawDiffSource(ctx, source, basis.width, basis.height, layer, diff.display, diff.opacity, diff.feather);
@@ -398,12 +426,13 @@ function render(now: number) {
         ctx.beginPath();
         ctx.rect(p.rect.x, p.rect.y, p.rect.w, p.rect.h);
         ctx.clip();
-        ctx.translate(p.rect.x + p.view.ox, p.rect.y + p.view.oy);
-        ctx.scale(p.view.scale, p.view.scale);
+        ctx.translate(p.rect.x + t.ox, p.rect.y + t.oy);
+        ctx.scale(t.x, t.y);
         drawDiffSource(ctx, source, basis.width, basis.height, layer, diff.display, diff.opacity, diff.feather, false);
         ctx.restore();
       }
     } else if (!overviewStarts.has(rec)) overviewStarts.set(rec, now - 160);
+    if (p === current && current !== comparePane) drawCorruptionMask(ctx, p);
     if (rec === store.displayRec && (!store.split || current.side === store.activeSide)) {
       const level = tiled ? tileRenderer.paintedLOD(key) : undefined;
       const ratio = Math.max(rec.W / displaySource.width, rec.H / displaySource.height);
@@ -455,29 +484,13 @@ function drawWaterSelection(ctx: CanvasRenderingContext2D, water: WaterRuns, col
   const pane = store.panes.find(p => p.active);
   const canvas = drawCanvasRef.value;
   if (!thumb || !canvas) return;
-  const { ox, oy, scale } = store.view;
-  const sx = Math.max(1, thumb.width - 1) * scale / Math.max(1, water.width - 1);
-  const sy = Math.max(1, thumb.height - 1) * scale / Math.max(1, water.height - 1);
-  if (!(sx > 0 && sy > 0)) return;
   const width = Math.ceil(pane?.rect.w ?? canvas.width);
   const height = Math.ceil(pane?.rect.h ?? canvas.height);
-  const first = Math.max(0, Math.ceil(oy + (water.bounds[1] - .5) * sy - .5));
-  const last = Math.min(height, Math.ceil(oy + (water.bounds[3] + .5) * sy - .5));
   ctx.fillStyle = color;
-  for (let y = first; y < last;) {
-    const sourceRow = Math.round((y + .5 - oy) / sy);
-    const next = Math.min(last, Math.max(y + 1, Math.ceil(oy + (sourceRow + .5) * sy - .5)));
-    const row = water.rows[sourceRow];
-    for (let i = 0; row && i < row.length; i += 2) {
-      const left = Math.max(0, Math.ceil(ox + (row[i] - .5) * sx - .5));
-      const right = Math.min(width, Math.ceil(ox + (row[i + 1] + .5) * sx - .5));
-      if (right > left) ctx.fillRect(left, y, right - left, next - y);
-    }
-    y = next;
-  }
+  drawPanWaterRuns(ctx, water, store.view, thumb.width, thumb.height, width, height);
 }
 
-function strokePoly(pts: Poly, fill: string, stroke: string, lw: number, open: boolean) {
+function strokePoly(pts: Poly, fill: string, stroke: string, lw: number, open: boolean, committed = false) {
   if (!pts || pts.length < 2) return;
   const dc = drawCanvasRef.value;
   if (!dc) return;
@@ -486,11 +499,18 @@ function strokePoly(pts: Poly, fill: string, stroke: string, lw: number, open: b
     if (fill && pts.water.sourceRevision === store.activeRec?.srcRev) drawWaterSelection(ctx, pts.water, fill);
     return;
   }
-  const a = thumbToScreen(store.view, pts[0][0], pts[0][1]);
+  const rec = store.activeRec!;
+  const rect = store.activePaneRect();
+  const t = committed ? paneTransform(rec, store.view, rect) : previewView(rec, store.view, rect);
+  const points = committed ? store.maskExportPoints(rec, pts) : pts;
+  // Raster vertices index pixel centres. The display transform starts at the outer edge.
+  const offset = committed ? 0.5 : 0;
+  const project = ([x, y]: Pt): Pt => [t.ox + (x + offset) * t.x, t.oy + (y + offset) * t.y];
+  const a = project(points[0]);
   ctx.beginPath();
   ctx.moveTo(a[0], a[1]);
-  for (let i = 1; i < pts.length; i++) {
-    const p = thumbToScreen(store.view, pts[i][0], pts[i][1]);
+  for (let i = 1; i < points.length; i++) {
+    const p = project(points[i]);
     ctx.lineTo(p[0], p[1]);
   }
   if (!open && pts.length >= 3) ctx.closePath();
@@ -513,11 +533,11 @@ function drawSelectedOutline(pts: Poly) {
     return;
   }
   ctx.globalAlpha = 0.9;
-  strokePoly(pts, '', p.halo, 5, false);
+  strokePoly(pts, '', p.halo, 5, false, true);
   ctx.globalAlpha = 0.14;
-  strokePoly(pts, p.fill, '', 0, false);
+  strokePoly(pts, p.fill, '', 0, false, true);
   ctx.globalAlpha = 1;
-  strokePoly(pts, '', p.line, 2, false);
+  strokePoly(pts, '', p.line, 2, false, true);
   ctx.globalAlpha = 1;
 }
 
@@ -544,6 +564,8 @@ function renderDraw() {
 
 function renderDrawBody(ctx: CanvasRenderingContext2D) {
   const rois = store.getRois();
+  const t = previewView(store.activeRec!, store.view, store.activePaneRect());
+  const project = ([x, y]: Pt): Pt => [t.ox + x * t.x, t.oy + y * t.y];
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
   // 疑似云区红叠（非绘制模式，图层在图与 ROI 高亮之间；云叠 ≤2048 画布按同仿射放大上屏）。
@@ -552,8 +574,7 @@ function renderDrawBody(ctx: CanvasRenderingContext2D) {
     const ov = store.cloudOverlay;
     ctx.drawImage(
       ov as unknown as CanvasImageSource,
-      store.view.ox, store.view.oy,
-      ov.width * store.view.scale, ov.height * store.view.scale,
+      t.ox, t.oy, ov.width * t.x, ov.height * t.y,
     );
   }
   if (!store.drawMode) {
@@ -568,16 +589,16 @@ function renderDrawBody(ctx: CanvasRenderingContext2D) {
       drawSelectedOutline(rois[i]);
       continue;
     }
-    strokePoly(rois[i], '', 'rgba(255,255,255,0.35)', 2.8, false);
-    strokePoly(rois[i], 'rgba(217,71,82,0.18)', '#D94752', 1.4, false);
+    strokePoly(rois[i], '', 'rgba(255,255,255,0.35)', 2.8, false, true);
+    strokePoly(rois[i], 'rgba(217,71,82,0.18)', '#D94752', 1.4, false, true);
   }
   if (store.drawTool === 'del') {
     // 删除工具使用琥珀色，与普通红色掩码明确区分。
     if (store.hoverRoi >= 0 && store.hoverRoi < rois.length) {
-      strokePoly(rois[store.hoverRoi], 'rgba(255,176,46,0.22)', '#ffb02e', 1.5, false);
+      strokePoly(rois[store.hoverRoi], 'rgba(255,176,46,0.22)', '#ffb02e', 1.5, false, true);
     }
     if (store.flashRoi >= 0 && store.flashRoi < rois.length) {
-      strokePoly(rois[store.flashRoi], 'rgba(255,176,46,0.5)', '#ffb02e', 2.5, false);
+      strokePoly(rois[store.flashRoi], 'rgba(255,176,46,0.5)', '#ffb02e', 2.5, false, true);
     }
   }
   if (store.pendingPts && store.pendingPts.length) {
@@ -597,7 +618,7 @@ function renderDrawBody(ctx: CanvasRenderingContext2D) {
       ctx.setLineDash([]);
     }
     pts.forEach((p, i) => {
-      const pt = thumbToScreen(store.view, p[0], p[1]);
+      const pt = project(p);
       ctx.beginPath();
       ctx.arc(pt[0], pt[1], i === 0 ? (snap ? 5.5 : 4) : 3, 0, Math.PI * 2);
       ctx.fillStyle = '#fff'; ctx.fill();
@@ -605,8 +626,8 @@ function renderDrawBody(ctx: CanvasRenderingContext2D) {
     });
   }
   if (store.pendingRect) {
-    const ra = thumbToScreen(store.view, store.pendingRect.x0, store.pendingRect.y0);
-    const rb = thumbToScreen(store.view, store.pendingRect.x1, store.pendingRect.y1);
+    const ra = project([store.pendingRect.x0, store.pendingRect.y0]);
+    const rb = project([store.pendingRect.x1, store.pendingRect.y1]);
     const rx = Math.min(ra[0], rb[0]), ry = Math.min(ra[1], rb[1]);
     const rw = Math.abs(rb[0] - ra[0]), rh = Math.abs(rb[1] - ra[1]);
     ctx.fillStyle = 'rgba(217,71,82,0.14)';
@@ -625,12 +646,21 @@ function renderDrawBody(ctx: CanvasRenderingContext2D) {
  *  拿的是画布原点。右格的 `rect.x` 是左格宽 —— 不减的话在右格画掩码，坐标会整体偏
  *  一个左格宽（除以缩放比之后更明显），而框会照常画出来、看着还挺正常。
  *  单屏时 `activePaneRect()` 是 `{x:0,y:0}`，与改前逐字节相同。 */
+function pointerSource(e: MouseEvent, rec: NonNullable<Pane['rec']>, view: Pane['view'], pane: Pane['rect']): Pt {
+  const rect = viewCanvasRef.value!.getBoundingClientRect();
+  const t = paneTransform(rec, view, pane);
+  return [(e.clientX - rect.left - pane.x - t.ox) / t.x,
+    (e.clientY - rect.top - pane.y - t.oy) / t.y];
+}
+
 function mousePos(e: MouseEvent): Pt {
-  const vc = viewCanvasRef.value!;
-  const rect = vc.getBoundingClientRect();
+  const rec = store.activeRec;
+  if (!rec?.thumb && !rec?.progressivePreview) return [0, 0];
+  const rect = viewCanvasRef.value!.getBoundingClientRect();
   const pane = store.activePaneRect();
-  return mouseToThumb(store.view, e.clientX - pane.x, e.clientY - pane.y,
-    { left: rect.left, top: rect.top });
+  const t = previewView(rec, store.view, pane);
+  return [(e.clientX - rect.left - pane.x - t.ox) / t.x,
+    (e.clientY - rect.top - pane.y - t.oy) / t.y];
 }
 
 /** 指针 → 原图全分辨率像素坐标（底部状态栏右段）。
@@ -652,11 +682,45 @@ function pixelAt(e: MouseEvent, rec: Pane['rec'], view: Pane['view'], pane: Pane
   const r = vc.getBoundingClientRect();
   const x = e.clientX - r.left, y = e.clientY - r.top;
   if (x < pane.x || x >= pane.x + pane.w || y < pane.y || y >= pane.y + pane.h) return null;
-  const t = mouseToThumb(view, e.clientX - pane.x, e.clientY - pane.y,
-    { left: r.left, top: r.top });
-  const tw = image.width, th = image.height;
-  if (t[0] < 0 || t[1] < 0 || t[0] >= tw || t[1] >= th) return null;
-  return clampSourcePixel(thumbToDisplaySource(t[0], t[1], tw, th, rec.W, rec.H), rec.W, rec.H);
+  return sourcePixelAt(pointerSource(e, rec, view, pane), rec.W, rec.H);
+}
+
+function drawCorruptionMask(ctx: CanvasRenderingContext2D, pane: Pane) {
+  const rec = pane.rec;
+  if (!rec) return;
+  const regions = corruption.regionsFor(rec);
+  if (!regions.length) return;
+  const { rect, view } = pane;
+  const t = paneTransform(rec, view, rect);
+  const ox = rect.x + t.ox, oy = rect.y + t.oy;
+  const { x: sx, y: sy } = t;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(rect.x, rect.y, rect.w, rect.h);
+  ctx.clip();
+  ctx.fillStyle = 'rgba(255, 204, 52, .36)';
+  const outline = new Path2D();
+  let selected: [number, number, number, number] | undefined;
+  ctx.beginPath();
+  for (const region of regions) {
+    const [x, y, w, h] = region.bbox;
+    const left = ox + x*sx, top = oy + y*sy, right = left + w*sx, bottom = top + h*sy;
+    if (right <= rect.x || bottom <= rect.y || left >= rect.x + rect.w || top >= rect.y + rect.h) continue;
+    const box: [number, number, number, number] = [left, top, right-left, bottom-top];
+    ctx.rect(...box);
+    if (box[2] > 3 && box[3] > 3) outline.rect(left+.5, top+.5, box[2]-1, box[3]-1);
+    if (region.id === corruption.selected) selected = box;
+  }
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255, 224, 117, .86)';
+  ctx.lineWidth = 1;
+  ctx.stroke(outline);
+  if (selected) {
+    ctx.setLineDash([4, 3]);
+    ctx.strokeStyle = '#fff0ad';
+    ctx.strokeRect(...selected);
+  }
+  ctx.restore();
 }
 
 function askSelected(){
@@ -685,12 +749,22 @@ function onWheel(e: WheelEvent) {
   }, channel);
 }
 
+function onPointerDown(e: PointerEvent) {
+  if (e.pointerType !== 'mouse' || e.button !== 0 || spaceHeld.value || !store.drawMode
+      || (store.drawTool !== 'wand' && store.drawTool !== 'del')) return;
+  // Chromium preserves fractional CSS coordinates on PointerEvent, but
+  // quantizes the following compatibility MouseEvent. preventDefault in
+  // onMouseDown suppresses that second event for this gesture.
+  onMouseDown(e);
+}
+
 function onMouseDown(e: MouseEvent) {
   if (e.button !== 0 && e.button !== 1) return;
   wheelZoomMotion.cancel();
   e.preventDefault();
   if (dragging.value) return;
   pointerEvent = e;
+  inspectionClick = e.button === 0 && !spaceHeld.value && !store.drawMode ? [e.clientX, e.clientY] : null;
   // The temporary pan gesture owns movement before drawing or pane selection.
   if (e.button === 1 || (e.button === 0 && spaceHeld.value)) {
     if (!store.panes.some(p => p.rec?.thumb || p.rec?.progressivePreview) || store.pendingRect) return;
@@ -719,7 +793,8 @@ function onMouseDown(e: MouseEvent) {
   // 切到不可绘制的产物侧被 store 拒绝时，也不能把那一侧的点击写进活动影像。
   if (store.drawMode && !pointerInActivePane(e)) return;
   const p = mousePos(e);
-  if (store.activeRec?.thumb && store.onCanvasDownDraw(p, e.detail)) return;   // 仅完整 DN 可绘制
+  if (store.activeRec?.thumb && store.onCanvasDownDraw(p, e.detail, store.drawTool === 'wand' || store.drawTool === 'del'
+    ? pointerSource(e, store.activeRec, store.view, store.activePaneRect()) : undefined)) return;   // 仅完整 DN 可绘制
   if (store.viewAnimating) store.stopViewAnim();
   dragging.value = true;
   panButton = 0;
@@ -733,6 +808,7 @@ function onWindowMouseMove(e: MouseEvent) {
   // 状态栏坐标与「在不在绘制」无关：平移、看像素、画框都要它
   queueCursor(e);
   pointerEvent = e;
+  if (inspectionClick && Math.hypot(e.clientX - inspectionClick[0], e.clientY - inspectionClick[1]) > 2) inspectionClick = null;
   if (dragging.value) {
     store.onPan(e.clientX - lastX, e.clientY - lastY);
     lastX = e.clientX; lastY = e.clientY;
@@ -741,11 +817,28 @@ function onWindowMouseMove(e: MouseEvent) {
   }
   if (store.drawMode) {
     if (store.drawTool === 'polygon') updatePrediction(e);
-    else if (store.pendingRect || pointerInActivePane(e)) store.onCanvasMove(mousePos(e));
+    else if (store.pendingRect || pointerInActivePane(e)) {
+      const rec = store.activeRec;
+      store.onCanvasMove(mousePos(e), store.drawTool === 'del' && rec?.thumb
+        ? pointerSource(e, rec, store.view, store.activePaneRect()) : undefined);
+    }
   }
 }
 
 function onWindowMouseUp(e: MouseEvent) {
+  if (e.button === 0 && inspectionClick) {
+    inspectionClick = null;
+    const rec = store.displayRec;
+    const point = pixelAt(e, rec, store.view, store.activePaneRect());
+    if (point && rec && e.target === viewCanvasRef.value && !store.drawMode) {
+      const region = corruption.regionsFor(rec).find(({ bbox: [x, y, w, h] }) =>
+        point[0] >= x && point[0] < x+w && point[1] >= y && point[1] < y+h);
+      if (region) {
+        corruption.selected = region.id;
+        corruption.open = true;
+      }
+    }
+  }
   if (dragging.value) {
     if (e.button !== panButton) return;
     dragging.value = false; panButton = null;
@@ -793,26 +886,7 @@ async function copyCoordinate() {
   if (!menu) return;
   const text = menu.point.join(',');
   copyCoordinateMenu.value = null;
-  let copied = false;
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      copied = true;
-    } catch { /* Try synchronous clipboard support when permissions deny the API. */ }
-  }
-  if (!copied) {
-    const input = document.createElement('textarea');
-    input.value = text;
-    input.readOnly = true;
-    input.style.cssText = 'position:fixed;left:-9999px;top:0';
-    document.body.append(input);
-    try {
-      input.focus({ preventScroll: true });
-      input.select();
-      copied = document.execCommand?.('copy') ?? false;
-    } catch { /* The browser may disable both clipboard APIs. */ }
-    finally { input.remove(); }
-  }
+  const copied = await copyText(text);
   messages.showReceipt(copied ? `坐标已复制 ${text}` : `复制失败，坐标为 ${text}`, 'copy-coordinate');
 }
 
@@ -921,6 +995,7 @@ watch(() => [store.activeId, store.activeSide, store.split, store.flickerIndex],
 watch(() => [store.activeId, store.activeSide, store.compareMode, store.drawMode],
   () => { copyCoordinateMenu.value = null; }, { flush: 'sync' });
 watch(() => [store.overlayMasterVisible, store.roiOverlaySelected], renderDraw);
+watch(() => [store.overlayMasterVisible, corruption.result, corruption.visible, corruption.selected], () => scheduleRender());
 watch(() => [store.view.ox, store.view.oy, store.view.scale], () => {
   if (pointerEvent) updatePrediction(pointerEvent);
 });
@@ -997,6 +1072,7 @@ function onMotionChange() { scheduleRender(); }
       class="view-canvas tif-canvas"
       :class="{ dragging, crosshair: store.drawMode && !dragging && !spaceHeld, grabbing: spaceHeld && !dragging }"
       @wheel="onWheel"
+      @pointerdown="onPointerDown"
       @mousedown="onMouseDown"
     ></canvas>
     <canvas ref="drawCanvasRef" class="draw-canvas"></canvas>

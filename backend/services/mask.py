@@ -40,6 +40,7 @@ import json
 import os
 import stat
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -176,10 +177,14 @@ def generate_mask(width, height, polygons, tif_path, txt_path):
     return mask
 
 
-def generate_water_mask(width, height, polygons, rows, tif_path, txt_path, *, check_source=None):
+def generate_water_mask(width, height, polygons, rows, tif_path, txt_path, *, check_source=None,
+                        timings=None):
     from backend.services.batch_mask import _write_strips
 
+    started = time.perf_counter()
     water = water_run_stats(width, height, rows)
+    if timings is not None:
+        timings["validate_rows_ms"] = round((time.perf_counter() - started) * 1000)
     if not water:
         raise ValueError("整景未找到安全水域")
     target = Path(tif_path)
@@ -188,17 +193,21 @@ def generate_water_mask(width, height, polygons, rows, tif_path, txt_path, *, ch
         result = _write_strips(
             temporary, width=width, height=height, rows_per_strip=max(1, min(128, 4_000_000 // width)),
             candidates=[{"kind": "polygon", "points": [[int(x), int(y)] for x, y in poly]} for poly in polygons],
-            overlay_max_edge=0, overlay_path=None, water_rows=rows)
+            overlay_max_edge=0, overlay_path=None, water_rows=rows,
+            water_pixels=None if polygons else water["pixels"], timings=timings)
         if target.exists():
             temporary.chmod(stat.S_IMODE(target.stat().st_mode))
         if check_source:
             check_source()
+        published = time.perf_counter()
         os.replace(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)
     write_mask_centroid_txt(polygons, txt_path, water["center"])
     # A vector sidecar cannot describe the raster part of this mask.
     target.with_suffix(target.suffix + '.geometry.json').unlink(missing_ok=True)
+    if timings is not None:
+        timings["publish_ms"] = round((time.perf_counter() - published) * 1000)
     return result["foreground_pixels"]
 
 

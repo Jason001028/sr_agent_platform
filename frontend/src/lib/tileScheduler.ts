@@ -1,4 +1,4 @@
-import { rasterTransform, tileLevel } from './viewMath';
+import { paneRasterTransform, tileLevel } from './viewMath';
 import type { PaneRect, ViewState } from './viewMath';
 import { loadTile } from './tileSource';
 import type { DecodedTile, TileSource } from './tileSource';
@@ -41,7 +41,7 @@ export function tileRequests(pane: TilePane, dpr: number, previous?: number, dir
   maxVisible = 96) {
   const { source, rect, view } = pane;
   const { width, height, maxLevel, tileSize } = source.info;
-  const scale = rasterTransform(view, pane.tw, pane.th, width, height, rect.w, rect.h, dpr);
+  const scale = paneRasterTransform(view, pane.tw, pane.th, width, height, rect, dpr);
   let level = tileLevel(Math.max(scale.x, scale.y) * dpr, maxLevel, previous);
   const left = -scale.ox / scale.x, top = -scale.oy / scale.y;
   const right = left + rect.w / scale.x, bottom = top + rect.h / scale.y;

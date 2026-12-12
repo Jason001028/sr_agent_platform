@@ -469,6 +469,127 @@ def test_registration_probe_validates_numbered_rpc_fields():
     assert _rpc_summary('LINE_OFF: 10 pixels', 7695, 7719)['status'] == 'incomplete'
 
 
+def test_rpc_preview_samples_requested_pan_window(scene, monkeypatch, tmp_path):
+    from contextlib import nullcontext
+    from io import BytesIO
+    from fastapi.testclient import TestClient
+    from backend.api.app import create_app
+    from backend.api.paths import scene_id_abs
+    from backend.services import mss_water, rpc_water_preview
+
+    calls = []
+
+    class Grid:
+        height = 22.5
+
+        def __init__(self, *args):
+            pass
+
+        def ReadAsArray(self, x, y, w, h, out_w, out_h):
+            calls.append((x, y, w, h, out_w, out_h))
+            return np.ones((out_h, out_w), dtype=np.uint8)
+
+    monkeypatch.setattr(rpc_water_preview, '_gdal', lambda: None)
+    monkeypatch.setattr(rpc_water_preview, '_raster_io', lambda *args: nullcontext())
+    monkeypatch.setattr(rpc_water_preview, 'RpcWaterGrid', Grid)
+    monkeypatch.setenv('SR_AGENT_DB', str(tmp_path / 'test.db'))
+    monkeypatch.setenv('SR_SLURM_FAKE', '1')
+    monkeypatch.setenv('SR_LLM_MOCK', '1')
+    output = tmp_path / 'cached-water'
+    output.mkdir()
+    (output / 'metadata.json').write_text(json.dumps({
+        'alignment': {'status': 'rpc_ready', 'width': 30, 'height': 40},
+    }), encoding='utf-8')
+    monkeypatch.setattr(mss_water, 'plan_pan_water', lambda pan: (('revision', output, scene), 0))
+
+    url = '/api/scenes/' + scene_id_abs(scene[0]) + '/mss-water/revision/rpc-window.png'
+    with TestClient(create_app()) as client:
+        response = client.get(url, params={'x': 11, 'y': 13, 'w': 11, 'h': 7, 'step': 4})
+        assert response.status_code == 200, response.text
+        assert client.get(url, params={'x': 0, 'y': 0, 'w': 8193, 'h': 7, 'step': 4}).status_code == 422
+        assert client.get(url, params={'x': 20, 'y': 13, 'w': 11, 'h': 7, 'step': 4}).status_code == 422
+    assert calls == [(11, 13, 11, 7, 3, 2)]
+    with Image.open(BytesIO(response.content)) as overlay:
+        assert overlay.size == (3, 2)
+
+
+def test_sc_preview_revision_changes_when_opencv_is_installed(scene, monkeypatch):
+    from backend.services import mss_water, sc_pan_registration
+
+    pan, mss, _ = scene
+    write_mss(mss)
+    original = mss_water.plan_water(pan)
+    reference = pan.with_name(pan.parent.name + '.tif')
+    reference.touch()
+    monkeypatch.setattr(mss_water, 'plan_water', lambda _: original)
+    monkeypatch.setattr(sc_pan_registration, 'requires_registration', lambda _: True)
+
+    def missing(distribution):
+        raise mss_water.PackageNotFoundError(distribution)
+
+    monkeypatch.setattr(mss_water, 'version', missing)
+    previous, _ = plan_pan_water(pan)
+    monkeypatch.setattr(mss_water, 'version', lambda _: '4.11.0.86')
+    installed, _ = plan_pan_water(pan)
+    assert previous[0] != installed[0]
+    assert previous[1] != installed[1]
+
+
+def test_deferred_whole_water_draw_deduplicates_and_reuses_selection(scene, monkeypatch, tmp_path):
+    from threading import Event
+    from time import monotonic, sleep
+    from fastapi.testclient import TestClient
+    from backend.api.app import create_app
+    from backend.api.paths import scene_id_abs
+    from backend.services import mss_water, water_auto_draw
+
+    pan = scene[0]
+    output = tmp_path / 'water-product'
+    output.mkdir()
+    source = {'pan': {'preview_revision': 'pan-revision'}}
+    plan = ('water-revision', output, scene, source, None)
+    started, finish = Event(), Event()
+    calls = []
+    selection = {'width': 8, 'height': 4, 'rows': [[0, 1], [], [], []], 'bounds': [0, 0, 1, 0], 'pixels': 2}
+
+    def clip(*args, **kwargs):
+        calls.append(kwargs['as_runs'])
+        started.set()
+        assert finish.wait(5)
+        return selection
+
+    monkeypatch.setenv('SR_AGENT_DB', str(tmp_path / 'test.db'))
+    monkeypatch.setenv('SR_SLURM_FAKE', '1')
+    monkeypatch.setenv('SR_LLM_MOCK', '1')
+    monkeypatch.setattr(mss_water, 'plan_pan_water', lambda _: (plan, 0))
+    monkeypatch.setattr(mss_water, 'generate_water',
+                        lambda *_: {'alignment': {'status': 'rpc_ready', 'width': 8, 'height': 4}})
+    monkeypatch.setattr(water_auto_draw, 'clip_product', clip)
+    url = '/api/scenes/' + scene_id_abs(pan) + '/mss-water/clip'
+    body = {'candidates': None, 'whole_scene': True, 'selection_format': 'pan-runs-v1',
+            'deferred': True, 'source_revision': 'pan-revision', 'radius': 0, 'adaptive': False}
+    with TestClient(create_app()) as client:
+        try:
+            assert client.post(url, json=body).status_code == 202
+            assert started.wait(5)
+            pending = client.post(url, json=body)
+            assert pending.status_code == 202
+            assert pending.headers['Retry-After'] == '2'
+        finally:
+            finish.set()
+        deadline = monotonic() + 5
+        response = client.post(url, json=body)
+        while response.status_code == 202 and monotonic() < deadline:
+            sleep(.01)
+            response = client.post(url, json=body)
+        assert response.status_code == 200, response.text
+        assert response.json()['selection'] == selection
+        assert response.json()['validation_asset'] == 'water.tif'
+        assert client.post(url, json=body).json() == response.json()
+        assert client.post(url, json={**body, 'source_revision': 'changed'}).json()['reason'] == 'source_changed'
+        assert calls == [True]
+
+
 def test_paired_rpc_supports_viewer_windows_and_water_only_clipping(scene, monkeypatch, tmp_path):
     pytest.importorskip('osgeo.gdal')
     from fastapi.testclient import TestClient
@@ -508,6 +629,11 @@ def test_paired_rpc_supports_viewer_windows_and_water_only_clipping(scene, monke
         assert response.status_code == 200, response.text
         with Image.open(BytesIO(response.content)) as detail:
             np.testing.assert_array_equal(np.asarray(detail), np.asarray(overview)[:2, 1:6])
+        response = client.get(url + '/rpc-window.png?x=57&y=61&w=14&h=14&step=2')
+        assert response.status_code == 200, response.text
+        with Image.open(BytesIO(response.content)) as detail:
+            np.testing.assert_array_equal(np.asarray(detail), np.asarray(overview)[62:75:2, 58:71:2])
+        assert client.get(url + '/rpc-window.png?x=0&y=0&w=4097&h=2&step=2').status_code == 422
         assert overview.getpixel((0, 0))[3] == 128
         assert overview.getpixel((64, 0))[3] == 0
         assert overview.getpixel((128, 0))[3] == 110

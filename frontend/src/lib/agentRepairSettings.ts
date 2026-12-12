@@ -28,7 +28,7 @@ export interface AgentRepairSettings {
   auto_play_preview: boolean;
 }
 export const AGENT_REPAIR_SETTINGS_KEY = 'sr.agent.repair-settings.v1';
-/** 岸线安全距离固定 16 PAN 像素：该项不再提供界面入口，旧 localStorage 值一律归一到 16。 */
+/** 岸线安全距离固定 16 PAN 像素（候选水域裁剪，旧 localStorage 值一律归一到 16）；整景水面直出按 P0 传 0，不做内缩。 */
 export const WATER_SAFETY_PX = 16;
 export const DEFAULT_AGENT_REPAIR_SETTINGS: AgentRepairSettings = {inspection_only:false,detection_method:'ssim',mask_draw_strategy:'balanced',tone_weight:true,skip_completed:true,require_mss_land:false,water_only:false,water_safety_px:WATER_SAFETY_PX,confirm_before_start:false,auto_approve_mask:true,auto_play_preview:true};
 export function normalizeAgentRepairSettings(value: Partial<AgentRepairSettings> = {}): AgentRepairSettings {

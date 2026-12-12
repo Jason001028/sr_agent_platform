@@ -198,9 +198,10 @@ def analyze_grid(body, resolve):
         try:
             result = image_diff.analyze_arrays(arrays[0][0], arrays[1][0], valid_a=arrays[0][1], valid_b=arrays[1][1],
             method=method, sensitivity=body.get("sensitivity", "standard"), threshold=body.get("threshold"),
-            min_area_px=body.get("minAreaPx", 64), open_kernel=body.get("openKernel", 3), close_kernel=body.get("closeKernel", 3),
+            min_area_px=body.get("minAreaPx", 64), open_kernel=body.get("openKernel", 5), close_kernel=body.get("closeKernel", 7),
             blur=body.get("blur", True), ssim_window=body.get("ssimWindow", 7), ssim_gaussian=body.get("ssimGaussian", False),
             source="source-grid", auto_mask=body.get("autoMask") is True,
+            debug_morphology=body.get("debugMorphology") is True,
             auto_mask_geometry_policy=body.get("autoMaskGeometryPolicy"),
             tone_priority=body.get('toneWeight') if type(body.get('toneWeight')) is bool else None,
             cancel_check=check,
@@ -259,8 +260,8 @@ def analyze_roi(body, resolve):
         raise image_diff.DiffError("原图精检需要 ROI")
     aw, ah = refs[0]["width"], refs[0]["height"]
     x0, y0, x1, y1 = source_roi(roi, aw, ah, max_edge=2048)
-    opening = image_diff._odd_kernel(body.get("openKernel", 3), 3, "开运算核")
-    closing = image_diff._odd_kernel(body.get("closeKernel", 3), 3, "闭运算核")
+    opening = image_diff._odd_kernel(body.get("openKernel", 5), 3, "开运算核")
+    closing = image_diff._odd_kernel(body.get("closeKernel", 7), 3, "闭运算核")
     halo = cfg.window + 2 + 2 * (opening + closing)
     context = (max(0, x0-halo), max(0, y0-halo), min(aw, x1+halo), min(ah, y1+halo))
     a, va, _, rect_a = image_diff.read_source_window(paths[0], *context, max_edge=4096)
@@ -279,12 +280,13 @@ def analyze_roi(body, resolve):
     crop = {"x": x0-rect_a[0], "y": y0-rect_a[1], "w": x1-x0, "h": y1-y0}
     result = image_diff.analyze_arrays(a, b, valid_a=va, valid_b=vb, method="smart", roi=crop,
         source="source-roi", auto_mask=body.get("autoMask") is True,
+        debug_morphology=body.get("debugMorphology") is True,
         auto_mask_geometry_policy=body.get("autoMaskGeometryPolicy"),
         smart_options=body.get("smartOptions"), reference_side=reference_side,
         scene_masks=load_scene_masks(body,resolve,refs,a.shape,window=rect_a),
         evidence_sink=body.get("_native_sink"),
         sensitivity=body.get("sensitivity", "standard"), threshold=body.get("threshold"),
-        min_area_px=body.get("minAreaPx", 64), open_kernel=body.get("openKernel", 3), close_kernel=body.get("closeKernel", 3),
+        min_area_px=body.get("minAreaPx", 64), open_kernel=body.get("openKernel", 5), close_kernel=body.get("closeKernel", 7),
         scale_a=(1., 1.), scale_b=(bw/aw, bh/ah))
     for side, spec, ref in zip(("A", "B"), specs, refs):
         result["image"+side] = {**spec, "sourceWidth": ref["width"], "sourceHeight": ref["height"],
@@ -371,7 +373,7 @@ def analyze_native_scan(body, resolve):
                     pooled_masks[name].ravel()[unique] = source_mask.ravel()[chosen] if source_mask is not None else False
             try:
                 analyze_roi({**body,"roi":{"x":left,"y":top,"w":tw,"h":th},
-                             "autoMask":False,"smartOptions":options,"_native_sink":collect},resolve)
+                             "autoMask":False,"debugMorphology":False,"smartOptions":options,"_native_sink":collect},resolve)
             except image_diff.DiffError as exc:
                 if "没有共同有效像素" not in str(exc): raise
                 for states in mask_states.values(): states.append("unverified-no-valid-pixels")
@@ -382,9 +384,10 @@ def analyze_native_scan(body, resolve):
     result=image_diff.analyze_arrays(pooled_target,pooled_reference,valid_a=pooled["validity"],valid_b=pooled["validity"],
         method="smart",reference_side=side,source="source-tiled",smart_options=options,smart_evidence=pooled,
         auto_mask=body.get("autoMask") is True,
+        debug_morphology=body.get("debugMorphology") is True,
         auto_mask_geometry_policy=body.get("autoMaskGeometryPolicy"),min_area_px=body.get("minAreaPx",64),
         threshold=body.get("threshold"),sensitivity=body.get("sensitivity","standard"),
-        open_kernel=body.get("openKernel",3),close_kernel=body.get("closeKernel",3),scale_a=(w/gw,h/gh))
+        open_kernel=body.get("openKernel",5),close_kernel=body.get("closeKernel",7),scale_a=(w/gw,h/gh))
     for key,spec,r in zip(("imageA","imageB"),specs,refs):
         result[key]={**spec,"sourceWidth":r["width"],"sourceHeight":r["height"],"gridWidth":gw,"gridHeight":gh}
     result["operation"]="difference-localization"

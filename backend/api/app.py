@@ -47,6 +47,7 @@ import logging
 import os
 import sqlite3
 import stat
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -56,7 +57,7 @@ from PIL import Image
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from backend.api import paths
@@ -328,14 +329,15 @@ def _diff_source_roi(body: dict, root: Optional[Path]) -> dict:
         threshold=body.get("threshold"),
         min_area_px=body.get("minAreaPx", image_diff.DEFAULT_MIN_AREA_PX),
         blur=bool(body.get("blur", True)),
-        open_kernel=body.get("openKernel", 3),
-        close_kernel=body.get("closeKernel", 3),
+        open_kernel=body.get("openKernel", 5),
+        close_kernel=body.get("closeKernel", 7),
         ssim_window=body.get("ssimWindow", 7),
         ssim_gaussian=bool(body.get("ssimGaussian", False)),
         source="source-roi",
         auto_mask=body.get("autoMask") is True,
         auto_mask_margin=body.get("autoMaskMargin", "standard"),
         auto_mask_geometry_policy=body.get("autoMaskGeometryPolicy"),
+        debug_morphology=body.get("debugMorphology") is True,
         tone_priority=body.get('toneWeight') if type(body.get('toneWeight')) is bool else None,
         cancel_check=body.get('_cancel_check'),
         geometry_budget=body.get('_geometry_budget'),
@@ -1538,6 +1540,7 @@ def create_app() -> FastAPI:
             await asyncio.gather(*(asyncio.shield(w) for w in tuple(app.state.chat_workers)))
         if pan_prepare is not None:
             await pan_prepare
+        await close_structured_corruption()
         await app.state.image_open.tiles.close()
         await app.state.heavy_work.close()
         app.state.store.close()
@@ -1563,6 +1566,9 @@ def create_app() -> FastAPI:
     app.state.heavy_work = HeavyWork()
     app.state.image_open = ImageOpen()
     app.include_router(image_open_router(app.state.image_open))
+    from backend.api.structured_corruption import install as install_structured_corruption
+    analyze_structured_corruption, close_structured_corruption = install_structured_corruption(
+        app, lambda scene_id: _diff_source_path(scene_id, root))
     app.state.chat_locks = {}                    # session_id → asyncio.Lock
     app.state.chat_workers = set()               # rounds may outlive an SSE connection
     app.state.subscribers = set()                # /api/queue/events 订阅者
@@ -1693,9 +1699,14 @@ def create_app() -> FastAPI:
             # 放到工作线程，避免阻塞事件循环与同一 worker 上的 SSE 请求。
             outcome = "failed"
             try:
+                if body.get("strategy") == "structured_corruption":
+                    mark_phase("structured_corruption")
+                    operation = analyze_structured_corruption(body, check_cancelled)
+                else:
+                    operation = app.state.heavy_work.run(_run, cancel_unobserved=True)
                 result = await until_disconnect(
                     request, asyncio.wait_for(
-                        app.state.heavy_work.run(_run, cancel_unobserved=True), timeout=120),
+                        operation, timeout=120),
                     cancelled.set)
                 outcome = "cancelled" if cancelled.is_set() else "completed"
                 return result
@@ -1704,6 +1715,8 @@ def create_app() -> FastAPI:
                 phase = phases[-1][0]
                 if phase == "queued":
                     detail = "等待分析资源超过 120 秒，请稍后重试"
+                elif phase == "structured_corruption":
+                    detail = "压缩块检测请求超过 120 秒，请缩小当前视野或稍后重试"
                 elif phase.startswith("preview_") or phase == "input":
                     detail = "读取影像时超时，请稍后重试"
                 else:
@@ -2411,10 +2424,14 @@ def create_app() -> FastAPI:
 
     @app.get("/api/scenes/{scene_id}/mss-water/{revision}/rpc-window.png")
     async def rpc_water_window(scene_id: str, revision: str, x: int = Query(ge=0), y: int = Query(ge=0),
-                               w: int = Query(ge=1, le=2048), h: int = Query(ge=1, le=2048)):
+                               w: int = Query(ge=1), h: int = Query(ge=1),
+                               step: int = Query(default=1, ge=1, le=32)):
         from backend.services.mss_water import WaterUnavailable
         from backend.services.pan_water_grid import GridUnavailable
         from backend.services.rpc_water_preview import render
+
+        if max(w, h) > 2048 * step:
+            raise HTTPException(422, 'RPC 预览窗口输出超过 2048 像素')
 
         def read_window():
             plan, _ = _water_plan(scene_id)
@@ -2428,14 +2445,15 @@ def create_app() -> FastAPI:
             size = alignment['width'], alignment['height']
             if x + w > size[0] or y + h > size[1]:
                 raise HTTPException(422, 'RPC 预览窗口超出 PAN 像素范围')
-            png, _ = render(pan, mss, output / 'water.tif', size, (x, y, w, h))
+            png, _ = render(pan, mss, output / 'water.tif', size, (x, y, w, h), step=step,
+                            registration=alignment.get('sc_registration'))
             if _water_plan(scene_id)[0][0] != revision:
                 raise HTTPException(404, 'RPC 预览版本已变更')
             return png
 
         try:
             png = await app.state.heavy_work.run(read_window, background=True,
-                                                key=('rpc-water-window', scene_id, revision, x, y, w, h))
+                                                 key=('rpc-water-window', scene_id, revision, x, y, w, h, step))
         except (GridUnavailable, WaterUnavailable, PathDeniedError, scene_resolve.SceneLookupError, OSError) as exc:
             raise HTTPException(404, 'RPC 预览窗口不可用') from exc
         return Response(png, media_type='image/png', headers={'Cache-Control': 'no-store'})
@@ -2529,6 +2547,8 @@ def create_app() -> FastAPI:
             raise HTTPException(404, 'MSS 陆地约束已改变')
         return Response(headers={'Cache-Control': 'no-store'})
 
+    whole_water_jobs = {}
+
     @app.post("/api/scenes/{scene_id}/mss-water/clip")
     async def clip_mss_water(scene_id: str, body: dict, request: Request):
         from backend.services.mss_water import WaterUnavailable, generate_water
@@ -2538,11 +2558,12 @@ def create_app() -> FastAPI:
         whole_scene = body.get('whole_scene') is True
         selection_format = body.get('selection_format')
         as_runs = whole_scene and selection_format == 'pan-runs-v1'
+        deferred = as_runs and body.get('deferred') is True
         if selection_format is not None and not as_runs:
             raise HTTPException(422, '水域选区格式无效')
         radius = body.get('radius')
         adaptive = body.get('adaptive')
-        if type(radius) is not int or not 1 <= radius <= 16 or type(adaptive) is not bool:
+        if type(radius) is not int or not 0 <= radius <= 16 or type(adaptive) is not bool:
             raise HTTPException(422, '水域裁剪参数无效')
         if whole_scene:
             if requested is not None:
@@ -2556,13 +2577,34 @@ def create_app() -> FastAPI:
                 raise WaterUnavailable('source_changed', 'PAN 版本已改变，请重新加载影像并分析')
             return plan, shoreline_radius
 
-        async def draw_water(check):
-            plan, shoreline_radius = await app.state.heavy_work.read(checked_plan)
-            water = await app.state.heavy_work.run(generate_water, plan, shoreline_radius,
-                                                   background=True, key=('mss-water', plan[0]),
-                                                   cancel_unobserved=True)
-            check()
+        async def draw_water(check, prepared=None, output=None):
+            # Stage timings are the only way to tell「生成水体产物」与「按网格裁剪」谁超时：
+            # 90 秒预算同时覆盖两段，客户端只看到一句「水陆裁剪超时」。
+            water_log = logging.getLogger('uvicorn.error.sr.water')
+            started = time.monotonic()
+            mode = 'whole' if as_runs else 'candidates'
+            water_log.info('water_clip scene=%s mode=%s candidates=%d radius=%d adaptive=%s stage=start',
+                           scene_id, mode, len(requested or []), radius, adaptive)
+            plan, shoreline_radius = prepared or await app.state.heavy_work.read(checked_plan)
+            cached = (plan[1] / 'metadata.json').is_file()
+            water_log.info('water_clip scene=%s stage=plan ms=%.0f cached=%s',
+                           scene_id, (time.monotonic() - started) * 1000, cached)
+            water_log.info('water_clip scene=%s stage=generate_start cached=%s', scene_id, cached)
+            generated = time.monotonic()
+            try:
+                water = await app.state.heavy_work.run(generate_water, plan, shoreline_radius,
+                                                       background=True, key=('mss-water', plan[0]),
+                                                       cancel_unobserved=True)
+                check()
+            except asyncio.TimeoutError as exc:
+                water_log.info('water_clip scene=%s stage=generate timeout', scene_id)
+                raise HTTPException(504, '水陆裁剪超时：生成水体产物超过 90 秒，请稍后重试') from exc
+            except asyncio.CancelledError:
+                water_log.info('water_clip scene=%s stage=generate cancelled', scene_id)
+                raise
             alignment = water['alignment']
+            water_log.info('water_clip scene=%s stage=generate ms=%.0f alignment=%s',
+                           scene_id, (time.monotonic() - generated) * 1000, alignment['status'])
             if alignment['status'] not in ('aligned', 'rpc_ready'):
                 raise WaterUnavailable('unaligned', alignment['detail'])
             if any(not (0 <= x < alignment['width'] and 0 <= y < alignment['height'])
@@ -2570,9 +2612,43 @@ def create_app() -> FastAPI:
                 raise HTTPException(422, '水域裁剪候选超出 PAN 原图范围')
             def clip_water():
                 check()
-                return clip_product(plan, alignment, requested, radius, adaptive, cancel_check=check, as_runs=as_runs)
+                started_clip = time.monotonic()
+                produced = clip_product(plan, alignment, requested, radius, adaptive,
+                                        cancel_check=check, as_runs=as_runs)
+                # 请求超时后栅格线程会继续跑完；这条日志用来记录真实裁剪耗时。
+                water_log.info('water_clip scene=%s stage=clip_done ms=%.0f output=%s',
+                               scene_id, (time.monotonic() - started_clip) * 1000,
+                               len(produced['rows']) if as_runs and produced else len(produced or ()))
+                if output is not None:
+                    current, _ = checked_plan()
+                    if current[0] != plan[0]:
+                        raise WaterUnavailable('source_changed', 'MSS 或 PAN 已改变，请重新自动绘制')
+                    response = {'status': 'ready', 'policy': POLICY, 'water_revision': plan[0],
+                                'validation_asset': 'water.tif' if alignment['status'] == 'rpc_ready' else 'pan-water.tif',
+                                'selection': produced}
+                    with tempfile.TemporaryDirectory(dir=output.parent) as scratch:
+                        staged = Path(scratch) / output.name
+                        with staged.open('w', encoding='utf-8') as stream:
+                            json.dump(response, stream, separators=(',', ':'))
+                        staged.replace(output)
+                    return None
+                return produced
 
-            result = await app.state.heavy_work.run(clip_water, cancel_unobserved=True)
+            clipped = time.monotonic()
+            try:
+                result = await app.state.heavy_work.run(clip_water, background=output is not None,
+                                                        cancel_unobserved=True)
+            except asyncio.TimeoutError as exc:
+                water_log.info('water_clip scene=%s stage=clip timeout', scene_id)
+                raise HTTPException(504, '水陆裁剪超时：水域矢量裁剪超过 90 秒，请缩小分析范围或减少候选区域') from exc
+            except asyncio.CancelledError:
+                water_log.info('water_clip scene=%s stage=clip cancelled', scene_id)
+                raise
+            if output is not None:
+                return
+            water_log.info('water_clip scene=%s stage=clip ms=%.0f output=%s',
+                           scene_id, (time.monotonic() - clipped) * 1000,
+                           len(result['rows']) if as_runs and result else len(result or ()))
             current, _ = await app.state.heavy_work.read(checked_plan)
             if current[0] != plan[0]:
                 raise WaterUnavailable('source_changed', 'MSS 或 PAN 已改变，请重新自动绘制')
@@ -2585,6 +2661,35 @@ def create_app() -> FastAPI:
                     'truncated': len(result) > MAX_POLYGONS}
 
         try:
+            if deferred:
+                prepared = await app.state.heavy_work.read(checked_plan)
+                plan, _ = prepared
+                output = plan[1] / f'whole-water-runs-v1-r{radius}.json'
+                if output.is_file():
+                    return FileResponse(output, media_type='application/json', headers={'Cache-Control': 'no-store'})
+                task = whole_water_jobs.get(output)
+                if task is not None and task.done():
+                    whole_water_jobs.pop(output)
+                    task.result()
+                    if output.is_file():
+                        return FileResponse(output, media_type='application/json', headers={'Cache-Control': 'no-store'})
+                    task = None
+                if task is None:
+                    for key, previous in list(whole_water_jobs.items()):
+                        if previous.done() and (previous.cancelled() or previous.exception() is None
+                                                or len(whole_water_jobs) >= app.state.heavy_work.limit):
+                            whole_water_jobs.pop(key)
+                    if len(whole_water_jobs) >= app.state.heavy_work.limit:
+                        raise HTTPException(503, '整景水域绘制队列已满，请稍后重试')
+
+                    def check_running():
+                        if app.state.heavy_work.closed:
+                            raise WaterUnavailable('service_stopping', '影像服务正在重启，请稍后重试')
+
+                    task = asyncio.create_task(draw_water(check_running, prepared, output))
+                    task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+                    whole_water_jobs[output] = task
+                return JSONResponse({'status': 'processing'}, status_code=202, headers={'Retry-After': '2'})
             return await _surface_clip(request, draw_water)
         except WaterUnavailable as exc:
             # 与陆地裁剪一致地回 reason，前端据 execution_profile 识别「缺少 Profile」。

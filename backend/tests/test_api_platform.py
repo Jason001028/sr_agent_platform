@@ -1914,21 +1914,30 @@ class TestMasks(PlatformBase):
 
         client = self.client()
         row, scene = self._scene_row(client)
-        Image.new("L", (60, 40), 100).save(scene)
+        Image.new("L", (60, 390), 100).save(scene)
         dims = scene_dims(scene, prefer_tiff=True)
         width, height = dims["W"], dims["H"]
         rows = [[] for _ in range(height)]
         rows[2] = [2, 3, 6, 7]
+        rows[-1] = [0, 0, width - 1, width - 1]
         body = {"scene_id": row["id"], "polygons": [], "W": width, "H": height,
                 "water_rows": rows, "water_source_revision": source_revision(scene),
                 "water_revision": "fixture-water"}
         with mock.patch("backend.services.mss_water.plan_pan_water", return_value=(("fixture-water",), 0)):
             stale = client.post("/api/masks", json={**body, "water_revision": "stale"})
             self.assertEqual(stale.status_code, 422, stale.text)
-            response = client.post("/api/masks", json=body)
+            with self.assertLogs("uvicorn.error.sr.water", level="INFO") as logs:
+                response = client.post("/api/masks", json=body)
         self.assertEqual(response.status_code, 200, response.text)
+        log, = logs.output
+        self.assertIn("water_mask_write status=200", log)
+        for stage in ("body_read", "json_parse", "wait", "source_check", "validate_rows",
+                      "rasterize", "compress", "tiff_io", "publish", "run", "total"):
+            self.assertRegex(log, rf"\b{stage}_ms=\d+\b")
+        self.assertIn(f"tiff_bytes={Path(response.json()['mask_path']).stat().st_size}", log)
         expected = np.zeros((height, width), np.uint8)
         expected[2, 2:4] = expected[2, 6:8] = 255
+        expected[-1, [0, -1]] = 255
         with Image.open(response.json()["mask_path"]) as mask:
             np.testing.assert_array_equal(np.asarray(mask), expected)
 

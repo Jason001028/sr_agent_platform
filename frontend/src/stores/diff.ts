@@ -18,7 +18,7 @@ import { materializePreviewPixels, useViewerStore } from './viewer';
 import { loadSrConfig } from '../lib/scene.js';
 import { apiDiffAnalyze, apiSceneSiblings } from '../lib/api.js';
 import {
-  ANALYSIS_MAX_EDGE, DEFAULT_ADVANCED, commonGrid, sampleGray, jointRange,
+  ANALYSIS_MAX_EDGE, DEFAULT_ADVANCED, REGION_RANK_AREA_EXPONENT, commonGrid, sampleGray, jointRange,
   quantizeToRgba, gridPointToThumb, gridRectToThumb, gridCoverageToThumb, gridRectToSource,
 } from '../lib/diffLocate';
 import type {
@@ -36,7 +36,8 @@ import { visibleThumbRect, sourceToMaskThumb, thumbToOrig } from '../lib/viewMat
 import type { OwnedPoly } from '../lib/maskHistory';
 import { agentRepairSettings, MASK_DRAW_LABELS, MASK_DRAW_LIMITS, type MaskDrawStrategy } from '../lib/agentRepairSettings';
 import { checkPanLand, checkPanWater, clipToPanLand, clipToPanWater } from '../lib/mssWater';
-import { messageGroupLabel, missingProfileDetail, missingWaterProfileMessage } from '../lib/messageCenter';
+import { messageGroupLabel, missingProfileDetail, missingWaterProfileMessage, morphologyStagesMessage } from '../lib/messageCenter';
+import { isDeveloperMode } from '../lib/developerMode';
 import { useMessageCenterStore } from './messageCenter';
 import type { AutoMaskPolygon } from '../lib/diffLocate';
 import type { ViewerRec } from './viewer';
@@ -330,11 +331,12 @@ export const useDiffStore = defineStore('diff', () => {
   const toneMap = shallowRef<ToneMapData | null>(null);
 
   const regions = computed(() => result.value?.regions ?? []);
-  /** 复核排序分 = 强度 × 亮度归因权重；关闭归因时就是后端 rankScore。 */
+  /** 复核排序分 = 后端 rankScore（强度 × 面积^0.65 × 场景优先级）× 亮度归因权重；
+   *  缺 rankScore 时按同一公式回退。 */
   function reviewScore(reg: DiffRegion): number {
     const base = Number.isFinite(reg.rankScore)
       ? reg.rankScore
-      : reg.meanDiff * Math.sqrt(Math.max(1, reg.areaPx));
+      : reg.meanDiff * Math.pow(Math.max(1, reg.areaPx), REGION_RANK_AREA_EXPONENT);
     return base * (toneWeight.value ? (reg.tone?.weight ?? 1) : 1);
   }
   /** 候选展示顺序：归因开启时按复核分降序，保持稳定排序（同分仍按原顺序）。 */
@@ -740,7 +742,7 @@ export const useDiffStore = defineStore('diff', () => {
     finishAuto?.(false); finishAuto = null;
   }
   /** 消息中心里的影像组身份：同组同缺项只留一条；拿不到组序号时退回目录末段。 */
-  function waterProfileGroup(rec: ViewerRec | null | undefined) {
+  function messageGroupFor(rec: ViewerRec | null | undefined) {
     const groupKey = rec?.sceneDir || rec?.lqPath || (rec ? `#${rec.id}` : 'current');
     const ordinal = rec ? viewer.sceneOrdinalOf?.(rec) ?? 0 : 0;
     return { groupKey, groupLabel: messageGroupLabel(groupKey, ordinal) };
@@ -753,6 +755,10 @@ export const useDiffStore = defineStore('diff', () => {
     return viewer.recs.find(r => [res.imageA.id, res.imageB.id].includes(r.id)
       && r.stageKind === 'input' && (!r.tourIdentity || r.tourIdentity.role === 'pan')) ?? null;
   });
+  function canSupplementStrongSsim(strategy: MaskDrawStrategy): boolean {
+    return strategy === 'fine' && !agentRepairSettings.value.water_only && !agentRepairSettings.value.require_mss_land;
+  }
+
   function autoDrawRefusal(regionIds?: string[]) {
     const res = result.value, auto = res?.autoMask, target = autoTarget.value;
     if (busy.value || autoPreparing.value || autoDrawing.value || viewer.merging) return '正在处理，请稍候';
@@ -787,10 +793,13 @@ export const useDiffStore = defineStore('diff', () => {
       || auto.analysis_size[1] !== res.analysisGrid.height) return '分析网格不一致，请重新分析';
     if (viewer.pendingPts?.length || viewer.pendingRect) return '请先完成或取消当前手绘草稿';
     const wanted = regionIds ?? selectedRegionIds.value;
-    if (!auto.polygons.length && auto.unprocessed_regions) return '候选尚未生成绘制轮廓，请缩小分析范围后重试';
-    if (!auto.polygons.length) return '本次分析没有检测到可绘制的候选';
+    const includeSupplemental = !regionIds && canSupplementStrongSsim(
+      inspectionDrawStrategy.value ?? agentRepairSettings.value.mask_draw_strategy);
+    if (!auto.polygons.length && !(includeSupplemental && auto.supplemental?.polygons.length)) {
+      return auto.unprocessed_regions ? '候选尚未生成绘制轮廓，请缩小分析范围后重试' : '本次分析没有检测到可绘制的候选';
+    }
     if (res.method === 'smart' && !wanted.length) return AUTO_DRAW_GUIDANCE.select;
-    const candidates = autoCandidates(wanted);
+    const candidates = autoCandidates(wanted, includeSupplemental);
     if (!candidates.length) {
       if (res.method === 'smart') return '所选候选没有可绘制的掩码，合并区域需勾选全部成员';
       if (auto.polygons.some(p => p.diagnostics.includes('source_export_budget'))) return '候选超出源像素栅格验证预算，请缩小分析范围';
@@ -802,12 +811,13 @@ export const useDiffStore = defineStore('diff', () => {
   }
   const autoDrawReason = computed(() => autoDrawRefusal());
 
-  function autoCandidates(wanted: string[]) {
+  function autoCandidates(wanted: string[], includeSupplemental = false) {
     const res = result.value, auto = res?.autoMask, target = autoTarget.value;
     if (!res || !auto || !target?.thumb) return [];
     const groupId = `${auto.analysis_id}:${target.id}:${auto.parameter_version}`;
     const polygons: OwnedPoly[] = [];
-    for (const p of auto.polygons) {
+    const sourcePolygons = includeSupplemental ? [...auto.polygons, ...(auto.supplemental?.polygons ?? [])] : auto.polygons;
+    for (const p of sourcePolygons) {
       if (res.method === 'smart') {
         if (!wanted.length || !p.candidate_ids?.length || !p.candidate_ids.every(id=>wanted.includes(id))) continue;
         if (p.candidate_ids.some(id=>res.regions.find(r=>r.id===id)?.maskEligible !== true)) continue;
@@ -879,7 +889,10 @@ export const useDiffStore = defineStore('diff', () => {
     if (refusal) { error.value = refusal; return false; }
     const waterOnly = agentRepairSettings.value.water_only;
     const landOnly = agentRepairSettings.value.require_mss_land && !waterOnly;
-    const directWater = waterOnly && !regionIds;
+    // 仅修复水面 = 整景水体栅格直接转成 water_rows 掩码。MSS 映射到 PAN 网格的水体
+    // 已经逐像素分类，不再按候选多边形矢量化、审批、再栅格化；regionIds 只影响
+    // 差异候选的显示，不改变水体范围。
+    const directWater = waterOnly;
     const requireReview = autoDrawApproval.value;
     const res = result.value, auto = res?.autoMask;
     const target = (directWater ? viewer.activeRec : autoTarget.value)!;
@@ -887,13 +900,14 @@ export const useDiffStore = defineStore('diff', () => {
     const analysisMatches = () => directWater || (result.value === res && !stale.value && currentKey() === key);
     const analysisId = auto?.analysis_id ?? '';
     const groupId = `${analysisId}:${target.id}:${auto?.parameter_version}`;
-    const candidates = directWater ? [] : autoCandidates(regionIds ?? selectedRegionIds.value);
     // Explicit region choices (quick add / smart candidate checkboxes) are
     // never narrowed; the strategy governs the whole-image「自动绘制」action.
     const explicit = !!regionIds || (res?.method === 'smart' && selectedRegionIds.value.length > 0);
     const strategy: MaskDrawStrategy = explicit ? 'fine'
       : inspectionDrawStrategy.value ?? agentRepairSettings.value.mask_draw_strategy;
-    const waterDistance = agentRepairSettings.value.water_safety_px;
+    const includeSupplemental = !explicit && canSupplementStrongSsim(strategy);
+    const supplementalIds = new Set((includeSupplemental ? auto?.supplemental?.polygons ?? [] : []).map(p => p.region_id));
+    const candidates = directWater ? [] : autoCandidates(regionIds ?? selectedRegionIds.value, includeSupplemental);
     const ordered = strategy === 'fine' ? candidates : rankedAutoCandidates(candidates, auto?.polygons ?? []);
     const ranked = landOnly || waterOnly ? ordered.slice(0, SURFACE_CLIP_CANDIDATE_LIMIT) : ordered;
     const surfaceOmitted = ordered.length - ranked.length;
@@ -945,7 +959,7 @@ export const useDiffStore = defineStore('diff', () => {
         const detail = missingProfileDetail(cause);
         if (detail) {
           messages.report(missingWaterProfileMessage({
-            ...waterProfileGroup(target), detail,
+            ...messageGroupFor(target), detail,
           }));
           inMessageCenter = true;
         }
@@ -957,7 +971,7 @@ export const useDiffStore = defineStore('diff', () => {
       if (epoch !== autoEpoch || !analysisMatches()
         || viewer.pendingPts?.length || viewer.pendingRect) return false;
       if (waterOnly || landOnly) {
-        autoDrawPhase.value = landOnly ? '裁剪陆地区域…' : '裁剪水域…';
+        autoDrawPhase.value = landOnly ? '裁剪陆地区域…' : '识别水体…';
         const thumb = target.thumb!;
         const controller = new AbortController();
         autoValidation = controller;
@@ -965,33 +979,35 @@ export const useDiffStore = defineStore('diff', () => {
           const cfg = loadSrConfig(), sceneId = target.sceneId!, sourceRev = target.srcRev!;
           const sourcePolygons = ranked.map(poly => poly.map(([x, y]) => thumbToOrig(x, y, target.W, target.H, thumb.width, thumb.height)));
           const adaptive = !directWater && auto?.parameter_version === 'adaptive-4to6-v1';
-          const clipped = landOnly ? await clipToPanLand(cfg, sceneId, sourceRev, sourcePolygons, adaptive, controller.signal)
-            : await clipToPanWater(cfg, sceneId, sourceRev, directWater ? null : sourcePolygons, waterDistance, adaptive, controller.signal);
+          const clipped = landOnly
+            ? await clipToPanLand(cfg, sceneId, sourceRev, sourcePolygons, adaptive, controller.signal)
+            // 仅修复水面：整景水体栅格直接转 water_rows，不再传候选多边形。
+            : await clipToPanWater(cfg, sceneId, sourceRev, null, 0, false, controller.signal, () => {
+              if (epoch === autoEpoch) autoDrawPhase.value = '正在生成整景水域选区…';
+            });
           if ('land_revision' in clipped) {
             validateSurface = signal => checkPanLand(cfg, sceneId, clipped.land_revision, signal);
           } else {
             validateSurface = signal => checkPanWater(cfg, sceneId, clipped.water_revision, signal, clipped.validation_asset);
-            if (directWater) {
-              if (epoch !== autoEpoch || viewer.activeId !== target.id || target.thumb !== thumb) return false;
-              const water = clipped.selection;
-              if (water === undefined) throw new Error('当前服务尚未提供整景水域选区，请更新服务后重试');
-              if (!water) throw new Error('整景未找到符合岸线保护距离的水域');
-              if (water.width !== target.W || water.height !== target.H || water.rows.length !== target.H) {
-                throw new Error('水域选区与 PAN 原图尺寸不一致');
-              }
-              autoDrawPhase.value = '复核影像…';
-              await validateFiles();
-              if (epoch !== autoEpoch || viewer.activeId !== target.id || pixelKey(target.id) !== pixels
-                || target.thumb !== thumb || viewer.pendingPts?.length || viewer.pendingRect) return false;
-              viewer.enterDraw();
-              const ok = viewer.setWaterSelection(target.id, {
-                ...water, sourceRevision: sourceRev, waterRevision: clipped.water_revision, radius: waterDistance,
-              });
-              if (!ok) throw new Error('水域选区未能写入，请重新自动绘制');
-              notice.value = '已生成整景安全水域选区，可一次撤销或重做。';
-              messages.showReceipt('已生成整景水域选区', 'water-selection');
-              return true;
+            if (epoch !== autoEpoch || viewer.activeId !== target.id || target.thumb !== thumb) return false;
+            const water = clipped.selection;
+            if (water === undefined) throw new Error('当前服务尚未提供整景水域选区，请更新服务后重试');
+            if (!water) throw new Error('整景未识别到水体');
+            if (water.width !== target.W || water.height !== target.H || water.rows.length !== target.H) {
+              throw new Error('水域选区与 PAN 原图尺寸不一致');
             }
+            autoDrawPhase.value = '复核影像…';
+            await validateFiles();
+            if (epoch !== autoEpoch || viewer.activeId !== target.id || pixelKey(target.id) !== pixels
+              || target.thumb !== thumb || viewer.pendingPts?.length || viewer.pendingRect) return false;
+            viewer.enterDraw();
+            const ok = viewer.setWaterSelection(target.id, {
+              ...water, sourceRevision: sourceRev, waterRevision: clipped.water_revision, radius: 0,
+            });
+            if (!ok) throw new Error('水域选区未能写入，请重新自动绘制');
+            notice.value = '已生成整景水域选区，可一次撤销或重做。';
+            messages.showReceipt('已生成整景水域选区', 'water-selection');
+            return true;
           }
           const eligible = [...new Set(clipped.polygons.map(p => p.candidate))].sort((a, b) => a - b);
           const eligiblePolygons = eligible.flatMap(index => ranked[index] ? [ranked[index]] : []);
@@ -1008,7 +1024,7 @@ export const useDiffStore = defineStore('diff', () => {
               const [sx, sy] = thumbToOrig(tx, ty, target.W, target.H, thumb.width, thumb.height);
               return sx !== x || sy !== y;
             })) return [];
-            poly.autoDiff = { ...origin, region_id: `${origin.region_id}:${landOnly ? 'land' : 'water'}:${index}`,
+            poly.autoDiff = { ...origin, region_id: `${origin.region_id}:land:${index}`,
               parameter_version: clipped.policy, initial_points: JSON.stringify(poly) };
             return [poly];
           });
@@ -1017,8 +1033,7 @@ export const useDiffStore = defineStore('diff', () => {
         }
         if (epoch !== autoEpoch || !analysisMatches() || target.thumb !== thumb
           || viewer.pendingPts?.length || viewer.pendingRect) return false;
-        if (!polygons.length) throw new Error(landOnly ? '经 MSS 校验，候选中没有可绘制的陆地区域'
-          : '候选与安全水域求交后，没有满足面积和轮廓要求的可绘制区域');
+        if (!polygons.length) throw new Error('经 MSS 校验，候选中没有可绘制的陆地区域');
       }
       autoDrawPhase.value = '定位绘制区域…';
       autoActivating = true;
@@ -1067,7 +1082,8 @@ export const useDiffStore = defineStore('diff', () => {
           return false;
         }
         if (epoch !== autoEpoch) return false;
-        const skipped = res?.method === 'smart' ? 0 : (auto?.polygons.length ?? 0) - candidates.length;
+        const skipped = res?.method === 'smart' ? 0
+          : (auto?.polygons.length ?? 0) + supplementalIds.size - candidates.length;
         if (ok) {
           resultVisible.value = false;
           const summary = requireReview
@@ -1075,11 +1091,13 @@ export const useDiffStore = defineStore('diff', () => {
             : `自动绘制完成：已加入 ${accepted.length} 个区域`;
           const strategyNote = strategySkipped
             ? `；其余 ${strategySkipped} 个按${MASK_DRAW_LABELS[strategy]}策略未绘制` : '';
+          const supplementalCount = accepted.filter(p => supplementalIds.has(p.autoDiff!.region_id)).length;
+          const supplementalNote = supplementalCount ? `，其中强差异补画 ${supplementalCount} 个` : '';
           const budgetOmitted = auto?.unprocessed_regions ?? 0;
           const budgetNote = (budgetOmitted ? `；${budgetOmitted} 个检测区域超出几何处理预算` : '')
             + (surfaceOmitted ? `；${surfaceOmitted} 个多边形超出水陆裁剪预算` : '');
-          notice.value = `${landOnly ? '已应用 MSS 陆地约束。' : ''}${summary}${skipped ? `；${skipped} 个因覆盖或坐标冲突未绘制` : ''}${strategyNote}${budgetNote}；通过区域已转为可编辑掩码，可整批撤销 / 重做。`;
-          messages.showReceipt(accepted.length ? `已将 ${accepted.length} 个区域加入可编辑掩码` : summary, 'auto-draw');
+          notice.value = `${landOnly ? '已应用 MSS 陆地约束。' : ''}${summary}${supplementalNote}${skipped ? `；${skipped} 个因覆盖或坐标冲突未绘制` : ''}${strategyNote}${budgetNote}；通过区域已转为可编辑掩码，可整批撤销 / 重做。`;
+          messages.showReceipt(accepted.length ? `已将 ${accepted.length} 个区域加入可编辑掩码${supplementalNote}` : summary, 'auto-draw');
         } else {
           notice.value = '';
           reportAutoDrawError(new Error('本批掩码未能写入，请重新开始自动绘制'));
@@ -1585,7 +1603,10 @@ export const useDiffStore = defineStore('diff', () => {
       };
       const req: DiffRequest = {
         precision: workbench ? 'workbench-ssim' : undefined,
+        supplementStrongSsim: workbench && canSupplementStrongSsim(
+          options?.inspectionDrawStrategy ?? agentRepairSettings.value.mask_draw_strategy) || undefined,
         autoMask: true,
+        debugMorphology: isDeveloperMode(),
         autoMaskGeometryPolicy: 'adaptive-4to6-v1',
         autoMaskGrid: { width: plan.width, height: plan.height, x: scopeRect.x, y: scopeRect.y },
         method: method.value,
@@ -1658,7 +1679,7 @@ export const useDiffStore = defineStore('diff', () => {
       threshold:advanced.value.threshold ?? undefined, openKernel:advanced.value.openKernel, closeKernel:advanced.value.closeKernel,
       blur:advanced.value.blur, ssimWindow:advanced.value.ssimWindow, ssimGaussian:advanced.value.ssimGaussian,
       smartOptions:{...smartOptions.value}, referenceSide:(a.tourIdentity?.role ?? roleOf(a)) === 'nosr' ? 'A' : 'B',
-      maxEdge:ANALYSIS_MAX_EDGE, autoMask:true, autoMaskGeometryPolicy:'adaptive-4to6-v1', image_a:spec(a), image_b:spec(b), precision:smartPrecision.value,
+      maxEdge:ANALYSIS_MAX_EDGE, autoMask:true, debugMorphology:isDeveloperMode(), autoMaskGeometryPolicy:'adaptive-4to6-v1', image_a:spec(a), image_b:spec(b), precision:smartPrecision.value,
       compare:parallelCompare.value, toneWeight:parallelCompare.value ? toneWeight.value : undefined};
   }
 
@@ -1917,6 +1938,7 @@ export const useDiffStore = defineStore('diff', () => {
         maxEdge: MAX_CANVAS_EDGE,
         precision: 'source-roi',
         autoMask: true,
+        debugMorphology: isDeveloperMode(),
         autoMaskGeometryPolicy: 'adaptive-4to6-v1',
         toneWeight: method.value === 'ssim' ? toneWeight.value : undefined,
         roi,
@@ -2176,6 +2198,14 @@ export const useDiffStore = defineStore('diff', () => {
     }
   }, {flush:'sync'});
   watch(result, () => { selectedRegionIds.value = []; }, {flush:'sync'});
+  /* 开发者模式：把形态学阶段计数投递到消息中心卡片，不弹中央提示。 */
+  watch(result, res => {
+    const stages = res?.morphologyStages;
+    if (!stages || !isDeveloperMode()) return;
+    const rec = viewer.recs.find(r => r.id === res.imageA.id) ?? viewer.activeRec;
+    const { groupKey, groupLabel } = messageGroupFor(rec);
+    messages.report(morphologyStagesMessage({ groupKey, groupLabel, stages }));
+  }, { flush: 'post' });
   watch(comparisonSignature, () => {
     if (comparisonKey.value && comparisonKey.value !== comparisonSignature()) clearComparison();
   }, {flush:'sync'});

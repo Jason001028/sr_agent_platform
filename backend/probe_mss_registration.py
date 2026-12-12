@@ -118,12 +118,15 @@ def _describe(source, tifffile):
 
 
 def inspect_registration(pan_path):
+    from backend.services import sc_pan_registration as sc
+    from backend.services.pan_water_grid import GridUnavailable
+
     pan, mss, xml, satellite, sensor = mss_water.resolve_mss(pan_path)
     tifffile = mss_water.require_tifffile()
     pan_info, pan_grid = _describe(pan, tifffile)
     mss_info, mss_grid = _describe(mss, tifffile)
     matches = pan_grid is not None and pan_grid == mss_grid and all(map(math.isfinite, pan_grid[2]))
-    return {
+    report = {
         "satellite": satellite, "sensor": sensor, "mss_xml": xml.name,
         "pan": pan_info, "mss": mss_info,
         "embedded_grids_match": matches,
@@ -131,6 +134,12 @@ def inspect_registration(pan_path):
             matches and pan_info["bands"] == 1 and not pan_info["sidecars"] and not mss_info["sidecars"]
         ),
     }
+    if sc.requires_registration(pan):
+        try:
+            report['sc_pan'], _ = _describe(sc.reference_path(pan), tifffile)
+        except GridUnavailable as exc:
+            report['sc_pan_error'] = str(exc)
+    return report
 
 
 def _whole_scene_rpc_path(source):
@@ -200,9 +209,13 @@ def _inverse_rpc(rpc, pixel, height):
 
 
 def rpc_sweep(pan_path, heights):
+    from backend.services import sc_pan_registration as sc
+
     if not 2 <= len(heights) <= 9 or not all(map(math.isfinite, heights)):
         raise ValueError("Provide 2-9 finite diagnostic heights")
     pan, mss, _, _, _ = mss_water.resolve_mss(pan_path)
+    if sc.requires_registration(pan):
+        pan = sc.reference_path(pan)
     pan_rpc, mss_rpc = _whole_scene_rpc(pan), _whole_scene_rpc(mss)
     tifffile = mss_water.require_tifffile()
     with tifffile.TiffFile(pan) as tif:
@@ -236,11 +249,22 @@ def rpc_sweep(pan_path, heights):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pan", help="PAN TIFF path on the production array")
-    parser.add_argument("--heights", type=float, nargs="+", help="Run RPC diagnostics at these assumed heights in metres")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--heights", type=float, nargs="+", help="Run RPC diagnostics at these assumed heights in metres")
+    mode.add_argument("--register-sc", action="store_true", help="Report held-out residuals for the same-scene PAN pair")
     args = parser.parse_args()
     try:
         source = Path(to_posix_array_path(args.pan))
-        report = rpc_sweep(source, args.heights) if args.heights else inspect_registration(source)
+        if args.register_sc:
+            from backend.services import sc_pan_registration as sc
+            from backend.services.rpc_water_preview import load_registration
+            pan, *_ = mss_water.resolve_mss(source)
+            if not sc.requires_registration(pan):
+                raise ValueError('--register-sc requires a pre-SC GF07 PAN TIFF')
+            cache_root = mss_water.plan_water(pan)[1].parent
+            report = load_registration(pan, cache_root, require_verified=False)
+        else:
+            report = rpc_sweep(source, args.heights) if args.heights else inspect_registration(source)
         print(json.dumps(report, indent=2, ensure_ascii=True, default=str))
     except (PathDeniedError, OSError, ValueError, RuntimeError, IndexError) as exc:
         parser.exit(1, f"{type(exc).__name__}: {exc}\n")

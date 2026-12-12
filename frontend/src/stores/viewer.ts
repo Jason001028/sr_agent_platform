@@ -32,12 +32,13 @@ import type { Poly, Pt, WaterSelection } from '../lib/maskgen.js';
 import { MaskHistory, replaceAutoGroup } from '../lib/maskHistory';
 import type { OwnedPoly } from '../lib/maskHistory';
 import {
-  floodSelect, fillRegionHoles, traceContour, simplifyPoly,
-  mergeConnectedAsync, mergeOverlappingMasks, sameMaskCoverage, buildTiff, buildMaskTxt,
+  rowIntervals,
+  mergeOverlappingMasks, sameMaskCoverage, buildTiff, buildMaskTxt,
 } from '../lib/maskgen.js';
-import { fitView, locateView, wheelZoom, hitRoi, thumbToSource, sourceToMaskThumb, clampSourcePixel, origToThumb, thumbToDisplaySource, visibleThumbRect,
+import { runNativeWand } from '../lib/wandWorker';
+import { fitView, locateView, wheelZoom, sourcePixelAt, thumbToSource, sourceToMaskThumb, clampSourcePixel, origToThumb, thumbToDisplaySource, visibleThumbRect,
   clampSplitRatio, splitRects, paneAtX, wheelZoomBoth, panBoth,
-  remapViewForImage, easeOutCubic, lerpView, nativePreviewScale } from '../lib/viewMath.js';
+  remapViewForImage, easeOutCubic, lerpView, nativePreviewScale, nearestVisiblePolygonPoint } from '../lib/viewMath.js';
 import type { ViewState, Rect, PaneRect } from '../lib/viewMath.js';
 import { planShot, drawShot } from '../lib/chatShot.js';
 import type { ChatShot } from '../lib/chatShot.js';
@@ -72,7 +73,7 @@ import {
   apiGetSettings, apiSaveSettings,
   apiSceneCardStatus, forgetScenePreviewBlobs,
 } from '../lib/api.js';
-import type { FineTuneDraft, FineTuneOpenTarget, FineTuneParams, FineTuneRevision, FineTuneTarget } from '../lib/fineTune';
+import type { FineTuneBlock, FineTuneDraft, FineTuneOpenTarget, FineTuneParams, FineTuneRevision, FineTuneTarget } from '../lib/fineTune';
 import { fineTuneCompare as fetchFineTunePair, fineTuneCompareDisplay, FineTuneRequestError, writeFineTune, type FineTuneCompareVersion } from '../lib/fineTune';
 import type { RepairCompensationBounds, RepairCompensationKey, RepairCompensationSettings, SceneResolveResult, SceneSibling, SceneSiblings } from '../lib/api.js';
 import { classifyImages, imageKindOf, isZeroLengthImageFile,
@@ -83,7 +84,7 @@ import { LoadControl, isLoadAbort } from '../lib/loadControl';
 import { decodeLocalFile } from '../lib/localDecodeWorker';
 import { createPreviewAsset, uploadPreviewFile, fetchAssetTile, fetchAssetTileStats, fetchPreviewAsset, ImageOpenError, waitPicker } from '../lib/imageOpen';
 import { bootstrapTileLevel, openTileSource, overviewDiv, retryableTileRead, tileDisplayKey, TILE_OVERVIEW_EDGE,
-  unavailableTiles, withTileDisplay } from '../lib/tileSource';
+  unavailableTiles, withTileDisplay, readNativeDnWindow } from '../lib/tileSource';
 import type { TileSource } from '../lib/tileSource';
 import { withRequestDeadline } from '../lib/signals';
 import type { PreviewAsset } from '../lib/imageOpen';
@@ -108,7 +109,7 @@ import { downloadBlob } from '../lib/saver.js';
 import { useQueueStore, pathLeafOf, defaultForm, formToSubmit, normDir } from './queue.js';
 import { isAutoSubmissionEnabled, saveAutoSubmission } from '../lib/autoSubmission';
 import {
-  messageGroupLabel, missingMaskMessage, missingSceneMessage, unlinkedImageMessage,
+  messageGroupLabel, missingMaskMessage, missingMaskMessageId, missingSceneMessage, unlinkedImageMessage, wandTooComplexMessage,
 } from '../lib/messageCenter';
 import { useMessageCenterStore } from './messageCenter';
 import router from '../router/index.js';
@@ -2234,6 +2235,10 @@ export const useViewerStore = defineStore('viewer', () => {
     return { groupKey, groupLabel: messageGroupLabel(groupKey, ordinal) };
   }
 
+  watch(() => [activeRec.value, activeRec.value?.maskRois?.length] as const, ([rec, count]) => {
+    if (rec && count) messages.dismiss(missingMaskMessageId(messageGroupFor(rec).groupKey));
+  });
+
   /* ---------------- 点亮（右侧清单行 → 左侧卡片） ---------------- */
 
   /** 被「点亮」的卡片 id（《待修复清单》里点中某一行时落下来的那一景）。
@@ -4158,10 +4163,10 @@ export const useViewerStore = defineStore('viewer', () => {
       && panes.value.some(p => p.rec?.id === id);
   }
 
-  function fineTuneImage() {
+  function fineTuneImage(allowDrawing = false) {
     const rec = activeRec.value;
     if (!rec?.thumb || !rec.sceneId || !rec.srcRev || rec.previewOnly
-        || rec.stageKind === 'nosr' || rec.stageKind === 'mask' || drawMode.value) return null;
+        || rec.stageKind === 'nosr' || rec.stageKind === 'mask' || (!allowDrawing && drawMode.value)) return null;
     return { rec, thumb: rec.thumb, scene_id: rec.sceneId, revision: rec.srcRev };
   }
 
@@ -4182,8 +4187,8 @@ export const useViewerStore = defineStore('viewer', () => {
     return { id: rec.id, scene_id, revision, center: clampSourcePixel(anchor, rec.W, rec.H) };
   }
 
-  function fineTuneTarget(): FineTuneTarget | null {
-    const image = fineTuneImage();
+  function fineTuneTarget(allowDrawing = false): FineTuneTarget | null {
+    const image = fineTuneImage(allowDrawing);
     if (!image) return null;
     const { rec, thumb, scene_id, revision } = image;
     const { w, h } = activePaneRect();
@@ -4202,6 +4207,41 @@ export const useViewerStore = defineStore('viewer', () => {
       polygon: selected?.length && !selected.water ? maskExportPoints(rec, selected) : undefined };
   }
 
+  function compressionBlockSelection(detected: [number, number, number, number][] = []): {
+    target?: FineTuneOpenTarget;
+    blocks?: FineTuneBlock[];
+    reason?: string;
+  } {
+    const rec = activeRec.value;
+    if (!rec?.sceneId || !rec.srcRev || rec.previewOnly) return { reason: '请关联服务端可修复的 PAN 原图' };
+    if ((rec.tourIdentity && rec.tourIdentity.role !== 'pan') || rec.stageKind === 'nosr' || rec.stageKind === 'mask') {
+      return { reason: '请切换到 PAN 本体' };
+    }
+    if (pendingPts.value?.length || pendingRect.value || merging.value) return { reason: '请先完成当前掩码编辑' };
+    if (!rec.maskRois?.length && !detected.length) return { reason: '请在当前 PAN 上检测压缩块或绘制局部掩码' };
+    const target = fineTuneTarget(true);
+    if (!target) return { reason: '请将 PAN 原图移入当前视野' };
+    const polygons = (rec.maskRois ?? []).filter(roi => !roi.water && roi.length >= 3 && roi.length <= 512)
+      .map(roi => maskExportPoints(rec, roi));
+    for (const [left, top, w, h] of detected) {
+      const right = left + w - 1, bottom = top + h - 1;
+      polygons.push([[left, top], [right, top], [right, bottom], [left, bottom]]);
+    }
+    if (!polygons.length) return { reason: '请选择 3–512 个顶点的矩形或多边形掩码' };
+    const visible = new Map<string, { block: FineTuneBlock; distance: number }>();
+    for (const polygon of polygons) {
+      const hit = nearestVisiblePolygonPoint(polygon, target.viewport, target.center);
+      if (!hit) continue;
+      const key = polygon.map(p => p.join(',')).sort().join(';');
+      if (visible.has(key)) continue;
+      visible.set(key, { block: { polygon, center: clampSourcePixel(hit.point, rec.W, rec.H) }, distance: hit.distance });
+    }
+    const blocks = [...visible.values()].sort((a, b) => a.distance - b.distance).map(item => item.block);
+    if (!blocks.length) return { reason: '当前视野没有可修复的掩码，请移动视野' };
+    return { target: { id: target.id, scene_id: target.scene_id, revision: target.revision,
+      ...blocks[0], compression_block: true }, blocks };
+  }
+
   const fineTunePublication = ref({ busy: false, refreshing: false, error: '' });
   const requestedFineTuneDraft = shallowRef<FineTuneDraft>();
   function canPreviewFineTuneDraft(draft: FineTuneDraft): boolean {
@@ -4210,12 +4250,12 @@ export const useViewerStore = defineStore('viewer', () => {
       && rec.sceneId === draft.scene_id && rec.srcRev === draft.revision;
   }
   const lastFineTunePublication = shallowRef<{ id: number; revision: FineTuneRevision }>();
-  async function publishFineTune(id: number, token: string, params?: FineTuneParams): Promise<boolean> {
+  async function publishFineTune(id: number, token: string, params?: FineTuneParams, blocks?: FineTuneBlock[]): Promise<boolean> {
     if (fineTunePublication.value.busy) return false;
     fineTunePublication.value = { busy: true, refreshing: false, error: '' };
-    const label = params ? '微调已应用' : '已撤销微调';
+    const label = blocks ? '已应用选中块的微调' : params ? '微调已应用' : '已撤销微调';
     try {
-      const result = await writeFineTune(token, params);
+      const result = blocks ? await writeFineTune(token, params, blocks) : await writeFineTune(token, params);
       lastFineTunePublication.value = { id, revision: result };
       fineTunePublication.value.refreshing = true;
       let displayed = false;
@@ -5787,6 +5827,7 @@ export const useViewerStore = defineStore('viewer', () => {
   }
 
   function exitDraw() {
+    wandRead?.abort();
     drawMode.value = false;
     pendingRect.value = null; pendingPts.value = null; hoverPt.value = null;
     hoverRoi.value = -1; flashRoi.value = -1;
@@ -5794,6 +5835,7 @@ export const useViewerStore = defineStore('viewer', () => {
   }
 
   function setDrawTool(tool: DrawTool) {
+    if (tool !== drawTool.value) wandRead?.abort();
     drawTool.value = tool;
     if (tool === 'rect') { pendingPts.value = null; pendingRect.value = null; }
     else if (tool === 'polygon') { pendingRect.value = null; }
@@ -5844,6 +5886,7 @@ export const useViewerStore = defineStore('viewer', () => {
   }
 
   function clearRois() {
+    wandRead?.abort();
     const rec = activeRec.value;
     if (rec) changeMasks(rec, []);
     pendingPts.value = null; pendingRect.value = null; hoverPt.value = null;
@@ -5858,22 +5901,24 @@ export const useViewerStore = defineStore('viewer', () => {
     const rois = getRois();
     const vectors = rois.filter(p => !p.water);
     if (vectors.length < 2) { showToast('少于 2 个多边形区域，无需合并'); return; }
-    const tw = rec.thumb.width, th = rec.thumb.height;
     const before = rois.length;
     const owner = rec;   // 捕获：合并期间切图则丢弃结果（同步耗时大，防止写到别的图上）
     merging.value = true;
-    showMask('正在合并重叠（缩略图 ' + tw + '×' + th + '，' + before + ' 个区域）…', '准备中…', true);
+    showMask('正在合并重叠（' + before + ' 个区域）…', '正在核对原图像素覆盖…', true);
     const mergeOverlay = overlay.value;
     try {
-      const merged = await mergeConnectedAsync(vectors, tw, th, {
-        onPhase: (phase) => { mergeOverlay.sub = phase + '…'; },
-        onProgress: (fraction) => {
-          if (overlay.value === mergeOverlay) updateProgressUI(fraction * 0.98, mergeOverlay.sub);
-        },
-      });
-      if (activeId.value !== owner.id || overlay.value !== mergeOverlay || owner.maskRois !== rois) return;
-      if (!merged.length) { showErr('合并失败：没有可保留的区域'); return; }
-      changeMasks(owner, [...merged, ...rois.filter(p => p.water)]);
+      const revision = owner.srcRev;
+      const current = () => activeId.value === owner.id && overlay.value === mergeOverlay
+        && owner.maskRois === rois && owner.srcRev === revision;
+      const sources = vectors.map(poly => maskExportPoints(owner, poly));
+      const merged = await mergeOverlappingMasks(sources, owner.W, owner.H,
+        (original, outlines) => sameMaskCoverage(owner.W, owner.H, original, outlines,
+          adaptiveMaskIndices(original), current), current);
+      if (!current()) return;
+      if (merged.length === sources.length) { showToast('没有可保持原图像素覆盖的合并'); return; }
+      const previews = new Map(sources.map((source, i) => [source, vectors[i]]));
+      changeMasks(owner, [...merged.map(poly => previews.get(poly) ?? maskOnPreview(owner, poly)),
+        ...rois.filter(p => p.water)]);
       refreshRoiStats();                          // 合并重建对象 → 旧选择失效即清
       pendingPts.value = null; pendingRect.value = null;
       hoverRoi.value = -1; flashRoi.value = -1;
@@ -5895,10 +5940,10 @@ export const useViewerStore = defineStore('viewer', () => {
   }
 
   /** delClick：捕获 owner，200ms 红闪后按对象身份再定位删除（闪烁期间切图/撤销不误删） */
-  function delClick(tx: number, ty: number) {
+  function delClick(tx: number, ty: number, sourcePoint?: Pt) {
     const rec = activeRec.value;
     if (!rec) return;
-    const idx = hitMask(tx, ty, rec);
+    const idx = hitMask(tx, ty, rec, sourcePoint);
     if (idx < 0) return;
     const rois = getRois();
     if (idx >= rois.length) return;
@@ -5918,50 +5963,132 @@ export const useViewerStore = defineStore('viewer', () => {
     }, 200);
   }
 
-  function hitMask(tx: number, ty: number, rec: ViewerRec): number {
-    if (!rec.thumb || tx < 0 || ty < 0 || tx >= rec.thumb.width || ty >= rec.thumb.height) return -1;
-    const [x, y] = clampSourcePixel(thumbToSource(tx, ty, rec.W, rec.H,
-      rec.thumb.width, rec.thumb.height), rec.W, rec.H);
+  function hitMask(tx: number, ty: number, rec: ViewerRec, sourcePoint?: Pt): number {
+    if (!rec.thumb) return -1;
+    const pixel = sourcePixelAt(sourcePoint ?? thumbToDisplaySource(tx, ty, rec.thumb.width, rec.thumb.height, rec.W, rec.H),
+      rec.W, rec.H);
+    if (!pixel) return -1;
+    const [x, y] = pixel;
     return (rec.maskRois ?? []).findIndex(poly => {
-      if (!poly.water) return hitRoi(tx, ty, [poly]) >= 0;
-      const row = poly.water.rows[y];
-      for (let i = 0; row && i < row.length && row[i] <= x; i += 2) {
-        if (x <= row[i + 1]) return true;
-      }
-      return false;
+      if (poly.water && poly.water.sourceRevision !== rec.srcRev) return false;
+      return rowIntervals([poly.water ? poly : maskExportPoints(rec, poly)], y,
+        adaptiveMaskIndices([poly])).some(([left, right]) => left <= x && x <= right);
     });
   }
 
-  /** 魔棒选区：预览图 RGBA 颜色容差连通生长 → 洞填充 → Moore 外轮廓 → RDP 简化 → 缩略图坐标 ROI */
-  function wandSelect(sx: number, sy: number) {
+  let wandRead: AbortController | undefined;
+  watch(wandTol, () => wandRead?.abort(), { flush: 'sync' });
+
+  /** Segment a native pixel window and commit its verified geometry as one undo step. */
+  async function wandSelect(tx: number, ty: number, sourcePoint?: Pt) {
     const rec = activeRec.value;
-    if (!rec || !rec.thumb) { showErr('魔棒不可用'); return; }
+    if (!rec?.thumb) { showErr('魔棒不可用'); return; }
     const thumb = rec.thumb as unknown as HTMLCanvasElement;
-    const tw = thumb.width, th = thumb.height;
-    if (sx < 0 || sy < 0 || sx >= tw || sy >= th) return;
-    const x0 = Math.max(0, Math.min(tw - WAND_WIN, sx - (WAND_WIN >> 1)));
-    const y0 = Math.max(0, Math.min(th - WAND_WIN, sy - (WAND_WIN >> 1)));
-    const w = Math.min(WAND_WIN, tw - x0), h = Math.min(WAND_WIN, th - y0);
-    const img = thumb.getContext('2d')!.getImageData(x0, y0, w, h);
-    let tol = wandTol.value;
-    if (!isFinite(tol)) tol = 20;
-    tol = Math.max(0, Math.min(255, tol));
-    const sel = floodSelect(w, h, img.data, sx - x0, sy - y0, tol, WAND_EDGE);
-    // 加 1px 背景外框：洞填充与外轮廓追踪都要求区域四周有背景，避免贴边选区开口
-    const pw = w + 2, ph = h + 2;
-    let pm: Uint8Array = new Uint8Array(pw * ph);
-    for (let yy = 0; yy < h; yy++) {
-      for (let xx = 0; xx < w; xx++) pm[(yy + 1) * pw + (xx + 1)] = sel[yy * w + xx];
+    const { W, H } = rec;
+    const sourceAtClick = sourcePoint ?? thumbToDisplaySource(tx, ty, thumb.width, thumb.height, W, H);
+    const seed = sourcePixelAt(sourceAtClick, W, H);
+    if (!seed) return;
+    const [sx, sy] = seed;
+    const w = Math.min(WAND_WIN, W), h = Math.min(WAND_WIN, H);
+    const x0 = Math.max(0, Math.min(W - w, sx - (WAND_WIN >> 1)));
+    const y0 = Math.max(0, Math.min(H - h, sy - (WAND_WIN >> 1)));
+    const revision = rec.srcRev;
+    const mode = drawMode.value, tool = drawTool.value;
+    const tol = isFinite(wandTol.value) ? Math.max(0, Math.min(255, wandTol.value)) : 20;
+    const openEdges = { left: x0 > 0, top: y0 > 0, right: x0 + w < W, bottom: y0 + h < H };
+    const viewport = {
+      ...view.value, devicePixelRatio: window.devicePixelRatio || 1,
+      backingDpr: Math.min(window.devicePixelRatio || 1, 2),
+      pane: split.value ? activeSide.value : null,
+      previewSize: [thumb.width, thumb.height], displayLod: renderedLod.value || null,
+    };
+    wandRead?.abort();
+    const request = new AbortController();
+    wandRead = request;
+    const current = () => !request.signal.aborted && activeRec.value === rec && canDrawOn(rec)
+      && rec.W === W && rec.H === H && rec.srcRev === revision
+      && drawMode.value === mode && drawTool.value === tool;
+    let dn: ArrayLike<number>;
+    let reader: 'local-tiff' | 'raw-window' | 'native-raster';
+    let noData: number | string | null | undefined;
+    let result: Awaited<ReturnType<typeof runNativeWand>>;
+    try {
+      const localTiff = rec.route === 'utif' || rec.route === 'chunked' || rec.route === 'sparse';
+      if (localTiff || rec.probe && !rec.tileSource) {
+        // The worker-backed preview has pixels and metadata but no GeoTIFF reader.
+        const probe = rec.probe ?? await probeImage(rec.file);
+        if (!current()) return;
+        if (probe.W !== W || probe.H !== H) throw new Error('原图尺寸与当前影像不一致');
+        const { image } = probe;
+        const window: [number, number, number, number] = [x0, y0, x0 + w, y0 + h];
+        dn = await image.readRasters({ window, samples: [0], interleave: true });
+        reader = 'local-tiff';
+        noData = probe.noData ?? image.getGDALNoData?.();
+      } else if (rec.tileSource || rec.previewAsset || rec.sceneId && (rec.route === 'jpg' || rec.serverSourceVerified)) {
+        const asset = rec.tileSource?.asset ?? rec.previewAsset
+          ?? await createPreviewAsset({ sceneId: rec.sceneId!, expectedSourceRev: revision ?? undefined }, request.signal);
+        const source = rec.tileSource ?? await openTileSource(asset, request.signal);
+        if (!current()) return;
+        if (!source || source.info.width !== W || source.info.height !== H
+            || (revision && source.asset.sourceRev !== revision)) throw new Error('当前影像没有可用的原生像素窗');
+        dn = await readNativeDnWindow(source, x0, y0, w, h, request.signal);
+        reader = 'raw-window';
+        noData = source.info.nodata;
+      } else if (rec.src && rec.srcw === W && rec.srch === H) {
+        reader = 'native-raster';
+        const { src, nbands } = rec;
+        dn = Float32Array.from({ length: w * h }, (_, i) => {
+          const offset = ((y0 + Math.floor(i / w)) * W + x0 + i % w) * nbands;
+          return nbands >= 3 ? .299 * src[offset] + .587 * src[offset + 1] + .114 * src[offset + 2] : src[offset];
+        });
+      } else throw new Error('当前影像没有可用的原生像素窗');
+      if (!current()) return;
+      result = await runNativeWand({ dn, width: w, height: h, seed: [sx - x0, sy - y0],
+        tolerance: tol, edge: WAND_EDGE, noData,
+        openEdges,
+      }, request.signal);
+    } catch (error) {
+      if (current()) showErr('魔棒处理失败：' + (error instanceof Error ? error.message : String(error)));
+      return;
+    } finally {
+      if (wandRead === request) wandRead = undefined;
     }
-    pm = fillRegionHoles(pm, pw, ph);
-    let poly = traceContour(pm, pw, ph);
-    if (!poly.length) { showErr('未选中区域（容差过小或该处无同色连通区）'); return; }
-    poly = simplifyPoly(poly, 0.5);
-    if (poly.length < 3) { showErr('选中区域过小，无法构成多边形'); return; }
-    const pts: Pt[] = poly.map((p) => [p[0] - 1 + x0, p[1] - 1 + y0]);   // 填充空间 → 缩略图坐标
-    addMaskPolygon(rec.id, pts);
-    showToast('魔棒已添加选区（' + pts.length + ' 个顶点，容差 ' + tol + '）');
-    renderTick.value++;
+    if (!current()) return;
+    if (!result) { showErr('未选中区域'); return; }
+    if (result.strategy === 'incomplete') {
+      showErr(result.reason === 'window-edge'
+        ? '选区延伸到原图读取窗口之外。请分区选择'
+        : '选区超过单次像素处理上限。请调低容差或分区选择');
+      return;
+    }
+    if (result.strategy === 'too-complex') {
+      const { initial, refined, fallback } = result.diagnostics;
+      messages.report(wandTooComplexMessage({
+        ...messageGroupFor(rec),
+        limit: fallback.limit,
+        detail: {
+          body: [
+            `原图种子 (${sx}, ${sy})，容差 ${tol}`,
+            `初始选区 ${initial.area} px，${initial.components} 个连通块`,
+            `精细化后 ${refined.area} px，${refined.components} 个连通块（增加 ${refined.added}，移除 ${refined.removed}）`,
+            `原图第 ${y0 + fallback.row} 行触发精确回退上限 ${fallback.limit}`,
+          ].join('\n'),
+          hint: '诊断中的包围盒和回退行列相对 DN 窗口，坐标从 0 开始。',
+          raw: JSON.stringify({
+            version: 1, reason: result.strategy,
+            source: { size: [W, H], reader, point: sourceAtClick, seed },
+            window: { x: x0, y: y0, width: w, height: h, openEdges },
+            viewport, tolerance: tol, edgeThreshold: WAND_EDGE, geometry: result.diagnostics,
+          }, null, 2),
+        },
+      }));
+      return;
+    }
+    const before = rec.maskRois ?? [];
+    const polygons = result.polygons.map(poly => maskOnPreview(rec, mapMask(poly, (x, y) => [x + x0, y + y0])));
+    changeMasks(rec, [...before, ...polygons]);
+    selectRoi(before.length);
+    showToast('魔棒已添加选区（' + polygons.length + ' 个区域，容差 ' + tol + '）');
   }
 
   function buildMaskJson() {
@@ -6494,13 +6621,77 @@ export const useViewerStore = defineStore('viewer', () => {
     }
   }
 
+  /** 掩码写盘成功后，把场景里的 `<输入名>_mask.tif` 同步成左侧卡片。
+   *
+   *  卡片只在后台取像素（`fetchCardPixels` 的 quiet 分支），不 activate、不切主视图，
+   *  所以绘制刚结束时视野不会跳走。卡片已存在时更新身份与源版本后重新取图 ——
+   *  同一景反复保存，缩略图跟着最新掩码走。 */
+  const maskCardRequests = new Map<string, Promise<number | null>>();
+  function refreshMaskCard(rec: ViewerRec): Promise<number | null> {
+    const sceneId = rec.sceneId;
+    if (!sceneId) return Promise.resolve(null);
+    const directory = rec.sceneDir ?? rec.lqPath;
+    const flying = maskCardRequests.get(sceneId);
+    if (flying) return flying;
+    let task: Promise<number | null>;
+    task = (async () => {
+      const res = await apiSceneSiblings(loadSrConfig(), sceneId, undefined, false, [], undefined, true);
+      const item = res?.mask;
+      if (!item?.exists || !item.id || !item.W || !item.H) return null;
+      const meta: SceneOpenMeta = {
+        name: item.name ?? 'mask.tif', W: item.W, H: item.H,
+        sceneId: item.id, lqPath: null, sceneDir: directory ?? null,
+        previewOnly: true, stageKind: 'mask', stageSuffix: '', srcRev: item.srcRev ?? null,
+      };
+      const row = siblingRow(res, item);
+      let card = recs.value.find(r => r.sceneId === item.id)
+        ?? recs.value.find(r => r.stageKind === 'mask' && !!directory && r.sceneDir === directory);
+      let id: number;
+      if (card) {
+        id = card.id;
+        card.card = markRaw({ row, meta });
+        card.name = meta.name;
+        card.size = row.size_bytes || 0;
+        card.W = meta.W; card.H = meta.H;
+        card.sceneId = item.id;
+        card.sceneDir = directory ?? null;
+        card.srcRev = meta.srcRev ?? null;
+        card.previewOnly = true;
+        card.stageKind = 'mask';
+        card.tileDisplay = 'binary';
+        card.stageLabel = sceneImageLabel('mask', '', card.name, card.sceneDir);
+        card.status = '待打开'; card.statusCls = '';
+        delete card.previewAsset;
+        card.tileSource = null;
+        card.tileOverviewKey = undefined;
+      } else {
+        id = insertSceneCard(meta, row, rec.id, true);
+        card = recs.value.find(r => r.id === id);
+        if (card) card.srcRev = meta.srcRev ?? null;
+      }
+      const target = card;
+      if (target) {
+        try {
+          await fetchCardPixels(target, () => recs.value.includes(target), true);
+        } catch {
+          target.status = '待打开'; target.statusCls = '';
+        }
+      }
+      return id;
+    })().catch(() => null).finally(() => {
+      if (maskCardRequests.get(sceneId) === task) maskCardRequests.delete(sceneId);
+    });
+    maskCardRequests.set(sceneId, task);
+    return task;
+  }
+
   /** 把画好的掩码写进**服务端**场景目录（POST /api/masks）。
    *
    *  盘阵上大多数生产场景本来没有掩码，得现画。写出去的文件名由后端推导
    *  （`<输入名>_mask.tif`），与提交时去找的那份同源，所以写完成功就能直接提交。
    *  `genMask()` 的本地双下载保留不动：离线/纯本地 tif 仍然需要它。 */
-  async function bakeMaskToServer(): Promise<boolean> {
-    const rec = activeRec.value;
+  async function bakeMaskToServer(target?: ViewerRec): Promise<boolean> {
+    const rec = target ?? activeRec.value;
     if (!rec || !rec.thumb) { showErr('请先打开一张图'); return false; }
     // 中间产物：**这一道必须排在 lqPath 那道前面**。产物也有 lqPath（任务区关联
     // 队列行要用），若先撞上 lqPath 空那条件就会说「这张图没有盘阵目录」—— 而它
@@ -6515,7 +6706,7 @@ export const useViewerStore = defineStore('viewer', () => {
       }));
       return false;
     }
-    const rois = getRois();
+    const rois = rec.maskRois ?? [];
     if (!rois.length) {
       messages.report(missingMaskMessage({
         ...messageGroupFor(rec), trigger: 'write',
@@ -6549,6 +6740,7 @@ export const useViewerStore = defineStore('viewer', () => {
         hideMask();
         messages.showReceipt('掩码已写入盘阵：' + res.mask_path
           + '（' + ((Date.now() - t0) / 1000).toFixed(1) + 's）—— 现在可以提交 SR 了', 'mask-write');
+        void refreshMaskCard(rec);
       } finally {
         window.clearInterval(tick);
       }
@@ -6564,7 +6756,7 @@ export const useViewerStore = defineStore('viewer', () => {
 
   /* ---------------- 画布事件路由（TifCanvas 绑定） ---------------- */
   /** mousedown 在绘制模式下的分派：rect 起框 / polygon 加点 / wand 调 wandSelect / del 调 delClick */
-  function onCanvasDownDraw(p: Pt, clickCount = 1): boolean {
+  function onCanvasDownDraw(p: Pt, clickCount = 1, sourcePoint?: Pt): boolean {
     if (!drawMode.value) return false;
     // 兜底：绘制期间活动侧被换成了不可绘制的图（拖放落格、清单点选、盘阵栏都能换）。
     // 退出绘制并说明，而不是默默把 ROI 写到产物上 —— 那种错要等到掩码文件送进 SR
@@ -6579,10 +6771,10 @@ export const useViewerStore = defineStore('viewer', () => {
     if (drawTool.value === 'rect') {
       pendingRect.value = { x0: p[0], y0: p[1], x1: p[0], y1: p[1] };
     } else if (drawTool.value === 'wand') {
-      wandSelect(Math.round(p[0]), Math.round(p[1]));
+      void wandSelect(p[0], p[1], sourcePoint);
       return true;
     } else if (drawTool.value === 'del') {
-      delClick(p[0], p[1]);
+      delClick(p[0], p[1], sourcePoint);
       return true;
     } else {
       // 双击的第二次按下只用于闭合，不重复落点。
@@ -6598,10 +6790,10 @@ export const useViewerStore = defineStore('viewer', () => {
     return true;
   }
 
-  function onCanvasMove(p: Pt) {
+  function onCanvasMove(p: Pt, sourcePoint?: Pt) {
     if (drawMode.value && drawTool.value === 'del') {
       const rec = activeRec.value;
-      const hit = rec ? hitMask(p[0], p[1], rec) : -1;
+      const hit = rec ? hitMask(p[0], p[1], rec, sourcePoint) : -1;
       if (hit !== hoverRoi.value) { hoverRoi.value = hit; renderTick.value++; }
       return;
     }
@@ -6740,7 +6932,7 @@ export const useViewerStore = defineStore('viewer', () => {
     importPanel, importSubmitting, importError, importPreference, importSelection, saveImportPreference,
     openImportPreferences, confirmImportPanel, cancelImportPanel,
     removeRec, activate, openSceneJpg, fetchTiledSceneOverview, openLocalImage, openPreviewAsset, displayImageRefresh, restoreWorkspace,
-    fineTuneTarget, fineTuneMaskTarget, refreshFineTunedPan, fineTunePublication, lastFineTunePublication, publishFineTune,
+    fineTuneTarget, fineTuneMaskTarget, compressionBlockSelection, refreshFineTunedPan, fineTunePublication, lastFineTunePublication, publishFineTune,
     requestedFineTuneDraft, canPreviewFineTuneDraft,
     fineTuneCompare, fineTuneCompareSources, fineTuneCompareVersion,
     fineTuneCompareWanted, fineTuneCompareAvailable, fineTuneCompareOpening, toggleFineTuneCompare, closeFineTuneCompare, selectFineTuneCompare,
@@ -6763,7 +6955,7 @@ export const useViewerStore = defineStore('viewer', () => {
     focusPaneRect, addMaskPolygon, addMaskPolygonBatch, setWaterSelection, redoRoi, canRedoMask,
     // 掩码
     enterDraw, exitDraw, setDrawTool, commitRect, closePolygon, polygonCanCloseAt, undoRoi, clearRois,
-    mergeRois, delClick, wandSelect, buildMaskJson, exportMaskJson, genMask,
+    mergeRois, delClick, wandSelect, maskExportPoints, buildMaskJson, exportMaskJson, genMask,
     getRois, submitSr, bakeMaskToServer,
     // 本地图反推关联（打开盘阵场景统一走「场景库」页）
     tryLinkScenes, linkServerPath,

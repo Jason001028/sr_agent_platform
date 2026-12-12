@@ -10,7 +10,7 @@ import time
 import numpy as np
 
 from backend.services import adaptive_polygon, image_diff, batch_contracts as contracts, preview_jpg
-from backend.services.auto_mask_geometry import MAX_BATCH_REGIONS, bind_auto_mask
+from backend.services.auto_mask_geometry import MAX_BATCH_REGIONS, bind_auto_mask, supplement_auto_mask
 from backend.services.tour_identity import image_identity
 from backend.services.spatial_identity import resource_identity
 
@@ -157,16 +157,19 @@ def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None):
     def quantize(gray):
         return np.floor(np.clip((gray.astype(np.float64) - lo) / (hi - lo), 0, 1) * 255 + .5).astype(np.float32) / 255
 
+    supplement_evidence = []
     result = image_diff.analyze_arrays(
         quantize(a), quantize(b), valid_a=va, valid_b=vb,
         method="ssim", sensitivity=options.get("sensitivity", "standard"),
         threshold=options.get("threshold"), min_area_px=options.get("minAreaPx", 64),
-        blur=options.get("blur", True), open_kernel=options.get("openKernel", 3),
-        close_kernel=options.get("closeKernel", 5), ssim_window=options.get("ssimWindow", 7),
+        blur=options.get("blur", True), open_kernel=options.get("openKernel", 5),
+        close_kernel=options.get("closeKernel", 7), ssim_window=options.get("ssimWindow", 7),
         ssim_gaussian=options.get("ssimGaussian", False),
         source="preview", auto_mask=True, auto_mask_geometry_policy=adaptive_polygon.POLICY,
+        debug_morphology=options.get("debugMorphology") is True,
         tone_priority=options.get('toneWeight', False) is True, tone_grid=(a, b), cancel_check=check,
         geometry_budget=budget,
+        auto_mask_evidence_sink=supplement_evidence.append if options.get("supplementStrongSsim") is True else None,
         warnings=["整景 SSIM 使用服务端 1/2 档预览灰度。"])
     gh, gw = shape
     for side, spec in zip(("A", "B"), specs):
@@ -175,6 +178,10 @@ def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None):
             "gridWidth": gw, "gridHeight": gh}
     result["analysisGrid"]["mode"] = "preview"
     bind_auto_mask(result, specs, cancel_check=check, budget=budget)
+    if supplement_evidence:
+        if budget:
+            budget.mark("strong_ssim_supplement")
+        supplement_auto_mask(result, *supplement_evidence[0], cancel_check=check, budget=budget)
     for path, spec in zip((pan, nosr), specs):
         if preview_jpg.source_revision(path) != spec["sourceRevision"]:
             raise contracts.DetectionError("检测期间源影像被替换")
@@ -212,8 +219,8 @@ def detect(target, reference, base, config):
             method=config.get("method","absdiff"), sensitivity=config.get("sensitivity","standard"),
             reference_side="B", smart_options=config.get("smart_options"),
             threshold=config.get("threshold"), min_area_px=config.get("min_area_px",64),
-            blur=config.get("blur",True), open_kernel=config.get("open_kernel",3),
-            close_kernel=config.get("close_kernel",5), ssim_window=config.get("ssim_window",7),
+            blur=config.get("blur",True), open_kernel=config.get("open_kernel",5),
+            close_kernel=config.get("close_kernel",7), ssim_window=config.get("ssim_window",7),
             ssim_gaussian=config.get("ssim_gaussian",False), source="source-grid",
             auto_mask=True, auto_mask_limit=MAX_BATCH_REGIONS, auto_mask_margin=config.get("margin","standard"),
             auto_mask_geometry_policy=adaptive_polygon.POLICY,
@@ -263,7 +270,7 @@ def detect(target, reference, base, config):
         raise contracts.DetectionError("mask_draw_strategy 只支持 fine、balanced、efficient")
     strategy_skipped = 0
     if strategy != "fine" and candidates:
-        # Rank is the shared detector score (difference magnitude x sqrt(area)
+        # Rank is the shared detector score (difference magnitude x area^0.65
         # x sensor priority). The raster mask is the union of the selected
         # polygons, so overlapping regions are merged by construction.
         limit = 5 if strategy == "balanced" else 3

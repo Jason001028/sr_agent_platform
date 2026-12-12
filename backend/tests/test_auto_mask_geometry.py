@@ -6,7 +6,7 @@ import pytest
 from scipy.ndimage import label
 
 from backend.services import image_diff
-from backend.services.auto_mask_geometry import build_auto_mask, bind_auto_mask
+from backend.services.auto_mask_geometry import GeometryBudget, build_auto_mask, bind_auto_mask, supplement_auto_mask
 from backend.services.mask import rasterize_polygons
 
 
@@ -27,6 +27,36 @@ def geometry(mask, margin="standard"):
     labels, regions = image_diff._regions(mask, mask.astype(float))
     regions = image_diff._pick_regions(regions, 1)
     return build_auto_mask(labels, regions, margin=margin), labels, regions
+
+
+def test_ssim_supplement_keeps_primary_and_adds_only_independent_strong_blocks():
+    diff = np.zeros((120, 120), np.float32)
+    diff[20:40, 20:40] = .8
+    diff[24:33, 43:52] = .95  # intersects the projected primary polygon
+    diff[70:79, 75:84] = .85
+    diff[20:29, 75:84] = .25
+    labels, regions = image_diff._regions(diff >= .19, diff)
+    primary = {"analysis_seeds": [[20, 20]], "source_polygons": [{
+        "image_id": 1, "drawable": True, "coverage_ratio": 1.,
+        "points": [[20, 20], [45, 20], [45, 45], [20, 45]],
+    }]}
+    result = {"parameters": {"minAreaPx": 64}, "autoMask": {
+        "margin": "standard", "polygons": [primary],
+        "sources": [{"image_id": 1, "source_size": [120, 120],
+                     "transform": {"scale": [1, 1], "offset": [0, 0]}}],
+    }}
+
+    supplement_auto_mask(result, labels, diff, regions, budget=GeometryBudget(0))
+    assert result["autoMask"]["supplemental"]["stop_reason"] == "time_limit"
+    assert result["autoMask"]["supplemental"]["attempted"] == 0
+    supplement_auto_mask(result, labels, diff, regions)
+    assert result["autoMask"]["polygons"] == [primary]
+    supplemental = result["autoMask"]["supplemental"]
+    assert supplemental["added"] == 1 and supplemental["attempted"] == 1
+    polygon = supplemental["polygons"][0]
+    assert polygon["analysis_bounds"] == [75, 70, 84, 79]
+    assert polygon["ssim_difference_p90"] == .85
+    assert polygon["source_polygons"][0]["drawable"]
 
 
 @pytest.mark.parametrize("name", list(shapes()))

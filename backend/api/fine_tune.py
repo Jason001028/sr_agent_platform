@@ -9,7 +9,7 @@ import threading
 import time
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel, StrictInt
+from pydantic import BaseModel, StrictBool, StrictInt
 
 from SR_code.variants import repair_sr
 from backend.api.paths import scene_id_abs
@@ -28,6 +28,7 @@ class SourceRequest(BaseModel):
 class OpenRequest(SourceRequest):
     center: tuple[StrictInt, StrictInt]
     polygon: list[tuple[StrictInt, StrictInt]] | None = None
+    compression_block: StrictBool = False
 
 
 class RegionRequest(OpenRequest):
@@ -46,6 +47,15 @@ class ApplyRequest(SessionRequest):
     brightness: StrictInt
     sharpness: StrictInt
     contrast: StrictInt
+
+
+class BlockSelection(BaseModel):
+    center: tuple[StrictInt, StrictInt]
+    polygon: list[tuple[StrictInt, StrictInt]]
+
+
+class ApplyBlocksRequest(ApplyRequest):
+    blocks: list[BlockSelection]
 
 
 def fine_tune_router(resolve):
@@ -145,7 +155,10 @@ def fine_tune_router(resolve):
                 state = tune.read_state(body)
                 tune.recover(body, state)
         assert_revision(req, body)
-        binding = tune.bind(store, body, state)
+        if req.compression_block and (not req.revision or not req.polygon):
+            raise ValueError('请选择当前 PAN 版本中的一个压缩块掩码')
+        bind = tune.bind_compression_block if req.compression_block else tune.bind
+        binding = bind(store, body, state)
         pixels, flags, meta = tune.frozen_window(binding, req.center, req.polygon)
         token = put(binding, req.center, req.polygon, meta['upper'])
         metadata = json.dumps({**meta, **tune.describe(body, state),
@@ -172,10 +185,17 @@ def fine_tune_router(resolve):
                     and -100 <= req.sharpness <= 100 and -100 <= req.contrast <= 100):
                 raise ValueError('微调参数超出范围')
             params = {'brightness': req.brightness, 'sharpness': req.sharpness, 'contrast': req.contrast}
-        result = tune.transact(binding, center, polygon, params, undo=undo)
+        if isinstance(req, ApplyBlocksRequest):
+            if abs(req.brightness) > 60:
+                raise ValueError('压缩块修复的亮度须在 ±60 DN 内')
+            result = tune.transact(binding, center, polygon, params,
+                                   blocks=[(block.center, block.polygon) for block in req.blocks])
+        else:
+            result = tune.transact(binding, center, polygon, params, undo=undo)
         token = ''
         try:
-            newest = tune.bind(store, binding.body, tune.read_state(binding.body))
+            bind = tune.bind_compression_block if getattr(binding, 'polygon_only', False) else tune.bind
+            newest = bind(store, binding.body, tune.read_state(binding.body))
             if (source_revision(binding.body) == result['revision']
                     and repair_sr.pan_identity(binding.body) == newest.identity):
                 token = put(newest, center, polygon, upper)
@@ -209,6 +229,10 @@ def fine_tune_router(resolve):
 
     @router.post('/apply')
     async def apply_region(req: ApplyRequest, request: Request):
+        return await request.app.state.heavy_work.run(handle, submit, request.app.state.store, req, False)
+
+    @router.post('/apply-blocks')
+    async def apply_blocks(req: ApplyBlocksRequest, request: Request):
         return await request.app.state.heavy_work.run(handle, submit, request.app.state.store, req, False)
 
     @router.post('/auto-tune/availability')

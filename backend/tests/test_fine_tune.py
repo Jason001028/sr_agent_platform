@@ -261,6 +261,133 @@ def test_worker_compensation_golden_vector(params, expected_row):
                                   [[10, 20, 30, 40], expected_row, [90, 100, 110, 120]])
 
 
+def test_large_compression_polygon_is_cropped_around_visible_anchor():
+    polygon = [(300, 40), (2799, 40), (2799, 59), (300, 59)]
+    size = (30000, 15000)
+    with pytest.raises(ValueError, match='1280'):
+        tune.polygon_region(size, polygon)
+    region = tune.polygon_region(size, polygon, anchor=(2500, 50))
+    assert region == (1520, 40, 1280, 20)
+    box = tune.crop_box(size, region, 2)
+    native = tune.polygon_pixels(box, polygon)
+    assert native[2:-2, 2:-2].all()
+    assert not native[:2].any() and not native[:, -2:].any()
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_native_compression_block_apply_and_undo_without_sr_receipt(pan_scene, batch):
+    pan, _, before, _, _, _ = pan_scene
+    store = SimpleNamespace(list_completed_sr_tasks_for_scene=lambda _: [])
+    polygon = [(20, 30), (39, 30), (39, 49), (20, 49)]
+    center = (30, 40)
+    params = dict(brightness=-60, sharpness=0, contrast=0)
+    binding = tune.bind_compression_block(store, pan, tune.read_state(pan))
+    assert binding.receipt is None and binding.mask is None
+    options = {}
+    expected = before.copy()
+    expected[30:50, 20:40] -= 60
+    if batch:
+        other = [(120, 130), (139, 130), (139, 149), (120, 149)]
+        options['blocks'] = [(center, polygon), ((130, 140), other)]
+        expected[130:150, 120:140] -= 60
+    assert tune.transact(binding, center, polygon, params, **options)['changed'] == (800 if batch else 400)
+    with tune.raster(pan) as dataset:
+        np.testing.assert_array_equal(dataset.ReadAsArray(), expected)
+    rebound = tune.bind_compression_block(store, pan, tune.read_state(pan))
+    tune.transact(rebound, center, polygon, None, undo=True)
+    with tune.raster(pan) as dataset:
+        np.testing.assert_array_equal(dataset.ReadAsArray(), before)
+
+
+def test_selected_block_patches_crop_context_and_reject_overlap(monkeypatch):
+    raw = np.full((5, 5), 1000, np.uint16)
+    flags = np.zeros(raw.shape, np.uint8)
+    flags[1:4, 1:4] = tune.SELECTED
+    def snapshot(_binding, center, _polygon):
+        x, y = center
+        return raw, flags, dict(box=(x-1, y-1, 5, 5), region=(x, y, 3, 3),
+                                pivot=1000, upper=4095, nodata=None)
+    monkeypatch.setattr(tune, 'frozen_window', snapshot)
+    binding = SimpleNamespace(polygon_only=True)
+    params = dict(brightness=40, sharpness=0, contrast=0)
+    patches, changed = tune.prepare_block_patches(binding, [((10, 10), []), ((13, 10), [])], params)
+    assert changed == 18
+    assert [box for box, _ in patches] == [(10, 10, 3, 3), (13, 10, 3, 3)]
+    assert all(data.shape == (3, 3) and (data == 1040).all() for _, data in patches)
+    with pytest.raises(ValueError, match='重叠'):
+        tune.prepare_block_patches(binding, [((10, 10), []), ((12, 10), [])], params)
+
+
+def test_compression_block_open_uses_drawn_polygon_without_sr_receipt(tmp_path, monkeypatch):
+    for name, value in allowed_roots_env(tmp_path).items():
+        monkeypatch.setenv(name, value)
+    scene = tmp_path / 'scene'
+    scene.mkdir()
+    (scene / 'scene_meta.xml').write_text('<SolarAzimuth/>')
+    pan = scene / 'PAN.tif'
+    pan.write_bytes(b'PAN fixture')
+    raw = np.full((20, 20), 1000, dtype=np.uint16)
+    dataset = SimpleNamespace(GetRasterBand=lambda _: object())
+    monkeypatch.setattr(tune, 'raster', lambda path: nullcontext(dataset) if path == pan else pytest.fail('Unexpected mask file'))
+    monkeypatch.setattr(tune, 'properties', lambda _: {'size': (20, 20), 'bits': 16, 'nodata': None})
+    monkeypatch.setattr(tune, '_gdal', lambda: None)
+    monkeypatch.setattr(tune, 'array', lambda _, box: raw[box[1]:box[1]+box[3], box[0]:box[0]+box[2]])
+    monkeypatch.setattr(tune, 'valid_pixels', lambda _band, _box, _gdal, pixels: np.ones(pixels.shape, bool))
+    store = SimpleNamespace(list_completed_sr_tasks_for_scene=lambda _: [])
+
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.heavy_work = HeavyWork()
+        app.state.store = store
+        try:
+            yield
+        finally:
+            await app.state.heavy_work.close()
+
+    app = FastAPI(lifespan=lifespan)
+    app.include_router(fine_tune.fine_tune_router(lambda _: pan))
+    request = {'scene_id': 'pan', 'revision': source_revision(pan), 'center': [7, 8],
+               'polygon': [[5, 6], [9, 6], [9, 10], [5, 10]]}
+    with TestClient(app) as client:
+        endpoint = '/api/fine-tune/open'
+        assert client.post(endpoint, json=request).status_code == 409
+        body = {**request, 'compression_block': True}
+        assert client.post(endpoint, json={**body, 'revision': 'stale'}).status_code == 409
+        assert client.post(endpoint, json={**body, 'polygon': None}).status_code == 422
+        response = client.post(endpoint, json=body)
+        assert response.status_code == 200, response.text
+        length = int.from_bytes(response.content[:4], 'little')
+        meta = json.loads(response.content[4:4+length])
+        flags = np.frombuffer(response.content, dtype=np.uint8, offset=4+length+raw.size*2).reshape(raw.shape)
+        assert meta['count'] == 25
+        adjusted = tune.adjust(raw, flags, meta, dict(brightness=60, contrast=0, sharpness=0))
+        expected = raw.copy()
+        expected[6:11, 5:10] += 60
+        np.testing.assert_array_equal(adjusted, expected)
+        availability = '/api/fine-tune/auto-tune/availability'
+        assert client.post(availability, json={'token': meta['token']}).status_code == 409
+        reference = pan.with_name('PAN_NOSR.tif')
+        reference.write_bytes(b'NOSR fixture')
+        monkeypatch.setattr(tune, 'raster', lambda path: nullcontext(path))
+        def reference_grid(target, nosr, **kwargs):
+            assert (target, nosr) == (pan, reference)
+        monkeypatch.setattr(fine_tune.repair_auto_tune, 'reference_grid', reference_grid)
+        assert client.post(availability, json={'token': meta['token']}).json() == {'available': True}
+        second = {'center': [15, 14], 'polygon': [[13, 12], [17, 12], [17, 16], [13, 16]]}
+        def apply_blocks(binding, center, polygon, params, *, blocks):
+            assert binding.polygon_only
+            assert [list(anchor) for anchor, _ in blocks] == [request['center'], second['center']]
+            assert params == dict(brightness=40, contrast=0, sharpness=0)
+            return {'revision': source_revision(pan), 'changed': 50, 'undo_available': True}
+        monkeypatch.setattr(tune, 'transact', apply_blocks)
+        batch = {'token': meta['token'], 'brightness': 40, 'contrast': 0, 'sharpness': 0,
+                 'blocks': [{'center': request['center'], 'polygon': request['polygon']}, second]}
+        endpoint = '/api/fine-tune/apply-blocks'
+        assert client.post(endpoint, json={**batch, 'brightness': 61}).status_code == 422
+        saved = client.post(endpoint, json=batch)
+        assert saved.status_code == 200 and saved.json()['changed'] == 50
+
+
 def test_fine_tune_eligibility_requires_the_exact_published_revision(tmp_path, monkeypatch):
     for name, value in allowed_roots_env(tmp_path).items():
         monkeypatch.setenv(name, value)

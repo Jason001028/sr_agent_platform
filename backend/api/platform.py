@@ -1258,12 +1258,18 @@ def _norm_sr_params(body: dict) -> dict:
     })
 
 
-async def _json_body(request: Request) -> dict:
+async def _json_body(request: Request, *, timings=None) -> dict:
+    started = time.perf_counter()
     raw = await request.body()
+    received = time.perf_counter()
+    if timings is not None:
+        timings.update(body_bytes=len(raw), body_read_ms=round((received - started) * 1000))
     try:
         body = json.loads(raw or b"{}")
     except ValueError:
         raise HTTPException(status_code=400, detail="请求体须为合法 JSON 对象")
+    if timings is not None:
+        timings["json_parse_ms"] = round((time.perf_counter() - received) * 1000)
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="请求体须为 JSON 对象")
     return body
@@ -1433,10 +1439,39 @@ async def queue_events(request: Request):
 # --------------------------------------------------------------------------
 @router.post("/api/masks")
 async def bake_mask(request: Request):
-    body = await _json_body(request)
-    return await request.app.state.heavy_work.run(_bake_mask_sync, request, body)
+    started = time.perf_counter()
+    timings = {}
+    body = await _json_body(request, timings=timings)
+    work = request.app.state.heavy_work
+    if body.get("water_rows") is None:
+        return await work.run(_bake_mask_sync, request, body)
 
-def _bake_mask_sync(request: Request, body: dict):
+    enqueued = time.perf_counter()
+
+    def write_water():
+        write_started = time.perf_counter()
+        timings["wait_ms"] = round((write_started - enqueued) * 1000)
+        try:
+            return _bake_mask_sync(request, body, timings=timings)
+        finally:
+            timings["run_ms"] = round((time.perf_counter() - write_started) * 1000)
+
+    status = "interrupted"
+    try:
+        result = await work.run(write_water)
+        status = 200
+        return result
+    except HTTPException as exc:
+        status = exc.status_code
+        raise
+    finally:
+        timings["total_ms"] = round((time.perf_counter() - started) * 1000)
+        logging.getLogger("uvicorn.error.sr.water").info(
+            "water_mask_write status=%s %s", status,
+            " ".join(f"{key}={value}" for key, value in timings.copy().items()))
+
+
+def _bake_mask_sync(request: Request, body: dict, *, timings=None):
 
     scene_abs = _mask_target_dir(body)
 
@@ -1477,19 +1512,27 @@ def _bake_mask_sync(request: Request, body: dict):
         if water_rows is not None:
             from backend.services.mss_water import plan_pan_water
             from backend.services.preview_jpg import scene_dims, source_revision
+            if timings is not None:
+                timings.update(width=W, height=H, polygons=len(polygons))
+
             def check_water_source():
+                started = time.perf_counter()
                 revision = body.get("water_source_revision")
                 if not revision or revision != source_revision(scene_abs):
                     raise ValueError("PAN 源版本已变化，请重新生成水域选区")
                 plan, _ = plan_pan_water(scene_abs)
                 if plan[0] != body.get("water_revision"):
                     raise ValueError("MSS 水域约束已变化，请重新生成水域选区")
+                if timings is not None:
+                    timings["source_check_ms"] = timings.get("source_check_ms", 0) + round(
+                        (time.perf_counter() - started) * 1000)
+
             check_water_source()
             dims = scene_dims(scene_abs, prefer_tiff=True) or {}
             if (dims.get("W"), dims.get("H")) != (W, H):
                 raise ValueError("水域选区与 PAN 原图尺寸不一致")
             mask_svc.generate_water_mask(W, H, polygons, water_rows, tif_path, txt_path,
-                                         check_source=check_water_source)
+                                          check_source=check_water_source, timings=timings)
         else:
             mask_svc.generate_mask(W, H, polygons, str(tif_path), str(txt_path))
     except Exception as e:  # noqa: BLE001 — 栅格化/写盘失败

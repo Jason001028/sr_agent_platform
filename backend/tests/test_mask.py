@@ -14,11 +14,33 @@ import numpy as np
 from PIL import Image
 
 from backend.services.mask import (generate_mask, load_polygons_json,
-                                   polygon_centroid, rasterize_polygons,
+                                   polygon_centroid, rasterize_polygons, saved_geometry,
                                    write_mask_centroid_txt, write_mask_tif)
 
 
 class TestRasterizePolygons(unittest.TestCase):
+    def test_wand_concave_contour_keeps_exact_u_shape(self):
+        # The browser fixture's optimized contour uses 45-degree inside corners.
+        polygon = [[360, 60], [409, 60], [409, 389], [410, 390], [614, 390],
+                   [615, 389], [615, 60], [669, 60], [669, 449], [360, 449]]
+        expected = np.zeros((519, 1031), dtype=np.uint8)
+        expected[60:450, 360:670] = 1
+        expected[60:390, 410:615] = 0
+        np.testing.assert_array_equal(rasterize_polygons(1031, 519, [polygon]), expected)
+
+    def test_wand_run_union_keeps_hole_and_one_pixel_line(self):
+        def rect(l, t, r, b):
+            return [[l, t], [r, t], [r, b], [l, b]]
+
+        points = [rect(1, 1, 8, 2), rect(1, 3, 2, 6), rect(7, 3, 8, 6),
+                  rect(1, 7, 8, 8), rect(10, 2, 10, 7), rect(11, 9, 11, 9)]
+        expected = np.zeros((10, 12), dtype=np.uint8)
+        expected[1:9, 1:9] = 1
+        expected[3:7, 3:7] = 0
+        expected[2:8, 10] = 1
+        expected[9, 11] = 1
+        np.testing.assert_array_equal(rasterize_polygons(12, 10, points), expected)
+
     def test_single_square(self):
         mask = rasterize_polygons(10, 10, [[[2, 2], [7, 2], [7, 7], [2, 7]]])
         self.assertEqual(mask.shape, (10, 10))
@@ -52,6 +74,23 @@ class TestRasterizePolygons(unittest.TestCase):
 
 
 class TestWriters(unittest.TestCase):
+    def test_source_rectangle_survives_mask_write_and_reopen(self):
+        width, height = 1031, 519
+        points = [[505, 497], [528, 497], [528, 518], [505, 518]]
+        expected = np.zeros((height, width), dtype=np.uint8)
+        expected[497:519, 505:529] = 1
+        with tempfile.TemporaryDirectory() as folder:
+            tif = Path(folder) / "mask.tif"
+            generate_mask(width, height, [points], tif, Path(folder) / "mask.txt")
+            restored = saved_geometry(tif)
+            self.assertEqual((restored["width"], restored["height"]), (width, height))
+            self.assertEqual(restored["regions"][0]["points"], points)
+            with Image.open(tif) as image:
+                np.testing.assert_array_equal(np.asarray(image) != 0, expected)
+            np.testing.assert_array_equal(rasterize_polygons(width, height, [
+                restored["regions"][0]["points"],
+            ]), expected)
+
     def test_centroid_txt_matches_reference_format(self):
         polys = [[[2, 2], [7, 2], [7, 7], [2, 7]]]
         with tempfile.TemporaryDirectory() as d:

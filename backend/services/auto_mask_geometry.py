@@ -11,6 +11,8 @@ import json
 import base64
 import io
 import time
+from heapq import nlargest
+from math import floor
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -28,9 +30,9 @@ VIEWER_PROJECTION_SECONDS = 2
 
 
 class GeometryBudget:
-    def __init__(self, request_deadline, *, mark=None):
+    def __init__(self, request_deadline, *, mark=None, response_reserve=2):
         # Leave time for returning the analysis and encoding the HTTP response.
-        self.deadline = request_deadline - 2
+        self.deadline = request_deadline - response_reserve
         self.mark = mark or (lambda _phase: None)
 
     def expired_after(self, seconds):
@@ -563,3 +565,105 @@ def bind_auto_mask(result, specs, *, preview_grid=None, source_windows=None, can
             break
     auto["projection_elapsed_ms"] = round((time.perf_counter() - started) * 1000, 2)
     auto["elapsed_ms"] = round(auto["elapsed_ms"] + auto["projection_elapsed_ms"], 2)
+
+
+def supplement_auto_mask(result, labels, diff, regions, *, cancel_check=None, budget=None):
+    """Fit independent, high-SSIM-difference blocks after the primary PAN masks."""
+    started = time.monotonic()
+    deadline = min(started + 1, budget.deadline) if budget else started + 1
+    work_budget = GeometryBudget(deadline, response_reserve=0)
+    auto = result["autoMask"]
+    pan = auto["sources"][0]  # Workbench SSIM binds PAN as image A.
+    sx, sy = pan["transform"]["scale"]
+    ox, oy = pan["transform"]["offset"]
+    width, height = pan["source_size"]
+    kept = []
+    occupied = []
+    attempts = 0
+    status = "candidates_exhausted"
+
+    def check():
+        if cancel_check:
+            cancel_check()
+        if time.monotonic() >= deadline:
+            raise _GeometryBudgetReached()
+
+    def bounds(points):
+        x, y = zip(*points)
+        return min(x), min(y), max(x), max(y)
+
+    def independent(box):
+        x0, y0, x1, y1 = box
+        return all(x1+1 < l or r+1 < x0 or y1+1 < t or b+1 < y0 for l, t, r, b in occupied)
+
+    def candidates(excluded, max_area):
+        for index, region in enumerate(regions):
+            if index % 64 == 0:
+                check()
+            if region.label not in excluded and region.area <= max_area and max(region.w, region.h) <= 64:
+                yield region
+
+    try:
+        check()
+        excluded = set()
+        for index, polygon in enumerate(auto["polygons"]):
+            if index % 64 == 0:
+                check()
+            projected = next((p for p in polygon["source_polygons"]
+                              if p["image_id"] == pan["image_id"] and p["drawable"] and p["coverage_ratio"] == 1), None)
+            if not projected:
+                continue
+            occupied.append(bounds(projected["points"]))
+            excluded.update(int(labels[y, x]) for x, y in
+                            polygon.get("analysis_member_seeds", polygon["analysis_seeds"]))
+        shortlist = nlargest(32, candidates(excluded, 4 * result["parameters"]["minAreaPx"]),
+                             key=lambda r: (r.mean_diff, -r.label))
+        scored = []
+        for region in shortlist:
+            check()
+            box = np.s_[region.y:region.y+region.h, region.x:region.x+region.w]
+            p90 = float(np.percentile(diff[box][labels[box] == region.label], 90))
+            if p90 >= .30:
+                scored.append((p90, region))
+        scored.sort(key=lambda item: (-item[0], -item[1].mean_diff, item[1].label))
+
+        for p90, region in scored:
+            check()
+            if len(kept) == 8 or attempts == 16:
+                status = "draw_limit" if len(kept) == 8 else "attempt_limit"
+                break
+            # Any valid polygon must cover the component's projected extrema.
+            x0, x1 = (max(0, min(width-1, floor(x*sx + ox + .5)))
+                      for x in (region.x, region.x+region.w-1))
+            y0, y1 = (max(0, min(height-1, floor(y*sy + oy + .5)))
+                      for y in (region.y, region.y+region.h-1))
+            if not independent((x0, y0, x1, y1)):
+                continue
+            attempts += 1
+            fit = build_auto_mask(labels, [region], margin=auto["margin"], limit=1,
+                                  policy=adaptive_polygon.POLICY, cancel_check=check, budget=work_budget)
+            check()
+            # One supplemental component should produce one independent polygon.
+            if len(fit["polygons"]) != 1 or not fit["polygons"][0]["drawable"]:
+                continue
+            polygon = fit["polygons"][0]
+            left, top, right, bottom = polygon["analysis_bounds"]
+            projected = _adaptive_source_polygon(
+                polygon, polygon.pop("_projection_alternatives", ()), pan,
+                labels[top:bottom, left:right] == region.label, top, left, check)
+            check()
+            if not projected["drawable"] or projected["coverage_ratio"] != 1:
+                continue
+            box = bounds(projected["points"])
+            if not independent(box):
+                continue
+            polygon.update(source_polygons=[projected], ssim_difference_p90=round(p90, 4))
+            occupied.append(box)
+            kept.append(polygon)
+    except _GeometryBudgetReached:
+        status = "time_limit"
+
+    auto["supplemental"] = {
+        "polygons": kept, "attempted": attempts, "added": len(kept), "stop_reason": status,
+        "elapsed_ms": round((time.monotonic() - started) * 1000, 2),
+    }

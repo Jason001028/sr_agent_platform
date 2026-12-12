@@ -330,12 +330,18 @@ const WAND_MAX_PX = 8000000;
 const WAND_K = 2.5;
 
 export function floodSelect(
-  w: number, h: number, rgba: Uint8ClampedArray,
-  sx: number, sy: number, tol: number, edgeThresh: number,
+  w: number, h: number, input: Uint8ClampedArray | ((index: number) => number),
+  sx: number, sy: number, tol: number, edgeThresh: number, onLimit?: () => void,
 ): Uint8Array {
   const n = w * h;
   const sel = new Uint8Array(n);
   if (sx < 0 || sx >= w || sy < 0 || sy >= h) return sel;
+  const rgba = typeof input === 'function' ? null : input;
+  const dn = typeof input === 'function' ? input : null;
+  const seedDn = dn?.(sy * w + sx);
+  const dnTolerance = tol / Math.sqrt(3);
+  if (dn && !Number.isFinite(seedDn)) return sel;
+  const gray = dn ?? ((i: number) => rgba![i * 4] * .299 + rgba![i * 4 + 1] * .587 + rgba![i * 4 + 2] * .114);
   const eth2 = edgeThresh * edgeThresh;
   // 边缘屏障 =「穿越式」：相邻两像素灰差 > edgeThresh 才阻断跨越，不拦同侧像素。
   const edgeR = new Uint8Array(n), edgeD = new Uint8Array(n);
@@ -343,29 +349,31 @@ export function floodSelect(
     const base = y * w;
     for (let x = 0; x < w; x++) {
       const i = base + x;
-      const g = rgba[i * 4] * 0.299 + rgba[i * 4 + 1] * 0.587 + rgba[i * 4 + 2] * 0.114;
+      const g = gray(i);
       if (x + 1 < w) {
-        const gr = rgba[(i + 1) * 4] * 0.299 + rgba[(i + 1) * 4 + 1] * 0.587 + rgba[(i + 1) * 4 + 2] * 0.114;
+        const gr = gray(i + 1);
         const d = g - gr;
         if (d * d > eth2) edgeR[i] = 1;
       }
       if (y + 1 < h) {
-        const gd = rgba[(i + w) * 4] * 0.299 + rgba[(i + w) * 4 + 1] * 0.587 + rgba[(i + w) * 4 + 2] * 0.114;
+        const gd = gray(i + w);
         const d2 = g - gd;
         if (d2 * d2 > eth2) edgeD[i] = 1;
       }
     }
   }
-  // 7×7 种子窗初始化运行统计（避免以单像素为均值时的过早偏置）
+  // Keep the legacy RGBA statistics for existing callers. In native DN the
+  // clicked sample stays the reference, even when growth crosses a gradient.
   let sumR = 0, sumG = 0, sumB = 0, sqR = 0, sqG = 0, sqB = 0, cnt = 0;
-  for (let dy = -3; dy <= 3; dy++) {
+  for (let dy = -3; !dn && dy <= 3; dy++) {
     const py = sy + dy;
     if (py < 0 || py >= h) continue;
     for (let dx = -3; dx <= 3; dx++) {
       const px = sx + dx;
       if (px < 0 || px >= w) continue;
-      const o = (py * w + px) * 4;
-      const r = rgba[o], g = rgba[o + 1], b = rgba[o + 2];
+      const i = py * w + px, o = i * 4;
+      const r = rgba ? rgba[o] : gray(i), g = rgba ? rgba[o + 1] : r, b = rgba ? rgba[o + 2] : r;
+      if (!Number.isFinite(r)) continue;
       sumR += r; sumG += g; sumB += b;
       sqR += r * r; sqG += g * g; sqB += b * b; cnt++;
     }
@@ -377,11 +385,12 @@ export function floodSelect(
     const vb = Math.max(0, sqB - cnt * muB * muB);
     return Math.sqrt(vr + vg + vb) / Math.sqrt(cnt);
   }
-  let window = Math.max(tol, WAND_K * spread());
+  let window = dn ? tol : Math.max(tol, WAND_K * spread());
   let win2 = window * window, since = 0;
   function addStat(i: number) {
+    if (dn) return;
     const o = i * 4;
-    const r = rgba[o], g = rgba[o + 1], b = rgba[o + 2];
+    const r = rgba ? rgba[o] : gray(i), g = rgba ? rgba[o + 1] : r, b = rgba ? rgba[o + 2] : r;
     sumR += r; sumG += g; sumB += b;
     sqR += r * r; sqG += g * g; sqB += b * b; cnt++;
     muR = sumR / cnt; muG = sumG / cnt; muB = sumB / cnt;
@@ -391,8 +400,10 @@ export function floodSelect(
     }
   }
   function colorOk(i: number) {
+    if (dn) return Math.abs(dn(i) - seedDn!) <= dnTolerance;
     const o = i * 4;
-    const dr = rgba[o] - muR, dg = rgba[o + 1] - muG, db = rgba[o + 2] - muB;
+    const r = rgba ? rgba[o] : gray(i);
+    const dr = r - muR, dg = (rgba ? rgba[o + 1] : r) - muG, db = (rgba ? rgba[o + 2] : r) - muB;
     return dr * dr + dg * dg + db * db <= win2;
   }
   sel[sy * w + sx] = 1;
@@ -414,7 +425,10 @@ export function floodSelect(
     }
     for (let c = xl; c <= xr; c++) {
       count++;
-      if (count > WAND_MAX_PX) return sel;   // 安全上限
+      if (count > WAND_MAX_PX) {
+        onLimit?.();
+        return sel;
+      }
       const idx = yy * w + c;
       if (yy > 0) {
         const up = (yy - 1) * w + c;
@@ -460,7 +474,7 @@ export function fillRegionHoles(mask: Uint8Array, w: number, h: number): Uint8Ar
 
 /* ---------------- 外轮廓提取（Moore 邻居追踪） ----------------
    返回边界像素中心点序（处理坐标）。要求区域四周有 ≥1px 背景以保证闭环。 */
-export function traceContour(mask: Uint8Array, w: number, h: number): Pt[] {
+export function traceContour(mask: Uint8Array, w: number, h: number, maxPoints = Infinity): Pt[] {
   let sx = -1, sy = -1;
   for (let y = 0; y < h && sx < 0; y++) {
     for (let x = 0; x < w; x++) {
@@ -473,6 +487,7 @@ export function traceContour(mask: Uint8Array, w: number, h: number): Pt[] {
   let bx = sx, by = sy, backDir = 4;   // 起点为最左上像素，西侧必为背景 → 回溯方向 W
   let guard = 0, MAXG = w * h * 4;
   for (;;) {
+    if (pts.length >= maxPoints) return [];
     pts.push([bx, by]);
     let found = false;
     for (let s = 1; s <= 8; s++) {

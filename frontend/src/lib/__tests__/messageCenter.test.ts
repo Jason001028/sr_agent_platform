@@ -2,8 +2,8 @@
 import { expect, it } from 'vitest';
 import {
   MISSING_WATER_PROFILE_TITLE, autoDrawBlockedMessage, messageGroupLabel, missingMaskMessage,
-  missingProfileDetail, missingSceneMessage, missingWaterProfileMessage, unlinkedImageMessage,
-  waterProfileMessageId,
+  missingProfileDetail, missingSceneMessage, missingWaterProfileMessage, morphologyStagesMessage,
+  unlinkedImageMessage, waterProfileMessageId,
 } from '../messageCenter';
 
 function missing(reason?: string) {
@@ -96,4 +96,21 @@ it('records missing mask regions without opening the central prompt', () => {
   expect(draft.prompt).toBe(false);
   expect(draft.actions).toEqual([{ kind: 'draw-mask', label: '开始绘制' }]);
   expect(draft.reason).toContain('写入掩码');
+});
+
+it('builds one morphology stage card per image group without opening the prompt', () => {
+  const stages = {
+    parameters: { threshold: 0.19, openKernel: 5, closeKernel: 7, minAreaPx: 256 },
+    raw: { components: 12, pixels: 18432 },
+    opened: { components: 9, pixels: 17900 },
+    closed: { components: 4, pixels: 19100 },
+    final: { components: 2, pixels: 18600 },
+  };
+  const draft = morphologyStagesMessage({ groupKey: 'scene-02', groupLabel: '影像组 02', stages });
+  expect(draft.id).toBe('morphology:scene-02');
+  expect(draft.title).toBe('形态学阶段');
+  expect(draft.prompt).toBe(false);
+  expect(draft.reason).toContain('12 块 → 开 9 块 → 闭 4 块 → 最终 2 块');
+  expect(draft.detail?.body).toContain('开运算后：9 块');
+  expect(draft.detail?.raw).toContain('"minAreaPx": 256');
 });

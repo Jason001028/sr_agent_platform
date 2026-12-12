@@ -1,4 +1,4 @@
-"""Execution constraint for verified, coincident embedded GeoTIFF grids."""
+"""Execution constraints on verified embedded GeoTIFF or registered GF07 grids."""
 import hashlib
 import json
 import math
@@ -13,14 +13,19 @@ from PIL import Image
 
 from backend.pathguard import PathDeniedError
 from backend.services import batch_mask, mss_water
+from backend.services import sc_pan_registration as sc
+from backend.services.pan_water_grid import GridUnavailable
+from backend.services.raster_window import RasterUnavailable, _gdal, _raster_io
+from backend.services.rpc_water_preview import RpcWaterGrid, load_registration
 
-VERSION = 'mss-land.v3'
+VERSION = 'mss-land.v4'
 METHOD = 'exact_embedded_geotiff_footprint'
+SC_METHOD = 'paired_rpc_sc_nearest'
 LAND, WATER, UNCERTAIN = 0, 1, 2
 WaterUnavailable = mss_water.WaterUnavailable
 
 
-def _profile(satellite, sensor):
+def _profile(satellite, sensor, method=METHOD):
     try:
         path = Path(os.environ['SR_MSS_EXEC_PROFILE']).resolve(strict=True)
         with path.open('rb') as stream:
@@ -33,7 +38,7 @@ def _profile(satellite, sensor):
             if not isinstance(profile[key], str) or not profile[key].strip():
                 raise ValueError(key)
         if (profile['satellite'], profile['sensor'], profile['registration_method']) != (
-                satellite, sensor, METHOD):
+                satellite, sensor, method):
             raise ValueError('profile scope mismatch')
         fields = ('land_threshold', 'water_threshold', 'shoreline_pan_pixels',
                   'registration_error_pan_pixels')
@@ -59,7 +64,6 @@ def _preflight(pan_path):
     plan = mss_water.plan_water(pan_path)
     key, _, paths, sources, _ = plan
     pan, mss, xml, satellite, sensor = paths
-    profile, profile_source = _profile(satellite, sensor)
     bands, gain, bias, identity = mss_water.read_calibration(xml, satellite, sensor, mss.parent.name)
     if not all(identity.values()):
         raise WaterUnavailable('xml_identity', 'MSS 执行要求 XML 明确声明同景 SceneID 和 ProductType')
@@ -67,7 +71,21 @@ def _preflight(pan_path):
         mss_page, pan_page = mss_tif.pages[0], pan_tif.pages[0]
         alignment = mss_water._alignment(pan, mss_page, mss_water.external_spatial_metadata(sources['mss']))
         if alignment.get('method') != METHOD:
-            raise WaterUnavailable('registration_required', 'MSS 与 PAN 缺少可信执行级配准')
+            if not sc.requires_registration(pan):
+                raise WaterUnavailable('registration_required', 'MSS 与 PAN 缺少可信执行级配准')
+            profile, profile_source = _profile(satellite, sensor, SC_METHOD)
+            pan_plan, _ = mss_water.plan_pan_water(pan)
+            registration = load_registration(pan, pan_plan[1].parent)
+            gdal = _gdal()
+            with _raster_io(gdal, sc.GDAL_OPTIONS):
+                rpc_grid = RpcWaterGrid(gdal, pan, mss, registration=registration)
+            if registration['residual_pan_pixels']['max'] > profile['registration_error_pan_pixels']:
+                raise WaterUnavailable('registration_required', 'SC 配准最大残差超出执行 Profile')
+            alignment = {'method': SC_METHOD, 'width': pan_page.imagewidth, 'height': pan_page.imagelength,
+                         'sc_registration': registration, 'pan_water_revision': pan_plan[0],
+                         'assumed_height_m': rpc_grid.height}
+        else:
+            profile, profile_source = _profile(satellite, sensor)
         if (len(pan_tif.pages) != 1 or pan_page.subifds or pan_page.is_tiled
                 or int(pan_page.photometric) != 1 or pan_page.extrasamples
                 or pan_page.dtype is None or pan_page.dtype.kind not in 'uif'):
@@ -92,7 +110,9 @@ def _preflight(pan_path):
         sources[role].update(path=str(path), size=st.st_size, mtime_ns=st.st_mtime_ns,
                              inode=st.st_ino, ctime_ns=st.st_ctime_ns)
     sources['profile'] = profile_source
-    if mss_water.plan_water(pan_path)[0] != key:
+    if (mss_water.plan_water(pan_path)[0] != key or
+            (alignment['method'] == SC_METHOD and
+             mss_water.plan_pan_water(pan_path)[0][0] != alignment['pan_water_revision'])):
         raise WaterUnavailable('source_changed', 'MSS 或 PAN 在预检期间变化')
     evidence = {'version': VERSION, 'sources': sources, 'p0_revision': key, 'profile': profile,
                 'alignment': alignment, 'xml_identity': identity,
@@ -107,6 +127,8 @@ def preflight(pan_path):
         return _preflight(pan_path)[0]
     except WaterUnavailable:
         raise
+    except (GridUnavailable, RasterUnavailable, RuntimeError) as exc:
+        raise WaterUnavailable('registration_required', str(exc)) from exc
     except (PathDeniedError, OSError, ValueError, TypeError, IndexError, StopIteration) as exc:
         raise WaterUnavailable('execution_input', '无法验证执行级 MSS 输入') from exc
 
@@ -196,11 +218,25 @@ def _classify(values, samples, nodata, profile, water_profile, radius, core):
     return classes
 
 
+def _execution_rpc(stack, pan, mss, grid):
+    if grid['method'] != SC_METHOD:
+        return None
+    try:
+        gdal = _gdal()
+        stack.enter_context(_raster_io(gdal, sc.GDAL_OPTIONS))
+        return RpcWaterGrid(gdal, pan, mss, registration=grid['sc_registration'])
+    except (GridUnavailable, RuntimeError, RasterUnavailable) as exc:
+        raise WaterUnavailable('registration_required', str(exc)) from exc
+
+
 def clip_candidates(pan_path, source_revision, candidates, adaptive, cancel_check=None):
     """Intersect Viewer polygons with the execution classification in PAN windows."""
     from backend.services.water_auto_draw import clip_surface
 
-    evidence, plan = _preflight(pan_path)
+    try:
+        evidence, plan = _preflight(pan_path)
+    except (GridUnavailable, RasterUnavailable, RuntimeError) as exc:
+        raise WaterUnavailable('registration_required', str(exc)) from exc
     if source_revision != evidence['sources']['pan']['preview_revision']:
         raise WaterUnavailable('source_changed', 'PAN 版本已改变，请重新加载影像并分析')
     grid = evidence['alignment']
@@ -223,10 +259,11 @@ def clip_candidates(pan_path, source_revision, candidates, adaptive, cancel_chec
         pan = _open_array(stack, tifffile, pan_path, staged, 'pan.raw', (height, width))
         with tifffile.TiffFile(pan_path) as tif:
             nodata = mss_water._read_nodata(tif.pages[0])
+        rpc = _execution_rpc(stack, pan_path, mss_path, grid)
+        if rpc is not None:
+            ndwi_source = _read_ndwi(stack, staged, mss_path, (mh, mw), mapping, plan[4])
 
-        def read_safe(x, y, w, h):
-            left, top = max(0, x - rx), max(0, y - ry)
-            right, bottom = min(width, x + w + rx), min(height, y + h + ry)
+        def read_embedded(left, top, right, bottom):
             # Match the full NDWI raster exactly, at the MSS pixels reached
             # by this PAN window and its shoreline halo.
             source_rows, inverse = np.unique(rows[top:bottom], return_inverse=True)
@@ -239,8 +276,16 @@ def clip_candidates(pan_path, source_revision, candidates, adaptive, cancel_chec
                 green, nir = ndwi_row(int(source_row), first, last)
                 ndwi = mss_water.ndwi_window(green, nir, mss_nodata, mapping['gain'], mapping['bias'], plan[4])[0]
                 values[index] = ndwi[source_cols - first]
+            return values[inverse]
+
+        def read_safe(x, y, w, h):
+            left, top = max(0, x - rx), max(0, y - ry)
+            right, bottom = min(width, x + w + rx), min(height, y + h + ry)
+            ww, hh = right - left, bottom - top
+            values = (rpc.sample(ndwi_source, left, top, ww, hh, ww, hh, np.nan, cancel_check)
+                      if rpc is not None else read_embedded(left, top, right, bottom))
             core = (slice(y - top, y - top + h), slice(x - left, x - left + w))
-            classes = _classify(values[inverse].astype(np.float64), pan[y:y+h, x:x+w], nodata,
+            classes = _classify(values.astype(np.float64), pan[y:y+h, x:x+w], nodata,
                                 evidence['profile'], plan[4], (rx, ry), core)
             return classes == LAND
 
@@ -278,6 +323,7 @@ def _render(staged, candidate, candidates, evidence, pan_path, mss_path, water_p
     block = max(1, min(128, 2_000_000 // width))
     with ExitStack() as stack:
         ndwi = _read_ndwi(stack, staged, mss_path, (mh, mw), evidence['band_mapping'], water_profile)
+        rpc = _execution_rpc(stack, pan_path, mss_path, grid)
         pan = _open_array(stack, tifffile, pan_path, staged, 'pan.raw', shape)
         selected = (_open_array(stack, tifffile, candidate, staged, 'candidate.raw', shape)
                     if candidate is not None else None)
@@ -287,8 +333,10 @@ def _render(staged, candidate, candidates, evidence, pan_path, mss_path, water_p
             stop = min(y + block, height)
             upper, lower = max(0, y - ry), min(height, stop + ry)
             halo = slice(y - upper, stop - upper)
-            values = ndwi[np.ix_(rows[upper:lower], cols)].astype(np.float64)
-            classes = _classify(values, pan[y:stop], nodata, profile, water_profile, (rx, ry), halo)
+            hh = lower - upper
+            values = (rpc.sample(ndwi, 0, upper, width, hh, width, hh, np.nan)
+                      if rpc is not None else ndwi[np.ix_(rows[upper:lower], cols)])
+            classes = _classify(values.astype(np.float64), pan[y:stop], nodata, profile, water_profile, (rx, ry), halo)
             proposed = (selected[y:stop] == 255 if selected is not None
                         else np.zeros(classes.shape, dtype=bool))
             execute = proposed & (classes == LAND)
@@ -381,5 +429,5 @@ def build(pan_path, candidate_mask_path, output_dir, candidates):
         return evidence
     except WaterUnavailable:
         raise
-    except (PathDeniedError, OSError, ValueError, TypeError, IndexError, StopIteration) as exc:
+    except (PathDeniedError, OSError, ValueError, TypeError, IndexError, StopIteration, RuntimeError) as exc:
         raise WaterUnavailable('execution_raster', '无法生成 MSS 约束的最终执行掩膜') from exc

@@ -1,9 +1,9 @@
 import { expect, it, vi } from 'vitest';
 import { TileScheduler, tileRequests } from '../tileScheduler';
 import { TileRenderer, tileAxis } from '../tileRenderer';
-import { bootstrapTileLevel, decodeTileBitmap, loadTile, openTileSource, overviewDiv, withTileDisplay } from '../tileSource';
+import { bootstrapTileLevel, decodeTileBitmap, loadTile, openTileSource, overviewDiv, readNativeDnWindow, withTileDisplay } from '../tileSource';
 import type { DecodedTile, TileSource } from '../tileSource';
-import { nativePreviewScale, rasterTransform, tileLevel } from '../viewMath';
+import { fitView, nativePreviewScale, paneRasterTransform, rasterTransform, sourcePixelAt, tileLevel, wheelZoom } from '../viewMath';
 import { ImageOpenError } from '../imageOpen';
 
 const source = {
@@ -11,6 +11,59 @@ const source = {
   asset: { id: 'one', sourceRev: 'v1', W: 49475, H: 49454 },
   info: { width: 49475, height: 49454, tileSize: 512, maxLevel: 16, rasterVersion: 'v1' },
 } as TileSource;
+
+it('round-trips corner, centre and seam pixels through pan and fractional zoom at every backing scale', () => {
+  const W = 49475, H = 49455, tw = 1537, th = 1536;
+  const rect = { x: 401, y: 13, w: 811, h: 707 };
+  for (const deviceDpr of [1, 1.5, 2, 3.5]) {
+    const dpr = Math.min(deviceDpr, 2);
+    const native = nativePreviewScale(tw, th, W, H, dpr);
+    const fit = fitView(tw, th, rect.w, rect.h);
+    for (const view of [fit, ...[4, 2, 1].map(div => ({ scale: native / div, ox: -423.625, oy: -87.125 }))]) {
+      const zoomed = wheelZoom(view, 191.5, 211.25, 1.2, .001, 1000);
+      const restored = wheelZoom(zoomed, 191.5, 211.25, 1 / 1.2, .001, 1000);
+      for (const state of [view, restored]) {
+        const t = paneRasterTransform(state, tw, th, W, H, rect, dpr);
+        for (const [x, y] of [[0, 0], [W - 1, 0], [0, H - 1], [W - 1, H - 1],
+          [Math.floor(W / 2), Math.floor(H / 2)], [511, 511], [512, 512], [49152, 49152]]) {
+          const sx = rect.x + t.ox + (x + .5) * t.x;
+          const sy = rect.y + t.oy + (y + .5) * t.y;
+          const recovered: [number, number] = [(sx - rect.x - t.ox) / t.x, (sy - rect.y - t.oy) / t.y];
+          expect(recovered[0]).toBeCloseTo(x + .5, 8);
+          expect(recovered[1]).toBeCloseTo(y + .5, 8);
+          expect(sourcePixelAt(recovered, W, H)).toEqual([x, y]);
+        }
+      }
+    }
+    expect(sourcePixelAt([W, H - 1], W, H)).toBeNull();
+    expect(sourcePixelAt([W - 1, H], W, H)).toBeNull();
+  }
+});
+
+it('stitches a UInt16 checkerboard across both seams without changing DN values', async () => {
+  const W = 517, H = 515, width = 7, height = 5;
+  const edgeSource = { ...source, info: { ...source.info, width: W, height: H, band: 1, sourceVersion: 'v1' } };
+  const checker = (x: number, y: number) => ((x + y) % 2 === 0 ? 40272 : 40273);
+  const windows: number[][] = [];
+  const fetch = vi.fn(async (url: string) => {
+    const query = new URL(url, 'http://localhost').searchParams;
+    expect(url).toContain('/raw-window?');
+    const [x, y, width, height] = ['x', 'y', 'width', 'height'].map(k => Number(query.get(k)));
+    windows.push([x, y, width, height]);
+    const values = Uint16Array.from({ length: width * height }, (_, i) => checker(x + i % width, y + Math.floor(i / width)));
+    const header = { x, y, width, height, band: 1, rasterVersion: 'v1', sourceVersion: 'v1',
+      dtype: '<u2', dnBytes: values.byteLength };
+    return new Response(values, { headers: { 'X-SR-Raster-Window': JSON.stringify(header) } });
+  });
+  vi.stubGlobal('fetch', fetch);
+  try {
+    const dn = await readNativeDnWindow(edgeSource, 510, 510, width, height, new AbortController().signal);
+    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(windows).toEqual([[510, 510, 2, 2], [512, 510, 5, 2], [510, 512, 2, 3], [512, 512, 5, 3]]);
+    expect(Array.from(dn)).toEqual(
+      Array.from({ length: width * height }, (_, i) => checker(i % width + 510, Math.floor(i / width) + 510)));
+  } finally { vi.unstubAllGlobals(); }
+});
 
 function bitmap(width = 512, height = 512) {
   return { width, height, close: vi.fn() } as unknown as ImageBitmap;

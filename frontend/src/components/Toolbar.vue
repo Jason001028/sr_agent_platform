@@ -11,6 +11,8 @@ import { useViewerStore } from '../stores/viewer';
 import { useQcListStore } from '../stores/qclist';
 import CoordinateInput from './CoordinateInput.vue';
 import AutoTourButton from './AutoTourButton.vue';
+import StructuredCorruptionButton from './StructuredCorruptionButton.vue';
+import { useStructuredCorruption } from '../stores/structuredCorruption';
 import { useDiffStore } from '../stores/diff';
 import DiffLocateButton from './DiffLocateButton.vue';
 import DiffContinueButton from './DiffContinueButton.vue';
@@ -50,6 +52,9 @@ function submissionAccepted(_id: number, fresh: boolean) {
 }
 
 const store = useViewerStore();
+const corruption = useStructuredCorruption();
+const compressionCandidates = computed(() => store.activeRec
+  ? corruption.regionsFor(store.activeRec).map(region => region.bbox) : []);
 const serialOpen = ref(false);
 const serialTrigger = ref<HTMLButtonElement | null>(null);
 const serialInput = ref<HTMLInputElement | null>(null);
@@ -316,6 +321,8 @@ function onPick(e: Event) {
         @click="store.zoomNative()"><AppIcon name="maximize" :size="15" tint />原生 1:1</button>
     </div>
     <AutoTourButton v-model:open="tourSettingsOpen" />
+    <StructuredCorruptionButton />
+    <FineTuneTool compression-block :compression-candidates="compressionCandidates" />
     <span class="tb-sep" aria-hidden="true"></span>
 
     <div class="tb-work-actions">
@@ -439,6 +446,7 @@ function onPick(e: Event) {
 .toolbar.toolbar-popover-open { z-index:13 }
 .btn,
 .outbtn,
+.toolbar :deep(.corruption-trigger),
 :deep(.fine-entry .outbtn),
 .cmp-btn,
 .set-btn,
@@ -468,6 +476,7 @@ function onPick(e: Event) {
 }
 .btn:hover:not(:disabled),
 .outbtn:hover:not(:disabled),
+.toolbar :deep(.corruption-trigger:hover:not([aria-disabled="true"])),
 :deep(.fine-entry .outbtn:hover:not(:disabled)),
 .cmp-btn:hover,
 .loc-btn:hover {
@@ -475,6 +484,7 @@ function onPick(e: Event) {
 }
 .btn:focus-visible,
 .outbtn:focus-visible,
+.toolbar :deep(.corruption-trigger:focus-visible),
 :deep(.fine-entry .outbtn:focus-visible),
 .cmp-btn:focus-visible,
 .set-btn:focus-visible,
@@ -521,6 +531,7 @@ function onPick(e: Event) {
 
 
 .outbtn.on,
+.toolbar :deep(.corruption-trigger.on),
 .cmp-btn.on {
   background: var(--tb-active-bg);
   border-color: var(--tb-active-border);

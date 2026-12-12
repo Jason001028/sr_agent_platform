@@ -95,7 +95,7 @@ function maskRefusal(reg: DiffRegion) {
       </div>
       <button v-if="diff.result.method === 'smart' && diff.selectedRegionIds.length" class="dc-act" :disabled="diff.busy || !!diff.autoDrawReason" :title="diff.autoDrawReason" @click="diff.autoDraw()">将勾选候选加入修复掩码</button>
       <p v-if="diff.toneWeight" class="dc-note">
-        {{ diff.result.weightedDifferenceMap ? '按区域内加权差异的第 90 百分位排序，自动绘制沿用该顺序。' : '按亮度归因权重调整复核顺序。' }}
+        {{ diff.result.weightedDifferenceMap ? '按加权 P90 与面积的综合分排序，自动绘制沿用该顺序。' : '按亮度归因权重调整复核顺序。' }}
       </p>
       <p v-if="diff.result.autoMask?.unprocessed_regions || diff.result.regionAccounting?.filtered_min_area" class="dc-note">
         <template v-if="diff.result.regionAccounting?.filtered_min_area">{{ diff.result.regionAccounting.filtered_min_area }} 个连通域低于最小面积。 </template>

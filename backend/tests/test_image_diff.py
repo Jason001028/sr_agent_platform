@@ -113,6 +113,76 @@ class ArrayAnalysisTest(unittest.TestCase):
         explicit = image_diff.analyze_arrays(a, b, blur=False, threshold=0.12)
         self.assertEqual(len(explicit["regions"]), 2)
 
+    def test_region_rank_balances_area_and_total_difference(self):
+        # 小面积高亮（256 px, mean 0.9）对大面积中等差异（4096 px, mean 0.16）。
+        # 旧公式 mean*sqrt(area) 让前者领先；面积指数 0.65 后后者按差异总量反超。
+        a = np.zeros((256, 256), dtype=np.float32)
+        b = a.copy()
+        b[16:32, 16:32] = 0.9
+        b[100:164, 100:164] = 0.16
+        out = image_diff.analyze_arrays(
+            a, b, threshold=0.05, blur=False, min_area_px=1,
+            open_kernel=1, close_kernel=1,
+        )
+        exponent = image_diff.REGION_RANK_AREA_EXPONENT
+        self.assertEqual([r["areaPx"] for r in out["regions"]], [4096, 256])
+        large, small = out["regions"]
+        self.assertAlmostEqual(large["rankScore"], round(0.16 * 4096 ** exponent, 4), places=4)
+        self.assertAlmostEqual(small["rankScore"], round(0.9 * 256 ** exponent, 4), places=4)
+        self.assertEqual((large["rank"], small["rank"]), (1, 2))
+
+    def test_weighted_rank_balances_p90_with_area(self):
+        a = np.zeros((256, 256), dtype=np.float32)
+        b = a.copy()
+        b[16:32, 16:32] = 0.9
+        b[100:164, 100:164] = 0.12
+        out = image_diff.analyze_arrays(
+            a, b, method="ssim", threshold=0.02, tone_priority=True,
+            blur=False, min_area_px=1, open_kernel=1, close_kernel=1,
+        )
+        regions = out["regions"]
+        self.assertGreaterEqual(len(regions), 2)
+        # 加权排序分仍是 P90 × A^0.65；只按 P90 排时小面积高亮会排到前面。
+        exponent = image_diff.REGION_RANK_AREA_EXPONENT
+        self.assertGreater(regions[0]["areaPx"], regions[1]["areaPx"])
+        expected = sorted(
+            regions, key=lambda r: r["weightedP90"] * r["areaPx"] ** exponent, reverse=True,
+        )
+        self.assertEqual(
+            [r["weightedRank"] for r in expected], list(range(1, len(expected) + 1)),
+        )
+
+    def test_debug_morphology_reports_stage_counts(self):
+        a = np.zeros((64, 64), dtype=np.float32)
+        b = a.copy()
+        b[4:12, 4:12] = 0.8       # 64 px，会被 100 px² 最小面积筛掉
+        b[30:50, 30:50] = 0.5     # 400 px，保留
+        out = image_diff.analyze_arrays(
+            a, b, threshold=0.05, blur=False, min_area_px=100,
+            open_kernel=1, close_kernel=1, debug_morphology=True,
+        )
+        stages = out["morphologyStages"]
+        self.assertEqual(stages["parameters"]["minAreaPx"], 100)
+        self.assertEqual(stages["raw"]["components"], 2)
+        self.assertEqual(stages["opened"]["components"], 2)
+        self.assertEqual(stages["closed"]["components"], 2)
+        self.assertEqual(stages["final"]["components"], 1)
+        self.assertEqual(stages["final"]["pixels"], 400)
+        self.assertNotIn("morphologyStages", image_diff.analyze_arrays(
+            a, b, threshold=0.05, blur=False, min_area_px=100,
+            open_kernel=1, close_kernel=1,
+        ))
+
+    def test_region_rank_score_uses_area_power(self):
+        exponent = image_diff.REGION_RANK_AREA_EXPONENT
+        self.assertEqual(exponent, 0.65)
+        self.assertAlmostEqual(image_diff._region_rank_score(0.9, 256), 0.9 * 256 ** exponent)
+        self.assertAlmostEqual(image_diff._region_rank_score(0.16, 4096), 0.16 * 4096 ** exponent)
+        self.assertAlmostEqual(
+            image_diff._region_rank_score(0.16, 4096, 0.5),
+            0.5 * 0.16 * 4096 ** exponent,
+        )
+
     def test_threshold_override_can_empty_result(self):
         a = gradient()
         b = a.copy()

@@ -92,10 +92,11 @@ def test_whole_water_selection_exports_exact_pixels_across_windows(monkeypatch, 
     pixels[124:135, 119:141] = 255
     pixels[5:10, 191:196] = 1
     expected = binary_erosion(pixels == 1, np.ones((5, 5), bool))
+    expected[5:10, 191:196] = False  # 5×5 碎斑低于 2400 px，不进入掩码
     selection = water_auto_draw.clip(ArrayBand(pixels), 200, 150, None, 2, False, as_runs=True)
     assert selection['pixels'] == int(expected.sum())
     assert selection['rows'][100] == [9, 182]
-    assert selection['rows'][7] == [9, 182, 193, 193]
+    assert selection['rows'][7] == [9, 182]
     manual = [[(0, 0), (2, 0), (2, 4), (0, 4)]]
     tif, txt = tmp_path / 'mask.tif', tmp_path / 'mask.txt'
     count = generate_water_mask(200, 150, manual, selection['rows'], tif, txt)
@@ -104,6 +105,54 @@ def test_whole_water_selection_exports_exact_pixels_across_windows(monkeypatch, 
         np.testing.assert_array_equal(np.asarray(exported), expected.astype(np.uint8) * 255)
     assert count == int(expected.sum())
     assert len(txt.read_text(encoding='utf-8').splitlines()) == 4
+
+
+def test_whole_water_selection_without_shoreline_inset(monkeypatch):
+    monkeypatch.setattr(water_auto_draw, 'MIN_WATER_COMPONENT_AREA', 1)
+    pixels = np.zeros((60, 80), np.uint8)
+    pixels[5:30, 7:40] = 1
+    pixels[35:40, 5:10] = 1
+    pixels[45:50, 50:70] = 255
+    selection = water_auto_draw.clip(ArrayBand(pixels), 80, 60, None, 0, False, as_runs=True)
+    assert selection['pixels'] == int((pixels == 1).sum())
+    assert selection['bounds'] == [5, 5, 39, 39]
+    assert selection['rows'][5] == [7, 39]
+    assert selection['rows'][36] == [5, 9]
+    assert selection['rows'][45] == []
+    assert len(selection['rows']) == 60
+
+
+def test_whole_water_selection_drops_components_below_2400_px():
+    pixels = np.zeros((120, 170), np.uint8)
+    pixels[10:58, 10:60] = 1     # 48×50 = 2400，保留
+    pixels[70:118, 100:148] = 1  # 48×48 = 2304，删除
+    selection = water_auto_draw.clip(ArrayBand(pixels), 170, 120, None, 0, False, as_runs=True)
+    assert selection['pixels'] == 2400
+    assert selection['bounds'] == [10, 10, 59, 57]
+    assert selection['rows'][10] == [10, 59]
+    assert selection['rows'][70] == []
+    assert len(selection['rows']) == 120
+
+
+def test_api_accepts_zero_water_radius_and_rejects_out_of_range(scene, monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    from backend.api.app import create_app
+    from backend.api.paths import scene_id_abs
+    from backend.services.preview_jpg import source_revision
+
+    monkeypatch.setenv('SR_AGENT_DB', str(tmp_path / 'test.db'))
+    monkeypatch.setenv('SR_SLURM_FAKE', '1')
+    monkeypatch.setenv('SR_LLM_MOCK', '1')
+    pan, _, _ = scene
+    endpoint = '/api/scenes/' + scene_id_abs(pan) + '/mss-water/clip'
+    body = {'source_revision': source_revision(pan), 'adaptive': False,
+            'candidates': [[[0, 0], [1, 0], [1, 1], [0, 1]]]}
+    with TestClient(create_app()) as client:
+        assert client.post(endpoint, json={**body, 'radius': -1}).status_code == 422
+        assert client.post(endpoint, json={**body, 'radius': 17}).status_code == 422
+        # Zero is valid; the request reaches the water plan instead of the
+        # parameter guard (the tiny fixture has no usable product).
+        assert client.post(endpoint, json={**body, 'radius': 0}).status_code != 422
 
 
 def test_api_clips_current_pan_product_and_refuses_missing_or_unaligned_product(scene, monkeypatch, tmp_path):
@@ -132,6 +181,17 @@ def test_api_clips_current_pan_product_and_refuses_missing_or_unaligned_product(
         assert whole['status'] == 'ready'
         assert set(map(tuple, whole['polygons'][0]['points'])) == {(2, 2), (61, 2), (61, 61), (2, 61)}
         assert client.post(endpoint + '/clip', json={**request, 'whole_scene': True}).status_code == 422
+        runs = client.post(endpoint + '/clip', json={
+            **request, 'whole_scene': True, 'candidates': None, 'radius': 0,
+            'selection_format': 'pan-runs-v1',
+        }).json()
+        assert runs['status'] == 'ready', runs
+        assert runs['selection']['width'] == 256
+        assert runs['selection']['height'] == 128
+        assert runs['selection']['pixels'] == 64 * 64
+        assert runs['selection']['rows'][0] == [0, 63]
+        assert client.post(endpoint + '/clip', json={**request, 'radius': -1}).status_code == 422
+        assert client.post(endpoint + '/clip', json={**request, 'radius': 17}).status_code == 422
         asset = endpoint + '/' + result['water_revision'] + '/pan-water.tif'
         assert client.head(asset).status_code == 200
         plan, _ = plan_pan_water(pan)

@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
 import { useViewerStore } from '../stores/viewer';
-import { checkFineTuneReference, fineTuneEligible, openFineTune, suggestFineTune, type FineTuneDraft, type FineTuneMeta, type FineTuneParams } from '../lib/fineTune';
+import { checkFineTuneReference, fineTuneEligible, openFineTune, suggestFineTune, type FineTuneBlock, type FineTuneDraft, type FineTuneMeta, type FineTuneParams } from '../lib/fineTune';
 import FineTuneComparison from './FineTuneComparison.vue';
 import RestoreRepairButton from './RestoreRepairButton.vue';
 
+const props = defineProps<{ compressionBlock?: boolean; compressionCandidates?: [number, number, number, number][] }>();
+const title = computed(() => props.compressionBlock ? '压缩块修复' : '超分结果微调');
+const titleId = computed(() => props.compressionBlock ? 'compression-block-repair-title' : 'fine-title');
 const viewer = useViewerStore();
 const dialog = ref<HTMLDialogElement>();
 const meta = shallowRef<FineTuneMeta>();
@@ -26,13 +29,19 @@ const tuneAvailable = ref(false);
 const tuneStatus = ref('');
 const params = reactive<FineTuneParams>({ brightness: 0, sharpness: 0, contrast: 0 });
 const sliderMotion = shallowRef<FineTuneParams>();
-const brightnessRange = ref(128);
+const MAX_BRIGHTNESS_DN = 60;
+const brightnessLimit = computed(() => Math.min(MAX_BRIGHTNESS_DN, meta.value?.upper ?? MAX_BRIGHTNESS_DN));
 const latest = computed(() => viewer.lastFineTunePublication);
 const eligible = ref(false);
 const checking = ref(false);
-const target = computed(() => eligible.value ? viewer.fineTuneMaskTarget() : null);
+const compressionSelection = computed(() => props.compressionBlock ? viewer.compressionBlockSelection(props.compressionCandidates) : undefined);
+const target = computed(() => props.compressionBlock ? compressionSelection.value?.target
+  : eligible.value ? viewer.fineTuneMaskTarget() : null);
 const canOpen = computed(() => !!target.value);
-const canUndo = computed(() => eligible.value && !!viewer.activeRec?.thumb && !viewer.drawMode
+const availableBlocks = shallowRef<FineTuneBlock[]>([]);
+const selectedBlockIndices = ref<number[]>([]);
+const blockLimit = 16;
+const canUndo = computed(() => !props.compressionBlock && eligible.value && !!viewer.activeRec?.thumb && !viewer.drawMode
   && latest.value?.id === viewer.activeRec?.id && latest.value?.revision.undo_available);
 watch([
   () => viewer.activeRec?.id, () => viewer.activeRec?.sceneId, () => viewer.activeRec?.srcRev,
@@ -40,6 +49,7 @@ watch([
 ], (_, __, cleanup) => {
   eligible.value = false;
   checking.value = false;
+  if (props.compressionBlock) return;
   const rec = viewer.activeRec;
   if (!rec?.sceneId || !rec.srcRev || rec.previewOnly || rec.stageKind === 'nosr' || rec.stageKind === 'mask') return;
   const request = new AbortController();
@@ -99,21 +109,21 @@ watch([() => viewer.activeRec?.id, () => viewer.activeRec?.sceneId, () => viewer
 });
 function signed(value: number) { return value > 0 ? '+' + value : String(value); }
 function bound(key: keyof FineTuneParams): [number, number] {
-  if (key === 'brightness') return [-brightnessRange.value, brightnessRange.value];
+  if (key === 'brightness') return [-brightnessLimit.value, brightnessLimit.value];
   return [-100, 100];
 }
 function setExact(event: Event) {
   if (!meta.value) return;
   const input = event.target as HTMLInputElement;
   const raw = input.value === '' ? 0 : input.valueAsNumber;
-  const value = Number.isFinite(raw) ? Math.max(-meta.value.upper, Math.min(meta.value.upper, Math.round(raw))) : params.brightness;
-  brightnessRange.value = Math.min(meta.value.upper, Math.max(meta.value.brightness_step, Math.abs(value)));
+  const value = Number.isFinite(raw)
+    ? Math.max(-brightnessLimit.value, Math.min(brightnessLimit.value, Math.round(raw)))
+    : params.brightness;
   params.brightness = value;
   input.value = String(value);
 }
 function showSuggestion(next: FineTuneParams) {
   if (!meta.value) return;
-  brightnessRange.value = Math.min(meta.value.upper, Math.max(brightnessRange.value, Math.abs(next.brightness)));
   if (typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches) {
     Object.assign(params, next);
     tuning.value = false;
@@ -170,8 +180,11 @@ async function autoTune() {
     const result = await suggestFineTune(meta.value.token, { ...params }, request.signal);
     if (request.signal.aborted) return;
     if (result.improved) {
-      tuneStatus.value = `已填入建议 · ${result.windows} 个样窗，可继续调整`;
-      showSuggestion(result.recommended);
+      const brightness = Math.max(-brightnessLimit.value, Math.min(brightnessLimit.value, result.recommended.brightness));
+      tuneStatus.value = brightness === result.recommended.brightness
+        ? `已填入建议 · ${result.windows} 个样窗，可继续调整`
+        : `亮度建议超出 ±${brightnessLimit.value} DN，已按边界填入，请核对预览。`;
+      showSuggestion({ ...result.recommended, brightness });
     } else {
       tuneStatus.value = '未找到稳定改善的参数，保留当前值。';
       tuning.value = false;
@@ -206,6 +219,8 @@ async function open(draft?: FineTuneDraft) {
   } : target.value;
   if (!selection) return;
   close();
+  availableBlocks.value = compressionSelection.value?.blocks ?? [];
+  selectedBlockIndices.value = availableBlocks.value.length ? [0] : [];
   error.value = '';
   sourceId = selection.id;
   scopedToRoi.value = !!selection.polygon;
@@ -222,15 +237,16 @@ async function open(draft?: FineTuneDraft) {
   try {
     const sample = await openFineTune(selection);
     if (ticket !== generation) return;
-    if (draft && (sample.meta.revision !== draft.revision
-        || Math.abs(draft.params.brightness) > sample.meta.upper)) {
-      throw new Error('微调草稿与当前 PAN 版本或 DN 范围不一致，请重新生成草稿');
+    if (draft && sample.meta.revision !== draft.revision) {
+      throw new Error('微调草稿与当前 PAN 版本不一致，请重新生成草稿');
+    }
+    const maxBrightness = Math.min(MAX_BRIGHTNESS_DN, sample.meta.upper);
+    if (draft && Math.abs(draft.params.brightness) > maxBrightness) {
+      throw new Error(`微调草稿的亮度超出 ±${maxBrightness} DN，请重新生成草稿`);
     }
     meta.value = sample.meta;
     void checkReference(sample.meta.token);
-    brightnessRange.value = Math.min(sample.meta.upper, sample.meta.brightness_step);
     if (draft) {
-      brightnessRange.value = Math.max(brightnessRange.value, Math.abs(draft.params.brightness));
       Object.assign(params, draft.params);
     }
     rendering.value = true;
@@ -271,18 +287,22 @@ async function open(draft?: FineTuneDraft) {
 }
 
 watch(() => viewer.requestedFineTuneDraft, draft => {
-  if (!draft) return;
+  if (props.compressionBlock || !draft) return;
   viewer.requestedFineTuneDraft = undefined;
   if (!active.value) void open(draft);
 }, { flush: 'post', immediate: true });
 
-async function publish(undo = false) {
+async function publish(undo = false, applySelected = false) {
   const revision = active.value ? meta.value : latest.value?.revision;
   if (!revision?.token || busy.value || tuning.value || (!undo && (invalid.value || rendering.value || !changed.value))) return;
   const id = active.value ? sourceId : latest.value!.id;
   const ticket = generation;
   error.value = '';
-  const applied = await viewer.publishFineTune(id, revision.token, undo ? undefined : { ...params });
+  const blocks = applySelected ? selectedBlockIndices.value.map(index => availableBlocks.value[index]) : undefined;
+  if (blocks && (blocks.length < 2 || blocks.length > blockLimit)) return;
+  const applied = blocks
+    ? await viewer.publishFineTune(id, revision.token, { ...params }, blocks)
+    : await viewer.publishFineTune(id, revision.token, undo ? undefined : { ...params });
   if (ticket !== generation) return;
   if (applied) close();
   else {
@@ -296,22 +316,27 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
 <template>
   <div class="fine-entry">
     <button v-if="canUndo" type="button" class="outbtn" :disabled="busy" @click="publish(true)">撤销微调</button>
-    <span v-if="!active && viewer.fineTunePublication.error" role="alert">{{ viewer.fineTunePublication.error }}</span>
-    <RestoreRepairButton />
-    <button type="button" class="outbtn" :disabled="!canOpen || busy" data-e2e="fine-tune"
-      :title="viewer.drawMode ? '请先退出掩码绘制' : checking ? '正在核对超分结果' : canOpen ? '打开原超分掩码范围进行微调' : '仅已核验的局部超分产物可微调'"
-      @click="open()">超分结果微调</button>
+    <span v-if="!compressionBlock && !active && viewer.fineTunePublication.error" role="alert">{{ viewer.fineTunePublication.error }}</span>
+    <RestoreRepairButton v-if="!compressionBlock" />
+    <button type="button" class="outbtn" :class="{ 'compression-ready': compressionBlock && canOpen && !busy }"
+      :disabled="!canOpen || busy" :data-e2e="compressionBlock ? 'compression-block-repair' : 'fine-tune'"
+      :title="compressionBlock ? (compressionSelection?.reason ?? '微调视野内离中心最近的掩码')
+        : viewer.drawMode ? '请先退出掩码绘制' : checking ? '正在核对超分结果' : canOpen ? '打开原超分掩码范围进行微调' : '仅已核验的局部超分产物可微调'"
+      @click="open()">{{ title }}</button>
   </div>
   <Teleport to="body">
-    <dialog v-if="active" ref="dialog" class="fine-dialog" aria-labelledby="fine-title"
+    <dialog v-if="active" ref="dialog" class="fine-dialog" :aria-labelledby="titleId"
       @cancel.prevent="close" @keydown.stop>
       <header class="fine-head">
-        <h2 id="fine-title">超分结果微调</h2>
+        <h2 :id="titleId">{{ title }}</h2>
         <button type="button" aria-label="关闭" :disabled="busy" @click="close">×</button>
       </header>
       <div v-if="opening" class="fine-wait" role="status">正在读取原生 DN 和修复掩码…</div>
       <template v-if="meta && !opening">
-        <p v-if="scopedToRoi" class="fine-scope" role="status">
+        <p v-if="compressionBlock" class="fine-scope" role="status">
+          {{ meta.mask_complete === false ? '掩码超出单次微调范围，本次只修复轮廓内的局部掩码。' : '本次仅修复视野内离中心最近的掩码区域。' }}
+        </p>
+        <p v-else-if="scopedToRoi" class="fine-scope" role="status">
           本次仅应用于选中 ROI 内的原修复掩码像元。
         </p>
         <p v-else-if="meta.mask_complete === false" class="fine-scope" role="status">
@@ -326,7 +351,7 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
               :style="{ '--filled': 100 * ((sliderMotion ?? params)[field.key] - bound(field.key)[0]) / (bound(field.key)[1] - bound(field.key)[0]) + '%' }"
               @input="params[field.key] = ($event.target as HTMLInputElement).valueAsNumber">
             <label v-if="field.key === 'brightness'" class="fine-value">
-              <input type="number" aria-label="亮度精确 DN" step="1" :min="-meta.upper" :max="meta.upper"
+              <input type="number" aria-label="亮度精确 DN" step="1" :min="-brightnessLimit" :max="brightnessLimit"
                 :value="(sliderMotion ?? params).brightness" @change="setExact"><span>DN</span>
             </label>
             <output v-else class="fine-value" :for="'fine-' + field.key">{{ signed((sliderMotion ?? params)[field.key]) }} %</output>
@@ -336,6 +361,17 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
             <button type="button" @click="reset">重置</button>
           </div>
         </fieldset>
+        <details v-if="compressionBlock && availableBlocks.length > 1" class="fine-blocks">
+          <summary>选择应用范围 · 已选 {{ selectedBlockIndices.length }} 块</summary>
+          <p>预览显示当前块。同一组参数会应用到勾选的块，单次最多 {{ blockLimit }} 块。</p>
+          <div>
+            <label v-for="(block, index) in availableBlocks" :key="index">
+              <input v-model="selectedBlockIndices" :value="index" type="checkbox"
+                :disabled="busy || (!selectedBlockIndices.includes(index) && selectedBlockIndices.length >= blockLimit)">
+              {{ index === 0 ? '当前块' : `块 ${index + 1}` }}（原图 {{ block.center.join(', ') }}）
+            </label>
+          </div>
+        </details>
       </template>
       <p v-if="error || invalid" role="alert" class="fine-error">{{ error || '当前参数会生成 NoData，请调整参数' }}</p>
       <footer class="fine-footer">
@@ -346,6 +382,9 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
         <button v-if="meta && !opening" type="button" class="fine-auto" :disabled="busy || tuning || !tuneAvailable" :aria-busy="tuning"
           data-e2e="fine-auto-tune" @click="autoTune">一键智能调参</button>
         <button type="button" :disabled="busy" @click="close">取消</button>
+        <button v-if="compressionBlock && meta && !opening" type="button"
+          :disabled="busy || tuning || rendering || invalid || !changed || selectedBlockIndices.length < 2"
+          @click="publish(false, true)">应用到所有选中块</button>
         <button type="button" class="fine-apply" :disabled="!meta || busy || tuning || rendering || invalid || !changed" @click="publish()">
           {{ refreshing ? '正在刷新影像…' : busy ? '正在校验并写入…' : '应用本次微调' }}
         </button>
@@ -356,6 +395,10 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
 
 <style scoped>
 .fine-entry{display:flex;align-items:center;gap:6px;flex:none}
+.fine-blocks{margin-top:12px}
+.fine-blocks p{margin:6px 0}
+.fine-blocks div{display:grid;gap:4px;max-height:130px;overflow:auto}
+.fine-entry .compression-ready{background:var(--tb-active-bg);color:var(--tb-primary)}
 .fine-footer button{border:1px solid var(--tb-border);border-radius:9px;padding:8px 12px;background:var(--tb-hover);color:var(--tb-fg);font:inherit;font-weight:650;cursor:pointer}
 .fine-footer button:disabled{opacity:.45;cursor:default}
 .fine-dialog{width:min(1168px,calc(100vw - 32px));max-width:none;max-height:calc(100vh - 26px);box-sizing:border-box;padding:21px 24px 19px;border:1px solid var(--tb-border);border-radius:16px;background:var(--surface);color:var(--tb-fg);box-shadow:var(--shadow-pop);overflow:auto;animation:fine-open 215ms cubic-bezier(.22,1,.36,1)}

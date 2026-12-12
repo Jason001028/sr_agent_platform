@@ -80,6 +80,31 @@ export function fetchAssetTileStats(asset: PreviewAsset, band: number, signal?: 
   return json<AssetTileStats>(`/assets/${asset.id}/tiles/stats?band=${band}`, { signal });
 }
 
+const dnTypes = {
+  '|u1': Uint8Array, '|i1': Int8Array, '<u2': Uint16Array, '<i2': Int16Array,
+  '<u4': Uint32Array, '<i4': Int32Array, '<f4': Float32Array, '<f8': Float64Array,
+};
+
+export function fetchNativeDnWindow(asset: PreviewAsset, info: AssetTileInfo,
+  x: number, y: number, width: number, height: number, signal: AbortSignal) {
+  const query = new URLSearchParams({ x: String(x), y: String(y), width: String(width),
+    height: String(height), band: String(info.band) });
+  return withRequestDeadline(TILE_REQUEST_TIMEOUT_MS, async requestSignal => {
+    const response = await fetch(api(`/assets/${asset.id}/raw-window?${query}`), { signal: requestSignal });
+    if (!response.ok) throw new ImageOpenError('读取原生 DN 窗口失败', response.status);
+    const header = JSON.parse(response.headers.get('X-SR-Raster-Window') ?? 'null');
+    const data = await response.arrayBuffer();
+    const TypedArray = header && dnTypes[header.dtype as keyof typeof dnTypes];
+    if (!header || !TypedArray || header.x !== x || header.y !== y || header.width !== width
+      || header.height !== height || header.band !== info.band || header.sourceVersion !== info.sourceVersion
+      || header.rasterVersion !== info.rasterVersion || header.dnBytes !== data.byteLength
+      || data.byteLength !== width * height * TypedArray.BYTES_PER_ELEMENT) {
+      throw new Error('原生 DN 窗口的版本、类型或尺寸不一致');
+    }
+    return new TypedArray(data);
+  }, signal);
+}
+
 export async function fetchAssetTile(asset: PreviewAsset, level: number, tileX: number,
   tileY: number, signal?: AbortSignal, band = 1, display?: string, sampling?: 'nearest' | 'area',
   stretchVersion?: string, prefetch = false, onHeaders?: () => void) {

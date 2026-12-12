@@ -7,7 +7,67 @@ vi.mock('../../stores/viewer', () => ({ useViewerStore: () => state.viewer }));
 vi.mock('../../lib/fineTune', () => ({ fineTuneEligible: state.eligible, openFineTune: state.open,
   suggestFineTune: state.suggest, checkFineTuneReference: state.reference }));
 vi.mock('../FineTuneComparison.vue', () => ({ default: { render: () => null } }));
+vi.mock('../RestoreRepairButton.vue', () => ({ default: { render: () => null } }));
 import FineTuneTool from '../FineTuneTool.vue';
+
+it('batches only the explicitly checked compression blocks using the current parameters', async () => {
+  const target = { id: 1, scene_id: 'pan', revision: 'v1', center: [5, 5], polygon: [[2, 2], [8, 2], [8, 8]], compression_block: true };
+  const first = { center: target.center, polygon: target.polygon };
+  const second = { center: [12, 12], polygon: [[10, 10], [14, 10], [14, 14]] };
+  const third = { center: [30, 30], polygon: [[28, 28], [32, 28], [32, 32]] };
+  const publishFineTune = vi.fn().mockResolvedValue(true);
+  state.viewer = reactive({ activeRec: { id: 1, sceneId: 'pan', srcRev: 'v1' }, localMask: null,
+    fineTunePublication: { busy: false, refreshing: false, error: '' },
+    publishFineTune,
+    compressionBlockSelection: () => state.viewer.localMask
+      ? { target: state.viewer.localMask, blocks: [first, second, third] } : { reason: '当前视野没有掩码' } });
+  const app = createApp({ render: () => h(FineTuneTool, { compressionBlock: true }) });
+  const host = document.createElement('div');
+  app.mount(host);
+  const button = host.querySelector<HTMLButtonElement>('[data-e2e="compression-block-repair"]')!;
+  const dialogPrototype = HTMLDialogElement.prototype;
+  const methods = { showModal: dialogPrototype.showModal, close: dialogPrototype.close };
+  Object.assign(dialogPrototype, { showModal: vi.fn(), close: vi.fn() });
+  state.reference.mockResolvedValue(undefined);
+  state.open.mockResolvedValueOnce({ meta: { token: 'batch', revision: 'v1', box: [0, 0, 16, 16], upper: 4095 },
+    pixels: new Uint16Array(256) });
+  class PreviewWorker {
+    onmessage?: (message: object) => void;
+    postMessage(data: { params?: { brightness: number } }) {
+      queueMicrotask(() => this.onmessage?.({ data: { ...data, changed: Number(!!data.params?.brightness) } }));
+    }
+    terminate() { this.onmessage = undefined; }
+  }
+  vi.stubGlobal('Worker', PreviewWorker);
+  try {
+    expect(button.disabled).toBe(true);
+    expect(button.title).toBe('当前视野没有掩码');
+    const previousChecks = state.eligible.mock.calls.length;
+    state.viewer.localMask = target;
+    await nextTick();
+    expect(button.disabled).toBe(false);
+    expect(button.classList.contains('compression-ready')).toBe(true);
+    expect(state.eligible.mock.calls).toHaveLength(previousChecks);
+    button.click();
+    await vi.waitFor(() => expect(state.open).toHaveBeenLastCalledWith(target));
+    const batch = () => Array.from(document.querySelectorAll<HTMLButtonElement>('.fine-footer button'))
+      .find(item => item.textContent === '应用到所有选中块')!;
+    await vi.waitFor(() => expect(batch()?.disabled).toBe(true));
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="亮度精确 DN"]')!;
+    input.value = '42';
+    input.dispatchEvent(new Event('change'));
+    document.querySelectorAll<HTMLInputElement>('.fine-blocks input')[1].click();
+    await vi.waitFor(() => expect(batch().disabled).toBe(false));
+    batch().click();
+    await vi.waitFor(() => expect(publishFineTune).toHaveBeenCalledExactlyOnceWith(
+      1, 'batch', { brightness: 42, sharpness: 0, contrast: 0 }, [first, second],
+    ));
+  } finally {
+    app.unmount();
+    Object.assign(dialogPrototype, methods);
+    vi.unstubAllGlobals();
+  }
+});
 
 it('enables original-mask tuning after verifying the current PAN revision', async () => {
   state.viewer = reactive({ activeRec: null, drawMode: false,
@@ -97,6 +157,15 @@ it('fills only the open draft, rejects duplicate clicks, and clears the draft on
     await waitFrame();
     await open();
     expect(state.open).toHaveBeenLastCalledWith(target);
+    const exact = document.querySelector<HTMLInputElement>('input[aria-label="亮度精确 DN"]')!;
+    expect([field('brightness').min, field('brightness').max, exact.min, exact.max]).toEqual(['-60', '60', '-60', '60']);
+    for (const [entered, expected] of [[90, 60], [-90, -60], [0, 0]]) {
+      exact.value = String(entered);
+      exact.dispatchEvent(new Event('change'));
+      await waitFrame();
+      expect(field('brightness').valueAsNumber).toBe(expected);
+      expect(exact.valueAsNumber).toBe(expected);
+    }
     const button = document.querySelector<HTMLButtonElement>('[data-e2e="fine-auto-tune"]')!;
     expect(button.nextElementSibling?.textContent?.trim()).toBe('取消');
     button.click();
@@ -106,9 +175,10 @@ it('fills only the open draft, rejects duplicate clicks, and clears the draft on
     expect(state.suggest).toHaveBeenCalledTimes(1);
     expect(state.suggest.mock.calls[0].slice(0, 2)).toEqual(['session', { brightness: 0, sharpness: 0, contrast: 0 }]);
     expect([field('sharpness').min, field('sharpness').max]).toEqual(['-100', '100']);
-    resolve({ recommended: { brightness: 41, sharpness: -16, contrast: -4 }, windows: 8, improved: true });
+    resolve({ recommended: { brightness: 78, sharpness: -16, contrast: -4 }, windows: 8, improved: true });
     await waitFrame();
-    expect(['brightness', 'sharpness', 'contrast'].map(key => field(key).valueAsNumber)).toEqual([41, -16, -4]);
+    expect(['brightness', 'sharpness', 'contrast'].map(key => field(key).valueAsNumber)).toEqual([60, -16, -4]);
+    expect(document.querySelector('.fine-auto-status')?.textContent).toContain('已按边界填入');
     expect(publishFineTune).not.toHaveBeenCalled();
     document.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click();
     await waitFrame();

@@ -20,11 +20,14 @@ def test_http_smart_grid_roi_and_compare(client,pair):
     _,body,resolve=pair
     with patch('backend.api.app._diff_source_path',side_effect=lambda sid,root:resolve(sid)):
         for extra in ({},{'compare':True},{'precision':'source-roi','roi':{'x':40,'y':40,'w':112,'h':112}}, {'precision':'source-tiled'}):
-            response=client.post('/api/diff/analyze',json={**body,**extra})
+            response=client.post('/api/diff/analyze',json={**body,**extra,'debugMorphology':True})
             assert response.status_code==200,response.text
             result=response.json()
             assert result['method']=='smart' and result['regions']
             assert result['sourceIdentity']['referenceSide']=='B'
+            assert result['morphologyStages']['final']['components'] == result['regionAccounting']['eligible']
+            if extra.get('compare'):
+                assert all('morphologyStages' in entry for entry in result['comparison']['results'].values())
 
 
 def test_http_parameter_and_size_guards(client,pair):
@@ -71,6 +74,20 @@ def test_http_workbench_ssim_geometry_and_revision(client, tmp_path, monkeypatch
     result = response.json()
     assert result["regions"]
     assert result["autoMask"]["sources"][0]["pixel_key"] == "viewer-1"
+    assert "morphologyStages" not in result
+    assert "supplemental" not in result["autoMask"]
+    debug = client.post("/api/diff/analyze", json={**body, "debugMorphology": True, "supplementStrongSsim": True})
+    assert debug.status_code == 200, debug.text
+    debug_data = debug.json()
+    stages = debug_data["morphologyStages"]
+    assert set(stages) == {"parameters", "raw", "opened", "closed", "final"}
+    assert stages["final"]["components"] == result["regionAccounting"]["eligible"]
+    assert debug_data["binaryMask"] == result["binaryMask"]
+    assert debug_data["autoMask"]["supplemental"]["attempted"] <= 16
+    assert debug_data["autoMask"]["supplemental"]["added"] <= 8
+    assert [p["source_polygons"] for p in debug_data["autoMask"]["polygons"]] == [
+        p["source_polygons"] for p in result["autoMask"]["polygons"]
+    ]
     monkeypatch.setattr(auto_mask_geometry, "VIEWER_FIT_SECONDS", 0)
     for extra in ({}, {"precision": "source-roi", "roi": {"x": 2, "y": 2, "w": 120, "h": 120}}):
         limited = client.post("/api/diff/analyze", json={

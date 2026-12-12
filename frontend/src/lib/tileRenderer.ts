@@ -2,7 +2,7 @@ import type { CachedTile, TilePane } from './tileScheduler';
 import { TileScheduler, tileRequests } from './tileScheduler';
 import type { TileSource } from './tileSource';
 import { bootstrapTileLevel } from './tileSource';
-import { easeOutCubic, rasterTransform } from './viewMath';
+import { easeOutCubic, paneRasterTransform } from './viewMath';
 
 export function tileAxis(start: number, span: number, pixels: number, step: number) {
   const full = Math.floor(span / step);
@@ -23,7 +23,7 @@ export class TileRenderer {
   readonly scheduler: TileScheduler;
   private cameras = new Map<string, Camera>();
   private layers = new Map<string, { pane: TilePane; tiles: CachedTile[]; level: number; ready: number;
-    total: number; opaque: boolean; drawn: number; paintedLOD?: number; transform: ReturnType<typeof rasterTransform> }>();
+    total: number; opaque: boolean; drawn: number; paintedLOD?: number; transform: ReturnType<typeof paneRasterTransform> }>();
   private recent = new Map<string, { at: number; x: number; y: number; speed: number }>();
   private geometry = new WeakMap<CachedTile, { x: ReturnType<typeof tileAxis>; y: ReturnType<typeof tileAxis> }>();
 
@@ -42,7 +42,7 @@ export class TileRenderer {
       const cameraKey = pane.source.baseKey ?? pane.source.key;
       const old = prior?.key === cameraKey ? prior : undefined;
       const { rect, source: { info }, view: { scale } } = pane;
-      const s = rasterTransform(pane.view, pane.tw, pane.th, info.width, info.height, rect.w, rect.h, dpr);
+      const s = paneRasterTransform(pane.view, pane.tw, pane.th, info.width, info.height, rect, dpr);
       const left = -s.ox / s.x, top = -s.oy / s.y;
       const sameScale = old?.scale === scale && old.dpr === dpr;
       const dx = sameScale ? left - old.left : 0;
@@ -60,8 +60,7 @@ export class TileRenderer {
       viewportChanged ||= !sameScale || panned || old.width !== rect.w || old.height !== rect.h;
       const span = info.tileSize * 2 ** level;
       const intersects = (start: number, end: number, offset: number, size: number) =>
-        Math.round(start * dpr) < Math.round(end * dpr)
-        && Math.round(end * dpr) > offset * dpr && Math.round(start * dpr) < (offset + size) * dpr;
+        start < end && end > offset && start < offset + size;
       const visible = requests.filter(req => req.priority < 1
         && intersects(rect.x + s.ox + req.x * span * s.x,
           rect.x + s.ox + Math.min((req.x + 1) * span, info.width) * s.x, rect.x, rect.w)
@@ -156,7 +155,6 @@ export class TileRenderer {
     const layer = this.layers.get(id);
     if (!layer) return false;
     const { pane: { rect }, tiles, transform: s } = layer;
-    const snap = (v: number) => Math.round(v * dpr) / dpr;
     ctx.save();
     ctx.beginPath();
     ctx.rect(rect.x, rect.y, rect.w, rect.h);
@@ -178,10 +176,10 @@ export class TileRenderer {
       let painted = false;
       for (const x of axes.x) {
         for (const y of axes.y) {
-          const sx = snap(rect.x + s.ox + x.start * s.x);
-          const sy = snap(rect.y + s.oy + y.start * s.y);
-          const w = snap(rect.x + s.ox + x.end * s.x) - sx;
-          const h = snap(rect.y + s.oy + y.end * s.y) - sy;
+          const sx = rect.x + s.ox + x.start * s.x;
+          const sy = rect.y + s.oy + y.start * s.y;
+          const w = rect.x + s.ox + x.end * s.x - sx;
+          const h = rect.y + s.oy + y.end * s.y - sy;
           if (w > 0 && h > 0) {
             ctx.drawImage(entry.bitmap, x.from, y.from, x.count, y.count, sx, sy, w, h);
             painted ||= sx < rect.x + rect.w && sx + w > rect.x

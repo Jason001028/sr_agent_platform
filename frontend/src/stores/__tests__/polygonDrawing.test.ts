@@ -10,7 +10,11 @@ vi.mock('../../components/AgentAnnotationOverlay.vue', () => ({ default: { rende
 vi.mock('../../components/DiffOverlay.vue', () => ({ default: { render: () => null } }));
 import TifCanvas from '../../components/TifCanvas.vue';
 import { useViewerStore, type ViewerRec } from '../viewer';
+import { useMessageCenterStore } from '../messageCenter';
+import { missingMaskMessage } from '../../lib/messageCenter';
 import type { OwnedPoly } from '../../lib/maskHistory';
+import { fitView, nativePreviewScale, paneRasterTransform, thumbToOrig } from '../../lib/viewMath';
+import { rowIntervals } from '../../lib/maskgen';
 let store: ReturnType<typeof useViewerStore>, root: HTMLDivElement, canvas: HTMLCanvasElement;
 let app: ReturnType<typeof createApp>;
 const fills: string[] = [];
@@ -41,6 +45,127 @@ beforeEach(async () => {
   canvas=root.querySelector('.view-canvas')!; fills.length=0; lines.length=0;
 });
 afterEach(() => { app.unmount(); root.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it('uses the fractional pointerdown location for a wand click', () => {
+  store.setDrawTool('wand');
+  const down = vi.spyOn(store, 'onCanvasDownDraw').mockReturnValue(true);
+  const event = new MouseEvent('pointerdown', { clientX: 26.75, clientY: 38.25, bubbles: true, cancelable: true });
+  Object.defineProperty(event, 'pointerType', { value: 'mouse' });
+  canvas.dispatchEvent(event);
+  expect(event.defaultPrevented).toBe(true);
+  expect(down).toHaveBeenCalledOnce();
+  expect(down.mock.calls[0][2]).toEqual([22.5, 55]);
+});
+
+it('keeps the diagnostic in a single message card after a fragmented wand selection', async () => {
+  const W = 149, H = 81;
+  const rec = store.activeRec!;
+  const dn = Uint16Array.from({ length: W * H }, (_, i) =>
+    (i % W) % 2 === 0 || Math.floor(i / W) % 2 === 0 ? 49000 : 1100);
+  Object.assign(rec, { W, H, probe: markRaw({ W, H, image: { readRasters: async () => dn } }) });
+  store.setDrawTool('wand');
+  const messages = useMessageCenterStore();
+  await store.wandSelect(0, 0, [2.5, 2.5]);
+  expect(messages.prompt?.kind).toBe('wand-too-complex');
+  messages.dismissPrompt();
+  expect(messages.pendingCount).toBe(1);
+  await store.wandSelect(0, 0, [4.5, 4.5]);
+  expect(messages.pendingCount).toBe(1);
+  expect(messages.prompt?.occurrences).toBe(2);
+  expect(store.getRois()).toHaveLength(0);
+  expect(JSON.parse(messages.prompt!.detail!.raw)).toMatchObject({
+    source: { size: [W, H], reader: 'local-tiff', seed: [4, 4] },
+    window: { x: 0, y: 0, width: W, height: H },
+    viewport: { devicePixelRatio: 1, scale: 1 },
+    geometry: { initial: { components: 1 }, fallback: { limit: 2048 } },
+  });
+});
+
+it('selects the bright plate and clears the resolved missing-mask card only for this image', async () => {
+  const W = 131, H = 129;
+  const rec = store.activeRec!;
+  const dn = Uint16Array.from({ length: W * H }, (_, i) => {
+    const x = i % W, y = Math.floor(i / W);
+    return y < 127 ? 42000 + ((x + y) % 3) - 1 : 1250;
+  });
+  Object.assign(rec, { W, H, probe: markRaw({ W, H, image: { readRasters: async () => dn } }) });
+  const messages = useMessageCenterStore();
+  messages.report(missingMaskMessage({ groupKey: 'other', groupLabel: '另一张图', trigger: 'generate' }));
+  await store.genMask();
+  expect(messages.pendingCount).toBe(2);
+  store.setDrawTool('wand');
+  await store.wandSelect(0, 0, [30.5, 30.5]);
+  expect(store.buildMaskJson()?.polygons.map(p => p.points)).toEqual([[[0, 0], [130, 0], [130, 126], [0, 126]]]);
+  expect(messages.messages.map(message => message.id)).toEqual(['missing-mask:other']);
+});
+
+it('does not commit a pending native read after tolerance changes', async () => {
+  const rec = store.activeRec!;
+  const { W, H } = rec;
+  let finish!: (dn: Uint16Array) => void;
+  const image = { readRasters: () => new Promise<Uint16Array>(resolve => { finish = resolve; }) };
+  rec.probe = markRaw({ W, H, image }) as unknown as ViewerRec['probe'];
+  store.setDrawTool('wand');
+  const selection = store.wandSelect(0, 0, [30.5, 30.5]);
+  store.wandTol = 0;
+  finish(new Uint16Array(W * H).fill(1000));
+  await selection;
+  expect(store.getRois()).toHaveLength(0);
+});
+
+it('keeps a UInt16 rectangle across display levels, split origins and mask history', async () => {
+  const W = 1031, H = 519, tw = 257, th = 129;
+  const values = new Uint16Array(W * H).fill(1000);
+  // A rectangle spans the 512 seam and runs up to the incomplete bottom tile.
+  for (let y = 497; y < H; y++) values.fill(50000, y * W + 505, y * W + 529);
+  const readRasters = vi.fn(async () => values);
+  const rec = store.activeRec!;
+  Object.assign(rec, { W, H, probe: markRaw({ W, H, image: {
+    getSamplesPerPixel: () => 1, getBitsPerSample: () => [16], readRasters,
+  } }) });
+  rec.thumb!.width = tw;
+  rec.thumb!.height = th;
+  store.recs.push({ ...rec, id: 2, maskRois: [] });
+  store.compareMode = 'split';
+  store.paneA = 2;
+  store.paneB = 1;
+  store.activeSide = 'B';
+  store.setDrawTool('wand');
+  const { rect } = store.panes[1];
+  const native = nativePreviewScale(tw, th, W, H, 1);
+  let saved: ReturnType<typeof store.buildMaskJson>;
+  for (const [index, view] of [
+    fitView(tw, th, rect.w, rect.h), { scale: native / 4, ox: -10.25, oy: -70.625 },
+    { scale: native / 2, ox: -110.25, oy: -230.625 }, { scale: native, ox: -360.25, oy: -300.625 },
+  ].entries()) {
+    store.stretchMode = (['linear', 'equal', 'sqrt', 'log'] as const)[index];
+    store.setPaneView('B', view);
+    const t = paneRasterTransform(view, tw, th, W, H, rect, 1);
+    // Rounding this outermost foreground centre selects background or leaves the image.
+    click(rect.x + t.ox + 528.5 * t.x, rect.y + t.oy + 518.5 * t.y);
+    await vi.waitFor(() => expect(store.getRois()).toHaveLength(1));
+    const mask = store.buildMaskJson()!;
+    saved ??= mask;
+    expect(mask).toEqual(saved);
+    const points = mask.polygons[0].points;
+    expect(rowIntervals([points], 496)).toEqual([]);
+    expect(rowIntervals([points], 497)).toEqual([[505, 528]]);
+    expect(rowIntervals([points], 518)).toEqual([[505, 528]]);
+    expect(rowIntervals([points], 519)).toEqual([]);
+    await nextTick();
+    expect(lines).toContainEqual([t.ox + 528.5 * t.x, t.oy + 518.5 * t.y]);
+    store.undoRoi();
+    expect(store.getRois()).toHaveLength(0);
+    store.redoRoi();
+    expect(store.buildMaskJson()).toEqual(mask);
+    store.clearRois();
+  }
+  expect(readRasters).toHaveBeenCalledTimes(4);
+  expect(readRasters).toHaveBeenCalledWith({ samples: [0], window: [0, 0, W, H], interleave: true });
+  const legacy: OwnedPoly = [[12.3, 23.4], [34.5, 23.4], [34.5, 56.7]];
+  store.addMaskPolygon(rec.id, legacy);
+  expect(store.buildMaskJson()!.polygons[0].points).toEqual(legacy.map(([x, y]) => thumbToOrig(x, y, W, H, tw, th)));
+});
 it('copies original pixel coordinates from the right-click position', async () => {
   const writeText = vi.fn().mockResolvedValue(undefined);
   vi.stubGlobal('navigator', { clipboard: { writeText } });

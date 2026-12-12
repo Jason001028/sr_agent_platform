@@ -9,18 +9,22 @@
  *  * auto-draw      自动绘制的五种前置条件（差异定位 / 原图精检 / 勾选区域 / 重分析 / 影像不匹配）；
  *  * unlinked-image 拖入 JPG 未关联到盘阵目录（长文与原文进详情弹窗）；
  *  * missing-scene  提交 SR / 写掩码时没有盘阵目录；
- *  * missing-mask   生成 / 写入掩码时还没有任何掩码区域（只记记录，不弹中央提示）。
+ *  * missing-mask   生成 / 写入掩码时还没有任何掩码区域（只记记录，不弹中央提示）；
+ *  * morphology-stages 开发者模式下的形态学阶段计数（只记记录，不弹中央提示）。
  *
  * 判定只认业务明确报出的缺项；其余失败仍走原来的 toast，不在这里猜。
  * 本模块不碰 pinia、不碰 DOM，组件只消费这里的类型与工厂函数。
  */
+import type { MorphologyStages } from './diffLocate';
 
 export type MessageKind =
   | 'water-profile'
   | 'auto-draw-blocked'
   | 'unlinked-image'
   | 'missing-scene'
-  | 'missing-mask';
+  | 'missing-mask'
+  | 'wand-too-complex'
+  | 'morphology-stages';
 
 /** 卡堆顺序：越小越优先（默认露出的那张）。同类型内按最近更新排序。 */
 export const MESSAGE_PRIORITY: Record<MessageKind, number> = {
@@ -29,6 +33,8 @@ export const MESSAGE_PRIORITY: Record<MessageKind, number> = {
   'unlinked-image': 2,
   'missing-scene': 3,
   'missing-mask': 4,
+  'wand-too-complex': 4,
+  'morphology-stages': 5,
 };
 
 /** 临时回执默认停留时长（毫秒）；悬浮或键盘焦点在回执内时暂停计时。 */
@@ -40,7 +46,8 @@ export type MessageActionKind =
   | 'diff-candidates'   // 打开候选清单并定位到精检 / 勾选
   | 'scene-library'     // 去「场景库」页
   | 'link-source'       // 打开左侧「关联服务端影像」对话框（value = rec id）
-  | 'draw-mask';        // 进入绘制掩码模式
+  | 'draw-mask'         // 进入绘制掩码模式
+  | 'copy-detail';      // 复制当前卡片的诊断
 
 export interface MessageAction {
   kind: MessageActionKind;
@@ -48,7 +55,7 @@ export interface MessageAction {
   value?: string;
 }
 
-/** 「查看详情」用的原文；仅 unlinked-image 有。 */
+/** 「查看详情」用的正文、说明和可复制的结构化数据。 */
 export interface MessageDetail {
   body: string;
   hint: string;
@@ -198,6 +205,10 @@ export function missingSceneMessage(input: {
   };
 }
 
+export function missingMaskMessageId(groupKey: string): string {
+  return 'missing-mask:' + groupKey;
+}
+
 /** 生成 / 写入掩码时还没有任何掩码区域；只记记录，不弹中央提示。 */
 export function missingMaskMessage(input: {
   groupKey: string;
@@ -205,7 +216,7 @@ export function missingMaskMessage(input: {
   trigger: 'generate' | 'write';
 }): MessageDraft {
   return {
-    id: `missing-mask:${input.groupKey}`,
+    id: missingMaskMessageId(input.groupKey),
     kind: 'missing-mask',
     title: '缺少掩码区域',
     groupLabel: input.groupLabel,
@@ -216,5 +227,65 @@ export function missingMaskMessage(input: {
     promptText: '',
     prompt: false,
     actions: [{ kind: 'draw-mask', label: '开始绘制' }],
+  };
+}
+
+export function wandTooComplexMessage(input: {
+  groupKey: string;
+  groupLabel: string;
+  limit: number;
+  detail: MessageDetail;
+}): MessageDraft {
+  return {
+    id: 'wand-too-complex:' + input.groupKey,
+    kind: 'wand-too-complex',
+    title: '魔棒选区过于破碎',
+    groupLabel: input.groupLabel,
+    reason: `完整保留选区需要超过 ${input.limit} 个多边形，本次选区未添加。`,
+    nextStep: '可分区选择，或复制诊断以排查这次失败。',
+    promptText: '选区未添加，诊断已留在消息中心',
+    prompt: true,
+    actions: [{ kind: 'copy-detail', label: '复制诊断' }],
+    detail: input.detail,
+  };
+}
+
+function componentDelta(before: number, after: number): string {
+  const delta = after - before;
+  return delta === 0 ? '±0' : `${delta > 0 ? '+' : '−'}${Math.abs(delta)}`;
+}
+
+/** 开发者模式的形态学阶段计数；走消息中心卡片，不弹中央提示。 */
+export function morphologyStagesMessage(input: {
+  groupKey: string;
+  groupLabel: string;
+  stages: MorphologyStages;
+}): MessageDraft {
+  const { parameters: p, raw, opened, closed, final } = input.stages;
+  const reason = `阈值 ${p.threshold.toFixed(2)} · 开 ${p.openKernel}×${p.openKernel} · 闭 ${p.closeKernel}×${p.closeKernel}`
+    + ` · 最小面积 ${p.minAreaPx} px²；${raw.components} 块 → 开 ${opened.components} 块`
+    + ` → 闭 ${closed.components} 块 → 最终 ${final.components} 块。`;
+  const body = [
+    `参数：阈值 ${p.threshold.toFixed(2)}，开 ${p.openKernel}×${p.openKernel}，闭 ${p.closeKernel}×${p.closeKernel}，最小面积 ${p.minAreaPx} px²`,
+    `阈值后：${raw.components} 块 · ${raw.pixels} px`,
+    `开运算后：${opened.components} 块 · ${opened.pixels} px（块 ${componentDelta(raw.components, opened.components)}）`,
+    `闭运算后：${closed.components} 块 · ${closed.pixels} px（块 ${componentDelta(opened.components, closed.components)}）`,
+    `最小面积后：${final.components} 块 · ${final.pixels} px（块 ${componentDelta(closed.components, final.components)}）`,
+  ].join('\n');
+  return {
+    id: `morphology:${input.groupKey}`,
+    kind: 'morphology-stages',
+    title: '形态学阶段',
+    groupLabel: input.groupLabel,
+    reason,
+    nextStep: '块数在哪一步下降最快，就先调那一步：开运算后下降→降低开核；闭运算后下降→降低闭核；最小面积后下降→降低面积阈值。',
+    promptText: '',
+    prompt: false,
+    actions: [],
+    detail: {
+      body,
+      hint: '这里的块数是面积筛选和最小面积过滤前后的连通域数量；最终掩码数量还会受几何分组影响。',
+      raw: JSON.stringify(input.stages, null, 2),
+    },
   };
 }

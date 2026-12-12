@@ -1,4 +1,4 @@
-import { fetchAssetTile, fetchAssetTileInfo, ImageOpenError } from './imageOpen';
+import { fetchAssetTile, fetchAssetTileInfo, fetchNativeDnWindow, ImageOpenError } from './imageOpen';
 import type { AssetTile, AssetTileInfo, PreviewAsset } from './imageOpen';
 import type { DisplayStretch } from './histogramStretch';
 import { throwIfAborted } from './signals';
@@ -143,4 +143,43 @@ export async function loadTile(source: TileSource, level: number, x: number, y: 
 export interface DecodedTile {
   tile: AssetTile;
   bitmap: ImageBitmap;
+}
+
+/** Assemble a source window from bounded reads. Alignment follows the native tile grid. */
+export async function readNativeDnWindow(source: TileSource, x: number, y: number,
+  width: number, height: number, signal: AbortSignal) {
+  throwIfAborted(signal);
+  const dn = new Float64Array(width * height);
+  const size = source.info.tileSize;
+  const windows: [number, number, number, number][] = [];
+  for (let top = y; top < y + height;) {
+    const bottom = Math.min(y + height, (Math.floor(top / size) + 1) * size);
+    for (let left = x; left < x + width;) {
+      const right = Math.min(x + width, (Math.floor(left / size) + 1) * size);
+      windows.push([left, top, right - left, bottom - top]);
+      left = right;
+    }
+    top = bottom;
+  }
+  let next = 0;
+  const reads = new AbortController();
+  const abort = () => reads.abort(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    const workers = Array.from({ length: Math.min(4, windows.length) }, async () => {
+      while (next < windows.length) {
+        throwIfAborted(reads.signal);
+        const [left, top, w, h] = windows[next++];
+        const values = await fetchNativeDnWindow(source.asset, source.info, left, top, w, h, reads.signal);
+        for (let row = 0; row < h; row++) {
+          dn.set(values.subarray(row * w, (row + 1) * w), (top - y + row) * width + left - x);
+        }
+      }
+    });
+    await Promise.all(workers);
+    return dn;
+  } finally {
+    reads.abort();
+    signal.removeEventListener('abort', abort);
+  }
 }

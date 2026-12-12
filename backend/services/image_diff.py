@@ -66,12 +66,18 @@ MAX_EDGE = 4096
 #: 前端 ``lib/diffLocate.ts`` 有一份同值副本，只用于高级参数的占位提示。
 THRESHOLD_PRESETS = {
     "absdiff": {"low": 0.32, "standard": 0.24, "high": 0.07},
-    "ssim": {"low": 0.36, "standard": 0.25, "high": 0.18},
+    # 2026-12：SSIM 三档整体下调约 25%（0.36/0.25/0.18 → 0.27/0.19/0.14），
+    # 保持 low > standard > high 与档间比例不变。
+    "ssim": {"low": 0.27, "standard": 0.19, "high": 0.14},
     "smart": {"low": 0.7, "standard": 0.5, "high": 0.3},
 }
 
 DEFAULT_MIN_AREA_PX = 256
 MAX_REGIONS = 200
+#: 区域排序的面积指数：score = intensity × area^γ。
+#: γ=0.5 等价于 intensity^0.5 × total^0.5（旧的 mean × sqrt(area)）；
+#: 0.65 把差异总量（total = mean × area）的权重提高到 65%，平均强度保留 35%。
+REGION_RANK_AREA_EXPONENT = 0.65
 MAX_CONTOUR_POINTS = 96
 #: 简化轮廓与真实连通域掩码的最小 IoU。低于它的轮廓不标 ``exact``，
 #: 前端也不允许直接写成掩码 —— 只给坐标与显示，不冒充精确边界。
@@ -248,17 +254,19 @@ def _fill_invalid(arr: np.ndarray, valid: np.ndarray) -> np.ndarray:
     return np.asarray(arr[tuple(idx)], dtype=np.float32)
 
 
-def _morphology(mask: np.ndarray, open_k: int, close_k: int) -> np.ndarray:
-    """开运算（去孤立点）→ 闭运算（连接小间隙）。不做膨胀过度合并。
+def _morphology_stages(mask: np.ndarray, open_k: int, close_k: int) -> tuple[np.ndarray, np.ndarray]:
+    """开运算（去孤立点）→ 闭运算（连接小间隙），返回两阶段结果。
 
     边界固定为 0（图外视为背景），与坐标/面积口径一起保证跨环境一致。
+    阶段结果供开发者模式的调参统计使用，不改变最终掩码。
     """
     m = mask.astype(bool)
     if open_k > 1:
         m = binary_opening(m, structure=np.ones((open_k, open_k), bool), border_value=0)
+    opened = m
     if close_k > 1:
         m = binary_closing(m, structure=np.ones((close_k, close_k), bool), border_value=0)
-    return m.astype(bool)
+    return opened, m
 
 
 def _ssim_map(a: np.ndarray, b: np.ndarray, win: int, gaussian_weights: bool) -> np.ndarray:
@@ -488,10 +496,19 @@ _VIEWER_REGION_CONTOUR_SECONDS = .5
 _VIEWER_REGION_CONTOUR_WORK = 500_000
 
 
+def _region_rank_score(intensity: float, area: int, priority: float = 1.0) -> float:
+    """区域排序分：强度 × 面积^γ × 场景优先级。
+
+    强度在原始排序里是区域平均差异，在亮度归因排序里是加权 P90。
+    γ=0.65 时等价于 intensity^0.35 × total^0.65，兼顾平均强度与差异总量。
+    """
+    return float(intensity) * max(1, int(area)) ** REGION_RANK_AREA_EXPONENT * float(priority)
+
+
 def _pick_regions(regions: list[_Region], min_area: int) -> list[_Region]:
     kept = [r for r in regions if r.area >= min_area]
-    # 排序综合面积与平均差异；**不**把这个分数叫置信度。
-    kept.sort(key=lambda r: r.mean_diff * np.sqrt(r.area), reverse=True)
+    # 排序综合面积与差异总量；**不**把这个分数叫置信度。
+    kept.sort(key=lambda r: _region_rank_score(r.mean_diff, r.area), reverse=True)
     return kept
 
 
@@ -536,8 +553,8 @@ def analyze_arrays(
     threshold: Optional[float] = None,
     min_area_px: int = DEFAULT_MIN_AREA_PX,
     blur: bool = True,
-    open_kernel: int = 3,
-    close_kernel: int = 3,
+    open_kernel: int = 5,
+    close_kernel: int = 7,
     ssim_window: int = 7,
     ssim_gaussian: bool = False,
     roi: Optional[dict] = None,
@@ -552,10 +569,12 @@ def analyze_arrays(
     auto_mask_margin: str = "standard",
     auto_mask_geometry_policy=None,
     auto_mask_limit: Optional[int] = None,
+    debug_morphology: bool = False,
     tone_priority: Optional[bool] = None,
     tone_grid: Optional[tuple[np.ndarray, np.ndarray]] = None,
     cancel_check=None,
     geometry_budget=None,
+    auto_mask_evidence_sink=None,
     smart_options: Optional[dict] = None,
     reference_side: Optional[str] = None,
     scene_masks: Optional[dict] = None,
@@ -679,16 +698,24 @@ def analyze_arrays(
     if min_area < 1:
         raise DiffError("最小区域面积至少为 1 px²")
 
+    open_k = _odd_kernel(open_kernel, 3, "开运算核")
+    close_k = _odd_kernel(close_kernel, 3, "闭运算核")
     raw_mask = (diff >= thr) & valid
     if evidence is not None:
         # Morphology needs the same context as texture statistics. Crop only
         # after these neighbourhood operations, then trace ROI-local labels.
         context_mask = (full_evidence["score"] >= thr) & full_evidence["validity"]
-        mask = _morphology(context_mask, _odd_kernel(open_kernel, 3, "开运算核"),
-                           _odd_kernel(close_kernel, 3, "闭运算核"))[y0:y1,x0:x1] & valid
+        opened_ctx, closed_ctx = _morphology_stages(context_mask, open_k, close_k)
+        mask = closed_ctx[y0:y1, x0:x1] & valid
+        stage_masks = (
+            context_mask[y0:y1, x0:x1] & valid,
+            opened_ctx[y0:y1, x0:x1] & valid,
+            closed_ctx[y0:y1, x0:x1] & valid,
+        )
     else:
-        mask = _morphology(raw_mask, _odd_kernel(open_kernel, 3, "开运算核"),
-                           _odd_kernel(close_kernel, 3, "闭运算核")) & valid
+        opened_mask, closed_mask = _morphology_stages(raw_mask, open_k, close_k)
+        mask = closed_mask & valid
+        stage_masks = (raw_mask, opened_mask, closed_mask)
 
     labels, regions = _regions(mask, diff)
     kept = _pick_regions(regions, min_area)
@@ -697,7 +724,7 @@ def analyze_arrays(
         for r in kept:
             sl=np.s_[r.y:r.y+r.h,r.x:r.x+r.w];inside=labels[sl]==r.label
             priority_weights[r.label]=.5 if any(float(m[sl][inside].mean())>.5 for m in evidence["sceneMasks"].values()) else 1.
-        kept.sort(key=lambda r:r.mean_diff*np.sqrt(r.area)*priority_weights[r.label],reverse=True)
+        kept.sort(key=lambda r:_region_rank_score(r.mean_diff, r.area, priority_weights[r.label]),reverse=True)
 
     # binaryMask = 通过面积筛选后的精确结果（不是阈值原图）。
     keep_labels = np.array([r.label for r in kept], dtype=labels.dtype)
@@ -708,7 +735,7 @@ def analyze_arrays(
     final_mask = (mask & keep)
 
     ranks = {r.label: rank for rank, r in enumerate(kept, 1)}
-    tone_scores, tone_ranks, weighted = {}, {}, None
+    tone_scores, tone_rank_scores, tone_ranks, weighted = {}, {}, {}, None
     primary, secondary = kept, kept
     if tone_inputs is not None:
         from backend.services.repair_tone import weight_map
@@ -722,7 +749,8 @@ def analyze_arrays(
                 cancel_check()
             box = np.s_[r.y:r.y+r.h, r.x:r.x+r.w]
             tone_scores[r.label] = float(np.percentile(weighted[box][labels[box] == r.label], 90))
-        ordered = sorted(kept, key=lambda r: (-tone_scores[r.label], ranks[r.label]))
+            tone_rank_scores[r.label] = _region_rank_score(tone_scores[r.label], r.area)
+        ordered = sorted(kept, key=lambda r: (-tone_rank_scores[r.label], ranks[r.label]))
         tone_ranks = {r.label: rank for rank, r in enumerate(ordered, 1)}
         primary, secondary = (ordered, kept) if tone_priority else (kept, ordered)
 
@@ -777,7 +805,7 @@ def analyze_arrays(
             "centroid": [round(r.cx, 2), round(r.cy, 2)],
             "meanDiff": round(r.mean_diff, 4),
             "maxDiff": round(r.max_diff, 4),
-            "rankScore": round(float(r.mean_diff * np.sqrt(r.area) * priority_weights.get(r.label,1.)), 4),
+            "rankScore": round(_region_rank_score(r.mean_diff, r.area, priority_weights.get(r.label,1.)), 4),
             "contour": contour,
             "contourKind": contour_kind,
         })
@@ -842,8 +870,8 @@ def analyze_arrays(
             "threshold": round(float(thr), 4),
             "minAreaPx": min_area,
             "blur": bool(blur),
-            "openKernel": _odd_kernel(open_kernel, 3, "开运算核"),
-            "closeKernel": _odd_kernel(close_kernel, 3, "闭运算核"),
+            "openKernel": open_k,
+            "closeKernel": close_k,
             "ssimWindow": _odd_kernel(ssim_window, 7, "SSIM 窗口"),
             "ssimGaussian": bool(ssim_gaussian),
             "backend": "scipy+skimage" if (method == "ssim" and _skimage_ssim is not None) else "scipy",
@@ -851,6 +879,22 @@ def analyze_arrays(
         "warnings": notes,
         "elapsedMs": int(round(took)),
     }
+    if debug_morphology:
+        def stage_stats(stage_mask):
+            _, components = ndlabel(stage_mask, structure=np.ones((3, 3), bool))
+            return {"pixels": int(stage_mask.sum()), "components": int(components)}
+        result["morphologyStages"] = {
+            "parameters": {
+                "threshold": round(float(thr), 4),
+                "openKernel": open_k,
+                "closeKernel": close_k,
+                "minAreaPx": min_area,
+            },
+            "raw": stage_stats(stage_masks[0]),
+            "opened": stage_stats(stage_masks[1]),
+            "closed": stage_stats(stage_masks[2]),
+            "final": stage_stats(final_mask),
+        }
     if truncated:
         # Keep the distribution complete even when only the top regions carry contours.
         # The bounded grid keeps the payload small for very fragmented masks.
@@ -921,6 +965,8 @@ def analyze_arrays(
                     members = [int(labels[y, x]) for x, y in seeds]
                     polygon['region_ranks'] = [{'raw': ranks[label], 'weighted': tone_ranks[label]} for label in members]
             result['autoMask'] = auto
+            if auto_mask_evidence_sink is not None:
+                auto_mask_evidence_sink((labels, diff, kept))
         except ValueError as e:
             raise DiffError(str(e)) from e
     return result
@@ -996,8 +1042,8 @@ def analyze_payload(payload: dict, *, load_scene=None) -> dict:
         threshold=payload.get("threshold"),
         min_area_px=payload.get("minAreaPx", DEFAULT_MIN_AREA_PX),
         blur=bool(payload.get("blur", True)),
-        open_kernel=payload.get("openKernel", 3),
-        close_kernel=payload.get("closeKernel", 3),
+        open_kernel=payload.get("openKernel", 5),
+        close_kernel=payload.get("closeKernel", 7),
         ssim_window=payload.get("ssimWindow", 7),
         ssim_gaussian=bool(payload.get("ssimGaussian", False)),
         roi=payload.get("roi"),
@@ -1006,6 +1052,7 @@ def analyze_payload(payload: dict, *, load_scene=None) -> dict:
         auto_mask=payload.get("autoMask") is True,
         auto_mask_margin=payload.get("autoMaskMargin", "standard"),
         auto_mask_geometry_policy=payload.get("autoMaskGeometryPolicy"),
+        debug_morphology=bool(payload.get("debugMorphology")),
         tone_priority=payload.get('toneWeight') if type(payload.get('toneWeight')) is bool else None,
         cancel_check=cancel_check,
         geometry_budget=payload.get('_geometry_budget'),

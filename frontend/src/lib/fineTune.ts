@@ -3,6 +3,7 @@ import { withRequestDeadline } from './signals';
 import type { AssetTileStats, PreviewAsset } from './imageOpen';
 
 export type FineTuneParams = { brightness: number; sharpness: number; contrast: number };
+export type FineTuneBlock = { center: [number, number]; polygon: [number, number][] };
 interface FineTuneAutoResult {
   recommended: FineTuneParams;
   improved: boolean;
@@ -23,6 +24,7 @@ export interface FineTuneOpenTarget {
   revision?: string | null;
   center: [number, number];
   polygon?: [number, number][];
+  compression_block?: true;
 }
 export interface FineTuneTarget extends FineTuneOpenTarget {
   viewport: [number, number, number, number];
@@ -167,8 +169,8 @@ export function fineTuneCompareDisplay(mode: string, stats: AssetTileStats): str
   return 'window:' + [low, high, ...points].map(value => (value || 0).toExponential(11)).join(':');
 }
 
-export async function openFineTune({ scene_id, revision, center, polygon }: FineTuneOpenTarget) {
-  const selection = { scene_id, revision, center, polygon };
+export async function openFineTune({ scene_id, revision, center, polygon, compression_block }: FineTuneOpenTarget) {
+  const selection = { scene_id, revision, center, polygon, compression_block };
   const bytes = await (await send('open', selection)).arrayBuffer();
   const metadataLength = new DataView(bytes).getUint32(0, true);
   const meta: FineTuneMeta = JSON.parse(new TextDecoder().decode(new Uint8Array(bytes, 4, metadataLength)));
@@ -178,6 +180,6 @@ export async function openFineTune({ scene_id, revision, center, polygon }: Fine
   return { meta, pixels: new Uint16Array(bytes, offset, size), flags: new Uint8Array(bytes, offset + size * 2, size) };
 }
 
-export async function writeFineTune(token: string, params?: FineTuneParams): Promise<FineTuneRevision & { changed: number | null }> {
-  return (await send(params ? 'apply' : 'undo', { token, ...params })).json();
+export async function writeFineTune(token: string, params?: FineTuneParams, blocks?: FineTuneBlock[]): Promise<FineTuneRevision & { changed: number | null }> {
+  return (await send(params ? (blocks ? 'apply-blocks' : 'apply') : 'undo', { token, ...params, blocks })).json();
 }

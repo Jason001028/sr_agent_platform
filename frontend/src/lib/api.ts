@@ -670,6 +670,24 @@ export const queueEventsUrl = (cfg: SrConfig): string => apiUrl(cfg, '/api/queue
 export const diffAnalyzeUrl = (cfg: SrConfig): string => apiUrl(cfg, '/api/diff/analyze');
 
 /** 智能差异定位（只读）。请求体见 `lib/diffLocate.ts::DiffRequest`。 */
+export async function apiStructuredCorruption(
+  cfg: SrConfig, body: import('./structuredCorruption').CorruptionRequest, signal?: AbortSignal,
+): Promise<import('./structuredCorruption').CorruptionResponse> {
+  const response = await http(diffAnalyzeUrl(cfg), {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal,
+  });
+  return response.json();
+}
+
+export async function apiStructuredResult(cfg: SrConfig, id: string, signal?: AbortSignal): Promise<import('./structuredCorruption').CorruptionResponse> {
+  const response = await http(apiUrl(cfg, `/api/diff/structured/${encodeURIComponent(id)}`), { signal });
+  return response.json();
+}
+
+export async function cancelStructuredCorruption(cfg: SrConfig, id: string): Promise<void> {
+  await http(apiUrl(cfg, `/api/diff/structured/${encodeURIComponent(id)}`), { method: 'DELETE' });
+}
+
 export async function apiDiffAnalyze(cfg: SrConfig, body: DiffRequest, signal?: AbortSignal): Promise<DiffResult> {
   const r = await http(diffAnalyzeUrl(cfg), {
     method: 'POST',

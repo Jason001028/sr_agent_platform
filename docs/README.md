@@ -573,6 +573,7 @@ sr_agent_platform/
 | 文档 | 内容 |
 |---|---|
 | [api-contract.md](planning/api-contract.md) | 平台 REST / SSE 契约：端点、参数、错误码、帧类型。截图、trajectory、机器与插件端点以代码和对应 planning 文档为准 |
+| [structured_corruption.md](planning/structured_corruption.md) | P0 单图结构化缺损检测规划，含「压缩块检测」入口、原生 DN 扫描、Mask 叠加和验收 |
 | [repair_evidence_report_plan.md](planning/repair_evidence_report_plan.md) | Agent 修复图像证据报告开发规划：最终掩码区域、三角色局部裁片、有界读取与空闲调度、多模态分析、30 行分页表格、Viewer 定位及逐步验收；功能待实现 |
 | [本地 Agent 长任务 Plan–Act 开发计划](planning/本地Agent长任务Plan-Act开发计划.md) | Agent协助入口、通用动态 Todo、异步逐景修复、SR 终态回检及分阶段验收 |
 | [mask-auto-draw-research.md](planning/mask-auto-draw-research.md) | 差异热力图「自动绘制」外接多边形：算法对比、边距与顶点上限、后端接口与动效方案（历史调研；实现见 mask-auto-draw.md） |
