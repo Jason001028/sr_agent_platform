@@ -552,20 +552,28 @@ def describe(body, state):
     return {'revision': source_revision(body), 'undo_available': active is not None, 'version': active}
 
 
-def prepare_block_patches(binding, blocks, params):
-    if not binding.polygon_only or not 2 <= len(blocks) <= 16:
+def prepare_block_patches(binding, blocks, params, *, independent=None):
+    minimum = 1 if independent is not None else 2
+    if not binding.polygon_only or not minimum <= len(blocks) <= 16:
         raise ValueError('请选择 2–16 个压缩块')
     patches = []
     changed = 0
-    for center, polygon in blocks:
-        pixels, flags, meta = frozen_window(binding, center, polygon)
-        adjusted = adjust(pixels, flags, meta, params)
-        count = int(np.count_nonzero(adjusted != pixels))
-        x, y, w, h = meta['region']
+    for index, (center, polygon) in enumerate(blocks):
+        current, cached = independent[index] if independent is not None else (params, None)
+        if cached is not None:
+            (region, patch), count = cached
+        else:
+            pixels, flags, meta = frozen_window(binding, center, polygon)
+            adjusted = adjust(pixels, flags, meta, current)
+            count = int(np.count_nonzero(adjusted != pixels))
+            region = meta['region']
+            x, y, w, h = region
+            ox, oy = meta['box'][:2]
+            patch = adjusted[y-oy:y-oy+h, x-ox:x-ox+w].copy()
+        x, y, w, h = region
         if any(x < bx+bw and bx < x+w and y < by+bh and by < y+h for (bx, by, bw, bh), _ in patches):
             raise ValueError('选中块的修复窗口重叠，请分批应用')
-        ox, oy = meta['box'][:2]
-        patches.append(((x, y, w, h), adjusted[y-oy:y-oy+h, x-ox:x-ox+w].copy()))
+        patches.append((region, patch))
         changed += count
     return patches, changed
 

@@ -2,7 +2,11 @@
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useWheelZoomMotion } from '../lib/wheelZoomMotion';
 
+import type { Line } from '../lib/blockQuality';
+const line=defineModel<Line>('line');
+const drawing=defineModel<boolean>('drawing');
 const props = defineProps<{
+  analysis?:boolean; showLine?:boolean; point?:{x:number;y:number}; border?:boolean;
   width: number; height: number; before: Uint8ClampedArray | null; after: Uint8ClampedArray | null; contour: string;
 }>();
 const layout = ref<'pair' | 'split'>('pair');
@@ -72,6 +76,36 @@ function wheel(e: WheelEvent, side: number) {
     view.zoom = next;
   }, linked.value || layout.value === 'split' ? '' : String(side));
 }
+let anchor: [number,number] | undefined;
+watch(drawing,()=>{anchor=undefined});
+function finishLine(){
+  if(drawing.value&&line.value){
+    const [a,b,c,d]=line.value;
+    if(a===c&&b===d&&!anchor) anchor=[a,b];
+    else drawing.value=false;
+  }
+  edit=undefined;
+}
+let edit:{x:number;y:number;part:number;original:Line}|undefined;
+function adjust(e:PointerEvent,part?:number){
+  const el=e.currentTarget as SVGSVGElement;
+  const rect=el.getBoundingClientRect();
+  const x=Math.max(0,Math.min(props.width-1,Math.floor((e.clientX-rect.left)*props.width/rect.width)));
+  const y=Math.max(0,Math.min(props.height-1,Math.floor((e.clientY-rect.top)*props.height/rect.height)));
+  if(part!==undefined){
+    el.setPointerCapture(e.pointerId);
+    if(drawing.value) {
+      const [a,b]=anchor??[x,y];
+      edit={x,y,part:2,original:[a,b,x,y]};
+    }else
+    edit={x,y,part,original:line.value!};
+  }
+  if(!edit||!el.hasPointerCapture(e.pointerId))return;
+  const [a,b,c,d]=edit.original;
+  const dx=Math.max(-Math.min(a,c),Math.min(props.width-1-Math.max(a,c),x-edit.x));
+  const dy=Math.max(-Math.min(b,d),Math.min(props.height-1-Math.max(b,d),y-edit.y));
+  line.value=edit.part===1?[x,y,c,d]:edit.part===2?[a,b,x,y]:[a+dx,b+dy,c+dx,d+dy];
+}
 function pan(e: PointerEvent, side: number) {
   if (e.button !== 0) return;
   (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -107,12 +141,22 @@ function zoomTo(zoom: number) { wheelMotion.cancel(); views.value = [{ zoom, x: 
       @pointermove="move" @lostpointercapture="drag = undefined">
       <div class="fine-plane" :style="plane(index)">
         <canvas :ref="el => rememberCanvas(el, index)" :width="width" :height="height" :aria-label="label" />
-        <svg v-if="outline && contour" :viewBox="`0 0 ${width} ${height}`" aria-hidden="true">
-          <path :d="contour" fill="none" stroke="#32bca1" :stroke-width="1.3 / scale(index)"
+        <svg v-if="(analysis?border:outline) && contour" :viewBox="`0 0 ${width} ${height}`" aria-hidden="true">
+          <path :d="contour" fill="none" stroke="var(--repair-outline,var(--accent-1))" :stroke-width="1.3 / scale(index)"
             :stroke-dasharray="`${5 / scale(index)} ${4 / scale(index)}`" />
         </svg>
+        <svg v-if="analysis && line && showLine" :viewBox="`0 0 ${width} ${height}`"
+          @pointerdown.stop="adjust($event,Number(($event.target as Element).getAttribute('data-end')))"
+          @pointermove="adjust($event)" @lostpointercapture.stop="finishLine">
+          <rect v-if="drawing" width="100%" height="100%" fill="transparent" style="pointer-events:all;cursor:crosshair"/>
+          <line v-for="n in [12,2]" :key="n" :x1="line[0]+.5" :y1="line[1]+.5" :x2="line[2]+.5" :y2="line[3]+.5"
+            :stroke="n===2?'#79ffcf':'transparent'" :stroke-width="n/scale(index)" style="pointer-events:stroke;cursor:move"/>
+          <circle v-for="k in [0,2]" :key="k" :data-end="k===0?1:2" :cx="line[k]+.5" :cy="line[k+1]+.5"
+            :r="6/scale(index)" fill="#09644f" stroke="white" :stroke-width="1/scale(index)" style="pointer-events:all;cursor:crosshair"/>
+          <circle v-if="point" :cx="point.x+.5" :cy="point.y+.5" :r="5/scale(index)" stroke="white" fill="#ed8433" :stroke-width="2/scale(index)"/>
+        </svg>
       </div>
-      <span class="fine-image-label">{{ label }}</span>
+      <span class="fine-image-label">{{ analysis ? (index?'修复预览':'修复前') : label }}</span>
     </div>
     <button v-if="layout === 'split'" type="button" class="fine-divider" :style="{ left: divider + '%' }"
       aria-label="拖动对比分割线" @pointerdown.stop="splitDown" @pointermove.stop="splitAt"
@@ -123,7 +167,7 @@ function zoomTo(zoom: number) { wheelMotion.cancel(); views.value = [{ zoom, x: 
       <button type="button" :aria-pressed="layout === 'pair'" @click="layout = 'pair'">并排</button>
       <button type="button" :aria-pressed="layout === 'split'" @click="layout = 'split'">分割</button>
     </div>
-    <label><input v-model="outline" type="checkbox" role="switch">掩码轮廓</label>
+    <label v-if="!analysis"><input v-model="outline" type="checkbox" role="switch">掩码轮廓</label>
     <label><input v-model="linked" type="checkbox" role="switch" :disabled="layout === 'split'">视野同步</label>
     <div class="fine-zoom">
       <button type="button" @click="zoomTo(1)">1:1</button>
@@ -134,17 +178,17 @@ function zoomTo(zoom: number) { wheelMotion.cancel(); views.value = [{ zoom, x: 
 
 <style scoped>
 .fine-images{position:relative;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;height:clamp(200px,43vh,460px)}
-.fine-frame{position:relative;min-width:0;overflow:hidden;isolation:isolate;border-radius:10px;background:#222928;cursor:grab;touch-action:none}
+.fine-frame{position:relative;min-width:0;overflow:hidden;isolation:isolate;border-radius:10px;background:color-mix(in srgb,var(--nav-bg) 35%,#242424);cursor:grab;touch-action:none}
 .fine-frame:active{cursor:grabbing}
 .fine-plane{position:absolute;left:50%;top:50%;pointer-events:none}
 .fine-plane canvas,.fine-plane svg{position:absolute;inset:0;width:100%;height:100%;image-rendering:pixelated}
-.fine-image-label{position:absolute;top:10px;left:10px;padding:5px 10px;border-radius:8px;background:#15231fe0;color:#f8faf8;font-size:12px;font-weight:650;pointer-events:none}
+.fine-image-label{position:absolute;top:10px;left:10px;padding:5px 10px;border-radius:8px;background:color-mix(in srgb,var(--nav-bg) 88%,transparent);color:var(--nav-fg);font-size:12px;font-weight:650;pointer-events:none}
 .split{display:block}
 .split .fine-frame{position:absolute;inset:0}
 .split .fine-frame:nth-child(2) .fine-image-label{left:auto;right:10px}
 .fine-divider{position:absolute;top:0;bottom:0;transform:translateX(-50%);padding:0;width:18px;border:0;background:transparent;cursor:ew-resize;touch-action:none}
-.fine-divider::before{content:'';position:absolute;left:8px;top:0;bottom:0;width:2px;background:#e6fff8}
-.fine-divider::after{content:'';position:absolute;left:2px;top:50%;width:14px;height:22px;border-radius:5px;background:#e6fff8}
+.fine-divider::before{content:'';position:absolute;left:8px;top:0;bottom:0;width:2px;background:var(--accent-soft)}
+.fine-divider::after{content:'';position:absolute;left:2px;top:50%;width:14px;height:22px;border-radius:5px;background:var(--accent-soft)}
 .fine-view-tools{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin:11px 0}
 .fine-view-tools button{cursor:pointer;font:inherit;color:inherit;background:var(--tb-bg);border:1px solid var(--tb-border);padding:5px 12px}
 .fine-segments{display:flex;overflow:hidden;border:1px solid var(--tb-border);border-radius:10px}

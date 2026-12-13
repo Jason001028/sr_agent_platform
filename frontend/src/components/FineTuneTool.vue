@@ -1,7 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
 import { useViewerStore } from '../stores/viewer';
-import { previewEdges, type EdgeResult, checkFineTuneReference, fineTuneEligible, openFineTune, suggestFineTune, type FineTuneBlock, type FineTuneDraft, type FineTuneMeta, type FineTuneParams } from '../lib/fineTune';
+import { checkQuality, previewEdges, type EdgeResult, checkFineTuneReference, fineTuneEligible, openFineTune, suggestFineTune, type FineTuneBlock, type FineTuneDraft, type FineTuneMeta, type FineTuneParams } from '../lib/fineTune';
+import { paneRasterTransform } from '../lib/viewMath';
+import {grayPixels} from '../lib/fineTuneDn';
+import QualityExport from './QualityExport.vue';
+import type { Report } from '../lib/qualityReport';
+import QualityCharts from './QualityCharts.vue';
+import {labels,unionChanged,summary as qualitySummary,fmt,type Quality,type Line} from '../lib/blockQuality';
+import { evidence, cacheEdge, useBlockReview, thumbnail, type ReviewRow } from '../lib/blockReview';
 import FineTuneComparison from './FineTuneComparison.vue';
 import LayerSwitch from './LayerSwitch.vue';
 import RestoreRepairButton from './RestoreRepairButton.vue';
@@ -43,6 +50,153 @@ const canOpen = computed(() => !!target.value);
 const availableBlocks = shallowRef<FineTuneBlock[]>([]);
 const selectedBlockIndices = ref<number[]>([]);
 const blockLimit = 16;
+const review = useBlockReview();
+const { rows, current, selected, session, focused, outlines, summary, estimating, loading, progress } = review;
+const analysis=ref(false), border=ref(false),showLine=ref(true),drawing=ref(false);
+const point=ref<{x:number;y:number}>();
+const quality=shallowRef<Quality>();
+const line=ref<Line>();
+const metric=ref(0), warningsOnly=ref(false);
+const recommendation=shallowRef<FineTuneParams>();
+const evaluated=computed(()=>rows.value.flatMap(r=>r.quality&&!r.pending?[r.quality]:[]));
+const unionCount=computed(()=>unionChanged(evaluated.value));
+const stretch=ref<[number,number]>();
+const shown=computed(()=>{
+  const q=quality.value;
+  if(!q||!line.value)return;
+  const [black,white]=stretch.value??[q.meta.black,q.meta.white];
+  return {...q,line:line.value,meta:{...q.meta,black,white}};
+});
+const displayPair=computed(()=>{
+  const q=quality.value;
+  if(!analysis.value||!stretch.value||!q)return;
+  return [q.raw,q.dn].map(d=>grayPixels(d,q.flags,stretch.value![0],stretch.value![1]));
+});
+function changeStretch(index:number,e:Event){
+  const m=shown.value!.meta;
+  const next:[number,number]=[m.black,m.white];
+  const input=e.target as HTMLInputElement;
+  next[index]=input.valueAsNumber;
+  if(next[1]>next[0]&&next[0]>=0&&next[1]<=m.upper)stretch.value=next;
+  else input.value=String(index?m.white:m.black);
+}
+watch(line,v=>{if(quality.value&&v) quality.value.line=v});
+let overviewScroll=0;
+function changeBlock(row?:ReviewRow){
+  if(rendering.value||opening.value)return;
+  if(current.value) back();
+  else overviewScroll=dialog.value?.scrollTop??0;
+  drawing.value=false;
+  if(row) void inspect(row);
+  void nextTick(()=>dialog.value?.scrollTo(0,row?0:overviewScroll));
+}
+const listing = computed(() => rows.value.length && !current.value);
+const receipt=shallowRef<Report>();
+const timestamp=()=>new Date().toLocaleString('sv-SE');
+function snapshot(formal=false):Report {
+  const m=meta.value??session.value!;
+  const id=current.value?.id??'01';
+  const entries=listing.value?rows.value.map(row=>{
+    const skip=formal&&!row.selected;
+    const coordinates=row.meta?.region.join(', ')??row.block.center.join(', ');
+    const note=skip?'未写入':(row.quality?row.status:'未计算 · '+row.status)+(row.selected?' · 已选':' · 未选');
+    return {id:row.id,q:skip?undefined:row.quality,note:skip||!row.quality?note+' · '+coordinates+' px':note};
+  }):[{id,q:shown.value,note:'当前候选'}];
+  return {scope:listing.value?'整批':'单块'+id,time:timestamp(),image:m.image_name??viewer.activeRec?.name??'PAN',
+    scene:m.scene_id,revision:m.revision,status:'预评估 · 未写入',entries};
+}
+const preview=computed(()=>analysis.value&&(meta.value||session.value)?snapshot():undefined);
+function validatePreview(){
+  const m=meta.value??session.value!;
+  const candidates=listing.value?rows.value.flatMap(r=>r.quality&&r.candidate?[r.candidate]:[])
+    :edge.value?[edge.value.candidate]:[];
+  return checkQuality(m.token,m.revision,candidates);
+}
+function finishReport(report:Report|undefined,ok:boolean){
+  if(!report)return;
+  const rev=latest.value?.revision;
+  report.time=timestamp();
+  if(ok&&rev?.version&&rev.revision!==report.revision){
+    report.status='正式 · 写入已核验';
+    report.commit='发布版本 '+rev.revision+' · 提交 '+rev.version;
+    for(const entry of report.entries) if(!entry.note.startsWith('未写入')) entry.note='已写入 · '+entry.note;
+  }else report.status=ok?'无新写入':viewer.fineTunePublication.error.includes('已从独立备份恢复')?'校验失败 · 已回滚':'提交失败 · 未核验';
+  receipt.value=report;
+}
+watch(latest,(value,old)=>{
+  const r=receipt.value;
+  if(r?.commit&&r.scene===value?.revision.scene_id&&old?.revision.version&&r.commit.endsWith(old.revision.version)){
+    receipt.value={...r,status:value.revision.revision===r.revision||!value.revision.version?'已撤销':'版本已变更 · 历史记录'};
+  }
+});
+watch(()=>viewer.activeRec?.id,()=>{receipt.value=undefined});
+watch(()=>viewer.activeRec?.srcRev,revision=>{
+  const r=receipt.value;
+  if(!busy.value&&revision&&r?.status.startsWith('正式')&&!r.commit?.includes(revision))
+    receipt.value={...r,status:'版本已变更 · 历史记录'};
+});
+const confirming = ref(false);
+const adding = ref(false);
+function prioritizeVisible(event: Event) {
+  const list = event.currentTarget as HTMLElement;
+  const height = list.querySelector('.review-row')?.clientHeight;
+  if (height) review.firstVisible = Math.floor(list.scrollTop / height);
+}
+function addRectangle() {
+  viewer.enterDraw();
+  if (!viewer.drawMode) return;
+  viewer.setDrawTool('rect');
+  adding.value = true;
+  dialog.value?.close();
+}
+function finishAdding() {
+  if (!adding.value) return;
+  adding.value = false;
+  viewer.exitDraw();
+  dialog.value?.showModal();
+  const key = (block: FineTuneBlock) => block.polygon.map(p => p.join(',')).sort().join(';');
+  const known = new Set(availableBlocks.value.map(key));
+  const added = compressionSelection.value?.blocks?.filter(b => b.polygon.length === 4 && !known.has(key(b))) ?? [];
+  if (added.length) {
+    availableBlocks.value = [...availableBlocks.value, ...added];
+    review.append(added.slice(0, blockLimit - rows.value.length));
+  }
+}
+watch(() => viewer.drawMode, drawing => { if (!drawing && adding.value) finishAdding(); });
+const onCanvas = ref(false);
+const overlay = computed(() => {
+  if (!onCanvas.value) return;
+  const canvas = document.querySelector('.draw-canvas')?.getBoundingClientRect();
+  const pane = viewer.panes.find(p => p.active);
+  const rec = pane?.rec;
+  if (!canvas || !pane || !rec?.thumb) return;
+  const { rect } = pane;
+  const t = paneRasterTransform(pane.view, rec.thumb.width, rec.thumb.height, rec.W, rec.H, rect, devicePixelRatio);
+  return {
+    style: { left: canvas.left + rect.x + 'px', top: canvas.top + rect.y + 'px', width: rect.w + 'px', height: rect.h + 'px' },
+    patches: rows.value.filter(r => r.meta?.rectangle && r.before).map(row => {
+      const [x,y,w,h] = row.meta!.region;
+      const [ox,oy,bw,bh] = row.meta!.box;
+      return { row, style: { left: t.ox + x*t.x + 'px', top: t.oy + y*t.y + 'px',
+        width: w*t.x + 'px', height: h*t.y + 'px' },
+        image: { width: 100*bw/w + '%', height: 100*bh/h + '%', left: 100*(ox-x)/w + '%', top: 100*(oy-y)/h + '%' } };
+    }),
+  };
+});
+function returnToList(id?: string) {
+  onCanvas.value = false;
+  if (id) {
+    focused.value = id;
+    void nextTick(() => dialog.value?.querySelector('.review-row.focused')?.scrollIntoView({ block: 'nearest' }));
+  }
+}
+const conflict = computed(() => selected.value.some((row, i) => {
+  const [x, y, w, h] = row.meta!.region;
+  return selected.value.slice(i + 1).some(other => {
+    const [a, b, width, height] = other.meta!.region;
+    return x < a + width && a < x + w && y < b + height && b < y + h;
+  });
+}));
 const canUndo = computed(() => !props.compressionBlock && eligible.value && !!viewer.activeRec?.thumb && !viewer.drawMode
   && latest.value?.id === viewer.activeRec?.id && latest.value?.revision.undo_available);
 watch([
@@ -129,7 +283,18 @@ function stopAutoTune() {
 }
 function close() {
   if (busy.value) return;
+  overviewScroll=0;
+  warningsOnly.value=drawing.value=border.value=false;
+  showLine.value=true;
+  stretch.value=undefined;
+  analysis.value=false;
+  recommendation.value=undefined;
+  quality.value=line.value=point.value=undefined;
   generation++;
+  review.clear();
+  adding.value = false;
+  onCanvas.value = false;
+  confirming.value = false;
   stopAutoTune();
   stopWorker();
   fade.value = false;
@@ -222,6 +387,7 @@ async function autoTune() {
       if (size > meta.value.upper) throw new Error('建议亮度超出影像位深范围，请重新调参');
       const step = size <= 150 ? 50 : 100;
       if (size > sliderLimit.value) sliderLimit.value = Math.ceil(size / step) * step;
+      recommendation.value=result.recommended;
       showSuggestion(result.recommended);
     } else if (result.improved) {
       const brightness = Math.max(-brightnessLimit.value, Math.min(brightnessLimit.value, result.recommended.brightness));
@@ -256,17 +422,25 @@ function sendLatest() {
     worker.postMessage(message);
     return;
   }
+  if (current.value?.edge) {
+    const cached = current.value.edge;
+    edge.value = cached.result;
+    running = true;
+    worker.postMessage({ ...message, patch: cached.patch, fade: fade.value });
+    return;
+  }
   clearTimeout(edgeTimer);
   edgeTimer = setTimeout(async () => {
     const request = edgeRequest = new AbortController();
-    const blocks = selectedBlockIndices.value.map(i => availableBlocks.value[i]);
+    const blocks = current.value ? [current.value.block] : selectedBlockIndices.value.map(i => availableBlocks.value[i]);
     try {
       const { result, patch } = await previewEdges(meta.value!.token, message.params, blocks,
-        confirmMedium.value, request.signal, availableBlocks.value);
+        confirmMedium.value, request.signal, availableBlocks.value, current.value?.block);
       if (request.signal.aborted || sequence !== targetSequence) return;
       edge.value = result;
+      if (current.value) current.value.edge = cacheEdge({ result, patch });
       running = true;
-      worker!.postMessage({ ...message, patch, fade: fade.value }, [patch.buffer]);
+      worker!.postMessage({ ...message, patch, fade: fade.value }, current.value?.edge ? [] : [patch.buffer]);
     } catch (err) {
       if (request.signal.aborted) return;
       error.value = err instanceof Error ? err.message : String(err);
@@ -286,8 +460,22 @@ watch(fade, () => {
 watch(enabled, on => {
   if (on && !selectedBlockIndices.value.includes(0)) selectedBlockIndices.value = [0];
 });
-watch([params, selectedBlockIndices, smart], () => { confirmMedium.value = false; });
+watch([params, selectedBlockIndices, smart], () => { if (!opening.value) confirmMedium.value = false; });
+watch([params, smart, confirmMedium], () => {
+  const row = current.value;
+  if (!row || opening.value) return;
+  row.edge = undefined;
+  row.quality=undefined;
+  row.params = { ...params };
+  row.smart = smart.value;
+  row.confirm = confirmMedium.value;
+  row.manual = true;
+  row.status = '已手动调整';
+  row.message = '';
+  row.valid = false;
+});
 watch([params, selectedBlockIndices, smart, confirmMedium], () => {
+  quality.value=undefined;
   edgeRequest?.abort();
   clearTimeout(edgeTimer);
   edge.value = undefined;
@@ -323,8 +511,91 @@ async function open(draft?: FineTuneDraft) {
   await nextTick();
   if (ticket !== generation) return;
   dialog.value?.showModal();
+  if (availableBlocks.value.length > 1 && availableBlocks.value.every(b => b.polygon.length === 4)) {
+    opening.value = false;
+    review.start(selection, availableBlocks.value.slice(0, blockLimit));
+    return;
+  }
+  await loadDetail(ticket, () => openFineTune(selection), draft);
+}
+
+async function inspect(row: ReviewRow) {
+  if (row.pending || busy.value || !row.before) return;
+  quality.value=undefined;
+  stretch.value=undefined;
+  line.value=row.quality?.line;
+  point.value=undefined;
+  focused.value = row.id;
+  const [x, y, w, h] = row.meta!.region;
+  viewer.locatePixel(x + w / 2, y + h / 2);
+  current.value = row;
+  opening.value = true;
+  boundaryBefore.value = boundaryAfter.value = null;
+  invalid.value = false;
+  error.value = '';
+  smart.value = row.smart;
+  row.valid = false;
+  rendering.value = false;
+  confirmMedium.value = row.confirm;
+  sliderLimit.value = Math.max(60, Math.ceil(Math.abs(row.params.brightness) / 50) * 50);
+  Object.assign(params, row.params);
+  await loadDetail(++generation, () => review.read(row));
+}
+
+function back() {
+  if (busy.value || rendering.value || opening.value || fade.value) return;
+  if (current.value && (invalid.value || error.value)) {
+    current.value.quality=undefined;
+    current.value.message = error.value || '当前参数会生成 NoData';
+    current.value.status = '调参失败';
+    current.value.valid = false;
+  }
+  generation++;
+  stopWorker();
+  current.value = undefined;
+  before.value = after.value = null;
+  meta.value = undefined;
+  invalid.value = false;
+  error.value = '';
+}
+
+async function restore() {
+  const row = current.value!;
+  if (!row.recommended) return;
+  smart.value = row.recommendedSmart ?? row.smart;
+  Object.assign(params, row.recommended);
+  confirmMedium.value = false;
+  await nextTick();
+  row.manual = false;
+  row.status = row.recommendedStatus ?? '建议复核';
+}
+
+async function applyReview(undo = false) {
+  if (!session.value || busy.value || loading.value || (!undo && (!selected.value.length || conflict.value
+    || selected.value.some(r => !r.valid)))) return;
+  const blocks = selected.value.map(r => ({
+    ...r.block, block_id: r.id, ...r.params, edge_compensation: r.smart, candidate: r.candidate,
+  }));
+  confirming.value = false;
+  error.value = '';
+  const report=undo?undefined:snapshot(true);
+  const ok = undo ? await viewer.publishFineTune(sourceId, session.value.token)
+    : await viewer.publishFineTune(sourceId, session.value.token, undefined, blocks);
+  finishReport(report,ok);
+  if (ok) {
+    if(undo&&receipt.value?.commit?.endsWith(session.value.version??'!')) receipt.value={...receipt.value,status:'已撤销'};
+    close();
+  }
+  else {
+    error.value = viewer.fineTunePublication.error;
+    // A server-side eviction must be recoverable by reopening the affected row.
+    for (const row of selected.value) row.edge = undefined;
+  }
+}
+
+async function loadDetail(ticket: number, load: () => ReturnType<typeof openFineTune>, draft?: FineTuneDraft) {
   try {
-    const sample = await openFineTune(selection);
+    const sample = await load();
     if (ticket !== generation) return;
     if (draft && sample.meta.revision !== draft.revision) {
       throw new Error('微调草稿与当前 PAN 版本不一致，请重新生成草稿');
@@ -334,7 +605,7 @@ async function open(draft?: FineTuneDraft) {
       throw new Error(`微调草稿的亮度超出 ±${maxBrightness} DN，请重新生成草稿`);
     }
     meta.value = sample.meta;
-    void checkReference(sample.meta.token);
+    if (!current.value) void checkReference(sample.meta.token);
     if (draft) {
       Object.assign(params, draft.params);
     }
@@ -354,10 +625,23 @@ async function open(draft?: FineTuneDraft) {
       running = false;
       if (data.sequence === targetSequence) {
         after.value = data.after;
+        if(data.quality){
+          const q=evidence(data.quality,edge.value,confirmMedium.value);
+          q.line=line.value??q.line;
+          line.value=q.line;
+          quality.value=q;
+          if(current.value) current.value.quality=data.invalid?undefined:q;
+        }
         exterior.value = data.exterior;
         boundaryAfter.value = data.boundaryAfter;
         invalid.value = data.invalid || !!edge.value?.reports.some(r => r.invalid);
         changed.value = edge.value?.changed ?? data.changed;
+        const row = current.value;
+        if (row && !fade.value) {
+          row.after = thumbnail(sample.meta, data.after);
+          row.valid = !invalid.value && changed.value > 0;
+          row.candidate = edge.value?.candidate;
+        }
         rendering.value = false;
       } else sendLatest();
     };
@@ -367,7 +651,9 @@ async function open(draft?: FineTuneDraft) {
       changed.value = 0;
       stopWorker();
     };
-    worker.postMessage({ type: 'open', ...sample }, [sample.pixels.buffer]);
+    const neighbors=props.compressionBlock?JSON.parse(JSON.stringify(availableBlocks.value.filter(b=>
+      JSON.stringify(b.polygon)!==JSON.stringify((current.value?.block??availableBlocks.value[0])?.polygon)))):undefined;
+    worker.postMessage({ type: 'open', ...sample, neighbors }, current.value ? [] : [sample.pixels.buffer]);
   } catch (err) {
     if (ticket === generation) {
       error.value = err instanceof Error ? err.message : String(err);
@@ -393,9 +679,16 @@ async function publish(undo = false, applySelected = false) {
   if (blocks && (blocks.length < 2 || blocks.length > blockLimit)) return;
   if (!undo && enabled.value && (!edge.value || applySelected !== (selectedBlockIndices.value.length > 1))) return;
   const payload = edge.value ? { ...params, candidate: edge.value.candidate } : { ...params };
+  const report=props.compressionBlock&&!undo?snapshot(true):undefined;
+  if(report&&blocks) {
+    report.scope='已选范围';
+    report.entries=selectedBlockIndices.value.map(i=>i===0?report.entries[0]:{id:String(i+1),note:'未计算'});
+  }
   const applied = blocks
     ? await viewer.publishFineTune(id, revision.token, payload, blocks)
     : await viewer.publishFineTune(id, revision.token, undo ? undefined : payload);
+  finishReport(report,applied);
+  if(applied&&undo&&receipt.value?.commit?.endsWith(revision.version??'!')) receipt.value={...receipt.value,status:'已撤销'};
   if (ticket !== generation) return;
   if (applied) close();
   else {
@@ -403,11 +696,12 @@ async function publish(undo = false, applySelected = false) {
     if (!active.value) viewer.showErr(error.value);
   }
 }
-onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
+onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker(); });
 </script>
 
 <template>
   <div class="fine-entry">
+    <QualityExport v-if="receipt&&!active && receipt.scene===viewer.activeRec?.sceneId" :report="receipt" receipt/>
     <button v-if="canUndo" type="button" class="outbtn" :disabled="busy" @click="publish(true)">撤销微调</button>
     <span v-if="!compressionBlock && !active && viewer.fineTunePublication.error" role="alert">{{ viewer.fineTunePublication.error }}</span>
     <RestoreRepairButton v-if="!compressionBlock" />
@@ -415,18 +709,117 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
       :disabled="!canOpen || busy" :data-e2e="compressionBlock ? 'compression-block-repair' : 'fine-tune'"
       :title="compressionBlock ? (compressionSelection?.reason ?? '微调视野内离中心最近的掩码')
         : viewer.drawMode ? '请先退出掩码绘制' : checking ? '正在核对超分结果' : canOpen ? '打开原超分掩码范围进行微调' : '仅已核验的局部超分产物可微调'"
-      @click="open()">{{ title }}</button>
+      @click="adding ? finishAdding() : open()">{{ adding ? '返回批量复核' : title }}</button>
   </div>
   <Teleport to="body">
-    <dialog v-if="active" ref="dialog" class="fine-dialog" :aria-labelledby="titleId"
-      @cancel.prevent="close" @keydown.stop>
-      <header class="fine-head">
-        <h2 :id="titleId">{{ title }}</h2>
-        <button type="button" aria-label="关闭" :disabled="busy" @click="close">×</button>
+    <button v-if="adding" class="review-resume" @click="finishAdding">完成补选 · 返回批量复核</button>
+    <dialog v-if="active" ref="dialog" class="fine-dialog" :class="{ mapping: onCanvas, reviewing: current, analysis }" :aria-labelledby="titleId"
+      @cancel.prevent="confirming ? confirming = false : onCanvas ? returnToList() : close()" @keydown.stop>
+      <div v-if="onCanvas" class="review-map">
+        <div v-if="overlay" class="review-layer" :style="overlay.style">
+          <button v-for="p in overlay.patches" :key="p.row.id" :style="p.style"
+            :class="{ focused: p.row.id === focused }" @click="returnToList(p.row.id)">
+            <span v-if="p.row.selected && p.row.valid"><img :src="p.row.after" :style="p.image" alt=""></span>
+            <b>{{ p.row.id }}</b>
+          </button>
+        </div>
+        <div class="review-map-tools">已选 {{ selected.length }} 块 · 局部灰度预览
+          <button @click="returnToList()">返回列表</button></div>
+      </div>
+      <header v-if="analysis" class="qhead">
+        <strong :id="titleId">修复质量分析</strong><small>预评估 · 未写入</small>
+        <div v-if="rows.length" class="tabs">
+          <button :class="{chosen:!listing}" :disabled="!listing||loading" @click="changeBlock(rows.find(r=>r.id===focused&&r.before)??rows.find(r=>r.before))">单块分析</button>
+          <button :class="{chosen:listing}" :disabled="!!listing||rendering||opening" @click="changeBlock()">整批概览</button>
+        </div>
+        <button class="qreturn" @click="analysis=false;drawing=false;dialog?.scrollTo(0,0)">返回调参</button>
+        <QualityExport v-if="preview" :report="preview" :validate="validatePreview" :disabled="loading||opening||rendering||invalid||drawing||(!listing&&(!shown||!!error))"/>
       </header>
+      <header v-else v-show="!onCanvas" class="fine-head">
+        <h2 :id="titleId">{{ title }}</h2>
+        <span v-if="rows.length" class="review-title">{{ current ? '块 ' + current.id + ' · 高清复核' : '批量复核 · ' + rows.length + ' 块' }}</span>
+        <button v-if="compressionBlock && (meta||listing)" class="qenter" :disabled="busy||opening||fade||tuning||confirming" @click="analysis=true;dialog?.scrollTo(0,0)">质量分析</button>
+        <button type="button" aria-label="关闭" :disabled="busy || confirming" @click="close">×</button>
+      </header>
+      <section v-if="analysis && listing">
+        <div class="qtools">参与 {{evaluated.length}} / {{rows.length}} · 已选 {{selected.length}} · 已写入 0 · 待复核 {{rows.filter(r=>r.quality?.warnings.length||r.status==='建议复核').length}} · 参考不足 {{rows.filter(r=>r.status==='参考不足'||r.quality?.details.length===0).length}}
+          <select v-model="metric"><option v-for="(label,i) in labels" :value="i" :key="i">{{label}}</option></select>
+          <label><input v-model="warningsOnly" type="checkbox">仅复核项</label>
+        </div>
+        <p>{{qualitySummary(evaluated,metric)}} · 去重修改 {{unionCount}} px · {{loading?progress:'未计算项请返回调参或逐块查看'}}</p>
+        <div v-for="r in rows" v-show="!warningsOnly||r.quality?.warnings.length||r.status!=='推荐应用'" :key="r.id" class="qrow">
+          <b>{{r.id}}{{r.selected?' ✓':''}}</b><img :src="r.before"><img :src="r.after">
+          <div v-if="r.quality&&!r.pending">{{Number.isFinite(r.quality.metrics[metric].rate)?fmt(r.quality.metrics[metric].rate)+' %':'—'}}
+            <progress v-if="Number.isFinite(r.quality.metrics[metric].rate)" :value="Math.abs(r.quality.metrics[metric].rate)" max="100" :style="{accentColor:r.quality.metrics[metric].rate<0?'#c65a2d':'#09644f'}"/>
+          </div><span v-else>{{r.pending?'更新中':'未计算'}}</span>
+          <div>{{r.status}}<div class="fine-error">{{r.quality?.warnings[0]}}</div></div>
+          <button :disabled="loading||!r.before" @click="changeBlock(r)">查看</button>
+        </div>
+      </section>
+      <section v-if="rows.length" v-show="listing && !onCanvas && !analysis" class="review">
+        <div class="review-tools" :inert="confirming">
+          <button :disabled="loading || busy" @click="review.select('all')">全选可应用</button>
+          <button :disabled="busy" @click="review.select('none')">取消全选</button>
+          <button :disabled="loading || busy" @click="review.select('recommended')">仅选推荐</button>
+          <button :disabled="busy || loading" @click="onCanvas = true">画布复核</button>
+          <button :disabled="busy || loading || rows.length >= blockLimit" @click="addRectangle">补选矩形</button>
+          <label><input v-model="outlines" type="checkbox">选区轮廓</label>
+          <span role="status">{{ loading ? (estimating ? '正在智能调参 ' : '正在读取预览 ') + progress : summary }}</span>
+        </div>
+        <div class="review-scroll" :inert="confirming" @scroll="prioritizeVisible">
+          <div class="review-grid review-columns"><span>选择</span><span>编号</span><span>修复前</span><span>修复预览</span>
+            <span v-for="f in fields" :key="f.key">{{ f.label }}</span><span>状态</span>
+          </div>
+          <div v-for="r in rows" :key="r.id" class="review-grid review-row"
+            :class="{ focused: focused === r.id, outlined: outlines }" @click="focused = r.id">
+            <input v-model="r.selected" type="checkbox" :aria-label="'应用块 ' + r.id" :disabled="busy || r.pending || (!r.valid && !r.selected)">
+            <button class="review-id" :disabled="r.pending || !r.before || busy" @click="inspect(r)">{{ r.id }}</button>
+            <button v-for="(src,i) in [r.before,r.after]" :key="i" class="review-image" :disabled="r.pending || !r.before || busy"
+              :aria-label="'查看块 ' + r.id + (i ? ' 修复预览' : ' 修复前')" @click="inspect(r)">
+              <img v-if="src" :key="src" :src="src" alt="">
+              <svg v-if="r.contour" :viewBox="r.viewBox"><path :d="r.contour" vector-effect="non-scaling-stroke"/></svg>
+            </button>
+            <span v-for="f in fields" :key="f.key">{{ r.manual || r.recommended ? signed(r.params[f.key]) : '—' }}</span>
+            <div :title="r.message">
+              <span :key="r.status" class="review-status" :class="{ good:r.status === '推荐应用', warn:r.status === '建议复核',
+                bad:['参考不足','调参失败'].includes(r.status), pending:r.pending }">{{ r.status }}</span>
+              <button v-if="r.status !== '等待调参'" :disabled="loading || busy" @click="review.estimate(r)">重新估参</button>
+            </div>
+          </div>
+        </div>
+        <p v-if="availableBlocks.length > blockLimit" class="fine-error">本次仅显示距视野中心最近的 16 块，请移动视野分批处理。</p>
+        <p v-if="conflict" class="fine-error">选中块存在重叠，请检查选区并分批应用。</p>
+        <footer class="fine-footer" :inert="confirming">
+          <strong>已选 {{ selected.length }} / {{ rows.length }} 块</strong>
+          <button v-if="session?.undo_available" :disabled="loading || busy" @click="applyReview(true)">撤销微调</button>
+          <button v-if="estimating" @click="review.cancel">取消调参</button>
+          <button v-else class="fine-auto" data-e2e="fine-auto-tune" :disabled="loading || busy" @click="review.estimate()">一键智能调参</button>
+          <button :disabled="busy" @click="close">取消</button>
+          <button class="fine-apply" :disabled="busy || loading || conflict || !selected.length || selected.some(r => !r.valid)"
+            @click="confirming = true">{{ busy ? '正在写入…' : '应用已选 ' + selected.length + ' 块' }}</button>
+        </footer>
+        <div v-if="confirming" class="review-shade" @click.self="confirming = false">
+          <div role="alertdialog" aria-label="确认写入" class="review-confirm">
+            <h3>确认应用 {{ selected.length }} 块修复？</h3>
+            <p>块 {{ selected.map(r => r.id).join('、') }} 将按各自参数写入 PAN，可整批撤销。</p>
+            <footer class="fine-footer"><button @click="confirming = false">返回复核</button>
+              <button class="fine-apply" @click="applyReview()">确认写入</button></footer>
+          </div>
+        </div>
+      </section>
       <div v-if="opening" class="fine-wait" role="status">正在读取原生 DN 和修复掩码…</div>
       <template v-if="meta && !opening">
-        <p v-if="compressionBlock" class="fine-scope" role="status">
+        <div v-if="analysis" class="qtools">
+          <select v-if="current" :value="current.id" :disabled="rendering||loading" @change="changeBlock(rows.find(r=>r.id===($event.target as HTMLSelectElement).value))">
+            <option v-for="r in rows" :key="r.id" :value="r.id" :disabled="!r.before">压缩块 {{r.id}}</option>
+          </select><b v-else>压缩块 01</b>
+          {{meta.region[2]}} × {{meta.region[3]}} px · PAN · {{rendering?'更新中':quality?.reference?'同源参考':'参考不足'}}
+          <button style="margin-left:auto" :class="{chosen:border}" @click="border=!border">选区轮廓</button>
+          <button :class="{chosen:showLine}" @click="showLine=!showLine;drawing=false">↕ 剖面线</button>
+          <button v-if="shown?.peak" title="将剖面移至跳变最强的分段" @click="line=shown.peak.section;showLine=true;drawing=false">定位残余</button>
+          <button :class="{chosen:drawing}" @click="showLine=true;drawing=!drawing">{{drawing?'点击两点或拖动':'自由绘制'}}</button>
+        </div>
+        <p v-else-if="compressionBlock" class="fine-scope" role="status">
           当前预览整块掩码（{{ meta.region[2] }} × {{ meta.region[3] }} 原图像素），{{ fade ? '框外补偿仅供预览，关闭后才能应用框内修复。' : '仅修复掩码内的有效像素。' }}
         </p>
         <p v-else-if="scopedToRoi" class="fine-scope" role="status">
@@ -435,8 +828,23 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
         <p v-else-if="meta.mask_complete === false" class="fine-scope" role="status">
           原超分掩码超出单次微调范围，本次仅应用于轮廓内的掩码区域。
         </p>
-        <FineTuneComparison :width="meta.box[2]" :height="meta.box[3]" :before="before" :after="highlighted" :contour="outline" />
-        <fieldset class="fine-parameters" :disabled="busy || tuning" aria-label="微调参数">
+        <FineTuneComparison v-model:line="line" v-model:drawing="drawing" :analysis="analysis" :point="point" :show-line="showLine" :border="border" :width="meta.box[2]" :height="meta.box[3]" :before="displayPair?.[0]??before" :after="displayPair?.[1]??highlighted" :contour="outline" />
+        <div v-if="analysis" class="qsliders">
+          <label v-for="f in fields" :key="f.key">{{f.label}} <b>{{signed(params[f.key])}} {{f.unit}}</b>
+            <input v-model.number="params[f.key]" type="range" :min="bound(f.key)[0]" :max="bound(f.key)[1]">
+          </label>
+          <button :disabled="!(current?.recommended??recommendation)" @click="current?restore():Object.assign(params,recommendation)">↺ 恢复推荐</button>
+        </div>
+        <QualityCharts v-if="analysis&&shown&&!rendering&&!invalid&&!error" v-model:point="point" :q="shown"/>
+        <p v-else-if="analysis && rendering">更新中…</p>
+        <div v-if="analysis&&shown" class="qtools">
+          显示拉伸
+          <label v-for="(value,i) in [shown.meta.black,shown.meta.white]" :key="i">{{i?'白场':'黑场'}}
+            <input type="number" style="width:80px" :value="value" @change="changeStretch(i,$event)">
+          </label>
+          <button @click="stretch=undefined">自动拉伸</button>
+        </div>
+        <fieldset v-show="!analysis" class="fine-parameters" :disabled="busy || tuning" aria-label="微调参数">
           <div v-for="field in fields" :key="field.key" class="fine-param">
             <label :for="'fine-' + field.key">{{ field.label }}</label>
             <input :id="'fine-' + field.key" :value="(sliderMotion ?? params)[field.key]" type="range"
@@ -450,13 +858,13 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
             <output v-else class="fine-value" :for="'fine-' + field.key">{{ signed((sliderMotion ?? params)[field.key]) }} %</output>
           </div>
           <div class="fine-reset">
-            <button v-if="meta.undo_available" type="button" @click="publish(true)">撤销微调</button>
+            <button v-if="meta.undo_available && !current" type="button" @click="publish(true)">撤销微调</button>
             <button type="button" @click="reset">重置</button>
           </div>
         </fieldset>
         <div v-if="meta.rectangle" class="fine-edge">
           <label><input v-model="smart" type="checkbox" :disabled="fade || busy || tuning">智能边缘补偿</label>
-          <button type="button" class="fine-fade" role="switch" :aria-checked="fade" @click="fade = !fade"
+          <button type="button" v-show="!analysis" class="fine-fade" role="switch" :aria-checked="fade" @click="fade = !fade"
             :disabled="!enabled || selectedBlockIndices.length !== 1 || busy || tuning"
             title="尝试消除矩形外围残留的渐弱亮边，可能影响附近正常亮纹，请确认预览效果。">
             边缘渐弱补偿 <small>实验性</small> <LayerSwitch :selected="fade" />
@@ -465,13 +873,13 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
           <span v-if="enabled && rendering">正在预览…</span>
           <span v-else-if="edge" @mouseenter="hoverEdges = true" @mouseleave="hoverEdges = false"
             title="悬停查看当前块。青色为自动恢复，橙色为待确认区域">
-            {{ totals.partial ? '部分检测不可用，保留调参结果' : '选中块合计' }} · 参考可用 {{ totals.valid }}%
+            {{ totals.partial ? '部分检测不可用，保留调参结果' : current ? '当前块' : '选中块合计' }} · 参考可用 {{ totals.valid }}%
             · 窄带 {{ totals.bands }} 条 · 建议 {{ totals.high + totals.medium }} px
             · 自动 {{ totals.high }} px · {{ confirmMedium ? '已确认' : '待确认' }} {{ totals.medium }} px
           </span>
           <label v-if="totals.medium"><input v-model="confirmMedium" type="checkbox" :disabled="busy || tuning">恢复选中块中置信度区域</label>
         </div>
-        <details v-if="compressionBlock && availableBlocks.length > 1" class="fine-blocks">
+        <details v-if="!current && compressionBlock && availableBlocks.length > 1" class="fine-blocks">
           <summary>选择应用范围 · 已选 {{ selectedBlockIndices.length }} 块</summary>
           <p>预览显示当前块。同一组参数会应用到勾选的块，单次最多 {{ blockLimit }} 块。</p>
           <div>
@@ -484,10 +892,15 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
         </details>
       </template>
       <p v-if="error || invalid" role="alert" class="fine-error">{{ error || '当前参数会生成 NoData，请调整参数' }}</p>
-      <footer class="fine-footer">
+      <footer v-if="!listing && !analysis" class="fine-footer">
         <span v-if="boundaryBefore !== null && boundaryAfter !== null" class="fine-delta">
           {{ fade ? '补偿前边界 DN 差' : '边界 DN 差' }} <strong>{{ signed(Math.round(boundaryBefore)) }} → {{ signed(Math.round(boundaryAfter)) }}</strong>
         </span>
+        <template v-if="current">
+          <button :disabled="!current.recommended || busy || opening || fade" @click="restore">恢复推荐</button>
+          <button class="fine-apply" :disabled="busy || opening || rendering || fade" @click="back">返回批量复核</button>
+        </template>
+        <template v-else>
         <span v-if="meta && !opening" class="fine-auto-status" role="status">{{ tuneStatus }}</span>
         <button v-if="meta && !opening" type="button" class="fine-auto" :disabled="busy || tuning || !tuneAvailable" :aria-busy="tuning"
           data-e2e="fine-auto-tune" @click="autoTune">一键智能调参</button>
@@ -498,12 +911,59 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
         <button type="button" class="fine-apply" :disabled="fade || !meta || (enabled && selectedBlockIndices.length > 1) || busy || tuning || rendering || invalid || !changed" @click="publish()">
           {{ refreshing ? '正在刷新影像…' : busy ? '正在校验并写入…' : '应用本次微调' }}
         </button>
+        </template>
       </footer>
     </dialog>
   </Teleport>
 </template>
 
 <style scoped>
+.fine-dialog.mapping{position:fixed;inset:0;width:100vw;height:100vh;max-height:none;background:transparent;border:0;box-shadow:none;padding:0;overflow:hidden;animation:none}
+.fine-dialog.mapping::backdrop{background:transparent}
+.review-layer{position:absolute;overflow:hidden}
+.review-layer button{position:absolute;cursor:pointer;padding:0;border:none;background:transparent;outline:1px dashed var(--accent-1)}
+.review-layer button.focused,.review-layer button:hover{outline:2px solid var(--repair-outline);z-index:1}
+.review-layer button span{position:absolute;inset:0;overflow:hidden}
+.review-layer img{position:absolute;max-width:none}
+.review-layer b{position:absolute;top:-18px;left:-10px;border-radius:20px;background:var(--tb-primary);color:var(--tb-primary-fg);padding:3px 5px;font-size:11px;border:1px solid var(--tb-primary-fg)}
+.review-map-tools{position:absolute;bottom:45px;left:50%;transform:translateX(-50%);padding:10px 16px;background:var(--surface);border-radius:12px;box-shadow:var(--shadow-pop)}
+.review-map-tools button{background:var(--tb-primary);color:var(--tb-primary-fg);padding:7px 12px;margin-left:12px;border:none;border-radius:8px;cursor:pointer}
+.review-resume{position:fixed;bottom:42px;left:50%;transform:translateX(-50%);z-index:1000;background:var(--tb-primary);color:var(--tb-primary-fg);padding:10px 16px;border-radius:10px;border:0;cursor:pointer;box-shadow:var(--shadow-pop)}
+.reviewing :deep(.fine-images){height:clamp(200px,calc(100vh - 452px),460px);animation:fine-open .22s ease-out}
+.review-title{color:var(--tb-primary);font-size:15px;font-weight:650}
+.review{font-size:14px;font-variant-numeric:tabular-nums;animation:fine-open .22s ease-out}
+.review-tools,.review-tools label{display:flex;align-items:center;gap:8px}
+.review-tools{margin:0 0 12px;font-size:13px;color:var(--tb-muted)}
+.review-tools span{margin-left:auto}
+.review input{accent-color:var(--tb-primary);width:16px;height:16px;margin:auto;cursor:pointer}
+.review-tools button,.review-row button{background:transparent;border:0;color:var(--tb-primary);font:inherit;cursor:pointer}
+.review-tools button{padding:6px 11px;border-radius:7px;background:var(--tb-hover)}
+.review button:disabled{cursor:default}
+.review-tools button:disabled{opacity:.55}
+.review-scroll{max-height:calc(100vh - 255px);overflow:auto;scrollbar-gutter:stable;border-block:1px solid var(--tb-border)}
+.review-grid{display:grid;grid-template-columns:4% 4% 28% 28% 8% 10% 8% 10%;text-align:center;align-items:center;min-width:850px}
+.review-columns{position:sticky;top:0;z-index:1;background:var(--surface-2);color:var(--tb-muted);font-size:13px;font-weight:600;height:34px}
+.review-row{padding:7px 0;border-bottom:1px solid var(--tb-border);transition:background .16s;font-weight:600}
+.review-row:hover,.review-row.focused{background:var(--tb-active-bg)}
+.review-row.focused{box-shadow:inset 3px 0 var(--tb-primary)}
+.review-row .review-image{height:clamp(80px,9.6vh,108px);position:relative;padding:0;margin:0 6px;overflow:hidden;border-radius:8px;background:color-mix(in srgb,var(--tb-muted) 9%,transparent)}
+.review-image img,.review-image svg{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.review-image img,.review-status{animation:review-in .16s ease-out}
+.review-image svg{opacity:0;transition:opacity .15s;fill:none;stroke:var(--repair-outline);stroke-width:1.5;stroke-dasharray:5 3}
+.review-row:has(.review-image:hover) svg,.outlined svg{opacity:1}
+.review-status{display:block;color:var(--tb-muted);font-size:13px;font-weight:500}
+.review-status:before{content:'';display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor;margin-right:6px}
+.review-status.good{color:var(--tb-primary)}
+.review-status.warn{color:#a26214}
+.review-status.bad{color:#ac5149}
+.review-status.pending:before{animation:review-in .7s infinite alternate}
+.review-status+button{font-size:12px;margin-top:4px;font-weight:400}
+.review-status+button:disabled{visibility:hidden}
+.review .fine-footer strong{margin-right:auto;color:var(--tb-primary)}
+.review-shade{position:absolute;inset:0;background:color-mix(in srgb,var(--nav-bg) 27%,transparent);display:grid;place-items:center;z-index:2}
+.review-confirm{background:var(--surface);padding:12px 24px 20px;border-radius:14px;box-shadow:var(--shadow-pop);max-width:420px;line-height:1.65}
+@keyframes review-in{from{opacity:0}to{opacity:1}}
+
 .fine-entry{display:flex;align-items:center;gap:6px;flex:none}
 .fine-edge{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:8px;font-size:12px}
 .fine-edge > span[title]{cursor:help}
@@ -516,16 +976,16 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
 .fine-entry .compression-ready{background:var(--tb-active-bg);color:var(--tb-primary)}
 .fine-footer button{border:1px solid var(--tb-border);border-radius:9px;padding:8px 12px;background:var(--tb-hover);color:var(--tb-fg);font:inherit;font-weight:650;cursor:pointer}
 .fine-footer button:disabled{opacity:.45;cursor:default}
-.fine-dialog{width:min(1168px,calc(100vw - 32px));max-width:none;max-height:calc(100vh - 26px);box-sizing:border-box;padding:21px 24px 19px;border:1px solid var(--tb-border);border-radius:16px;background:var(--surface);color:var(--tb-fg);box-shadow:var(--shadow-pop);overflow:auto;animation:fine-open 215ms cubic-bezier(.22,1,.36,1)}
+.fine-dialog{--repair-outline:color-mix(in srgb,var(--accent-1) 80%,white);accent-color:var(--tb-primary);width:min(1168px,calc(100vw - 32px));max-width:none;max-height:calc(100vh - 26px);box-sizing:border-box;padding:21px 24px 19px;border:1px solid var(--tb-border);border-radius:16px;background:var(--surface);color:var(--tb-fg);box-shadow:var(--shadow-pop);overflow:auto;animation:fine-open 215ms cubic-bezier(.22,1,.36,1)}
 .fine-dialog::backdrop{background:color-mix(in srgb, var(--nav-bg) 34%, transparent)}
 .fine-head{display:flex;align-items:center;gap:16px;margin:0 0 15px}
 .fine-head h2{margin:0;font-size:clamp(18px,2vw,26px);letter-spacing:.035em}
 .fine-scope{color:var(--tb-muted);font-size:13px;margin:0 0 10px}
 .fine-head button{margin-left:auto;background:transparent;border:0;color:var(--tb-fg);cursor:pointer;font-size:25px;line-height:1;padding:3px 7px}
 .fine-wait{display:grid;place-items:center;min-height:240px;background:var(--surface-2);border-radius:10px;color:var(--tb-muted)}
-.fine-footer .fine-auto{background:var(--repair-blue);border-color:var(--repair-blue);color:var(--tb-primary-fg);box-shadow:0 5px 13px #58758f29,0 2px 0 #3c536a,inset 0 1px 0 #ffffff27;transition:box-shadow var(--motion-hover,160ms) var(--ease-sr,ease-out),transform var(--motion-hover,160ms) var(--ease-sr,ease-out)}
-.fine-footer .fine-auto:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 7px 15px #58758f39,0 3px 0 #3c536a,inset 0 1px 0 #ffffff35}
-.fine-footer .fine-auto:active:not(:disabled){transform:translateY(1px) scale(.975);box-shadow:0 2px 5px #58758f29,0 1px 0 #3c536a,inset 0 2px 4px #2f455a70;transition-duration:var(--motion-sr-press,100ms)}
+.fine-footer .fine-auto{background:var(--tb-primary);border-color:var(--tb-primary);color:var(--tb-primary-fg);box-shadow:0 5px 13px color-mix(in srgb,var(--tb-primary) 16%,transparent),0 2px 0 var(--tb-primary-hover),inset 0 1px 0 #ffffff27;transition:box-shadow var(--motion-hover,160ms) var(--ease-sr,ease-out),transform var(--motion-hover,160ms) var(--ease-sr,ease-out)}
+.fine-footer .fine-auto:hover:not(:disabled){background:var(--tb-primary-hover);transform:translateY(-1px);box-shadow:0 7px 15px color-mix(in srgb,var(--tb-primary) 22%,transparent),0 3px 0 var(--tb-primary-hover),inset 0 1px 0 #ffffff35}
+.fine-footer .fine-auto:active:not(:disabled){transform:translateY(1px) scale(.975);box-shadow:0 2px 5px color-mix(in srgb,var(--tb-primary) 16%,transparent),0 1px 0 var(--tb-primary-hover),inset 0 2px 4px color-mix(in srgb,var(--nav-bg) 44%,transparent);transition-duration:var(--motion-sr-press,100ms)}
 .fine-auto-status{color:var(--tb-muted);font-size:12px}
 .fine-parameters{min-width:0;margin:0;padding:0 8px;border:0;display:grid;gap:6px}
 .fine-param{display:grid;grid-template-columns:78px minmax(0,1fr) 91px;gap:13px;align-items:center;min-height:30px;font-size:14px;font-weight:650}
@@ -547,4 +1007,21 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
 @keyframes fine-open{from{opacity:0;transform:scale(.985)}to{opacity:1;transform:scale(1)}}
 @media(max-width:600px){.fine-dialog{padding:14px}.fine-param{grid-template-columns:78px minmax(0,1fr) 75px;gap:7px}.fine-footer{flex-wrap:wrap}}
 @media(prefers-reduced-motion:reduce){.fine-dialog{animation:none}.fine-footer .fine-auto,.fine-footer .fine-auto:hover:not(:disabled),.fine-footer .fine-auto:active:not(:disabled){transform:none;transition:none}.fine-footer .fine-apply,.fine-param input[type=range]::-webkit-slider-thumb{transition:none}}
+.fine-head .qenter,.analysis button,.analysis select{border:1px solid #d5e5df;border-radius:9px;background:white;color:#09644f;cursor:pointer;font-family:inherit;font-weight:600;font-size:14px;padding:7px 12px}
+.fine-head .qenter{margin-left:auto;font-size:15px}.fine-head .qenter+button{margin-left:0}
+.analysis{--tb-bg:white;--tb-fg:#18332e;--tb-border:#dce8e3;--tb-primary:#09644f;background:white;color:#18332e;color-scheme:light;padding:0 17px 15px;width:min(1040px,97vw);font-size:14px}
+.analysis button:disabled{opacity:.5;cursor:default}
+.qhead,.qtools,.qsliders,.tabs{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.qhead{position:sticky;top:0;z-index:6;background:white;padding:11px 0;border-bottom:1px solid #dce8e3}
+.qhead strong{font-size:20px;border-left:5px solid #09644f;padding-left:10px}
+.qhead small,.analysis .chosen{background:#e5f5ef;color:#09644f;border-radius:7px;padding:7px}
+.tabs{margin:auto;background:#eff5f2;padding:4px;border-radius:10px}.tabs button{background:none;border:none}.tabs .chosen{background:white;opacity:1}
+.qreturn{margin-left:auto}
+.qtools{margin:10px 0;color:#55716c}
+.analysis :deep(.fine-images){height:clamp(145px,21vh,230px)}
+.analysis :deep(.fine-view-tools){margin:5px 0;font-size:12px}
+.qsliders{background:#f5f9f7;padding:10px 14px;border-radius:12px;gap:20px}
+.qsliders label{flex:1;min-width:110px}.qsliders b{float:right;color:#09644f}.qsliders input{display:block;width:100%}
+.qrow{display:grid;grid-template-columns:45px 1fr 1fr 15% 19% 65px;gap:10px;align-items:center;padding:10px 0;border-bottom:1px solid #dce8e3}
+.qrow img,.qrow progress{width:100%;border-radius:8px}
 </style>

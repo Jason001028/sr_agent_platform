@@ -53,6 +53,17 @@ def fixture(root):
         selection = ((x - 105) / 330) ** 2 + ((y + 10) / 215) ** 2 < 1
         pan_band.WriteArray(dn, 0, top)
         mask_band.WriteArray(selection.astype(np.uint8) * 255, 0, top)
+    if '--batch' in sys.argv:
+        from scripts.bench_block_tuning import scene as stripe
+        cases = [(120, 'combo'), (-60, 'sharp'), (240, ''), (-120, 'low'), (0, ''), (30, 'blur')]
+        for i in range(16):
+            delta, kind = cases[i % 6]
+            sample, _ = stripe(delta, kind=kind)
+            pixels = sample[0]
+            if kind == 'sharp':
+                core = pixels[96:192, 96:672]
+                core[:] = np.rint(core.mean() + 1.2*(core-core.mean()))
+            pan_band.WriteArray(pixels, 2560 + 768*(i % 4), 3520 + 288*(i // 4))
     if '--block' in sys.argv:
         from scripts.bench_block_tuning import scene as stripe
         sample, _ = stripe(240)

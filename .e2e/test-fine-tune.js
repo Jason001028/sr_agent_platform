@@ -19,6 +19,11 @@ async function run() {
       await window.__viewer.openSceneJpg(meta, await response.blob());
       return meta.srcRev;
     });
+    if (process.argv.includes('--quality')) return await require('./quality')(page);
+    if (process.argv.includes('--batch')) {
+      await require('./review-blocks')(page);
+      return;
+    }
     if (process.argv.includes('--block')) {
       await page.evaluate(() => {
         window.__viewer.enterDraw();

@@ -697,3 +697,109 @@ def test_pan_only_automatic_large_dn_matches_write(pan_scene, smart, batch):
     np.testing.assert_array_equal(final,expected)
     for (x,y,w,h),patch_dn in patches:
         np.testing.assert_array_equal(final[y:y+h,x:x+w],patch_dn)
+
+
+def test_independent_block_suggestions_candidates_transaction_and_undo(pan_scene):
+    from backend.services import block_tuning
+    from scripts.bench_block_tuning import scene
+
+    pan, _, original, _, _, store = pan_scene
+    cases = [(120, 'combo'), (-60, 'sharp'), (240, ''), (-120, 'low'), (0, ''), (30, 'blur')]
+    blocks = []
+    for i, (delta, kind) in enumerate(cases):
+        x, y = i % 3 * 768, i // 3 * 288
+        sample, _ = scene(delta, kind=kind)
+        pixels = sample[0]
+        if kind == 'sharp':
+            core = pixels[96:192, 96:672]
+            core[:] = np.rint(core.mean() + 1.2*(core-core.mean()))
+        original[y:y+288, x:x+768] = pixels
+        x, y = x+96, y+96
+        blocks.append(dict(center=[x, y], polygon=[[x,y], [x+575,y], [x+575,y+95], [x,y+95]]))
+    with tune.raster(pan, update=True) as ds:
+        ds.GetRasterBand(1).WriteArray(original)
+    binding = tune.bind_compression_block(store, pan, tune.read_state(pan))
+
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.heavy_work = HeavyWork()
+        app.state.store = store
+        try:
+            yield
+        finally:
+            await app.state.heavy_work.close()
+
+    app = FastAPI(lifespan=lifespan)
+    app.include_router(fine_tune.fine_tune_router(lambda _: pan))
+
+    def post(action, **body):
+        return client.post('/api/fine-tune/'+action, json=body)
+
+    def unpack(response):
+        assert response.status_code == 200, response.content[:120]
+        end = 4 + int.from_bytes(response.content[:4], 'little')
+        return json.loads(response.content[4:end]), response.content[end:]
+
+    with TestClient(app) as client:
+        source = dict(scene_id='pan', revision=source_revision(pan), compression_block=True)
+        meta, _ = unpack(post('open', **source, **blocks[0]))
+        token = meta['token']
+        expected = original.copy()
+        selected = []
+        for i, block in enumerate(blocks):
+            smart = i % 2 == 0
+            neighbors = [b for b in blocks if b != block]
+            args = dict(token=token, block=block, neighbors=neighbors)
+            opened, _ = unpack(post('open', **source, token=token, **block))
+            assert opened['token'] == token
+            sample = tune.frozen_window(binding, block['center'], block['polygon'])
+            standalone = block_tuning.suggest(sample, block_tuning.ZERO, smart, [b['polygon'] for b in neighbors])
+            response = post('auto-tune', **args, smart=smart, **block_tuning.ZERO)
+            params = response.json()['recommended']
+            assert params == standalone['recommended']
+            assert abs(params['brightness'] + cases[i][0]) <= 2
+            if i == 4:
+                assert not standalone['improved']
+                continue
+            if i == 5:  # Leave one distorted block unchecked.
+                continue
+            x, y = block['center']
+            item = dict(**block, **params, block_id=str(i), edge_compensation=smart)
+            if smart:
+                info, raw = unpack(post('edge-preview', **args, **params))
+                item['candidate'] = info['candidate']
+                patch_dn = np.frombuffer(raw, '<u2').reshape(96, 576)
+            else:
+                patch_dn = tune.adjust(*sample, params)[96:192, 96:672]
+            expected[y:y+96, x:x+576] = patch_dn
+            selected.append(item)
+
+        def apply(items):
+            return post('apply-blocks', token=token, blocks=items)
+
+        check = dict(token=token, revision=meta['revision'],
+                     candidates=[b['candidate'] for b in selected if 'candidate' in b])
+        assert post('quality-check', **check).json() == {'valid': True}
+        assert post('quality-check', **dict(check, revision='stale')).status_code == 409
+        assert post('quality-check', **dict(check, candidates=['expired'])).status_code == 409
+        assert not tune.read_state(pan)['events']
+        assert apply([selected[0], dict(selected[2], candidate=selected[0]['candidate'])]).status_code == 409
+        assert apply([selected[0], dict(selected[1], sharpness=101)]).status_code == 422
+        assert apply([selected[0], dict(selected[0], block_id='duplicate')]).status_code == 422
+        assert apply([selected[0], dict(selected[1], brightness=-65535)]).status_code == 422
+        with patch.object(tune, 'verify_crops', side_effect=ValueError('injected')):
+            assert apply(selected).status_code == 422
+        with tune.raster(pan) as ds:
+            np.testing.assert_array_equal(ds.ReadAsArray(), original)
+        with patch.object(tune, 'copy_full', wraps=tune.copy_full) as copy:
+            response = apply(selected)
+            assert response.status_code == 200, response.text
+            assert copy.call_count == 2  # one backup, one candidate
+        assert len(tune.read_state(pan)['events']) == 1
+        with tune.raster(pan) as ds:
+            np.testing.assert_array_equal(ds.ReadAsArray(), expected)
+        assert apply(selected).status_code == 409
+        assert post('quality-check', **check).status_code == 409
+        assert post('undo', token=response.json()['token']).status_code == 200
+        with tune.raster(pan) as ds:
+            np.testing.assert_array_equal(ds.ReadAsArray(), original)

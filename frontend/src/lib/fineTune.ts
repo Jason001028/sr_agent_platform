@@ -66,6 +66,7 @@ export interface FineTuneRevision {
   version: string | null;
 }
 export interface FineTuneMeta extends FineTuneRevision {
+  image_name?: string;
   box: [number, number, number, number];
   rectangle?: boolean;
   region: [number, number, number, number];
@@ -112,7 +113,7 @@ async function send(action: string, body: object, signal?: AbortSignal) {
   return response;
 }
 
-export async function suggestFineTune(token: string, params: FineTuneParams, signal: AbortSignal, options?: { smart: boolean; neighbors: FineTuneBlock[] }): Promise<FineTuneAutoResult> {
+export async function suggestFineTune(token: string, params: FineTuneParams, signal: AbortSignal, options?: { block?: FineTuneBlock; smart: boolean; neighbors: FineTuneBlock[] }): Promise<FineTuneAutoResult> {
   return withRequestDeadline(30_000, async request => {
     try {
       return await (await send('auto-tune', { token, ...params, ...options }, request)).json();
@@ -171,9 +172,9 @@ export function fineTuneCompareDisplay(mode: string, stats: AssetTileStats): str
   return 'window:' + [low, high, ...points].map(value => (value || 0).toExponential(11)).join(':');
 }
 
-export async function openFineTune({ scene_id, revision, center, polygon, compression_block }: FineTuneOpenTarget) {
-  const selection = { scene_id, revision, center, polygon, compression_block };
-  const bytes = await (await send('open', selection)).arrayBuffer();
+export async function openFineTune({ scene_id, revision, center, polygon, compression_block }: FineTuneOpenTarget, token?: string, signal?: AbortSignal) {
+  const selection = { scene_id, revision, center, polygon, compression_block, token };
+  const bytes = await (await send('open', selection, signal)).arrayBuffer();
   const metadataLength = new DataView(bytes).getUint32(0, true);
   const meta: FineTuneMeta = JSON.parse(new TextDecoder().decode(new Uint8Array(bytes, 4, metadataLength)));
   if (compression_block && meta.mask_complete !== true) {
@@ -186,10 +187,16 @@ export async function openFineTune({ scene_id, revision, center, polygon, compre
 }
 
 export async function writeFineTune(token: string, params?: FineTuneParams, blocks?: FineTuneBlock[]): Promise<FineTuneRevision & { changed: number | null }> {
+  if (blocks?.length && 'block_id' in blocks[0]) return (await send('apply-blocks', { token, blocks })).json();
   return (await send(params ? (blocks ? 'apply-blocks' : 'apply') : 'undo', { token, ...params, blocks })).json();
 }
 
+export async function checkQuality(token:string, revision:string, candidates:string[]) {
+  await send('quality-check',{token,revision,candidates});
+}
+
 export interface EdgeReport {
+  restored?: number;
   bands: unknown[];
   high: number[];
   medium: number[];
@@ -205,8 +212,8 @@ export interface EdgeResult {
 }
 
 export async function previewEdges(token: string, params: FineTuneParams, blocks: FineTuneBlock[],
-  confirm: boolean, signal: AbortSignal, neighbors?: FineTuneBlock[]) {
-  const data = await (await send('edge-preview', { token, ...params, blocks, confirm, neighbors }, signal)).arrayBuffer();
+  confirm: boolean, signal: AbortSignal, neighbors?: FineTuneBlock[], block?: FineTuneBlock) {
+  const data = await (await send('edge-preview', { token, ...params, blocks, confirm, neighbors, block }, signal)).arrayBuffer();
   const end = 4 + new DataView(data).getUint32(0, true);
   const result: EdgeResult = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 4, end - 4)));
   return { result, patch: new Uint16Array(data, end) };

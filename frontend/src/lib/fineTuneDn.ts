@@ -2,7 +2,7 @@ import type { FineTuneMeta, FineTuneParams } from './fineTune';
 
 const VALID = 1, MASK = 2, SELECTED = 4;
 
-function maskOutline(flags: Uint8Array, width: number, height: number): string {
+export function maskOutline(flags: Uint8Array, width: number, height: number): string {
   const lines: string[] = [];
   for (const horizontal of [true, false]) {
     const rows = horizontal ? height : width;
@@ -32,7 +32,7 @@ export function roundDn(value: number): number {
   return value - whole === .5 ? whole + (whole & 1) : Math.round(value);
 }
 
-function grayPixels(values: Uint16Array, flags: Uint8Array, black: number, white: number) {
+export function grayPixels(values: Uint16Array, flags: Uint8Array, black: number, white: number) {
   const rgba = new Uint8ClampedArray(values.length * 4);
   const gain = 255 / (white - black);
   for (let i = 0; i < values.length; i++) {
@@ -131,20 +131,29 @@ export function prepareFineTune(pixels: Uint16Array, flags: Uint8Array, meta: Fi
   }
   const contour = maskOutline(flags, width, height);
   const boundaryBefore = count ? sum / count : null;
-  function render(params: FineTuneParams, patch?: Uint16Array, fade = false) {
+  function render(params: FineTuneParams, patch?: Uint16Array, fade = false, native?: Uint16Array) {
     const after = before.slice();
+    let clipped = 0;
     let boundary = 0, invalid = false, changed = 0;
     const gain = 255 / (meta.white - meta.black);
     for (let k = 0; k < selectedCount; k++) {
       const i = selected[k];
       let dn: number;
+      let rounded = 0;
+      if (!patch || native) {
+        let value = pixels[i] + detail[i] * (params.sharpness / 100);
+        if (params.contrast) value = meta.pivot + (value - meta.pivot) * (1 + params.contrast / 100);
+        rounded = roundDn(value + params.brightness);
+      }
       if (patch) {
         const [x, y, w] = meta.region;
         dn = patch[(Math.floor(i / width) + meta.box[1] - y) * w + i % width + meta.box[0] - x];
       } else {
-        let value = pixels[i] + detail[i] * (params.sharpness / 100);
-        if (params.contrast) value = meta.pivot + (value - meta.pivot) * (1 + params.contrast / 100);
-        dn = Math.max(0, Math.min(meta.upper, roundDn(value + params.brightness)));
+        dn = Math.max(0, Math.min(meta.upper, rounded));
+      }
+      if (native) {
+        native[i] = dn;
+        if (dn !== pixels[i] && ((dn === 0 && rounded < 0) || (dn === meta.upper && rounded > meta.upper))) clipped++;
       }
       invalid ||= dn === meta.nodata;
       changed += Number(dn !== pixels[i]);
@@ -156,7 +165,7 @@ export function prepareFineTune(pixels: Uint16Array, flags: Uint8Array, meta: Fi
       const gray = (dn - meta.black) * gain;
       after[i * 4] = after[i * 4 + 1] = after[i * 4 + 2] = gray;
     }) : 0;
-    return { after, invalid, changed, exterior, boundaryAfter: count ? boundary / count : null };
+    return { after, clipped, invalid, changed, exterior, boundaryAfter: count ? boundary / count : null };
   }
   return { before, contour, boundaryBefore, render };
 }
