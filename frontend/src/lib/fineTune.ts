@@ -7,6 +7,7 @@ export type FineTuneBlock = { center: [number, number]; polygon: [number, number
 interface FineTuneAutoResult {
   recommended: FineTuneParams;
   improved: boolean;
+  message?: string;
   sample_pixels: number;
   windows: number;
 }
@@ -111,10 +112,10 @@ async function send(action: string, body: object, signal?: AbortSignal) {
   return response;
 }
 
-export async function suggestFineTune(token: string, params: FineTuneParams, signal: AbortSignal): Promise<FineTuneAutoResult> {
+export async function suggestFineTune(token: string, params: FineTuneParams, signal: AbortSignal, options?: { smart: boolean; neighbors: FineTuneBlock[] }): Promise<FineTuneAutoResult> {
   return withRequestDeadline(30_000, async request => {
     try {
-      return await (await send('auto-tune', { token, ...params }, request)).json();
+      return await (await send('auto-tune', { token, ...params, ...options }, request)).json();
     } catch (error) {
       if (request.reason?.name === 'TimeoutError') throw new Error('智能调参等待超时，可重试或继续手动微调');
       throw error;
@@ -204,8 +205,8 @@ export interface EdgeResult {
 }
 
 export async function previewEdges(token: string, params: FineTuneParams, blocks: FineTuneBlock[],
-  confirm: boolean, signal: AbortSignal) {
-  const data = await (await send('edge-preview', { token, ...params, blocks, confirm }, signal)).arrayBuffer();
+  confirm: boolean, signal: AbortSignal, neighbors?: FineTuneBlock[]) {
+  const data = await (await send('edge-preview', { token, ...params, blocks, confirm, neighbors }, signal)).arrayBuffer();
   const end = 4 + new DataView(data).getUint32(0, true);
   const result: EdgeResult = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 4, end - 4)));
   return { result, patch: new Uint16Array(data, end) };

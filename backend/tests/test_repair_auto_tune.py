@@ -189,3 +189,15 @@ def test_matching_rpc_only_grids_are_accepted(reference_dataset):
     low['LINE_NUM_COEFF'] = '2 ' + '0 ' * 19
     with pytest.raises(fine_tune.FineTuneConflict, match='同源 RPC'):
         auto.reference_grid(pan, nosr)
+
+
+def test_normal_sr_keeps_its_nosr_lookup(monkeypatch):
+    binding = SimpleNamespace(polygon_only=False)
+    def require_reference(actual):
+        assert actual is binding
+        raise fine_tune.FineTuneConflict('NOSR unavailable')
+    monkeypatch.setattr(auto, 'reference_source', require_reference)
+    with pytest.raises(fine_tune.FineTuneConflict, match='NOSR unavailable'):
+        auto.check_reference(binding)
+    with pytest.raises(fine_tune.FineTuneConflict, match='NOSR unavailable'):
+        auto.load_samples(binding, None, None, lambda: None)

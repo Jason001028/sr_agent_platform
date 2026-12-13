@@ -14,7 +14,7 @@ from pydantic import BaseModel, StrictBool, StrictInt
 from SR_code.variants import repair_sr
 from backend.api.paths import scene_id_abs
 from backend.pathguard import PathDeniedError
-from backend.services import fine_tune as tune, repair_auto_tune
+from backend.services import fine_tune as tune, repair_auto_tune, block_tuning
 from backend.services.heavy_work import WorkCapacityError, until_disconnect
 from backend.services.preview_jpg import source_revision
 from backend.services.raster_window import RasterUnavailable
@@ -59,7 +59,13 @@ class ApplyBlocksRequest(ApplyRequest):
     blocks: list[BlockSelection]
 
 
+class AutoRequest(ApplyRequest):
+    smart: StrictBool = False
+    neighbors: list[BlockSelection] = []
+
+
 class EdgeRequest(ApplyRequest):
+    neighbors: list[BlockSelection] = []
     blocks: list[BlockSelection] | None = None
     confirm: StrictBool = False
 
@@ -219,11 +225,18 @@ def fine_tune_router(resolve):
         def snapshot(point, shape):
             with guard:
                 cached = windows.get((req.token, tuple(shape)))
-            if cached:
-                return cached[1]
-            sample = tune.frozen_window(binding, point, shape)
-            remember_window(req.token, shape, sample)
-            return sample
+            if not cached:
+                sample = tune.frozen_window(binding, point, shape)
+                remember_window(req.token, shape, sample)
+            else:
+                sample = cached[1]
+            if not req.neighbors:
+                return sample
+            pixels, flags, meta = sample
+            valid = block_tuning.exclude_neighbors(flags, meta, [b.polygon for b in req.neighbors if b.polygon != shape])
+            flags = flags.copy()
+            flags[~valid] = 0
+            return pixels, flags, meta
 
         tune.assert_binding(binding)
         patches, changed, reports = tune.edge_preview(binding, blocks, params, req.confirm, snapshot)
@@ -250,18 +263,31 @@ def fine_tune_router(resolve):
         params = None if undo else parameters(req, upper)
         blocks = None
         if isinstance(req, ApplyBlocksRequest):
-            if abs(req.brightness) > 60:
-                raise ValueError('压缩块修复的亮度须在 ±60 DN 内')
             blocks = [(block.center, block.polygon) for block in req.blocks]
+
+        def validate_batch(patches):
+            for i, ((point, shape), (_, patch)) in enumerate(zip(blocks, patches)):
+                with guard:
+                    cached = windows.get((req.token, tuple(shape)))
+                sample = cached[1] if cached else tune.frozen_window(binding, point, shape)
+                try:
+                    block_tuning.check_batch(sample, patch, [p for _, p in blocks if p != shape])
+                except ValueError as exc:
+                    raise ValueError(f'第 {i+1} 块不适用当前参数。{exc}') from exc
+
         if not undo and req.candidate is not None:
             with guard:
                 cached = candidates.get(req.token) if latest.get(req.token) == req.candidate else None
             selected = blocks if blocks is not None else [(center, polygon)]
             if not cached or cached[1:4] != (req.candidate, params, selected):
                 raise tune.FineTuneConflict('补偿预览已变化，请重新预览')
+            if blocks is not None:
+                validate_batch(cached[4])
             result = tune.transact(binding, center, polygon, params, blocks=selected, prepared=cached[4:])
         elif blocks is not None:
-            result = tune.transact(binding, center, polygon, params, blocks=blocks)
+            prepared = tune.prepare_block_patches(binding, blocks, params)
+            validate_batch(prepared[0])
+            result = tune.transact(binding, center, polygon, params, blocks=blocks, prepared=prepared)
         else:
             result = tune.transact(binding, center, polygon, params, undo=undo)
         token = ''
@@ -311,10 +337,13 @@ def fine_tune_router(resolve):
     async def auto_tune_availability(req: SessionRequest, request: Request):
         _, binding, _, _, _ = handle(get_session, req.token)
         work = request.app.state.heavy_work
+        if getattr(binding, 'polygon_only', False):
+            await until_disconnect(request, work.resolve(handle, tune.assert_binding, binding))
+            return {'available': True}
         return await until_disconnect(request, work.resolve(handle, repair_auto_tune.check_reference, binding))
 
     @router.post('/auto-tune')
-    async def auto_tune_region(req: ApplyRequest, request: Request):
+    async def auto_tune_region(req: AutoRequest, request: Request):
         _, binding, center, polygon, upper = handle(get_session, req.token)
         if not (-upper <= req.brightness <= upper
                 and -100 <= req.sharpness <= 100 and -100 <= req.contrast <= 100):
@@ -329,6 +358,16 @@ def fine_tune_router(resolve):
                 raise InterruptedError('智能调参已取消')
 
         async def estimate():
+            if getattr(binding, 'polygon_only', False):
+                started = time.monotonic()
+                sample = await work.run(handle, tune.frozen_window, binding, center, polygon,
+                                        background=True, cancel_unobserved=True)
+                read_ms = round((time.monotonic() - started) * 1000)
+                result = await work.score(handle, block_tuning.suggest, sample, parameters(req, upper),
+                                          req.smart, [b.polygon for b in req.neighbors if b.polygon != polygon],
+                                          checkpoint)
+                await work.resolve(handle, tune.assert_binding, binding)
+                return dict(result, read_ms=read_ms)
             samples = await work.run(handle, repair_auto_tune.load_samples, binding, center, polygon,
                                      checkpoint, background=True, cancel_unobserved=True)
             result = await work.score(handle, repair_auto_tune.score_samples, samples,

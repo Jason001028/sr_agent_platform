@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -130,10 +130,7 @@ def bind(store, body, state):
 
 
 def bind_compression_block(store, body, state):
-    try:
-        return replace(bind(store, body, state), polygon_only=True)
-    except FineTuneConflict:
-        return Binding(body, None, repair_sr.pan_identity(body), None, None, None, None, polygon_only=True)
+    return Binding(body, None, repair_sr.pan_identity(body), None, None, None, None, polygon_only=True)
 
 
 def assert_binding(binding):
@@ -564,8 +561,6 @@ def prepare_block_patches(binding, blocks, params):
         pixels, flags, meta = frozen_window(binding, center, polygon)
         adjusted = adjust(pixels, flags, meta, params)
         count = int(np.count_nonzero(adjusted != pixels))
-        if not count:
-            continue
         x, y, w, h = meta['region']
         if any(x < bx+bw and bx < x+w and y < by+bh and by < y+h for (bx, by, bw, bh), _ in patches):
             raise ValueError('选中块的修复窗口重叠，请分批应用')

@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import shutil
 import sys
 from tempfile import TemporaryDirectory
 
@@ -36,8 +35,7 @@ def fixture(root):
     pan_ds.SetGeoTransform((375000, .5, 0, 3900000, 0, -.5))
     crs = osr.SpatialReference()
     if crs.ImportFromEPSG(32650):
-        shutil.copyfile(Path(gdal.__file__).parent / 'data' / 'proj' / 'proj.db', root / 'proj.db')
-        osr.SetPROJSearchPaths([str(root)])
+        osr.SetPROJSearchPaths([os.path.relpath(Path(gdal.__file__).parent / 'data' / 'proj')])
     assert crs.ImportFromEPSG(32650) == 0
     pan_ds.SetProjection(crs.ExportToWkt())
     pan_band, mask_band = pan_ds.GetRasterBand(1), mask_ds.GetRasterBand(1)
@@ -55,6 +53,10 @@ def fixture(root):
         selection = ((x - 105) / 330) ** 2 + ((y + 10) / 215) ** 2 < 1
         pan_band.WriteArray(dn, 0, top)
         mask_band.WriteArray(selection.astype(np.uint8) * 255, 0, top)
+    if '--block' in sys.argv:
+        from scripts.bench_block_tuning import scene as stripe
+        sample, _ = stripe(240)
+        pan_band.WriteArray(sample[0], EDGE//2-384, EDGE//2-144)
     pan_band = mask_band = pan_ds = mask_ds = None
     config = root / 'fixture.xml'
     config.write_text(f'<x><DatarootLQ>{scene}</DatarootLQ><RepairMode>{repair_sr.MODE}</RepairMode>'

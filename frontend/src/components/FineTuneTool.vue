@@ -31,7 +31,8 @@ const tuneStatus = ref('');
 const params = reactive<FineTuneParams>({ brightness: 0, sharpness: 0, contrast: 0 });
 const sliderMotion = shallowRef<FineTuneParams>();
 const MAX_BRIGHTNESS_DN = 60;
-const brightnessLimit = computed(() => Math.min(MAX_BRIGHTNESS_DN, meta.value?.upper ?? MAX_BRIGHTNESS_DN));
+const sliderLimit = ref(MAX_BRIGHTNESS_DN);
+const brightnessLimit = computed(() => Math.min(sliderLimit.value, meta.value?.upper ?? MAX_BRIGHTNESS_DN));
 const latest = computed(() => viewer.lastFineTunePublication);
 const eligible = ref(false);
 const checking = ref(false);
@@ -189,7 +190,7 @@ async function checkReference(token: string) {
   if (!token) return;
   const request = new AbortController();
   referenceRequest = request;
-  tuneStatus.value = '正在核对 NOSR 参考影像…';
+  tuneStatus.value = props.compressionBlock ? '正在检查当前影像…' : '正在核对 NOSR 参考影像…';
   try {
     await checkFineTuneReference(token, request.signal);
     if (request.signal.aborted) return;
@@ -197,7 +198,7 @@ async function checkReference(token: string) {
     tuneStatus.value = '';
   } catch (err) {
     if (request.signal.aborted) return;
-    tuneStatus.value = err instanceof Error ? err.message : '无法核对 NOSR 参考影像';
+    tuneStatus.value = err instanceof Error ? err.message : (props.compressionBlock ? '无法核对当前影像' : '无法核对 NOSR 参考影像');
   } finally {
     if (referenceRequest === request) referenceRequest = undefined;
   }
@@ -211,9 +212,18 @@ async function autoTune() {
   error.value = '';
   tuneStatus.value = '正在分析当前修复区域…';
   try {
-    const result = await suggestFineTune(meta.value.token, { ...params }, request.signal);
+    const result = await suggestFineTune(meta.value.token, { ...params }, request.signal,
+      props.compressionBlock ? { smart: !!enabled.value, neighbors: availableBlocks.value.slice(1) } : undefined);
     if (request.signal.aborted) return;
-    if (result.improved) {
+    if (props.compressionBlock) {
+      tuneStatus.value = result.message ?? '已根据周边影像完成分析';
+      if (!result.improved) { tuning.value = false; return; }
+      const size = Math.abs(result.recommended.brightness);
+      if (size > meta.value.upper) throw new Error('建议亮度超出影像位深范围，请重新调参');
+      const step = size <= 150 ? 50 : 100;
+      if (size > sliderLimit.value) sliderLimit.value = Math.ceil(size / step) * step;
+      showSuggestion(result.recommended);
+    } else if (result.improved) {
       const brightness = Math.max(-brightnessLimit.value, Math.min(brightnessLimit.value, result.recommended.brightness));
       tuneStatus.value = brightness === result.recommended.brightness
         ? `已填入建议 · ${result.windows} 个样窗，可继续调整`
@@ -252,7 +262,7 @@ function sendLatest() {
     const blocks = selectedBlockIndices.value.map(i => availableBlocks.value[i]);
     try {
       const { result, patch } = await previewEdges(meta.value!.token, message.params, blocks,
-        confirmMedium.value, request.signal);
+        confirmMedium.value, request.signal, availableBlocks.value);
       if (request.signal.aborted || sequence !== targetSequence) return;
       edge.value = result;
       running = true;
@@ -298,6 +308,7 @@ async function open(draft?: FineTuneDraft) {
   if (!selection) return;
   close();
   availableBlocks.value = compressionSelection.value?.blocks ?? [];
+  sliderLimit.value = MAX_BRIGHTNESS_DN;
   selectedBlockIndices.value = availableBlocks.value.length ? [0] : [];
   error.value = '';
   sourceId = selection.id;

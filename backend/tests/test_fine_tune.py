@@ -349,10 +349,12 @@ def test_compression_block_open_uses_drawn_polygon_without_sr_receipt(tmp_path, 
     (scene / 'scene_meta.xml').write_text('<SolarAzimuth/>')
     pan = scene / 'PAN.tif'
     pan.write_bytes(b'PAN fixture')
-    raw = np.full((20, 20), 1000, dtype=np.uint16)
+    raw = np.full((144, 256), 1000, dtype=np.uint16)
+    raw[42:102, 72:184] -= 120
+    raw[42:102, 200:240] -= 120
     dataset = SimpleNamespace(GetRasterBand=lambda _: object())
     monkeypatch.setattr(tune, 'raster', lambda path: nullcontext(dataset) if path == pan else pytest.fail('Unexpected mask file'))
-    monkeypatch.setattr(tune, 'properties', lambda _: {'size': (20, 20), 'bits': 16, 'nodata': None})
+    monkeypatch.setattr(tune, 'properties', lambda _: {'size': (256, 144), 'bits': 16, 'nodata': None})
     monkeypatch.setattr(tune, '_gdal', lambda: None)
     monkeypatch.setattr(tune, 'array', lambda _, box: raw[box[1]:box[1]+box[3], box[0]:box[0]+box[2]])
     monkeypatch.setattr(tune, 'valid_pixels', lambda _band, _box, _gdal, pixels: np.ones(pixels.shape, bool))
@@ -369,8 +371,8 @@ def test_compression_block_open_uses_drawn_polygon_without_sr_receipt(tmp_path, 
 
     app = FastAPI(lifespan=lifespan)
     app.include_router(fine_tune.fine_tune_router(lambda _: pan))
-    request = {'scene_id': 'pan', 'revision': source_revision(pan), 'center': [7, 8],
-               'polygon': [[5, 6], [9, 6], [9, 10], [5, 10]]}
+    request = {'scene_id': 'pan', 'revision': source_revision(pan), 'center': [120, 60],
+               'polygon': [[72, 42], [183, 42], [183, 101], [72, 101]]}
     with TestClient(app) as client:
         endpoint = '/api/fine-tune/open'
         assert client.post(endpoint, json=request).status_code == 409
@@ -382,33 +384,38 @@ def test_compression_block_open_uses_drawn_polygon_without_sr_receipt(tmp_path, 
         length = int.from_bytes(response.content[:4], 'little')
         meta = json.loads(response.content[4:4+length])
         flags = np.frombuffer(response.content, dtype=np.uint8, offset=4+length+raw.size*2).reshape(raw.shape)
-        assert meta['count'] == 25
+        assert meta['count'] == 6720
         adjusted = tune.adjust(raw, flags, meta, dict(brightness=60, contrast=0, sharpness=0))
         expected = raw.copy()
-        expected[6:11, 5:10] += 60
+        expected[42:102, 72:184] += 60
         np.testing.assert_array_equal(adjusted, expected)
         availability = '/api/fine-tune/auto-tune/availability'
-        assert client.post(availability, json={'token': meta['token']}).status_code == 409
-        reference = pan.with_name('PAN_NOSR.tif')
-        reference.write_bytes(b'NOSR fixture')
-        monkeypatch.setattr(tune, 'raster', lambda path: nullcontext(path))
-        def reference_grid(target, nosr, **kwargs):
-            assert (target, nosr) == (pan, reference)
-        monkeypatch.setattr(fine_tune.repair_auto_tune, 'reference_grid', reference_grid)
+        def forbidden(*args):
+            pytest.fail('compression tuning must not resolve NOSR')
+        monkeypatch.setattr(fine_tune.repair_auto_tune, 'reference_source', forbidden)
+        monkeypatch.setattr(fine_tune.repair_auto_tune, 'load_samples', forbidden)
         assert client.post(availability, json={'token': meta['token']}).json() == {'available': True}
-        second = {'center': [15, 14], 'polygon': [[13, 12], [17, 12], [17, 16], [13, 16]]}
-        def apply_blocks(binding, center, polygon, params, *, blocks):
+        auto = dict(token=meta['token'], brightness=0, sharpness=0, contrast=0)
+        for data in (None, b'broken', b'other version', raw.tobytes(), (2000-raw).tobytes()):
+            if data:
+                pan.with_name('PAN_NOSR.tif').write_bytes(data)
+            result = client.post('/api/fine-tune/auto-tune', json=auto)
+            assert result.json()['recommended']['brightness'] == 120, result.text
+        second = {'center': [216, 64], 'polygon': [[200, 42], [239, 42], [239, 101], [200, 101]]}
+        def apply_blocks(binding, center, polygon, params, *, blocks, prepared):
             assert binding.polygon_only
             assert [list(anchor) for anchor, _ in blocks] == [request['center'], second['center']]
-            assert params == dict(brightness=40, contrast=0, sharpness=0)
-            return {'revision': source_revision(pan), 'changed': 50, 'undo_available': True}
+            assert params == dict(brightness=120, contrast=0, sharpness=0)
+            assert prepared[1] == 9120
+            assert all((values == 1000).all() for _, values in prepared[0])
+            return {'revision': source_revision(pan), 'changed': prepared[1], 'undo_available': True}
         monkeypatch.setattr(tune, 'transact', apply_blocks)
-        batch = {'token': meta['token'], 'brightness': 40, 'contrast': 0, 'sharpness': 0,
+        batch = {'token': meta['token'], 'brightness': 120, 'contrast': 0, 'sharpness': 0,
                  'blocks': [{'center': request['center'], 'polygon': request['polygon']}, second]}
         endpoint = '/api/fine-tune/apply-blocks'
-        assert client.post(endpoint, json={**batch, 'brightness': 61}).status_code == 422
+        assert client.post(endpoint, json={**batch, 'brightness': -61}).status_code == 422
         saved = client.post(endpoint, json=batch)
-        assert saved.status_code == 200 and saved.json()['changed'] == 50
+        assert saved.status_code == 200 and saved.json()['changed'] == 9120
 
 
 def test_fine_tune_eligibility_requires_the_exact_published_revision(tmp_path, monkeypatch):
@@ -652,3 +659,41 @@ def test_edge_preview_commit_same_native_pixels(pan_scene, batch, manual):
         assert request('undo', token=result.json()['token']).status_code == 200
         with tune.raster(pan) as ds:
             np.testing.assert_array_equal(ds.ReadAsArray(), before)
+
+
+@pytest.mark.parametrize('smart', [False, True])
+@pytest.mark.parametrize('batch', [False, True])
+def test_pan_only_automatic_large_dn_matches_write(pan_scene, smart, batch):
+    pan, _, before, _, receipt, store = pan_scene
+    receipt.write_bytes(b'unusable')
+    blocks = []
+    expected = before.copy()
+    for x in ([150, 1050] if batch else [150]):
+        before[104:392,x-96:x+672] = 1050
+        expected[104:392,x-96:x+672] = 1050
+        before[200:296,x:x+576] += 240
+        blocks.append(((x,200), [(x,200),(x+575,200),(x+575,295),(x,295)]))
+    with tune.raster(pan,update=True) as ds:
+        ds.GetRasterBand(1).WriteArray(before)
+    with patch.object(tune, 'bind', side_effect=AssertionError('SR lookup')):
+        binding = tune.bind_compression_block(store,pan,tune.read_state(pan))
+    window = tune.frozen_window(binding,*blocks[0])
+    result = fine_tune.block_tuning.suggest(window,dict(brightness=0,sharpness=0,contrast=0),smart)
+    params = result['recommended']
+    assert params == dict(brightness=-240,sharpness=0,contrast=0)
+    options = {}
+    if smart:
+        patches,changed,_ = tune.edge_preview(binding,blocks,params,False,
+                                               lambda c,p: tune.frozen_window(binding,c,p))
+        options.update(blocks=blocks,prepared=(patches,changed))
+    elif batch:
+        patches,changed = tune.prepare_block_patches(binding,blocks,params)
+        options.update(blocks=blocks,prepared=(patches,changed))
+    else:
+        patches = [(window[2]['box'], tune.adjust(*window,params))]
+    tune.transact(binding,*blocks[0],params,**options)
+    with tune.raster(pan) as ds:
+        final = ds.ReadAsArray()
+    np.testing.assert_array_equal(final,expected)
+    for (x,y,w,h),patch_dn in patches:
+        np.testing.assert_array_equal(final[y:y+h,x:x+w],patch_dn)

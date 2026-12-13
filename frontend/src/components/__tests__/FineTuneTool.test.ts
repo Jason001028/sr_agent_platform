@@ -67,6 +67,21 @@ it.each(['polygon', 'enabled', 'disabled'])('batches explicitly checked blocks w
       document.querySelector<HTMLInputElement>('.fine-edge input')!.click();
       await nextTick();
     }
+    if (mode === 'disabled') {
+      vi.stubGlobal('matchMedia', () => ({ matches: true }));
+      state.suggest.mockResolvedValueOnce({ improved: true, message: '周边影像',
+        recommended: { brightness: -237, sharpness: 0, contrast: 12 } });
+      document.querySelector<HTMLButtonElement>('[data-e2e="fine-auto-tune"]')!.click();
+      await vi.waitFor(() => expect(input.value).toBe('-237'));
+      expect([input.min, input.max, input.step]).toEqual(['-300', '300', '1']);
+      expect(document.querySelector<HTMLInputElement>('#fine-brightness')!.value).toBe('-237');
+      expect(messages).toHaveBeenCalledWith(expect.objectContaining({
+        params: { brightness: -237, sharpness: 0, contrast: 12 },
+      }));
+      const contrast = document.querySelector<HTMLInputElement>('#fine-contrast')!;
+      contrast.value = '0';
+      contrast.dispatchEvent(new Event('input'));
+    }
     input.value = '42';
     input.dispatchEvent(new Event('change'));
     const fade = document.querySelector<HTMLButtonElement>('.fine-fade');
@@ -101,6 +116,7 @@ it.each(['polygon', 'enabled', 'disabled'])('batches explicitly checked blocks w
       1, 'batch', { brightness: 42, sharpness: 0, contrast: 0, ...(mode === 'enabled' ? { candidate: 'confirmed' } : {}) }, [first, second],
     ));
   } finally {
+    state.suggest.mockClear();
     app.unmount();
     Object.assign(dialogPrototype, methods);
     vi.unstubAllGlobals();

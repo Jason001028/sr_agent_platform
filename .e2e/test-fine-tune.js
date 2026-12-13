@@ -19,6 +19,35 @@ async function run() {
       await window.__viewer.openSceneJpg(meta, await response.blob());
       return meta.srcRev;
     });
+    if (process.argv.includes('--block')) {
+      await page.evaluate(() => {
+        window.__viewer.enterDraw();
+        window.__viewer.commitRect({ x0: 3808, y0: 4048, x1: 4383, y1: 4143 });
+        window.__viewer.exitDraw();
+      });
+      const entry = '[data-e2e="compression-block-repair"]';
+      await page.waitForSelector(entry + ':enabled', { timeout: 8000 });
+      await page.click(entry);
+      const auto = '[data-e2e="fine-auto-tune"]';
+      await page.waitForSelector(auto + ':enabled', { timeout: 8000 });
+      const response = page.waitForResponse(r => r.url().endsWith('/auto-tune'));
+      await page.click(auto);
+      const result = await (await response).json();
+      console.log(result.message, result.read_ms, result.optimize_ms);
+      assert.ok(Math.abs(result.recommended.brightness + 240) <= 2);
+      await page.waitForSelector('.fine-apply:enabled', { timeout: 8000 });
+      const slider = await page.$eval('#fine-brightness', e => [e.valueAsNumber, +e.max]);
+      assert.deepEqual(slider, [result.recommended.brightness, 300]);
+      const apply = page.waitForResponse(r => r.url().endsWith('/fine-tune/apply'));
+      await page.click('.fine-apply');
+      const saved = await apply;
+      const payload = JSON.parse(saved.request().postData());
+      for (const key of Object.keys(result.recommended)) assert.equal(payload[key], result.recommended[key]);
+      assert.ok(payload.candidate);
+      assert.equal((await saved.json()).changed, 576 * 96);
+      console.log('PAN-only compression block browser test passed');
+      return;
+    }
     await page.click('.fine-launch');
     await page.waitForSelector('.fine-images');
     assert.equal(await page.$eval('.fine-apply', b => b.disabled), true);
