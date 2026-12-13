@@ -27,7 +27,7 @@ import { useDiffStore } from '../stores/diff';
 import { useStructuredCorruption } from '../stores/structuredCorruption';
 import type { Pane } from '../stores/viewer';
 import { useQcListStore } from '../stores/qclist';
-import { easeOutCubic, thumbToScreen, paneRasterTransform, sourcePixelAt, paneAtX, sourceScale, nativePreviewScale } from '../lib/viewMath';
+import { easeOutCubic, clampSourcePixel, paneRasterTransform, sourcePixelAt, paneAtX, sourceScale, nativePreviewScale } from '../lib/viewMath';
 import { copyText } from '../lib/clipboard';
 import { useWheelZoomMotion } from '../lib/wheelZoomMotion';
 import { TileRenderer } from '../lib/tileRenderer';
@@ -102,8 +102,8 @@ function scheduleRender(present = false) {
 }
 const closeHint = computed(() => {
   if (dragging.value || !store.drawMode || store.drawTool !== 'polygon' || !store.hoverPt || !store.polygonCanCloseAt(store.hoverPt)) return null;
-  const p = thumbToScreen(store.view, store.pendingPts![0][0], store.pendingPts![0][1]);
   const pane = store.activePaneRect();
+  const p = pixelProjector()(store.pendingPts![0]);
   return { left: (p[0] + pane.x + 13) + 'px', top: (p[1] + pane.y - 26) + 'px' };
 });
 function onKeyDown(e: KeyboardEvent) {
@@ -490,6 +490,11 @@ function drawWaterSelection(ctx: CanvasRenderingContext2D, water: WaterRuns, col
   drawPanWaterRuns(ctx, water, store.view, thumb.width, thumb.height, width, height);
 }
 
+function pixelProjector() {
+  const t = paneTransform(store.activeRec!, store.view, store.activePaneRect());
+  return ([x, y]: Pt): Pt => [t.ox + (x + .5) * t.x, t.oy + (y + .5) * t.y];
+}
+
 function strokePoly(pts: Poly, fill: string, stroke: string, lw: number, open: boolean, committed = false) {
   if (!pts || pts.length < 2) return;
   const dc = drawCanvasRef.value;
@@ -500,12 +505,8 @@ function strokePoly(pts: Poly, fill: string, stroke: string, lw: number, open: b
     return;
   }
   const rec = store.activeRec!;
-  const rect = store.activePaneRect();
-  const t = committed ? paneTransform(rec, store.view, rect) : previewView(rec, store.view, rect);
   const points = committed ? store.maskExportPoints(rec, pts) : pts;
-  // Raster vertices index pixel centres. The display transform starts at the outer edge.
-  const offset = committed ? 0.5 : 0;
-  const project = ([x, y]: Pt): Pt => [t.ox + (x + offset) * t.x, t.oy + (y + offset) * t.y];
+  const project = pixelProjector();
   const a = project(points[0]);
   ctx.beginPath();
   ctx.moveTo(a[0], a[1]);
@@ -564,14 +565,14 @@ function renderDraw() {
 
 function renderDrawBody(ctx: CanvasRenderingContext2D) {
   const rois = store.getRois();
-  const t = previewView(store.activeRec!, store.view, store.activePaneRect());
-  const project = ([x, y]: Pt): Pt => [t.ox + x * t.x, t.oy + y * t.y];
+  const project = pixelProjector();
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
   // 疑似云区红叠（非绘制模式，图层在图与 ROI 高亮之间；云叠 ≤2048 画布按同仿射放大上屏）。
   // 与 ROI 统计同源阈值：云叠 canvas 里已标红的像元 = 显示层 luma≥200 的高亮区（启发估算）。
   if (!store.drawMode && store.cloudShow && store.cloudOverlay) {
     const ov = store.cloudOverlay;
+    const t = previewView(store.activeRec!, store.view, store.activePaneRect());
     ctx.drawImage(
       ov as unknown as CanvasImageSource,
       t.ox, t.oy, ov.width * t.x, ov.height * t.y,
@@ -639,7 +640,7 @@ function renderDrawBody(ctx: CanvasRenderingContext2D) {
 }
 
 /* ---------------- 交互事件 ---------------- */
-/** 指针 → 活动侧的缩略图坐标。
+/** 指针 → 活动侧的原图连续坐标。
  *
  *  **必须先减去活动格的左上角**（2026-09-22 修）：分屏下每格的 `ViewState` 用的是
  *  该格**自己的**局部坐标（渲染时 `translate(rect.x, rect.y)`），而 `mouseToThumb`
@@ -653,9 +654,15 @@ function pointerSource(e: MouseEvent, rec: NonNullable<Pane['rec']>, view: Pane[
     (e.clientY - rect.top - pane.y - t.oy) / t.y];
 }
 
+// Manual tools edit native pixel indices. Other tools still accept a preview
+// position alongside the continuous source position used for hit testing.
 function mousePos(e: MouseEvent): Pt {
   const rec = store.activeRec;
   if (!rec?.thumb && !rec?.progressivePreview) return [0, 0];
+  if (store.drawMode && (store.drawTool === 'polygon' || store.drawTool === 'rect')) {
+    const [x, y] = pointerSource(e, rec, store.view, store.activePaneRect());
+    return clampSourcePixel([Math.floor(x), Math.floor(y)], rec.W, rec.H);
+  }
   const rect = viewCanvasRef.value!.getBoundingClientRect();
   const pane = store.activePaneRect();
   const t = previewView(rec, store.view, pane);
@@ -749,9 +756,16 @@ function onWheel(e: WheelEvent) {
   }, channel);
 }
 
+let polygonPointer: PointerEvent | null = null;
 function onPointerDown(e: PointerEvent) {
-  if (e.pointerType !== 'mouse' || e.button !== 0 || spaceHeld.value || !store.drawMode
-      || (store.drawTool !== 'wand' && store.drawTool !== 'rectBlock' && store.drawTool !== 'del')) return;
+  polygonPointer = null;
+  if (e.pointerType !== 'mouse' || spaceHeld.value || !store.drawMode) return;
+  // Polygon needs MouseEvent.detail for double-click closure, but its position must stay fractional.
+  if (store.drawTool === 'polygon') {
+    if (e.button === 0 || e.button === 2) polygonPointer = e;
+    return;
+  }
+  if (e.button !== 0) return;
   // Chromium preserves fractional CSS coordinates on PointerEvent, but
   // quantizes the following compatibility MouseEvent. preventDefault in
   // onMouseDown suppresses that second event for this gesture.
@@ -760,8 +774,10 @@ function onPointerDown(e: PointerEvent) {
 
 function onMouseDown(e: MouseEvent) {
   if (e.button !== 0 && e.button !== 1) return;
+  const detail = e.detail;
   wheelZoomMotion.cancel();
   e.preventDefault();
+  if (polygonPointer?.button === e.button) { e = polygonPointer; polygonPointer = null; }
   if (dragging.value) return;
   pointerEvent = e;
   inspectionClick = e.button === 0 && !spaceHeld.value && !store.drawMode ? [e.clientX, e.clientY] : null;
@@ -793,7 +809,7 @@ function onMouseDown(e: MouseEvent) {
   // 切到不可绘制的产物侧被 store 拒绝时，也不能把那一侧的点击写进活动影像。
   if (store.drawMode && !pointerInActivePane(e)) return;
   const p = mousePos(e);
-  if (store.activeRec?.thumb && store.onCanvasDownDraw(p, e.detail, store.drawTool === 'wand' || store.drawTool === 'rectBlock' || store.drawTool === 'del'
+  if (store.activeRec?.thumb && store.onCanvasDownDraw(p, detail, store.drawTool === 'wand' || store.drawTool === 'rectBlock' || store.drawTool === 'del'
     ? pointerSource(e, store.activeRec, store.view, store.activePaneRect()) : undefined)) return;   // 仅完整 DN 可绘制
   if (store.viewAnimating) store.stopViewAnim();
   dragging.value = true;
@@ -823,6 +839,10 @@ function onWindowMouseMove(e: MouseEvent) {
         ? pointerSource(e, rec, store.view, store.activePaneRect()) : undefined);
     }
   }
+}
+
+function onPointerUp(e: PointerEvent) {
+  if (e.pointerType === 'mouse' && e.button === 0 && store.pendingRect) store.onCanvasUp(mousePos(e));
 }
 
 function onWindowMouseUp(e: MouseEvent) {
@@ -857,6 +877,7 @@ function onDblClick(e: MouseEvent) {
 function onContextMenu(e: MouseEvent) {
   if (store.drawMode) {
     e.preventDefault();
+    if (e.button === 2 && polygonPointer?.button === 2) { e = polygonPointer; polygonPointer = null; }
     if (!dragging.value && !spaceHeld.value && pointerInActivePane(e)) {
       store.closePolygon(e.button === 2 ? mousePos(e) : undefined);
     }
@@ -1026,7 +1047,8 @@ onMounted(() => {
   window.addEventListener('drop', onDrop);
   window.addEventListener('dragend', clearDragHint);
   window.addEventListener('blur', clearDragHint);
-  window.addEventListener('mousemove', onWindowMouseMove);
+  window.addEventListener('onpointermove' in window ? 'pointermove' : 'mousemove', onWindowMouseMove);
+  window.addEventListener('pointerup', onPointerUp);
   window.addEventListener('mouseup', onWindowMouseUp);
   window.addEventListener('pointerdown', dismissCopyMenu, true);
 });
@@ -1050,7 +1072,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('drop', onDrop);
   window.removeEventListener('dragend', clearDragHint);
   window.removeEventListener('blur', clearDragHint);
-  window.removeEventListener('mousemove', onWindowMouseMove);
+  window.removeEventListener('onpointermove' in window ? 'pointermove' : 'mousemove', onWindowMouseMove);
+  window.removeEventListener('pointerup', onPointerUp);
   window.removeEventListener('mouseup', onWindowMouseUp);
   window.removeEventListener('pointerdown', dismissCopyMenu, true);
 });

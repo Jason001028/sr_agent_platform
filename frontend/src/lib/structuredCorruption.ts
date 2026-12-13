@@ -10,19 +10,13 @@ export interface CorruptionOptions {
 }
 
 export interface CorruptionCandidate {
-  id: string;
+  confidence: 'high';
   type: keyof typeof CORRUPTION_LABELS;
-  bbox: [number, number, number, number];
-  areaPx: number;
-  diagnostics: {
-    score: number; edgeSupport: number[]; aspectRatio: number;
-    quantilesIn: number[]; quantilesOut: number[]; relativeContrast: number;
-    varianceIn: number; varianceOut: number; gradientEnergyIn: number; gradientEnergyOut: number;
-    fillFractionIn: number; fillFractionOut: number;
-  };
+  bbox: [number, number, number, number]; // Native left, top, right, bottom (exclusive).
 }
 
 export interface CorruptionRequest {
+  presenceOnly: true;
   strategy: 'structured_corruption';
   image: { sceneId: string; sourceRevision: string; sourceWidth: number; sourceHeight: number };
   structuredOptions: CorruptionOptions;
@@ -31,10 +25,15 @@ export interface CorruptionRequest {
 
 export interface CorruptionResult {
   id: string;
-  status: 'completed';
+  status: 'FOUND' | 'NOT_FOUND' | 'INCONCLUSIVE';
+  reason: 'cancelled' | 'timeout' | 'read_failed' | 'insufficient_evidence' | 'failed' | null;
+  scan_coverage: number;
+  early_stopped: boolean;
+  elapsedMs: number;
+  has_suspected_blocks: boolean | null;
   source: { sceneId: string; sourceRevision: string; width: number; height: number };
   scannedBounds: [number, number, number, number];
-  regions: CorruptionCandidate[];
+  first_candidate: CorruptionCandidate | null;
 }
 
 export type CorruptionResponse = CorruptionResult | {

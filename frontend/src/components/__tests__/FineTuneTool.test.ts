@@ -2,16 +2,22 @@
 import { expect, it, vi } from 'vitest';
 import { createApp, h, nextTick, reactive } from 'vue';
 
-const state = vi.hoisted(() => ({ viewer: {} as any, eligible: vi.fn(), open: vi.fn(), suggest: vi.fn(), reference: vi.fn() }));
+const state = vi.hoisted(() => ({ viewer: {} as any, edge: vi.fn(), eligible: vi.fn(), open: vi.fn(), suggest: vi.fn(), reference: vi.fn() }));
 vi.mock('../../stores/viewer', () => ({ useViewerStore: () => state.viewer }));
 vi.mock('../../lib/fineTune', () => ({ fineTuneEligible: state.eligible, openFineTune: state.open,
-  suggestFineTune: state.suggest, checkFineTuneReference: state.reference }));
+  previewEdges: state.edge, suggestFineTune: state.suggest, checkFineTuneReference: state.reference }));
 vi.mock('../FineTuneComparison.vue', () => ({ default: { render: () => null } }));
 vi.mock('../RestoreRepairButton.vue', () => ({ default: { render: () => null } }));
 import FineTuneTool from '../FineTuneTool.vue';
 
-it('batches only the explicitly checked compression blocks using the current parameters', async () => {
+it.each(['polygon', 'enabled', 'disabled'])('batches explicitly checked blocks with %s preview', async mode => {
   const target = { id: 1, scene_id: 'pan', revision: 'v1', center: [5, 5], polygon: [[2, 2], [8, 2], [8, 8]], compression_block: true };
+  if (mode !== 'polygon') target.polygon.push([2, 8]);
+  state.edge.mockReset().mockImplementation(async (_token, _params, _blocks, confirm) => ({
+    result: { candidate: confirm ? 'confirmed' : 'auto', changed: 10,
+      reports: [{ high: [34], medium: [35], bands: [{}], references: { top: 1 } }] },
+    patch: new Uint16Array(49),
+  }));
   const first = { center: target.center, polygon: target.polygon };
   const second = { center: [12, 12], polygon: [[10, 10], [14, 10], [14, 14]] };
   const third = { center: [30, 30], polygon: [[28, 28], [32, 28], [32, 32]] };
@@ -29,11 +35,13 @@ it('batches only the explicitly checked compression blocks using the current par
   const methods = { showModal: dialogPrototype.showModal, close: dialogPrototype.close };
   Object.assign(dialogPrototype, { showModal: vi.fn(), close: vi.fn() });
   state.reference.mockResolvedValue(undefined);
-  state.open.mockResolvedValueOnce({ meta: { token: 'batch', revision: 'v1', box: [0, 0, 16, 16], upper: 4095 },
+  state.open.mockResolvedValueOnce({ meta: { token: 'batch', rectangle: mode !== 'polygon', revision: 'v1', box: [0, 0, 16, 16], region: [2, 2, 7, 7], upper: 4095 },
     pixels: new Uint16Array(256) });
+  const messages = vi.fn();
   class PreviewWorker {
     onmessage?: (message: object) => void;
     postMessage(data: { params?: { brightness: number } }) {
+      messages(data);
       queueMicrotask(() => this.onmessage?.({ data: { ...data, changed: Number(!!data.params?.brightness) } }));
     }
     terminate() { this.onmessage = undefined; }
@@ -53,14 +61,44 @@ it('batches only the explicitly checked compression blocks using the current par
     const batch = () => Array.from(document.querySelectorAll<HTMLButtonElement>('.fine-footer button'))
       .find(item => item.textContent === '应用到所有选中块')!;
     await vi.waitFor(() => expect(batch()?.disabled).toBe(true));
+    expect(document.querySelector('.fine-scope')?.textContent).toContain('7 × 7 原图像素');
     const input = document.querySelector<HTMLInputElement>('input[aria-label="亮度精确 DN"]')!;
+    if (mode === 'disabled') {
+      document.querySelector<HTMLInputElement>('.fine-edge input')!.click();
+      await nextTick();
+    }
     input.value = '42';
     input.dispatchEvent(new Event('change'));
+    const fade = document.querySelector<HTMLButtonElement>('.fine-fade');
+    if (mode === 'enabled') {
+      const apply = document.querySelector<HTMLButtonElement>('.fine-apply')!;
+      await vi.waitFor(() => expect(apply.disabled).toBe(false));
+      expect(fade!.getAttribute('aria-checked')).toBe('false');
+      for (const on of [true, false, true, false]) {
+        fade!.click();
+        await nextTick();
+        await nextTick();
+        expect(messages).toHaveBeenLastCalledWith(expect.objectContaining({ reuse: true, fade: on }));
+        expect(fade!.getAttribute('aria-checked')).toBe(String(on));
+        expect(apply.disabled).toBe(on);
+        expect(input.value).toBe('42');
+        expect(state.edge).toHaveBeenCalledTimes(1);
+        expect(publishFineTune).not.toHaveBeenCalled();
+      }
+    } else if (mode === 'polygon') expect(fade).toBeNull();
+    else expect(fade!.disabled).toBe(true);
     document.querySelectorAll<HTMLInputElement>('.fine-blocks input')[1].click();
     await vi.waitFor(() => expect(batch().disabled).toBe(false));
+    if (mode === 'enabled') {
+      expect(document.querySelector('.fine-edge')?.textContent).toContain('待确认 1');
+      expect(fade!.disabled).toBe(true);
+      document.querySelectorAll<HTMLInputElement>('.fine-edge input')[1].click();
+      await vi.waitFor(() => expect(document.querySelector('.fine-edge')?.textContent).toContain('已确认 1'));
+      expect(state.edge.mock.calls.at(-1)?.[3]).toBe(true);
+    } else expect(state.edge).not.toHaveBeenCalled();
     batch().click();
     await vi.waitFor(() => expect(publishFineTune).toHaveBeenCalledExactlyOnceWith(
-      1, 'batch', { brightness: 42, sharpness: 0, contrast: 0 }, [first, second],
+      1, 'batch', { brightness: 42, sharpness: 0, contrast: 0, ...(mode === 'enabled' ? { candidate: 'confirmed' } : {}) }, [first, second],
     ));
   } finally {
     app.unmount();

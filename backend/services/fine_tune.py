@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 from SR_code.variants import repair_sr
+from backend.services.edge_compensation import compensate
 from SR_code.variants.repair_samples import VALID, MASK, SELECTED, FineTuneConflict, array, sharpen_detail
 from backend.pathguard import ensure_allowed, is_preview_only
 from backend.services import scene_search
@@ -26,6 +27,8 @@ from backend.services.raster_window import _gdal, _raster_io
 MAX_REGION_EDGE = 1280
 MAX_REGION_PIXELS = MAX_REGION_EDGE ** 2
 MAX_MASK_WINDOW_EDGE = 4096
+MAX_BLOCK_PIXELS = 4096 ** 2
+MAX_BLOCK_PREVIEW_EDGE = 16384
 CONTEXT = 96
 BLOCK = 1024
 
@@ -209,7 +212,7 @@ def crop_box(size, region, padding=0):
     return left, top, right - left, bottom - top
 
 
-def polygon_region(size, polygon, *, anchor=None):
+def polygon_region(size, polygon, *, compression_block=False):
     if len(polygon) < 3 or len(polygon) > 512 or any(
             len(point) != 2 or any(type(v) is not int for v in point)
             or not (0 <= point[0] < size[0] and 0 <= point[1] < size[1]) for point in polygon):
@@ -217,15 +220,14 @@ def polygon_region(size, polygon, *, anchor=None):
     xs, ys = zip(*polygon)
     x, y = min(xs), min(ys)
     w, h = max(xs) - x + 1, max(ys) - y + 1
-    if w <= MAX_REGION_EDGE and h <= MAX_REGION_EDGE:
-        return x, y, w, h
-    if anchor is None:
+    if compression_block:
+        # The visible hit only chooses a block. Preview and writes need the same full extent.
+        preview = crop_box(size, (x, y, w, h), CONTEXT)
+        if w * h > MAX_BLOCK_PIXELS or max(preview[2:]) > MAX_BLOCK_PREVIEW_EDGE:
+            raise ValueError('压缩块超出整块预览范围，请拆分掩码后再修复')
+    elif max(w, h) > MAX_REGION_EDGE:
         raise ValueError(f'请选择边长不超过 {MAX_REGION_EDGE} 像素的局部 ROI')
-    cx, cy = anchor
-    width, height = min(w, MAX_REGION_EDGE), min(h, MAX_REGION_EDGE)
-    left = min(max(x, cx - width // 2), x + w - width)
-    top = min(max(y, cy - height // 2), y + h - height)
-    return left, top, width, height
+    return x, y, w, h
 
 
 def polygon_pixels(region, polygon):
@@ -342,9 +344,8 @@ def frozen_window(binding, center, polygon):
         spec = properties(pan)
         size = spec['size']
         if polygon_only:
-            region = polygon_region(size, polygon, anchor=center)
-            left, top, width, height = region
-            complete = all(left <= x < left + width and top <= y < top + height for x, y in polygon)
+            region = polygon_region(size, polygon, compression_block=True)
+            complete = True
         else:
             region, complete = edit_region(mask, size, center, polygon)
         box = crop_box(size, region, CONTEXT)
@@ -371,17 +372,23 @@ def frozen_window(binding, center, polygon):
         'box': box, 'region': region, 'pivot': pivot, 'black': float(black), 'white': float(white),
         'nodata': spec['nodata'], 'upper': upper, 'count': int(included.sum()),
         'mask_complete': complete,
+        'rectangle': bool(polygon_only and len(polygon) == 4 and native[core].all()),
         'brightness_step': max(16, min(512, int((white - black) * .18))),
     }
 
 
-def adjust(pixels, flags, meta, params):
+def adjust(pixels, flags, meta, params, *, check_nodata=True, preclip=None):
     target = (flags & SELECTED) != 0
     original = pixels[target]
     detail = sharpen_detail(pixels, flags, target) if params['sharpness'] else None
+
+    def capture(values):
+        preclip[target] = values
+
     result, _, _ = repair_sr.compensate_dn(original, detail, meta['pivot'], params['brightness'],
-                                           params['sharpness'], params['contrast'], 0, meta['upper'])
-    if meta['nodata'] is not None and np.any(result == meta['nodata']):
+                                           params['sharpness'], params['contrast'], 0, meta['upper'],
+                                           capture=capture if preclip is not None else None)
+    if check_nodata and meta['nodata'] is not None and np.any(result == meta['nodata']):
         raise ValueError('当前参数会把有效像元变为 NoData，请调整参数')
     output = pixels.copy()
     output[target] = result
@@ -568,7 +575,45 @@ def prepare_block_patches(binding, blocks, params):
     return patches, changed
 
 
-def transact(binding, center, polygon, params, *, undo=False, blocks=None):
+def edge_preview(binding, blocks, params, confirm, snapshot):
+    if not binding.polygon_only or not 1 <= len(blocks) <= 16:
+        raise ValueError('请选择 1–16 个压缩块')
+    patches, reports, changed = [], [], 0
+    used = 0
+    for center, polygon in blocks:
+        pixels, flags, meta = snapshot(center, polygon)
+        x, y, w, h = meta['region']
+        used += w*h*2
+        if used > 128*1024**2:
+            raise ValueError('候选超过 128 MiB，请分批预览')
+        if any(x < bx+bw and bx < x+w and y < by+bh and by < y+h for (bx, by, bw, bh), _ in patches):
+            raise ValueError('选中块的修复窗口重叠，请分批应用')
+        ox, oy = meta['box'][:2]
+        core = np.s_[y-oy:y-oy+h, x-ox:x-ox+w]
+        preclip = pixels.astype(np.float32) if meta['rectangle'] else None
+        first = adjust(pixels, flags, meta, params, check_nodata=False, preclip=preclip)
+        if meta['rectangle']:
+            # Other selected blocks cannot supply independent background samples.
+            if len(blocks) > 1:
+                flags = flags.copy()
+            for _, other in blocks:
+                if other != polygon:
+                    flags[polygon_pixels(meta['box'], other)] &= np.uint8(255-VALID)
+            final, report = compensate(pixels, first, flags, meta, confirm, preclip=preclip)
+            del preclip
+        else:
+            final = first
+            report = dict(bands=[], references={}, high=[], medium=[], restored=0, skipped=True)
+        report['invalid'] = bool(meta['nodata'] is not None and
+                                 np.any(final[flags & SELECTED != 0] == meta['nodata']))
+        changed += int(np.count_nonzero(final != pixels))
+        patches.append((meta['region'], final[core].copy()))
+        reports.append({**report, 'box': meta['box']})
+    assert_binding(binding)
+    return patches, changed, reports
+
+
+def transact(binding, center, polygon, params, *, undo=False, blocks=None, prepared=None):
     body = binding.body
     with repair_sr.repair_run_directory(body.parent / 'Debug', body):
         folder = repository(body)
@@ -594,7 +639,7 @@ def transact(binding, center, polygon, params, *, undo=False, blocks=None):
                 raise FineTuneConflict('备份文件版本已变化，无法撤销')
             box = previous['box']
         elif blocks is not None:
-            patches, changed = prepare_block_patches(binding, blocks, params)
+            patches, changed = prepared if prepared is not None else prepare_block_patches(binding, blocks, params)
             if not changed:
                 return {**describe(body, state), 'changed': 0}
             box = patches[0][0]

@@ -495,7 +495,7 @@ def model_window_index(model):
     return index
 
 
-def compensate_dn(values, detail, pivot, brightness, sharpness, contrast, lower, upper):
+def compensate_dn(values, detail, pivot, brightness, sharpness, contrast, lower, upper, *, capture=None):
     """Sharpen, contrast about a fixed pivot, brighten, ties-to-even, clip."""
     import numpy as np
 
@@ -505,6 +505,8 @@ def compensate_dn(values, detail, pivot, brightness, sharpness, contrast, lower,
     if contrast:
         shifted = pivot + (shifted - pivot) * (1 + contrast / 100)
     shifted += brightness
+    if capture is not None:
+        capture(shifted)
     np.rint(shifted, out=shifted)
     low = int(np.count_nonzero(shifted < lower))
     high = int(np.count_nonzero(shifted > upper))

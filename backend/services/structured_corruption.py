@@ -322,14 +322,111 @@ def _evaluate(read, box, kind, bounds, nodata, sign, options, dn_max):
                 score=round(.7*np.mean(support) + .3*min(1., contrast/(2*options.statisticsThreshold)), 4))
 
 
+def presence_result(coverage, candidate=None, reason=None):
+    status = 'FOUND' if candidate else 'INCONCLUSIVE' if reason or coverage < 1 else 'NOT_FOUND'
+    return dict(status=status, has_suspected_blocks=None if status == 'INCONCLUSIVE' else bool(candidate),
+                first_candidate=candidate, scan_coverage=coverage, early_stopped=bool(candidate and coverage < 1),
+                reason=reason)
+
+
+def _seeds(edges, changed):
+    """Revisit the leading edge when a later tile supplies a missing side or opposite edge."""
+    for axis, fixed, sign, start, end in changed:
+        yield axis, fixed, sign, start, end
+        if sign < 0:
+            for near in range(fixed-LINE_WIDTH, fixed):
+                for a, b in _near_start(edges.get((axis, near, 1), ()), start, LINE_END_TOLERANCE):
+                    yield axis, near, 1, a, b
+        if axis == 1:
+            # Left or right side now complete. Find the top via the left corner.
+            tops = range(start-CORNER_TOLERANCE, start+CORNER_TOLERANCE+1)
+            for row in tops:
+                # A right side exactly on a core seam belongs to the next tile.
+                spans = edges.get((0, row, -sign), ())
+                idx = bisect_left(spans, (fixed+1,))
+                if idx and abs(spans[idx-1][1]-fixed) <= CORNER_TOLERANCE:
+                    yield 0, row, -sign, *spans[idx-1]
+            left, polarity = fixed, sign
+        else:
+            # Bottom now complete. The vertical edge at its left gives the top row.
+            sides = edges.get((1, start, -sign), ())
+            idx = bisect_left(sides, (fixed+CORNER_TOLERANCE+1,))
+            if not idx:
+                continue
+            top, stop = sides[idx-1]
+            if abs(stop-fixed) > CORNER_TOLERANCE:
+                continue
+            tops = range(top-CORNER_TOLERANCE, top+CORNER_TOLERANCE+1)
+            left, polarity = start, -sign
+        for row in tops:
+            for a, b in _near_start(edges.get((0, row, polarity), ()), left):
+                yield 0, row, polarity, a, b
+
+
+def _first_candidate(edges, changed, options, bounds, read, dn, window, nodata, dn_max, checkpoint):
+    left, top, right, bottom = window
+    x0, y0, x1, y1 = bounds
+    weak = invalid = False
+
+    def local_read(u, v, w, h):
+        nonlocal invalid
+        checkpoint()
+        if left <= u and top <= v and u+w <= right and v+h <= bottom:
+            patch = dn[v-top:v-top+h, u-left:u-left+w]
+        else:
+            patch = read(u, v, w, h)
+        if not _valid(patch, nodata).all():
+            invalid = True
+        return patch
+
+    seen = set()
+    for seed in _seeds(edges, changed):
+        checkpoint()
+        if seed in seen:
+            continue
+        seen.add(seed)
+        for box, kind in _propose_edge(edges, options, bounds, *seed):
+            x, y, r, b = box
+            if x <= x0 or y <= y0 or r >= x1 or b >= y1:
+                weak = True
+                continue
+            invalid = False
+            evidence = _evaluate(local_read, box, kind, bounds, nodata, seed[2], options, dn_max)
+            if evidence is None:
+                continue
+            # Opposite edges alone can describe a truncated line. Check both tips in native DN.
+            if kind != 'rectangle':
+                if kind == 'horizontal_line':
+                    tips = [local_read(i, y, 1, b-y) for i in (x-1, r)]
+                else:
+                    tips = [local_read(x, j, r-x, 1) for j in (y-1, b)]
+                midpoint = (evidence['quantilesIn'][1] + evidence['quantilesOut'][1]) / 2
+                if any(np.median(tip) >= midpoint for tip in tips):
+                    invalid = True
+            if invalid or min(evidence['edgeSupport']) < .8 or evidence['score'] < .85:
+                weak = True
+                continue
+            return dict(bbox=list(box), confidence='high', type=kind), weak
+    return None, weak
+
+
 def detect_steps(read, bounds, options, *, nodata=None, dtype='uint16', checkpoint=lambda: None, core=480,
-                 executor=None, in_flight=4, diagnostics=None):
-    """Collect geometry across windows before accepting any candidate."""
+                 executor=None, in_flight=4, diagnostics=None, presence=False):
+    """Merge native spans incrementally. Presence scans verify changed geometry immediately."""
     x0, y0, x1, y1 = bounds
     edges = defaultdict(list)
     retained = fragments = windows = pairs = 0
     read_time = edge_time = merge_time = propose_time = verify_time = 0.
     pending = deque()
+
+    changed = []
+    uncertain = False
+    any_valid = False
+    covered = 0
+    area = (x1-x0)*(y1-y0)
+    dn_max = np.iinfo(dtype).max if np.issubdtype(np.dtype(dtype), np.integer) else np.inf
+    if presence and executor is not None:
+        raise ValueError('Presence scans require sequential windows')
 
     def merge(output):
         nonlocal retained, fragments, merge_time
@@ -344,6 +441,8 @@ def detect_steps(read, bounds, options, *, nodata=None, dtype='uint16', checkpoi
                 else:
                     spans.append((left, right))
                     retained += 1
+                if presence:
+                    changed.append((axis, coord, sign, *spans[-1]))
         if retained > MAX_RETAINED_SPANS:
             raise ValueError('已合并边缘索引超出内存预算，请缩小检测范围')
         merge_time += perf_counter()-started
@@ -379,7 +478,22 @@ def detect_steps(read, bounds, options, *, nodata=None, dtype='uint16', checkpoi
                     if len(pending) >= in_flight:
                         drain()
                 windows += 1
-                if windows % 16 == 0:
+                if presence:
+                    checkpoint()
+                    if not any_valid:
+                        any_valid = bool(_valid(dn, nodata).any())
+                    candidate, weak = _first_candidate(
+                        edges, changed, options, bounds, read, dn, (left, top, right, bottom),
+                        nodata, dn_max, checkpoint)
+                    uncertain |= weak
+                    changed.clear()
+                    covered += (ownership[2]-x)*(ownership[3]-y)
+                    if diagnostics is not None:
+                        diagnostics.update(windows=windows, coverage=covered/area, readMs=round(read_time*1000),
+                                           edgeMs=round(edge_time*1000), mergeMs=round(merge_time*1000))
+                    if candidate:
+                        return presence_result(covered/area, candidate)
+                if windows % (4 if presence else 16) == 0:
                     while pending:
                         drain()
                     yield
@@ -389,9 +503,11 @@ def detect_steps(read, bounds, options, *, nodata=None, dtype='uint16', checkpoi
         for future in pending:
             future.cancel()
 
+    if presence:
+        return presence_result(covered/area, reason='insufficient_evidence' if uncertain or not any_valid else None)
+
     regions = []
     accepted = set()
-    dn_max = np.iinfo(dtype).max if np.issubdtype(np.dtype(dtype), np.integer) else np.inf
     segment_count = 0
     for (axis, fixed, sign), spans in sorted(edges.items()):
         for start, end in spans:

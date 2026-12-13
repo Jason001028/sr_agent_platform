@@ -29,6 +29,7 @@ export const useStructuredCorruption = defineStore('structuredCorruption', () =>
   });
 
   function cancel() {
+    if (run) error.value = '检测未完成，已取消';
     run?.abort();
     run = null;
     busy.value = false;
@@ -44,7 +45,10 @@ export const useStructuredCorruption = defineStore('structuredCorruption', () =>
 
   async function start() {
     const rec = viewer.activeRec;
-    if (disabledReason.value || busy.value || !rec?.sceneId || !rec.srcRev) return;
+    if (disabledReason.value || !rec?.sceneId || !rec.srcRev) return;
+    cancel();
+    result.value = null;
+    selected.value = null;
     let roi: CorruptionRequest['roi'];
     if (scope.value === 'visible') {
       const pane = viewer.panes.find(p => p.rec?.id === rec.id);
@@ -64,34 +68,43 @@ export const useStructuredCorruption = defineStore('structuredCorruption', () =>
     const controller = new AbortController();
     run = controller;
     let pending: string | null = null;
-    result.value = null;
-    selected.value = null;
     error.value = '';
     busy.value = true;
     try {
       // Let the submit acknowledge its job ID so a scene switch can still cancel server-side.
       let response = await apiStructuredCorruption(cfg, {
+        presenceOnly: true,
         strategy: 'structured_corruption',
         image: { sceneId: rec.sceneId, sourceRevision: rec.srcRev, sourceWidth: rec.W, sourceHeight: rec.H },
         structuredOptions: { ...options.value },
         roi,
-      }, roi ? controller.signal : undefined);
+      }, AbortSignal.timeout(120_000));
       while (response.status === 'running') {
-        pending = response.id;
+        if (!pending) {
+          const id = response.id;
+          const stop = () => { void cancelStructuredCorruption(cfg, id).catch(() => {}); };
+          if (controller.signal.aborted) { stop(); return; }
+          controller.signal.addEventListener('abort', stop, { once: true });
+          pending = id;
+        }
         if (controller.signal.aborted) break;
-        await new Promise<void>(resolve => setTimeout(resolve, 650));
+        await new Promise<void>(resolve => setTimeout(resolve, 250));
         if (controller.signal.aborted) break;
-        response = await apiStructuredResult(cfg, pending, controller.signal);
+        const pollTimeout = AbortSignal.timeout(120_000);
+        response = await apiStructuredResult(cfg, pending, AbortSignal.any([controller.signal, pollTimeout]));
       }
       if (controller.signal.aborted) return;
-      if (response.status !== 'completed') throw new Error(response.detail || '检测已取消');
+      if (!('first_candidate' in response)) throw new Error(response.detail || '检测未完成');
       resultImageId = rec.id;
-      visible.value = true;
+      visible.value = false;
       result.value = response;
     } catch (cause) {
-      if (!controller.signal.aborted) error.value = cause instanceof Error ? cause.message : String(cause);
+      if (!controller.signal.aborted) {
+        controller.abort();
+        if (cause instanceof DOMException && cause.name === 'TimeoutError') error.value = '检测未完成，检测超时';
+        else error.value = '检测未完成，' + (cause instanceof Error ? cause.message : String(cause));
+      }
     } finally {
-      if (pending && controller.signal.aborted) void cancelStructuredCorruption(cfg, pending).catch(() => {});
       if (run === controller) {
         run = null;
         busy.value = false;
@@ -104,7 +117,9 @@ export const useStructuredCorruption = defineStore('structuredCorruption', () =>
     if (!visible.value || !viewer.overlayMasterVisible || !data || resultImageId !== rec.id
       || data.source.sceneId !== rec.sceneId || data.source.sourceRevision !== rec.srcRev
       || data.source.width !== rec.W || data.source.height !== rec.H) return [];
-    return data.regions;
+    if (!data.first_candidate) return [];
+    const [x, y, right, bottom] = data.first_candidate.bbox;
+    return [{ id: data.id, bbox: [x, y, right-x, bottom-y] as [number, number, number, number] }];
   }
 
   return { options, scope, result, selected, visible, open, busy, error, disabledReason, start, cancel, regionsFor };

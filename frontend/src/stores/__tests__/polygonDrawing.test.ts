@@ -25,7 +25,8 @@ const ctx: any = new Proxy({ fillStyle: '', fill() { fills.push(this.fillStyle);
 }, { get(target, key) { return key in target ? Reflect.get(target,key) : (() => {}); } });
 function mouse(type: string, x: number, y: number, button=0, detail=1) {
   const target = type === 'mousedown' || type === 'dblclick' || type === 'contextmenu' ? canvas : window;
-  target.dispatchEvent(new MouseEvent(type, { clientX:x+20, clientY:y+30, button, detail, bubbles:true, cancelable:true }));
+  target.dispatchEvent(new MouseEvent(type === 'mousemove' ? 'pointermove' : type,
+    { clientX:x+20, clientY:y+30, button, detail, bubbles:true, cancelable:true }));
 }
 function click(x: number,y: number,detail=1) { mouse('mousedown',x,y,0,detail); mouse('mouseup',x,y); }
 function key(type: string, key: string, code=key) { window.dispatchEvent(new KeyboardEvent(type,{key,code,bubbles:true,cancelable:true})); }
@@ -45,6 +46,40 @@ beforeEach(async () => {
   canvas=root.querySelector('.view-canvas')!; fills.length=0; lines.length=0;
 });
 afterEach(() => { app.unmount(); root.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it.each([
+  ['rect', 1], ['polygon', 1], ['rect', .75], ['polygon', .75],
+] as const)('draws %s within one preview cell at %s native scale', (tool, scale) => {
+  const rec = store.activeRec!;
+  const W = 1031, H = 519, tw = 257, th = 129;
+  Object.assign(rec, { W, H });
+  Object.assign(rec.thumb!, { width: tw, height: th });
+  store.setDrawTool(tool);
+  store.view = { scale: nativePreviewScale(tw, th, W, H, 1) * scale, ox: -300.25, oy: -21.5 };
+  const t = paneRasterTransform(store.view, tw, th, W, H, store.activePaneRect(), 1);
+  const at = (type: string, x: number, y: number, button = 0) => {
+    const event = new MouseEvent(type, { clientX: 20 + t.ox + (x + .5) * t.x,
+      clientY: 30 + t.oy + (y + .5) * t.y, button, bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'pointerType', { value: 'mouse' });
+    (type === 'pointerdown' ? canvas : window).dispatchEvent(event);
+    if (!event.defaultPrevented) mouse(button === 2 ? 'contextmenu' : type === 'pointerdown' ? 'mousedown' : 'mouseup',
+      Math.floor(event.clientX) - 20, Math.floor(event.clientY) - 30, button);
+  };
+  const points = [[511, 490], [512, 490], [512, 518], [511, 518]];
+  if (tool === 'rect') {
+    at('pointerdown', 512, 518);
+    at('pointerup', 511, 490);
+  } else {
+    for (const [x, y] of points.slice(0, 3)) { at('pointerdown', x, y); at('pointerup', x, y); }
+    at('pointerdown', 511, 518, 2);
+  }
+  const exported = store.buildMaskJson()!.polygons[0].points;
+  expect(exported).toEqual(points);
+  expect(rasterMask([exported], W, H).every((v, i) =>
+    !!v === (i % W >= 511 && i % W <= 512 && Math.floor(i / W) >= 490))).toBe(true);
+  store.undoRoi(); store.redoRoi();
+  expect(store.buildMaskJson()!.polygons[0].points).toEqual(points);
+});
 
 it.each(['wand','rectBlock'] as const)('uses the fractional pointerdown location for %s', tool => {
   store.setDrawTool(tool);
@@ -328,7 +363,7 @@ it('defaults to polygon; fills only dynamic closed predictions after two anchors
   expect(fills).not.toContain('rgba(217,71,82,0.14)');
   click(200,100); mouse('mousemove',200,200); await nextTick();
   expect(fills).toContain('rgba(217,71,82,0.14)');
-  expect(lines).toContainEqual([100,100]);
+  expect(lines).toContainEqual([333.5 * .3, 666.5 * .15]);
   expect(store.getRois()).toHaveLength(0); expect(store.drawTool).toBe('polygon');
 });
 
@@ -448,6 +483,7 @@ it('refuses a batch while a hand-drawn draft is open or the target is not active
   expect(await store.addMaskPolygonBatch(1, [p], 'a')).toBe(false);
 });
 it.each([0,1])('pans with Space-left or middle without changing anchors (button %s)', async button => {
+  Object.assign(store.activeRec!.thumb!, { width: 1000, height: 1000 });
   triangle(); const points=JSON.stringify(store.pendingPts);
   if (button===0) key('keydown',' ','Space');
   mouse('mousedown',300,300,button); mouse('mousemove',350,320,button);
@@ -459,6 +495,7 @@ it.each([0,1])('pans with Space-left or middle without changing anchors (button 
   click(400,350); expect(store.pendingPts![3]).toEqual([350,330]);
 });
 it('zooms around the cursor during drawing and recomputes preview without moving vertices', async () => {
+  Object.assign(store.activeRec!.thumb!, { width: 1000, height: 1000 });
   triangle(); const points=JSON.stringify(store.pendingPts);
   let frame: FrameRequestCallback | undefined;
   vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frame = callback; return 1; });
@@ -487,31 +524,32 @@ it('double click adds only the first click and right click adds the closing vert
   click(100,100); click(200,100); click(200,200); click(200,200,2); mouse('dblclick',200,200,0,2);
   expect(store.getRois()[0]).toHaveLength(3);
   triangle(); mouse('contextmenu',250,250,2); expect(store.getRois()).toHaveLength(2);
-  expect(store.getRois()[1]).toEqual([[100,100],[200,100],[200,200],[250,250]]);
+  expect(store.buildMaskJson()!.polygons[1].points).toEqual([[333,666],[666,666],[666,999],[833,999]]);
 });
 it('closes two left-click vertices with the transformed right-click position', () => {
   store.view={scale:2,ox:20,oy:40};
   click(100,100); click(200,100); mouse('contextmenu',200,200,2);
-  expect(store.getRois()[0]).toEqual([[40,30],[90,30],[90,80]]);
+  expect(store.buildMaskJson()!.polygons[0].points).toEqual([[133,200],[300,200],[300,533]]);
   expect(store.pendingPts).toBeNull();
 });
 it('uses the right pane origin and preserves the active draft when clicking the opposite pane', async () => {
   store.compareMode='split'; store.paneA=1; store.paneB=1; store.activeSide='B';
   store.view={scale:2,ox:10,oy:20}; await nextTick();
-  click(450,100); expect(store.pendingPts![0]).toEqual([20,40]);
-  mouse('mousemove',550,150); expect(store.hoverPt).toEqual([70,65]);
+  click(450,100); expect(store.pendingPts![0]).toEqual([66,266]);
+  mouse('mousemove',550,150); expect(store.hoverPt).toEqual([233,433]);
   click(100,100); expect(store.activeSide).toBe('B'); expect(store.pendingPts).toHaveLength(1);
   key('keydown',' ','Space'); mouse('mousedown',550,150); mouse('mousemove',570,160); mouse('mouseup',570,160); key('keyup',' ','Space');
-  expect(store.pendingPts![0]).toEqual([20,40]); expect(store.hoverPt).toEqual([70,65]);
+  expect(store.pendingPts![0]).toEqual([66,266]); expect(store.hoverPt).toEqual([233,433]);
 });
 it('keeps rectangle routing and ignores shortcuts typed in inputs', () => {
   store.setDrawTool('rect'); mouse('mousedown',50,50); mouse('mousemove',150,160); mouse('mouseup',150,160);
-  expect(store.getRois()[0]).toEqual([[50,50],[150,50],[150,160],[50,160]]);
+  expect(store.buildMaskJson()!.polygons[0].points).toEqual([[166,333],[500,333],[500,999],[166,999]]);
   store.setDrawTool('polygon'); triangle(); const input=document.createElement('input'); root.append(input);
   input.dispatchEvent(new KeyboardEvent('keydown',{key:'Backspace',bubbles:true})); expect(store.pendingPts).toHaveLength(3);
 });
 
 it('keeps an active pan exclusive when another button is pressed and recovers after window blur', () => {
+  Object.assign(store.activeRec!.thumb!, { width: 1000, height: 1000 });
   triangle(); const points=JSON.stringify(store.pendingPts);
   mouse('mousedown',300,300,1); click(400,400); mouse('mousemove',320,310,1);
   expect(JSON.stringify(store.pendingPts)).toBe(points); expect(store.view.ox).toBe(20);
@@ -521,8 +559,8 @@ it('keeps an active pan exclusive when another button is pressed and recovers af
 });
 it('measures start snapping in CSS pixels at different zooms', () => {
   triangle(); store.view={scale:4,ox:0,oy:0};
-  expect(store.polygonCanCloseAt([102.5,100])).toBe(true);
-  expect(store.polygonCanCloseAt([103,100])).toBe(false);
+  expect(store.polygonCanCloseAt([342,666])).toBe(true);
+  expect(store.polygonCanCloseAt([343,666])).toBe(false);
 });
 it('does not route a rejected product-pane click to the input image', async () => {
   store.recs.push({...store.recs[0],id:2,stageKind:'product',maskRois:[]} as ViewerRec);

@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
 import { useViewerStore } from '../stores/viewer';
-import { checkFineTuneReference, fineTuneEligible, openFineTune, suggestFineTune, type FineTuneBlock, type FineTuneDraft, type FineTuneMeta, type FineTuneParams } from '../lib/fineTune';
+import { previewEdges, type EdgeResult, checkFineTuneReference, fineTuneEligible, openFineTune, suggestFineTune, type FineTuneBlock, type FineTuneDraft, type FineTuneMeta, type FineTuneParams } from '../lib/fineTune';
 import FineTuneComparison from './FineTuneComparison.vue';
+import LayerSwitch from './LayerSwitch.vue';
 import RestoreRepairButton from './RestoreRepairButton.vue';
 
 const props = defineProps<{ compressionBlock?: boolean; compressionCandidates?: [number, number, number, number][] }>();
@@ -76,7 +77,39 @@ const fields = [
   { key: 'contrast', label: '对比度', unit: '%' },
 ] as const;
 
+const smart = ref(true);
+const fade = ref(false);
+const exterior = ref(0);
+const confirmMedium = ref(false);
+const hoverEdges = ref(false);
+const edge = shallowRef<EdgeResult>();
+const enabled = computed(() => smart.value && meta.value?.rectangle);
+const totals = computed(() => {
+  const reports = edge.value?.reports ?? [];
+  const rates = reports.flatMap(r => Object.values(r.references));
+  return {
+    high: reports.reduce((n, r) => n + r.high.length, 0),
+    medium: reports.reduce((n, r) => n + r.medium.length, 0),
+    bands: reports.reduce((n, r) => n + r.bands.length, 0),
+    valid: rates.length ? Math.round(100 * rates.reduce((a, b) => a + b, 0) / rates.length) : 0,
+    partial: reports.some(r => r.failed || r.skipped),
+  };
+});
+const highlighted = computed(() => {
+  const report = edge.value?.reports[0];
+  if (!hoverEdges.value || !report || !after.value) return after.value;
+  const rgba = after.value.slice();
+  for (const i of report.high) rgba.set([0, 222, 255], i * 4);
+  for (const i of report.medium) rgba.set([255, 175, 32], i * 4);
+  return rgba;
+});
+let edgeRequest: AbortController | undefined;
+let edgeTimer: ReturnType<typeof setTimeout> | undefined;
 function stopWorker() {
+  clearTimeout(edgeTimer);
+  edgeRequest?.abort();
+  edge.value = undefined;
+  hoverEdges.value = false;
   worker?.terminate(); worker = undefined;
   running = false; ready = false;
 }
@@ -98,6 +131,7 @@ function close() {
   generation++;
   stopAutoTune();
   stopWorker();
+  fade.value = false;
   before.value = after.value = null;
   meta.value = undefined;
   active.value = false;
@@ -200,10 +234,54 @@ async function autoTune() {
 }
 function sendLatest() {
   if (!worker || !ready || running) return;
-  running = true;
-  worker.postMessage({ type: 'render', sequence: targetSequence, params: { ...params } });
+  const sequence = targetSequence;
+  const message = { type: 'render', sequence, params: { ...params } };
+  if (edge.value) {
+    running = true;
+    worker.postMessage({ ...message, reuse: true, fade: fade.value });
+    return;
+  }
+  if (!enabled.value || !Object.values(params).some(Boolean)) {
+    running = true;
+    worker.postMessage(message);
+    return;
+  }
+  clearTimeout(edgeTimer);
+  edgeTimer = setTimeout(async () => {
+    const request = edgeRequest = new AbortController();
+    const blocks = selectedBlockIndices.value.map(i => availableBlocks.value[i]);
+    try {
+      const { result, patch } = await previewEdges(meta.value!.token, message.params, blocks,
+        confirmMedium.value, request.signal);
+      if (request.signal.aborted || sequence !== targetSequence) return;
+      edge.value = result;
+      running = true;
+      worker!.postMessage({ ...message, patch, fade: fade.value }, [patch.buffer]);
+    } catch (err) {
+      if (request.signal.aborted) return;
+      error.value = err instanceof Error ? err.message : String(err);
+      rendering.value = false;
+      changed.value = 0;
+      after.value = before.value;
+    }
+  }, 160);
 }
-watch(params, () => {
+watch(fade, () => {
+  // Pending requests read the latest switch state when the patch arrives.
+  if (!edge.value) return;
+  targetSequence++;
+  rendering.value = true;
+  sendLatest();
+});
+watch(enabled, on => {
+  if (on && !selectedBlockIndices.value.includes(0)) selectedBlockIndices.value = [0];
+});
+watch([params, selectedBlockIndices, smart], () => { confirmMedium.value = false; });
+watch([params, selectedBlockIndices, smart, confirmMedium], () => {
+  edgeRequest?.abort();
+  clearTimeout(edgeTimer);
+  edge.value = undefined;
+  hoverEdges.value = false;
   targetSequence++;
   if (meta.value) {
     rendering.value = true;
@@ -265,9 +343,10 @@ async function open(draft?: FineTuneDraft) {
       running = false;
       if (data.sequence === targetSequence) {
         after.value = data.after;
+        exterior.value = data.exterior;
         boundaryAfter.value = data.boundaryAfter;
-        invalid.value = data.invalid;
-        changed.value = data.changed;
+        invalid.value = data.invalid || !!edge.value?.reports.some(r => r.invalid);
+        changed.value = edge.value?.changed ?? data.changed;
         rendering.value = false;
       } else sendLatest();
     };
@@ -293,6 +372,7 @@ watch(() => viewer.requestedFineTuneDraft, draft => {
 }, { flush: 'post', immediate: true });
 
 async function publish(undo = false, applySelected = false) {
+  if (fade.value) return;
   const revision = active.value ? meta.value : latest.value?.revision;
   if (!revision?.token || busy.value || tuning.value || (!undo && (invalid.value || rendering.value || !changed.value))) return;
   const id = active.value ? sourceId : latest.value!.id;
@@ -300,9 +380,11 @@ async function publish(undo = false, applySelected = false) {
   error.value = '';
   const blocks = applySelected ? selectedBlockIndices.value.map(index => availableBlocks.value[index]) : undefined;
   if (blocks && (blocks.length < 2 || blocks.length > blockLimit)) return;
+  if (!undo && enabled.value && (!edge.value || applySelected !== (selectedBlockIndices.value.length > 1))) return;
+  const payload = edge.value ? { ...params, candidate: edge.value.candidate } : { ...params };
   const applied = blocks
-    ? await viewer.publishFineTune(id, revision.token, { ...params }, blocks)
-    : await viewer.publishFineTune(id, revision.token, undo ? undefined : { ...params });
+    ? await viewer.publishFineTune(id, revision.token, payload, blocks)
+    : await viewer.publishFineTune(id, revision.token, undo ? undefined : payload);
   if (ticket !== generation) return;
   if (applied) close();
   else {
@@ -334,7 +416,7 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
       <div v-if="opening" class="fine-wait" role="status">正在读取原生 DN 和修复掩码…</div>
       <template v-if="meta && !opening">
         <p v-if="compressionBlock" class="fine-scope" role="status">
-          {{ meta.mask_complete === false ? '掩码超出单次微调范围，本次只修复轮廓内的局部掩码。' : '本次仅修复视野内离中心最近的掩码区域。' }}
+          当前预览整块掩码（{{ meta.region[2] }} × {{ meta.region[3] }} 原图像素），{{ fade ? '框外补偿仅供预览，关闭后才能应用框内修复。' : '仅修复掩码内的有效像素。' }}
         </p>
         <p v-else-if="scopedToRoi" class="fine-scope" role="status">
           本次仅应用于选中 ROI 内的原修复掩码像元。
@@ -342,7 +424,7 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
         <p v-else-if="meta.mask_complete === false" class="fine-scope" role="status">
           原超分掩码超出单次微调范围，本次仅应用于轮廓内的掩码区域。
         </p>
-        <FineTuneComparison :width="meta.box[2]" :height="meta.box[3]" :before="before" :after="after" :contour="outline" />
+        <FineTuneComparison :width="meta.box[2]" :height="meta.box[3]" :before="before" :after="highlighted" :contour="outline" />
         <fieldset class="fine-parameters" :disabled="busy || tuning" aria-label="微调参数">
           <div v-for="field in fields" :key="field.key" class="fine-param">
             <label :for="'fine-' + field.key">{{ field.label }}</label>
@@ -361,13 +443,30 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
             <button type="button" @click="reset">重置</button>
           </div>
         </fieldset>
+        <div v-if="meta.rectangle" class="fine-edge">
+          <label><input v-model="smart" type="checkbox" :disabled="fade || busy || tuning">智能边缘补偿</label>
+          <button type="button" class="fine-fade" role="switch" :aria-checked="fade" @click="fade = !fade"
+            :disabled="!enabled || selectedBlockIndices.length !== 1 || busy || tuning"
+            title="尝试消除矩形外围残留的渐弱亮边，可能影响附近正常亮纹，请确认预览效果。">
+            边缘渐弱补偿 <small>实验性</small> <LayerSwitch :selected="fade" />
+          </button>
+          <span v-if="fade && !rendering && !error" role="status">仅预览 · 框外改动 {{ exterior }} px</span>
+          <span v-if="enabled && rendering">正在预览…</span>
+          <span v-else-if="edge" @mouseenter="hoverEdges = true" @mouseleave="hoverEdges = false"
+            title="悬停查看当前块。青色为自动恢复，橙色为待确认区域">
+            {{ totals.partial ? '部分检测不可用，保留调参结果' : '选中块合计' }} · 参考可用 {{ totals.valid }}%
+            · 窄带 {{ totals.bands }} 条 · 建议 {{ totals.high + totals.medium }} px
+            · 自动 {{ totals.high }} px · {{ confirmMedium ? '已确认' : '待确认' }} {{ totals.medium }} px
+          </span>
+          <label v-if="totals.medium"><input v-model="confirmMedium" type="checkbox" :disabled="busy || tuning">恢复选中块中置信度区域</label>
+        </div>
         <details v-if="compressionBlock && availableBlocks.length > 1" class="fine-blocks">
           <summary>选择应用范围 · 已选 {{ selectedBlockIndices.length }} 块</summary>
           <p>预览显示当前块。同一组参数会应用到勾选的块，单次最多 {{ blockLimit }} 块。</p>
           <div>
             <label v-for="(block, index) in availableBlocks" :key="index">
               <input v-model="selectedBlockIndices" :value="index" type="checkbox"
-                :disabled="busy || (!selectedBlockIndices.includes(index) && selectedBlockIndices.length >= blockLimit)">
+                :disabled="fade || busy || (enabled && index === 0) || (!selectedBlockIndices.includes(index) && selectedBlockIndices.length >= blockLimit)">
               {{ index === 0 ? '当前块' : `块 ${index + 1}` }}（原图 {{ block.center.join(', ') }}）
             </label>
           </div>
@@ -376,16 +475,16 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
       <p v-if="error || invalid" role="alert" class="fine-error">{{ error || '当前参数会生成 NoData，请调整参数' }}</p>
       <footer class="fine-footer">
         <span v-if="boundaryBefore !== null && boundaryAfter !== null" class="fine-delta">
-          边界 DN 差 <strong>{{ signed(Math.round(boundaryBefore)) }} → {{ signed(Math.round(boundaryAfter)) }}</strong>
+          {{ fade ? '补偿前边界 DN 差' : '边界 DN 差' }} <strong>{{ signed(Math.round(boundaryBefore)) }} → {{ signed(Math.round(boundaryAfter)) }}</strong>
         </span>
         <span v-if="meta && !opening" class="fine-auto-status" role="status">{{ tuneStatus }}</span>
         <button v-if="meta && !opening" type="button" class="fine-auto" :disabled="busy || tuning || !tuneAvailable" :aria-busy="tuning"
           data-e2e="fine-auto-tune" @click="autoTune">一键智能调参</button>
         <button type="button" :disabled="busy" @click="close">取消</button>
         <button v-if="compressionBlock && meta && !opening" type="button"
-          :disabled="busy || tuning || rendering || invalid || !changed || selectedBlockIndices.length < 2"
+          :disabled="fade || busy || tuning || rendering || invalid || !changed || selectedBlockIndices.length < 2"
           @click="publish(false, true)">应用到所有选中块</button>
-        <button type="button" class="fine-apply" :disabled="!meta || busy || tuning || rendering || invalid || !changed" @click="publish()">
+        <button type="button" class="fine-apply" :disabled="fade || !meta || (enabled && selectedBlockIndices.length > 1) || busy || tuning || rendering || invalid || !changed" @click="publish()">
           {{ refreshing ? '正在刷新影像…' : busy ? '正在校验并写入…' : '应用本次微调' }}
         </button>
       </footer>
@@ -395,6 +494,11 @@ onBeforeUnmount(() => { generation++; stopAutoTune(); stopWorker(); });
 
 <style scoped>
 .fine-entry{display:flex;align-items:center;gap:6px;flex:none}
+.fine-edge{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:8px;font-size:12px}
+.fine-edge > span[title]{cursor:help}
+.fine-fade{display:inline-flex;align-items:center;gap:6px;cursor:pointer;border:0;padding:0;background:none;color:inherit;font:inherit}
+.fine-fade:disabled{opacity:.55;cursor:not-allowed}
+.fine-fade small{padding:2px 5px;background:var(--tb-active-bg);color:var(--tb-primary);border-radius:5px}
 .fine-blocks{margin-top:12px}
 .fine-blocks p{margin:6px 0}
 .fine-blocks div{display:grid;gap:4px;max-height:130px;overflow:auto}

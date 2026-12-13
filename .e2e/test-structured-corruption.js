@@ -8,12 +8,12 @@ const { launchBrowser } = require('./launchBrowser');
 
 const root = path.resolve(__dirname, '..');
 const dist = path.join(root, 'frontend', 'dist');
-const output = path.join(__dirname, 'artifacts', 'structured-corruption');
+const output = path.join(__dirname, 'artifacts', 'structured-presence');
 const fixture = JSON.parse(execFileSync(process.env.SR_E2E_PYTHON || 'python', ['-c', [
   'import base64, io, json, numpy as np',
   'from backend.tests.test_structured_corruption import scene, read_array, detect, Options, Image',
   'clean, damaged, _ = scene(); h, w = damaged.shape',
-  'results = {name: detect(read_array(dn), (0, 0, w, h), Options()) for name, dn in (("damaged", damaged), ("clean", clean))}',
+  'results = {name: detect(read_array(dn), (0, 0, w, h), Options(), presence=True) for name, dn in (("damaged", damaged), ("clean", clean))}',
   'def jpg(dn):\n dst = io.BytesIO(); Image.fromarray(np.clip(dn.astype(float)/60, 0, 255).astype("uint8")).save(dst, "JPEG"); return base64.b64encode(dst.getvalue()).decode()',
   'print(json.dumps({"width":w,"height":h,"results":results,"images":{"damaged":jpg(damaged),"clean":jpg(clean)}}))',
 ].join('\n')], { cwd: root, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }));
@@ -34,7 +34,7 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname.startsWith('/api/diff/structured/')) {
     const sceneId = url.pathname.split('/').at(-1);
     res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify({ id: sceneId, status: 'completed', regions: fixture.results[sceneId],
+    res.end(JSON.stringify({ id: sceneId, elapsedMs: 10, ...fixture.results[sceneId],
       scannedBounds: [0, 0, fixture.width, fixture.height],
       source: { sceneId, width: fixture.width, height: fixture.height, sourceRevision: 'fixture-v1' } }));
     return;
@@ -72,8 +72,8 @@ async function run() {
     await page.waitForSelector(trigger);
     const markup = await page.$eval(trigger, button => [button.getAttribute('aria-disabled'),
       button.parentElement.previousElementSibling.querySelector('button').textContent.trim(),
-      button.parentElement.nextElementSibling.className]);
-    assert.deepEqual(markup, ['true', '自动巡览', 'tb-sep']);
+      !!document.querySelector('[data-e2e="compression-block-repair"]')]);
+    assert.deepEqual(markup, ['true', '自动巡览', true]);
 
     async function add(sceneId) {
       await page.evaluate(async ({ encoded, sceneId }) => {
@@ -101,9 +101,16 @@ async function run() {
     await page.click(trigger);
     const issued = performance.now();
     await page.click('.corruption-fields button');
-    await page.waitForFunction(() => document.querySelectorAll('.corruption-list li').length === 6);
-    console.log(`Fixture submit to visible candidates: ${Math.round(performance.now() - issued)} ms`);
+    await page.waitForFunction(() => document.querySelector('.corruption-panel')?.textContent.includes('高置信度'));
+    console.log(`Fixture submit to first candidate: ${Math.round(performance.now() - issued)} ms`);
     assert.deepEqual(call.image, expected);
+    assert.equal(call.presenceOnly, true);
+    const panel = await page.$eval('.corruption-panel', el => el.textContent);
+    assert.match(panel, /80, 110, 310, 245/);
+    assert.doesNotMatch(panel, /Mask/);
+    assert.equal(await page.$('.corruption-list'), null);
+    await page.click('.corruption-panel > button');
+    await page.waitForSelector('.corruption-panel input[type=checkbox]');
     assert.equal(call.strategy, 'structured_corruption');
     await page.evaluate(() => {
       const p = testViewer.panes[0];
@@ -123,52 +130,22 @@ async function run() {
 
     const waitFrame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await waitFrame();
-    const control = await sample(201, 477);
-    const line = await sample(201, 478);
-    assert.notEqual(line.rgb[0], line.rgb[2]);
-    assert.equal(control.rgb[0], control.rgb[2]);
-    const overlay = await sample(510, 550);
+    const overlay = await sample(201, 170);
     assert.notEqual(overlay.rgb[0], overlay.rgb[2]);
-    await page.click('.corruption-toggle input');
+    const other = await sample(201, 478);
+    assert.equal(other.rgb[0], other.rgb[2]);
+    await page.click('.corruption-panel input[type=checkbox]');
     await waitFrame();
-    assert.equal((await sample(201, 478)).rgb[0], (await sample(201, 478)).rgb[2]);
-    await page.click('.corruption-toggle input');
-    await page.mouse.click(line.x, line.y);
-    await page.waitForSelector('.corruption-details');
-    assert.match(await page.$eval('.corruption-details', el => el.textContent), /水平亮线.*63 px²/s);
+    const hidden = await sample(201, 170);
+    assert.equal(hidden.rgb[0], hidden.rgb[2]);
     fs.mkdirSync(output, { recursive: true });
-    await page.screenshot({ path: path.join(output, 'overlay.png') });
+    await page.screenshot({ path: path.join(output, 'first.png') });
     await page.keyboard.press('Escape');
-    await page.mouse.click(overlay.x, overlay.y);
-    await page.waitForFunction(() => document.querySelector('.corruption-details')?.textContent.includes('矩形缺损'));
-    await page.screenshot({ path: path.join(output, 'cross-tile.png') });
-    await page.keyboard.press('Escape');
-    await page.evaluate(() => {
-      const p = testViewer.panes[0];
-      testViewer.setPaneView(p.side, { scale: 1, ox: -580, oy: -360 });
-    });
-    await waitFrame();
-    const vertical = await sample(958, 840);
-    assert.notEqual(vertical.rgb[0], vertical.rgb[2]);
-    const nextColumn = await sample(959, 840);
-    assert.equal(nextColumn.rgb[0], nextColumn.rgb[2]);
-    await page.mouse.click(vertical.x, vertical.y);
-    await page.waitForFunction(() => document.querySelector('.corruption-details')?.textContent.includes('垂直亮线'));
-    await page.screenshot({ path: path.join(output, 'vertical-line.png') });
-    await page.keyboard.press('Escape');
-    await page.evaluate(() => {
-      const p = testViewer.panes[0];
-      const size = p.rec.thumb;
-      const scale = Math.min(p.rect.w/size.width, p.rect.h/size.height);
-      testViewer.setPaneView(p.side, { scale, ox: (p.rect.w-size.width*scale)/2, oy: (p.rect.h-size.height*scale)/2 });
-    });
-    await waitFrame();
-    await page.screenshot({ path: path.join(output, 'overview.png') });
 
     await add('clean');
     await page.click(trigger);
     await page.click('.corruption-fields button');
-    await page.waitForFunction(() => document.querySelector('.corruption-panel')?.textContent.includes('未发现疑似缺损'));
+    await page.waitForFunction(() => document.querySelector('.corruption-panel')?.textContent.includes('本次完整扫描未发现符合当前检测条件的疑似压缩块。'));
     await page.screenshot({ path: path.join(output, 'clean.png') });
     await page.evaluate(async () => {
       const viewer = testViewer;
@@ -177,13 +154,13 @@ async function run() {
     });
     await page.click(trigger);
     await page.click('.corruption-fields button');
-    await page.waitForFunction(() => document.querySelectorAll('.corruption-list li').length === 6);
+    await page.waitForFunction(() => document.querySelector('.corruption-panel')?.textContent.includes('高置信度'));
     assert.equal(call.image.sceneId, 'damaged');
     await page.evaluate(() => testViewer.setActiveSide('B'));
     await page.waitForSelector('.corruption-panel', { hidden: true });
     await page.click(trigger);
     await page.click('.corruption-fields button');
-    await page.waitForFunction(() => document.querySelector('.corruption-panel')?.textContent.includes('未发现疑似缺损'));
+    await page.waitForFunction(() => document.querySelector('.corruption-panel')?.textContent.includes('本次完整扫描未发现符合当前检测条件的疑似压缩块。'));
     assert.equal(call.image.sceneId, 'clean');
     assert.deepEqual(errors, []);
     console.log('Structured corruption Viewer checks passed. Screenshots:', output);

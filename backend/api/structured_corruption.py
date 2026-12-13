@@ -3,7 +3,7 @@ import asyncio
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import hashlib
 import io
 import json
@@ -21,7 +21,7 @@ from backend.pathguard import PathDeniedError
 from backend.services import scene_search, structured_corruption as detector
 from backend.services.image_open import _cache_root
 from backend.services.preview_jpg import probe_tiff, source_revision
-from backend.services.raster_window import RasterInfo, RasterUnavailable, RasterWindowReader, SparseStrips, raster_revision
+from backend.services.raster_window import RasterInfo, RasterReadError, RasterUnavailable, RasterWindowReader, SparseStrips, raster_revision
 from backend.services.spatial_identity import resource_identity
 from backend.services.smart_compare import source_roi
 
@@ -36,6 +36,10 @@ class Job:
     stop: Event
     status: str = 'running'
     detail: str = ''
+    presence: bool = False
+    result: dict | None = None
+    progress: dict = field(default_factory=dict)
+    last_poll: float = field(default_factory=time.monotonic)
 
 
 def install(app, resolve):
@@ -107,10 +111,11 @@ def install(app, resolve):
 
     work = app.state.heavy_work
 
-    def scan_steps(prepared, check):
+    def scan_steps(prepared, check, job=None):
         ident, source, path, info, bounds, options, sparse = prepared
         check()
-        cached = load(ident)
+        presence = job is not None and job.presence
+        cached = None if presence else load(ident)
         if cached is not None:
             return cached
         started = time.perf_counter()
@@ -121,8 +126,17 @@ def install(app, resolve):
         native_windows = (detector.NativeStripWindows(path, info, sparse, check,
                                                      full_scene=bounds == (0, 0, info.width, info.height))
                           if sparse is not None else nullcontext(read))
-        diagnostics = {}
+        diagnostics = job.progress if presence else {}
         with native_windows as read_native:
+            if presence:
+                result = yield from detector.detect_steps(
+                    read_native, bounds, options, nodata=info.nodata, dtype=info.dtype,
+                    checkpoint=check, presence=True, diagnostics=diagnostics)
+                check()
+                _, stamp, key = bind(source['sceneId'], source['sourceRevision'])
+                if stamp != source['rasterRevision'] or key != source['resource']:
+                    raise HTTPException(409, 'PAN source changed')
+                return result
             regions = yield from detector.detect_steps(read_native, bounds, options, nodata=info.nodata,
                                                        dtype=info.dtype, checkpoint=check, executor=pool,
                                                        in_flight=2*workers, diagnostics=diagnostics)
@@ -164,15 +178,24 @@ def install(app, resolve):
         return result
 
     async def run_job(prepared, job):
+        started = time.monotonic()
+        reason = 'failed'
+
         def check():
+            # A lost submit response or closed tab must not leave an orphan scan.
+            if job.presence and time.monotonic() - job.last_poll > 120:
+                raise TimeoutError()
             if job.stop.is_set():
                 raise Stopped('检测已取消')
-        steps = scan_steps(prepared, check)
+        steps = scan_steps(prepared, check, job)
         try:
             result = None
             while result is None:
                 check()
                 result = await work.run(detector.advance, steps, background=True)
+            check()
+            if job.presence:
+                job.result = result
             job.status = 'completed'
         except asyncio.CancelledError:
             job.stop.set()
@@ -181,14 +204,27 @@ def install(app, resolve):
             raise
         except Stopped:
             job.status = 'cancelled'
+        except TimeoutError:
+            job.status = 'failed'
+            reason = 'timeout'
+            job.detail = '检测超时'
         except (ValueError, OSError, RasterUnavailable, HTTPException) as exc:
             job.status = 'failed'
+            if isinstance(exc, (OSError, RasterUnavailable, RasterReadError)):
+                reason = 'read_failed'
             job.detail = str(exc.detail if isinstance(exc, HTTPException) else exc)
         except Exception:
             job.status = 'failed'
             job.detail = 'PAN 检测失败，请查看服务端日志'
             logging.getLogger(__name__).exception('PAN inspection failed')
         finally:
+            if job.presence:
+                if job.result is None:
+                    if job.stop.is_set():
+                        reason = 'cancelled'
+                    job.result = detector.presence_result(job.progress.get('coverage', 0), reason=reason)
+                job.result.update(source=prepared[1], scannedBounds=prepared[4],
+                                  elapsedMs=round((time.monotonic()-started)*1000))
             if steps is not None:
                 steps.close()
 
@@ -197,10 +233,11 @@ def install(app, resolve):
             prepared = await work.resolve(prepare, body)
             check()
             ident = prepared[0]
-            cached = await work.read(load, ident)
+            presence = body.get('presenceOnly') is True
+            cached = None if presence else await work.read(load, ident)
             if cached is not None:
                 return cached
-            if body.get('roi') is not None:
+            if not presence and body.get('roi') is not None:
                 return await work.run(scan_roi, prepared, check, cancel_unobserved=True)
             if len(tasks) >= 4:
                 raise HTTPException(503, '整景检测队列已满，请稍后重试')
@@ -208,7 +245,7 @@ def install(app, resolve):
                 expired = next(key for key, item in jobs.items() if item.status != 'running')
                 del jobs[expired]
             handle = secrets.token_hex(32)
-            job = jobs[handle] = Job(ident, Event())
+            job = jobs[handle] = Job(ident, Event(), presence=presence)
             task = asyncio.create_task(run_job(prepared, job))
             tasks.add(task)
             task.add_done_callback(tasks.discard)
@@ -220,6 +257,10 @@ def install(app, resolve):
     async def status(ident: str):
         cache_file(ident)
         job = jobs.get(ident)
+        if job is not None and job.presence:
+            job.last_poll = time.monotonic()
+            if job.result is not None:
+                return dict(id=ident, **job.result)
         if job is not None and job.status != 'completed':
             return {'id': ident, 'status': job.status, 'detail': job.detail}
         result = await work.read(load, job.result_id if job is not None else ident)

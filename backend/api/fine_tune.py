@@ -47,6 +47,7 @@ class ApplyRequest(SessionRequest):
     brightness: StrictInt
     sharpness: StrictInt
     contrast: StrictInt
+    candidate: str | None = None
 
 
 class BlockSelection(BaseModel):
@@ -58,9 +59,27 @@ class ApplyBlocksRequest(ApplyRequest):
     blocks: list[BlockSelection]
 
 
+class EdgeRequest(ApplyRequest):
+    blocks: list[BlockSelection] | None = None
+    confirm: StrictBool = False
+
+
 def fine_tune_router(resolve):
     router = APIRouter(prefix='/api/fine-tune')
     sessions = {}
+    candidates = {}
+    windows = {}
+    latest = {}
+
+    def remember_window(token, polygon, sample):
+        pixels, flags, _ = sample
+        size = pixels.nbytes + flags.nbytes
+        if size > 64*1024**2:
+            return
+        with guard:
+            while windows and (len(windows) >= 32 or sum(v[0] for v in windows.values())+size > 64*1024**2):
+                del windows[next(iter(windows))]
+            windows[token, tuple(polygon)] = size, sample
     guard = threading.Lock()
     active_tunes = set()
 
@@ -73,6 +92,9 @@ def fine_tune_router(resolve):
                     del sessions[key]
             while len(sessions) >= 96:
                 del sessions[next(iter(sessions))]
+            for old in latest.keys() - sessions.keys():
+                latest.pop(old)
+                candidates.pop(old, None)
             sessions[token] = expires + 1800, binding, center, polygon, upper
         return token
 
@@ -161,6 +183,8 @@ def fine_tune_router(resolve):
         binding = bind(store, body, state)
         pixels, flags, meta = tune.frozen_window(binding, req.center, req.polygon)
         token = put(binding, req.center, req.polygon, meta['upper'])
+        if meta.get('rectangle'):
+            remember_window(token, req.polygon, (pixels, flags, meta))
         metadata = json.dumps({**meta, **tune.describe(body, state),
                                'scene_id': scene_id_abs(body), 'token': token}).encode('utf-8')
         # Align the first UInt16 to a four-byte boundary.
@@ -176,20 +200,68 @@ def fine_tune_router(resolve):
             raise tune.FineTuneConflict('微调会话已过期，请重新打开')
         return session
 
+    def parameters(req, upper):
+        if not (-upper <= req.brightness <= upper
+                and -100 <= req.sharpness <= 100 and -100 <= req.contrast <= 100):
+            raise ValueError('微调参数超出范围')
+        return dict(brightness=req.brightness, sharpness=req.sharpness, contrast=req.contrast)
+
+    def edge(req):
+        _, binding, center, polygon, upper = get_session(req.token)
+        key = secrets.token_urlsafe(18)
+        with guard:
+            latest[req.token] = key
+            candidates.pop(req.token, None)
+        params = parameters(req, upper)
+        blocks = [(b.center, b.polygon) for b in req.blocks] if req.blocks else [(center, polygon)]
+        if blocks[0] != (center, polygon):
+            raise ValueError('首块必须与当前预览一致')
+        def snapshot(point, shape):
+            with guard:
+                cached = windows.get((req.token, tuple(shape)))
+            if cached:
+                return cached[1]
+            sample = tune.frozen_window(binding, point, shape)
+            remember_window(req.token, shape, sample)
+            return sample
+
+        tune.assert_binding(binding)
+        patches, changed, reports = tune.edge_preview(binding, blocks, params, req.confirm, snapshot)
+        size = sum(data.nbytes for _, data in patches)
+        with guard:
+            if latest.get(req.token) != key:
+                raise tune.FineTuneConflict('已有更新的补偿预览')
+            while candidates and (len(candidates) >= 16 or sum(c[0] for c in candidates.values())+size > 128*1024**2):
+                del candidates[next(iter(candidates))]
+            # Show pending medium pixels even when their unconfirmed DN would be NoData.
+            if not any(r['invalid'] for r in reports):
+                candidates[req.token] = size, key, params, blocks, patches, changed
+        info = json.dumps(dict(candidate=key, reports=reports, changed=changed)).encode()
+        info += b' ' * (-len(info) % 4)
+        return Response(struct.pack('<I', len(info)) + info + patches[0][1].astype('<u2', copy=False).tobytes(),
+                        media_type='application/octet-stream', headers={'Cache-Control': 'no-store'})
+
+    @router.post('/edge-preview')
+    async def preview_edges(req: EdgeRequest, request: Request):
+        return await request.app.state.heavy_work.read(handle, edge, req)
+
     def submit(store, req, undo):
         _, binding, center, polygon, upper = get_session(req.token)
-        if undo:
-            params = None
-        else:
-            if not (-upper <= req.brightness <= upper
-                    and -100 <= req.sharpness <= 100 and -100 <= req.contrast <= 100):
-                raise ValueError('微调参数超出范围')
-            params = {'brightness': req.brightness, 'sharpness': req.sharpness, 'contrast': req.contrast}
+        params = None if undo else parameters(req, upper)
+        blocks = None
         if isinstance(req, ApplyBlocksRequest):
             if abs(req.brightness) > 60:
                 raise ValueError('压缩块修复的亮度须在 ±60 DN 内')
-            result = tune.transact(binding, center, polygon, params,
-                                   blocks=[(block.center, block.polygon) for block in req.blocks])
+            blocks = [(block.center, block.polygon) for block in req.blocks]
+        if not undo and req.candidate is not None:
+            with guard:
+                cached = candidates.get(req.token) if latest.get(req.token) == req.candidate else None
+            selected = blocks if blocks is not None else [(center, polygon)]
+            if not cached or cached[1:4] != (req.candidate, params, selected):
+                raise tune.FineTuneConflict('补偿预览已变化，请重新预览')
+            result = tune.transact(binding, center, polygon, params, blocks=selected, prepared=cached[4:])
+        elif blocks is not None:
+            result = tune.transact(binding, center, polygon, params, blocks=blocks)
         else:
             result = tune.transact(binding, center, polygon, params, undo=undo)
         token = ''

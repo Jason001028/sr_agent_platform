@@ -44,18 +44,70 @@ function grayPixels(values: Uint16Array, flags: Uint8Array, black: number, white
   return rgba;
 }
 
+// rect-lab-v4 strict M. Emit only exterior preview pixels, never edit the candidate or flags.
+export function previewFade(pixels: Uint16Array, flags: Uint8Array, meta: FineTuneMeta,
+  brightness: number, paint: (index: number, dn: number) => void) {
+  if (!meta.rectangle || Math.abs(brightness) < 8) return 0;
+  const [ox, oy, width, height] = meta.box;
+  const [x, y, w, h] = meta.region;
+  const left = x - ox, top = y - oy, first = top * width + left;
+  const sign = Math.sign(brightness);
+  let changed = 0;
+  function side(start: number, across: number, outward: number, length: number, room: number) {
+    if (room < 8) return;
+    segments: for (let offset = 0; offset + 12 <= length; offset += 32) {
+      const row = new Uint16Array(Math.min(32, length - offset));
+      const med = new Float64Array(8);
+      const base = start + offset * across;
+      for (let d = 0; d < 8; d++) {
+        for (let j = 0; j < row.length; j++) {
+          const i = base + d * outward + j * across;
+          if (flags[i] !== VALID) continue segments;
+          row[j] = pixels[i];
+        }
+        row.sort();
+        med[d] = (row[(row.length - 1) >> 1] + row[row.length >> 1]) / 2;
+      }
+      if (Math.abs(med[6] - med[7]) > 2) continue;
+      const background = (med[6] + med[7]) / 2;
+      const bias = med.map(v => (background - v) * sign);
+      if (bias[0] < Math.max(8, .25 * Math.abs(brightness)) || bias[0] > Math.abs(brightness)
+        || bias[1] < 2 || bias[0] - bias[1] < 2) continue;
+      let n = 2;
+      while (n < 6 && bias[n] >= 2 && bias[n] < bias[n - 1]) n++;
+      if (bias.subarray(n).some(v => Math.abs(v) > 2)) continue;
+      for (let d = 0; d < n; d++) {
+        const shift = roundDn(bias[d]) * sign;
+        for (let j = 0; j < row.length; j++) {
+          const i = base + d * outward + j * across;
+          const dn = Math.min(meta.upper, Math.max(0, pixels[i] + shift));
+          if (dn === meta.nodata || dn === pixels[i]) continue;
+          paint(i, dn);
+          changed++;
+        }
+      }
+    }
+  }
+  side(first - width, 1, -width, w, top);
+  side(first + w, width, 1, h, width - left - w);
+  side(first + h * width, 1, width, w, height - top - h);
+  side(first - 1, width, -1, h, left);
+  return changed;
+}
+
 // Native mask membership also defines the halo used by the Python adapter.
 export function prepareFineTune(pixels: Uint16Array, flags: Uint8Array, meta: FineTuneMeta) {
   const [, , width, height] = meta.box;
   const before = grayPixels(pixels, flags, meta.black, meta.white);
-  const selected: number[] = [];
+  const selected = new Uint32Array(flags.length);
+  let selectedCount = 0;
   const detail = new Float64Array(pixels.length);
   const boundaryMean = new Float64Array(pixels.length);
   const boundaryCount = new Uint8Array(pixels.length);
   let sum = 0, count = 0;
   for (let i = 0; i < flags.length; i++) {
     if (!(flags[i] & SELECTED)) continue;
-    selected.push(i);
+    selected[selectedCount++] = i;
     const x = i % width, y = Math.floor(i / width);
     const neighbors = [x > 0 ? i - 1 : -1, x + 1 < width ? i + 1 : -1,
       y > 0 ? i - width : -1, y + 1 < height ? i + width : -1];
@@ -79,21 +131,32 @@ export function prepareFineTune(pixels: Uint16Array, flags: Uint8Array, meta: Fi
   }
   const contour = maskOutline(flags, width, height);
   const boundaryBefore = count ? sum / count : null;
-  function render(params: FineTuneParams) {
+  function render(params: FineTuneParams, patch?: Uint16Array, fade = false) {
     const after = before.slice();
     let boundary = 0, invalid = false, changed = 0;
     const gain = 255 / (meta.white - meta.black);
-    for (const i of selected) {
-      let value = pixels[i] + detail[i] * (params.sharpness / 100);
-      if (params.contrast) value = meta.pivot + (value - meta.pivot) * (1 + params.contrast / 100);
-      const dn = Math.max(0, Math.min(meta.upper, roundDn(value + params.brightness)));
+    for (let k = 0; k < selectedCount; k++) {
+      const i = selected[k];
+      let dn: number;
+      if (patch) {
+        const [x, y, w] = meta.region;
+        dn = patch[(Math.floor(i / width) + meta.box[1] - y) * w + i % width + meta.box[0] - x];
+      } else {
+        let value = pixels[i] + detail[i] * (params.sharpness / 100);
+        if (params.contrast) value = meta.pivot + (value - meta.pivot) * (1 + params.contrast / 100);
+        dn = Math.max(0, Math.min(meta.upper, roundDn(value + params.brightness)));
+      }
       invalid ||= dn === meta.nodata;
       changed += Number(dn !== pixels[i]);
       const gray = (dn - meta.black) * gain;
       after[i * 4] = after[i * 4 + 1] = after[i * 4 + 2] = gray;
       boundary += (dn - boundaryMean[i]) * boundaryCount[i];
     }
-    return { after, invalid, changed, boundaryAfter: count ? boundary / count : null };
+    const exterior = fade && patch ? previewFade(pixels, flags, meta, params.brightness, (i, dn) => {
+      const gray = (dn - meta.black) * gain;
+      after[i * 4] = after[i * 4 + 1] = after[i * 4 + 2] = gray;
+    }) : 0;
+    return { after, invalid, changed, exterior, boundaryAfter: count ? boundary / count : null };
   }
   return { before, contour, boundaryBefore, render };
 }

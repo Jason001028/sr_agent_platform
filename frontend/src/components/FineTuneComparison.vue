@@ -24,10 +24,11 @@ function measure() {
   sizes.value = frames.value.map(el => ({ width: el.clientWidth, height: el.clientHeight }));
 }
 function camera(index: number) { return linked.value || layout.value === 'split' ? views.value[0] : views.value[index]; }
-function scale(index: number) {
+function fitScale(index: number) {
   const size = sizes.value[layout.value === 'split' ? 0 : index];
-  return camera(index).zoom || Math.min((size?.width || 1) / props.width, (size?.height || 1) / props.height);
+  return Math.min((size?.width || 1) / props.width, (size?.height || 1) / props.height);
 }
+function scale(index: number) { return camera(index).zoom || fitScale(index); }
 function plane(index: number) {
   const { x, y } = camera(index);
   return {
@@ -65,7 +66,7 @@ function wheel(e: WheelEvent, side: number) {
   const x = e.clientX - rect.left - rect.width / 2, y = e.clientY - rect.top - rect.height / 2;
   wheelMotion.push(e, factor => {
     const view = camera(side), before = scale(side);
-    const next = Math.max(.04, Math.min(12, before * factor));
+    const next = Math.max(Math.min(.04, fitScale(side)), Math.min(12, before * factor));
     view.x = x - (x - view.x) * next / before;
     view.y = y - (y - view.y) * next / before;
     view.zoom = next;

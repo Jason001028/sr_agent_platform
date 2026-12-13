@@ -7,21 +7,24 @@ import { CORRUPTION_LABELS, type CorruptionCandidate } from '../lib/structuredCo
 const detector = useStructuredCorruption();
 const viewer = useViewerStore();
 const entry = ref<HTMLElement | null>(null);
-const selection = computed(() => detector.result?.regions.find(region => region.id === detector.selected));
+const candidate = computed(() => detector.result?.first_candidate);
+const reasons = {
+  timeout: '检测超时', cancelled: '已取消', read_failed: '影像读取失败',
+  insufficient_evidence: '候选证据不足，请人工复核', failed: '检测失败，请重试',
+};
 const partialResult = computed(() => {
   const result = detector.result;
   return result && result.scannedBounds.some((edge, index) => edge !== [0, 0, result.source.width, result.source.height][index]);
 });
-const number = (value: number) => Number(value.toPrecision(4)).toLocaleString();
-
 function locate(region: CorruptionCandidate) {
-  detector.selected = region.id;
+  detector.selected = detector.result?.id ?? null;
+  detector.visible = true;
   const pane = viewer.panes.find(p => p.rec?.id === viewer.activeRec?.id);
   const rec = pane?.rec;
   if (!pane || !rec?.thumb || !rec.W || !rec.H) return;
-  const [x, y, w, h] = region.bbox;
+  const [x, y, right, bottom] = region.bbox;
   const sx = rec.thumb.width / rec.W, sy = rec.thumb.height / rec.H;
-  viewer.focusPaneRect(pane.side, [x*sx, y*sy, w*sx, h*sy]);
+  viewer.focusPaneRect(pane.side, [x*sx, y*sy, (right-x)*sx, (bottom-y)*sy]);
 }
 
 function closeOutside(event: Event) {
@@ -70,29 +73,18 @@ onUnmounted(() => {
       <p v-if="detector.busy" role="status">正在扫描原始 PAN</p>
       <p v-if="detector.error" role="alert">{{ detector.error }}</p>
       <template v-if="detector.result">
-        <label class="corruption-toggle"><input v-model="detector.visible" type="checkbox" /> 显示检测 Mask</label>
-        <p v-if="partialResult">已扫描原图范围 {{ detector.result.scannedBounds.join(', ') }}（左、上、右、下）</p>
-        <p v-if="!detector.result.regions.length" role="status">未发现疑似缺损</p>
-        <ul v-else class="corruption-list" aria-label="检测候选">
-          <li v-for="region in detector.result.regions" :key="region.id">
-            <button type="button" :aria-pressed="region.id === detector.selected" @click="locate(region)">
-              {{ CORRUPTION_LABELS[region.type] }} · {{ region.areaPx.toLocaleString() }} px²
-            </button>
-          </li>
-        </ul>
-        <dl v-if="selection" class="corruption-details" aria-label="候选详情">
-          <dt>类型</dt><dd>{{ CORRUPTION_LABELS[selection.type] }}</dd>
-          <dt>面积</dt><dd>{{ selection.areaPx.toLocaleString() }} px²</dd>
-          <dt>原图位置与尺寸</dt><dd>{{ selection.bbox.join(', ') }}</dd>
-          <dt>置信程度</dt><dd>{{ Math.round(100*selection.diagnostics.score) }}%（规则评分）</dd>
-          <dt>边界支持率</dt><dd>{{ selection.diagnostics.edgeSupport.map(x => `${Math.round(100*x)}%`).join(' / ') }}</dd>
-          <dt>长短边比</dt><dd>{{ number(selection.diagnostics.aspectRatio) }}</dd>
-          <dt>DN P10/P50/P90（内 / 外）</dt><dd>{{ selection.diagnostics.quantilesIn.map(number).join(' / ') }} · {{ selection.diagnostics.quantilesOut.map(number).join(' / ') }}</dd>
-          <dt>DN 方差（内 / 外）</dt><dd>{{ number(selection.diagnostics.varianceIn) }} / {{ number(selection.diagnostics.varianceOut) }}</dd>
-          <dt>梯度能量（内 / 外）</dt><dd>{{ number(selection.diagnostics.gradientEnergyIn) }} / {{ number(selection.diagnostics.gradientEnergyOut) }}</dd>
-          <dt>DN 极值占比（内 / 外）</dt><dd>{{ number(100*selection.diagnostics.fillFractionIn) }}% / {{ number(100*selection.diagnostics.fillFractionOut) }}%</dd>
-          <dt>相对对比度</dt><dd>{{ number(selection.diagnostics.relativeContrast) }}</dd>
-        </dl>
+        <p v-if="partialResult">检测范围（原图左、上、右、下）{{ detector.result.scannedBounds.join(', ') }}</p>
+        <p>耗时 {{ detector.result.elapsedMs }} ms · 已扫描 {{ Number((100*detector.result.scan_coverage).toPrecision(5)) }}%</p>
+        <template v-if="detector.result.status === 'FOUND' && candidate">
+          <p role="status">发现疑似压缩块 · {{ CORRUPTION_LABELS[candidate.type] }} · 高置信度</p>
+          <p>原图左、上、右、下（右下不含）{{ candidate.bbox.join(', ') }}</p>
+          <button type="button" @click="locate(candidate)">定位并放大，人工复核</button>
+          <label v-if="detector.selected"><input v-model="detector.visible" type="checkbox" /> 显示候选位置</label>
+        </template>
+        <p v-else-if="detector.result.status === 'NOT_FOUND' && detector.result.scan_coverage === 1" role="status">
+          本次完整扫描未发现符合当前检测条件的疑似压缩块。
+        </p>
+        <p v-else role="alert">检测未完成，{{ reasons[detector.result.reason ?? 'failed'] }}</p>
       </template>
     </section>
   </span>
@@ -123,10 +115,4 @@ onUnmounted(() => {
 }
 .corruption-fields button { grid-column: 1 / -1; }
 .corruption-panel .corruption-start { background: var(--tb-active-bg); color: var(--tb-primary); font-weight: 600; }
-.corruption-toggle { display: block; margin-top: 10px; }
-.corruption-list { max-height: 120px; overflow: auto; list-style: none; padding: 0; margin: 8px 0; }
-.corruption-list button { width: 100%; text-align: left; margin-bottom: 3px; }
-.corruption-list button[aria-pressed="true"] { background: var(--tb-active-bg); color: var(--tb-primary); }
-.corruption-details { display: grid; grid-template-columns: 1fr 1fr; gap: 5px 8px; }
-.corruption-details dd { margin: 0; overflow-wrap: anywhere; }
 </style>

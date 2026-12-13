@@ -66,6 +66,7 @@ export interface FineTuneRevision {
 }
 export interface FineTuneMeta extends FineTuneRevision {
   box: [number, number, number, number];
+  rectangle?: boolean;
   region: [number, number, number, number];
   pivot: number;
   black: number;
@@ -174,6 +175,9 @@ export async function openFineTune({ scene_id, revision, center, polygon, compre
   const bytes = await (await send('open', selection)).arrayBuffer();
   const metadataLength = new DataView(bytes).getUint32(0, true);
   const meta: FineTuneMeta = JSON.parse(new TextDecoder().decode(new Uint8Array(bytes, 4, metadataLength)));
+  if (compression_block && meta.mask_complete !== true) {
+    throw new Error('服务端未返回完整压缩块，已停止修复。请检查服务端版本。');
+  }
   const size = meta.box[2] * meta.box[3];
   const offset = 4 + metadataLength;
   if (bytes.byteLength !== offset + 3 * size) throw new Error('原生 DN 预览数据不完整');
@@ -182,4 +186,27 @@ export async function openFineTune({ scene_id, revision, center, polygon, compre
 
 export async function writeFineTune(token: string, params?: FineTuneParams, blocks?: FineTuneBlock[]): Promise<FineTuneRevision & { changed: number | null }> {
   return (await send(params ? (blocks ? 'apply-blocks' : 'apply') : 'undo', { token, ...params, blocks })).json();
+}
+
+export interface EdgeReport {
+  bands: unknown[];
+  high: number[];
+  medium: number[];
+  references: Record<string, number>;
+  failed?: boolean;
+  skipped?: boolean;
+  invalid?: boolean;
+}
+export interface EdgeResult {
+  candidate: string;
+  reports: EdgeReport[];
+  changed: number;
+}
+
+export async function previewEdges(token: string, params: FineTuneParams, blocks: FineTuneBlock[],
+  confirm: boolean, signal: AbortSignal) {
+  const data = await (await send('edge-preview', { token, ...params, blocks, confirm }, signal)).arrayBuffer();
+  const end = 4 + new DataView(data).getUint32(0, true);
+  const result: EdgeResult = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 4, end - 4)));
+  return { result, patch: new Uint16Array(data, end) };
 }

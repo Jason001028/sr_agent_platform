@@ -38,7 +38,7 @@ import {
 import { runNativeWand } from '../lib/wandWorker';
 import { fitView, locateView, wheelZoom, sourcePixelAt, thumbToSource, sourceToMaskThumb, clampSourcePixel, origToThumb, thumbToDisplaySource, visibleThumbRect,
   clampSplitRatio, splitRects, paneAtX, wheelZoomBoth, panBoth,
-  remapViewForImage, easeOutCubic, lerpView, nativePreviewScale, nearestVisiblePolygonPoint } from '../lib/viewMath.js';
+  remapViewForImage, easeOutCubic, lerpView, nativePreviewScale, paneRasterTransform, nearestVisiblePolygonPoint } from '../lib/viewMath.js';
 import type { ViewState, Rect, PaneRect } from '../lib/viewMath.js';
 import { planShot, drawShot } from '../lib/chatShot.js';
 import type { ChatShot } from '../lib/chatShot.js';
@@ -560,6 +560,7 @@ export const useViewerStore = defineStore('viewer', () => {
   const previewDivOverride = ref<number>();
   const drawMode = ref(false);
   const drawTool = ref<DrawTool>('polygon');
+  // Manual drafts use native pixel indices, independent of preview resolution.
   const pendingRect = ref<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   const pendingPts = ref<Pt[] | null>(null);
   const hoverPt = ref<Pt | null>(null);
@@ -1902,7 +1903,7 @@ export const useViewerStore = defineStore('viewer', () => {
     const wasFlicker = compareMode.value === 'flicker';
     const wasOff = compareMode.value === 'off';
     // **刻意不再 exitDraw()**（2026-09-22）：对比模式下可以继续画掩码（活动侧那张），
-    // 切模式不该把用户画了一半的框丢掉。pendingRect/pendingPts 存的是缩略图坐标，
+    // 切模式不该把用户画了一半的框丢掉。pendingRect/pendingPts 存的是原图像素坐标，
     // 换了视口也仍然指着同一片影像区域，所以留着是对的。
 
     if (next === 'flicker') {
@@ -5493,22 +5494,11 @@ export const useViewerStore = defineStore('viewer', () => {
         rec.maskRois = rec.maskRois.map(poly => maskOnPreview(rec, maskInSource(rec, poly)));
         if (activeId.value === rec.id && selected >= 0) selRoi.value = rec.maskRois[selected]!;
       }
-      if (activeId.value === rec.id) {
-        const project = ([x, y]: Pt) => sourceToMaskThumb(
-          ...thumbToSource(x, y, rec.W, rec.H, prior.w, prior.h), rec.W, rec.H, next.w, next.h);
-        if (pendingPts.value) pendingPts.value = pendingPts.value.map(project);
-        if (hoverPt.value) hoverPt.value = project(hoverPt.value);
-        if (pendingRect.value) {
-          const { x0, y0, x1, y1 } = pendingRect.value;
-          const a = project([x0, y0]), b = project([x1, y1]);
-          pendingRect.value = { x0: a[0], y0: a[1], x1: b[0], y1: b[1] };
-        }
-        if (marker.value) {
-          const { tx, ty, until } = marker.value;
-          const [x, y] = origToThumb(
-            ...thumbToDisplaySource(tx, ty, prior.w, prior.h, rec.W, rec.H), next.w, next.h, rec.W, rec.H);
-          marker.value = { tx: x, ty: y, until };
-        }
+      if (activeId.value === rec.id && marker.value) {
+        const { tx, ty, until } = marker.value;
+        const [x, y] = origToThumb(
+          ...thumbToDisplaySource(tx, ty, prior.w, prior.h, rec.W, rec.H), next.w, next.h, rec.W, rec.H);
+        marker.value = { tx: x, ty: y, until };
       }
     }
     maskGrids.set(toRaw(rec), next);
@@ -5843,21 +5833,28 @@ export const useViewerStore = defineStore('viewer', () => {
     renderTick.value++;
   }
 
+  function commitManualMask(points: Poly) {
+    const rec = activeRec.value;
+    if (rec?.thumb && hasMaskArea(points)) addMaskPolygon(rec.id, maskOnPreview(rec, points));
+  }
+
   function commitRect() {
     const r = pendingRect.value;
     pendingRect.value = null;
     if (!r) { renderTick.value++; return; }
     const x0 = Math.min(r.x0, r.x1), y0 = Math.min(r.y0, r.y1);
     const x1 = Math.max(r.x0, r.x1), y1 = Math.max(r.y0, r.y1);
-    if (x1 - x0 < 1 || y1 - y0 < 1) { renderTick.value++; return; }   // 忽略过小的框
-    if (activeRec.value) addMaskPolygon(activeRec.value.id, [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]);
+    commitManualMask([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]);
     renderTick.value++;
   }
 
   function polygonCanCloseAt(p: Pt): boolean {
     const pts = pendingPts.value;
-    return Boolean(pts && pts.length >= 3 &&
-      Math.hypot(p[0] - pts[0][0], p[1] - pts[0][1]) * view.value.scale <= 11);
+    const rec = activeRec.value;
+    if (!pts || pts.length < 3 || !rec?.thumb) return false;
+    const t = paneRasterTransform(view.value, rec.thumb.width, rec.thumb.height, rec.W, rec.H,
+      activePaneRect(), Math.min(window.devicePixelRatio || 1, 2));
+    return Math.hypot((p[0] - pts[0][0]) * t.x, (p[1] - pts[0][1]) * t.y) <= 11;
   }
 
   function closePolygon(finalPoint?: Pt) {
@@ -5865,7 +5862,7 @@ export const useViewerStore = defineStore('viewer', () => {
       const points = pendingPts.value.slice();
       if (finalPoint && [points[0], points[points.length - 1]].every(p =>
         !p || p[0] !== finalPoint[0] || p[1] !== finalPoint[1])) points.push(finalPoint);
-      if (points.length >= 3) addMaskPolygon(activeRec.value!.id, points);
+      if (points.length >= 3) commitManualMask(points);
     }
     pendingPts.value = null; hoverPt.value = null;
     renderTick.value++;
@@ -6806,7 +6803,7 @@ export const useViewerStore = defineStore('viewer', () => {
       if (polygonCanCloseAt(p)) { closePolygon(); return true; }
       if (!pendingPts.value) pendingPts.value = [];
       const last = pendingPts.value[pendingPts.value.length - 1];
-      if (last && Math.hypot(p[0] - last[0], p[1] - last[1]) * view.value.scale < 1) return true;
+      if (last && p[0] === last[0] && p[1] === last[1]) return true;
       pendingPts.value.push(p);
       hoverPt.value = p;
     }

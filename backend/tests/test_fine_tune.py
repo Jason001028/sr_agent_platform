@@ -261,36 +261,59 @@ def test_worker_compensation_golden_vector(params, expected_row):
                                   [[10, 20, 30, 40], expected_row, [90, 100, 110, 120]])
 
 
-def test_large_compression_polygon_is_cropped_around_visible_anchor():
+def test_large_compression_polygon_keeps_full_extent():
     polygon = [(300, 40), (2799, 40), (2799, 59), (300, 59)]
     size = (30000, 15000)
     with pytest.raises(ValueError, match='1280'):
         tune.polygon_region(size, polygon)
-    region = tune.polygon_region(size, polygon, anchor=(2500, 50))
-    assert region == (1520, 40, 1280, 20)
+    region = tune.polygon_region(size, polygon, compression_block=True)
+    assert region == (300, 40, 2500, 20)
     box = tune.crop_box(size, region, 2)
     native = tune.polygon_pixels(box, polygon)
     assert native[2:-2, 2:-2].all()
     assert not native[:2].any() and not native[:, -2:].any()
 
 
+@pytest.mark.parametrize('width,height', [(4097, 4096), (16384, 20)])
+def test_oversized_compression_block_rejected_instead_of_cropped(width, height):
+    polygon = [(1, 1), (width, 1), (width, height), (1, height)]
+    with pytest.raises(ValueError, match='整块预览'):
+        tune.polygon_region((30000, 15000), polygon, compression_block=True)
+
+
+def test_compression_preview_independent_of_visible_point(pan_scene):
+    pan = pan_scene[0]
+    store = SimpleNamespace(list_completed_sr_tasks_for_scene=lambda _: [])
+    binding = tune.bind_compression_block(store, pan, tune.read_state(pan))
+    polygon = [(30, 30), (2000, 30), (2000, 1360), (30, 1360)]
+    for center in [(31, 31), (1999, 1359)]:
+        _, flags, meta = tune.frozen_window(binding, center, polygon)
+        assert meta['region'] == (30, 30, 1971, 1331)
+        assert meta['mask_complete'] is True
+        expected = np.zeros_like(flags, dtype=bool)
+        expected[30:1361, 30:2001] = True
+        expected[610, 610] = False
+        np.testing.assert_array_equal((flags & tune.SELECTED) != 0, expected)
+        assert meta['count'] == expected.sum()
+
+
 @pytest.mark.parametrize('batch', [False, True])
 def test_native_compression_block_apply_and_undo_without_sr_receipt(pan_scene, batch):
     pan, _, before, _, _, _ = pan_scene
     store = SimpleNamespace(list_completed_sr_tasks_for_scene=lambda _: [])
-    polygon = [(20, 30), (39, 30), (39, 49), (20, 49)]
+    polygon = [(20, 30), (2019, 30), (2019, 49), (20, 49)]
     center = (30, 40)
     params = dict(brightness=-60, sharpness=0, contrast=0)
     binding = tune.bind_compression_block(store, pan, tune.read_state(pan))
     assert binding.receipt is None and binding.mask is None
     options = {}
     expected = before.copy()
-    expected[30:50, 20:40] -= 60
+    expected[30:50, 20:2020] -= 60
     if batch:
         other = [(120, 130), (139, 130), (139, 149), (120, 149)]
         options['blocks'] = [(center, polygon), ((130, 140), other)]
         expected[130:150, 120:140] -= 60
-    assert tune.transact(binding, center, polygon, params, **options)['changed'] == (800 if batch else 400)
+    assert tune.transact(binding, center, polygon, params, **options)['changed'] == (40400 if batch else 40000)
     with tune.raster(pan) as dataset:
         np.testing.assert_array_equal(dataset.ReadAsArray(), expected)
     rebound = tune.bind_compression_block(store, pan, tune.read_state(pan))
@@ -543,3 +566,89 @@ def test_fine_tune_eligibility_requires_the_exact_published_revision(tmp_path, m
             assert body.read_bytes() == b'fixture'
         mask.write_bytes(b"changed mask")
         assert not eligible(client, "body")
+
+
+@pytest.mark.parametrize('batch,manual', [(False, False), (True, False), (False, True)])
+def test_edge_preview_commit_same_native_pixels(pan_scene, batch, manual):
+    pan, _, before, _, _, _ = pan_scene
+    blocks = []
+    for x in ([150, 450] if batch else [150]):
+        blocks.append(dict(center=[x, 200], polygon=[[x, 200], [x+139, 200], [x+139, 339], [x, 339]]))
+        before[190:350, x-10:x+150] = 40
+        before[202:340, x:x+140] = 95
+        if x == 450:
+            # A line at depth five has the same DN as water but is part of
+            # the biased interior. It must be corrected to 45, not restored.
+            before[190:350, x-10:x+150] = 100
+            before[202:340, x:x+140] = 155
+            before[205, x:x+140] = 100
+        if manual:
+            before[196, x:x+140] = 0
+    expected = before.copy()
+    # 0 is declared NoData. Only pixels restored to 40 would otherwise clip to 0.
+    for block in blocks:
+        x = block['center'][0]
+        expected[202:340, x:x+140] -= 55
+    with tune.raster(pan, update=True) as ds:
+        ds.GetRasterBand(1).WriteArray(before)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.heavy_work = HeavyWork()
+        app.state.store = SimpleNamespace(list_completed_sr_tasks_for_scene=lambda _: [])
+        try:
+            yield
+        finally:
+            await app.state.heavy_work.close()
+
+    app = FastAPI(lifespan=lifespan)
+    app.include_router(fine_tune.fine_tune_router(lambda _: pan))
+
+    def request(action, **body):
+        return client.post('/api/fine-tune/'+action, json=body)
+
+    def unpack(response):
+        assert response.status_code == 200, response.content[:120]
+        offset = 4 + int.from_bytes(response.content[:4], 'little')
+        return json.loads(response.content[4:offset]), response.content[offset:]
+
+    with TestClient(app) as client:
+        meta, _ = unpack(request('open', scene_id='pan', revision=source_revision(pan),
+                                 compression_block=True, **blocks[0]))
+        assert meta['rectangle']
+        args = dict(token=meta['token'], brightness=-55, sharpness=0, contrast=0)
+        if batch:
+            args['blocks'] = blocks
+        if manual:
+            pending, _ = unpack(request('edge-preview', **args))
+            assert pending['reports'][0]['invalid'] and len(pending['reports'][0]['medium']) == 280
+            assert request('apply', **args, candidate=pending['candidate']).status_code == 409
+            args['confirm'] = True
+        first, patch1 = unpack(request('edge-preview', **args))
+        if not batch:
+            overlapping = dict(args, blocks=[blocks[0], blocks[0]])
+            assert request('edge-preview', **overlapping).status_code == 422
+            assert request('apply', **args, candidate=first['candidate']).status_code == 409
+        with patch.object(tune, 'frozen_window', side_effect=AssertionError('reread')):
+            unpack(request('edge-preview', **{**args, 'brightness': -51}))
+            last, patch2 = unpack(request('edge-preview', **args))
+        assert first['reports'] == last['reports'] and patch1 == patch2
+        assert all(r['restored'] == 280 for r in last['reports'])
+        assert last['changed'] == 138*140*len(blocks)
+        action = 'apply-blocks' if batch else 'apply'
+        assert request(action, **args, candidate=first['candidate']).status_code == 409
+        args['candidate'] = last['candidate']
+        assert request(action, **{**args, 'brightness': -56}).status_code == 409
+        if batch:
+            assert request(action, **{**args, 'blocks': blocks[::-1]}).status_code == 409
+        with patch.object(tune, 'adjust', side_effect=AssertionError('recomputed')):
+            result = request(action, **args)
+        assert result.status_code == 200, result.text
+        with tune.raster(pan) as ds:
+            written = ds.ReadAsArray()
+        np.testing.assert_array_equal(written, expected)
+        assert written[200:340, 150:290].tobytes() == patch2
+        assert request('apply', **args).status_code == 409
+        assert request('undo', token=result.json()['token']).status_code == 200
+        with tune.raster(pan) as ds:
+            np.testing.assert_array_equal(ds.ReadAsArray(), before)

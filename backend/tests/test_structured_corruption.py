@@ -280,7 +280,8 @@ def test_pan_api_caching_mask_and_source_identity(client, tmp_path, monkeypatch,
     assert client.get(status).status_code == 409
 
 
-def test_cancelled_job_cannot_publish_and_other_request_can_complete(client, tmp_path, monkeypatch):
+@pytest.mark.parametrize('presence', [False, True])
+def test_cancelled_job_cannot_publish_and_other_request_can_complete(client, tmp_path, monkeypatch, presence):
     from backend.api.paths import scene_id_abs
     from backend.services import structured_corruption as detector
     from backend.services.preview_jpg import source_revision
@@ -303,6 +304,7 @@ def test_cancelled_job_cannot_publish_and_other_request_can_complete(client, tmp
     monkeypatch.setattr(detector, 'detect_steps', hold_first)
     body = dict(strategy='structured_corruption', image=dict(sceneId=scene_id_abs(path),
                 sourceRevision=source_revision(path), sourceWidth=64, sourceHeight=64))
+    body['presenceOnly'] = presence
     first = client.post('/api/diff/analyze', json=body).json()['id']
     try:
         assert entered.wait(5)
@@ -317,5 +319,119 @@ def test_cancelled_job_cannot_publish_and_other_request_can_complete(client, tmp
     while 'running' in statuses and time.monotonic() < deadline:
         statuses = [client.get('/api/diff/structured/'+ident).json()['status'] for ident in (first, second)]
         time.sleep(.025)
+    if presence:
+        assert statuses == ['INCONCLUSIVE', 'FOUND']
+        stopped, found = [client.get('/api/diff/structured/'+i).json() for i in (first, second)]
+        assert stopped['reason'] == 'cancelled' and stopped['has_suspected_blocks'] is None
+        assert found['first_candidate']['bbox'] == [7, 12, 31, 44]
+        assert 'regions' not in found and 'mask' not in found
+        assert not list(cache.rglob('*.json'))
+        return
     assert statuses == ['cancelled', 'completed']
     assert len(list(cache.rglob('*.json'))) == 1
+
+@pytest.mark.parametrize('x,y,w,h', [(430, 50, 50, 25), (8, 8, 8, 12), (479, 479, 8, 12), (470, 470, 530, 510),
+                                    (450, 200, 100, 1), (474, 479, 12, 1), (479, 476, 1, 12), (468, 468, 12, 12)])
+def test_presence_seams(x, y, w, h):
+    dn = np.full((1100, 1200), 100, np.uint16)
+    dn[y:y+h, x:x+w] = 9000
+    result = detect(read_array(dn), (0, 0, 1200, 1100), Options(), presence=True)
+    assert result['status'] == 'FOUND'
+    assert result['first_candidate']['bbox'] == [x, y, x+w, y+h]
+    if x == 8:
+        assert result['scan_coverage'] == 480**2 / dn.size
+        assert result['early_stopped']
+
+
+def test_presence_negative_and_uncertain():
+    clean, _, _ = scene()
+    bounds = (0, 0, 1350, 1100)
+    for nodata in (None, 0):
+        if nodata is not None:
+            clean[:180, :200] = 0
+        result = detect(read_array(clean), bounds, Options(), presence=True, nodata=nodata)
+        assert result['status'] == 'NOT_FOUND'
+        assert result['scan_coverage'] == 1
+    clean[300:400, 300:400] = 65535
+    clean[299, 300:320] = 0
+    result = detect(read_array(clean), bounds, Options(), presence=True, nodata=0)
+    assert result['has_suspected_blocks'] is not True
+
+
+@pytest.mark.parametrize('failure,reason', [(TimeoutError, 'timeout'), (OSError, 'read_failed')])
+def test_presence_interrupted(client, tmp_path, monkeypatch, failure, reason):
+    from backend.api.paths import scene_id_abs
+    from backend.services import structured_corruption as detector
+    from backend.services.preview_jpg import source_revision
+
+    path = tmp_path / 'PAN.tif'
+    tifffile.imwrite(path, np.full((512, 800), 100, np.uint16))
+    original = detector.NativeStripWindows.__call__
+
+    def fail_second(self, x, *args):
+        if x:
+            raise failure()
+        return original(self, x, *args)
+
+    monkeypatch.setattr(detector.NativeStripWindows, '__call__', fail_second)
+    body = dict(strategy='structured_corruption', presenceOnly=True, image=dict(sceneId=scene_id_abs(path),
+                sourceRevision=source_revision(path), sourceWidth=800, sourceHeight=512))
+    ident = client.post('/api/diff/analyze', json=body).json()['id']
+    for _ in range(100):
+        result = client.get('/api/diff/structured/'+ident).json()
+        if result['status'] != 'running':
+            break
+        time.sleep(.01)
+    assert result['status'] == 'INCONCLUSIVE' and result['reason'] == reason
+    assert result['scan_coverage'] == 480**2/(512*800)
+    assert result['has_suspected_blocks'] is None
+
+
+def test_presence_weak_then_strong():
+    dn = np.full((500, 800), 100, np.uint16)
+    dn[40:80, :100] = 1000
+    bounds = (0, 0, 800, 500)
+    weak = detect(read_array(dn), bounds, Options(), presence=True)
+    assert weak['status'] == 'INCONCLUSIVE' and weak['reason'] == 'insufficient_evidence'
+    assert weak['has_suspected_blocks'] is None
+    dn[40:80, 600:700] = 1000
+    found = detect(read_array(dn), bounds, Options(), presence=True)
+    assert found['first_candidate']['bbox'] == [600, 40, 700, 80]
+
+
+def test_presence_slow_reads_yield_to_foreground():
+    import asyncio
+    from backend.services.heavy_work import HeavyWork
+    from backend.services.structured_corruption import advance, detect_steps
+
+    async def exercise():
+        work = HeavyWork()
+        entered = Event()
+        counts = dict(active=0, peak=0, reads=0)
+
+        def slow_read(x, y, w, h):
+            counts['active'] += 1
+            counts['peak'] = max(counts['peak'], counts['active'])
+            entered.set()
+            time.sleep(.005)
+            counts['reads'] += 1
+            counts['active'] -= 1
+            return np.full((h, w), 100, np.uint16)
+
+        async def scan():
+            steps = detect_steps(slow_read, (0, 0, 1920, 1440), Options(), presence=True)
+            result = None
+            while result is None:
+                result = await work.run(advance, steps, background=True)
+            assert result['status'] == 'NOT_FOUND'
+
+        try:
+            tasks = [asyncio.create_task(scan()) for _ in range(4)]
+            assert await asyncio.to_thread(entered.wait, 5)
+            ahead = await work.run(lambda: counts['reads'])
+            await asyncio.gather(*tasks)
+            assert ahead < 12 and counts == dict(active=0, peak=1, reads=48)
+        finally:
+            await work.close()
+
+    asyncio.run(exercise())
