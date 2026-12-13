@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
 import { useViewerStore } from '../stores/viewer';
-import { checkQuality, previewEdges, type EdgeResult, checkFineTuneReference, fineTuneEligible, openFineTune, suggestFineTune, type FineTuneBlock, type FineTuneDraft, type FineTuneMeta, type FineTuneParams } from '../lib/fineTune';
+import { advancedCount, advancedValues, advancedLabel, checkQuality, previewEdges, type EdgeResult, checkFineTuneReference, fineTuneEligible, openFineTune, suggestFineTune, type FineTuneBlock, type FineTuneDraft, type FineTuneMeta, type FineTuneParams } from '../lib/fineTune';
 import { paneRasterTransform } from '../lib/viewMath';
 import {grayPixels} from '../lib/fineTuneDn';
+import LiveScore from './LiveScore.vue';
+import { compactScore } from '../lib/liveScore';
 import QualityExport from './QualityExport.vue';
 import type { Report } from '../lib/qualityReport';
 import QualityCharts from './QualityCharts.vue';
@@ -56,9 +58,31 @@ const analysis=ref(false), border=ref(false),showLine=ref(true),drawing=ref(fals
 const point=ref<{x:number;y:number}>();
 const quality=shallowRef<Quality>();
 const line=ref<Line>();
+const scoreExpanded=ref(true);
+const previousLine=ref<Line>();
+function locateRisk(){
+  if(previousLine.value){
+    line.value=previousLine.value;
+    previousLine.value=undefined;
+  }else if(quality.value?.rating.risk){
+    previousLine.value=line.value;
+    line.value=quality.value.rating.risk.section;
+    showLine.value=true;
+    drawing.value=false;
+  }
+}
+watch(quality,()=>{
+  if(previousLine.value) line.value=previousLine.value;
+  previousLine.value=undefined;
+});
 const metric=ref(0), warningsOnly=ref(false);
 const recommendation=shallowRef<FineTuneParams>();
 const evaluated=computed(()=>rows.value.flatMap(r=>r.quality&&!r.pending?[r.quality]:[]));
+const scoreSummary=computed(()=>{
+  const scores=evaluated.value.flatMap(q=>q.rating.after===null?[]:[q.rating.after]);
+  const mean=scores.length?fmt(scores.reduce((sum,s)=>sum+s,0)/scores.length):'—';
+  return '局部一致性均分 '+mean+' · 可评分 '+scores.length+' 块 · 参考不足 '+(evaluated.value.length-scores.length)+' 块';
+});
 const unionCount=computed(()=>unionChanged(evaluated.value));
 const stretch=ref<[number,number]>();
 const shown=computed(()=>{
@@ -80,7 +104,10 @@ function changeStretch(index:number,e:Event){
   if(next[1]>next[0]&&next[0]>=0&&next[1]<=m.upper)stretch.value=next;
   else input.value=String(index?m.white:m.black);
 }
-watch(line,v=>{if(quality.value&&v) quality.value.line=v});
+watch(line,v=>{
+  if(quality.value&&v) quality.value.line=v;
+  if(previousLine.value&&v?.join()!==quality.value?.rating.risk?.section.join()) previousLine.value=undefined;
+});
 let overviewScroll=0;
 function changeBlock(row?:ReviewRow){
   if(rendering.value||opening.value)return;
@@ -100,8 +127,8 @@ function snapshot(formal=false):Report {
     const skip=formal&&!row.selected;
     const coordinates=row.meta?.region.join(', ')??row.block.center.join(', ');
     const note=skip?'未写入':(row.quality?row.status:'未计算 · '+row.status)+(row.selected?' · 已选':' · 未选');
-    return {id:row.id,q:skip?undefined:row.quality,note:skip||!row.quality?note+' · '+coordinates+' px':note};
-  }):[{id,q:shown.value,note:'当前候选'}];
+    return {id:row.id,recommended:row.recommended,q:skip?undefined:row.quality,note:skip||!row.quality?note+' · '+coordinates+' px':note};
+  }):[{id,recommended:current.value?.recommended??recommendation.value,q:shown.value,note:'当前候选'}];
   return {scope:listing.value?'整批':'单块'+id,time:timestamp(),image:m.image_name??viewer.activeRec?.name??'PAN',
     scene:m.scene_id,revision:m.revision,status:'预评估 · 未写入',entries};
 }
@@ -268,7 +295,35 @@ function stopWorker() {
   worker?.terminate(); worker = undefined;
   running = false; ready = false;
 }
-function reset() { Object.assign(params, { brightness: 0, sharpness: 0, contrast: 0 }); }
+const advancedOpen = ref(false);
+const advanced = computed(() => props.compressionBlock && advancedCount(params) > 0);
+const needsPatch = computed(() => enabled.value || advanced.value);
+const extras = [
+  { key: 'gamma', label: 'Gamma', min: .5, max: 2, step: .01, initial: 1,
+    hint: '调整暗部、中间调与亮部之间的灰度关系，尽量保持当前亮度中位数。1.00 为默认值。' },
+  { key: 'midTexture', label: '中频纹理', min: -100, max: 100, step: 1, initial: 0,
+    hint: '调整波纹、轮廓及中等尺度的结构细节。负值减弱纹理，正值增强纹理。' },
+  { key: 'denoise', label: '噪声抑制', min: 0, max: 100, step: 1, initial: 0,
+    hint: '减少局部颗粒噪声，尽量保留地物边缘和亮点。强度过高可能损失细节。' },
+] as const;
+type Extra = typeof extras[number];
+function exactText(f: Extra) {
+  const v = params[f.key] ?? f.initial;
+  return f.key === 'gamma' ? v.toFixed(2) : signed(v);
+}
+function commitExtra(f: Extra, e: Event) {
+  const input = e.target as HTMLInputElement;
+  const v = Number(input.value);
+  if (input.value.trim() && Number.isFinite(v)) {
+    params[f.key] = Number(Math.min(f.max, Math.max(f.min, v)).toFixed(f.step === 1 ? 0 : 2));
+  }
+  input.value = exactText(f);
+}
+function resetAdvanced() { Object.assign(params, { gamma: 1, midTexture: 0, denoise: 0 }); }
+function reset() {
+  Object.assign(params, { brightness: 0, sharpness: 0, contrast: 0 });
+  if (props.compressionBlock) resetAdvanced();
+}
 function stopAutoTune() {
   referenceRequest?.abort();
   referenceRequest = undefined;
@@ -286,6 +341,7 @@ function close() {
   overviewScroll=0;
   warningsOnly.value=drawing.value=border.value=false;
   showLine.value=true;
+  border.value=!!props.compressionBlock;
   stretch.value=undefined;
   analysis.value=false;
   recommendation.value=undefined;
@@ -387,7 +443,8 @@ async function autoTune() {
       if (size > meta.value.upper) throw new Error('建议亮度超出影像位深范围，请重新调参');
       const step = size <= 150 ? 50 : 100;
       if (size > sliderLimit.value) sliderLimit.value = Math.ceil(size / step) * step;
-      recommendation.value=result.recommended;
+      recommendation.value={ ...result.recommended, ...advancedValues(params) };
+      if (advanced.value) tuneStatus.value = '已保留手动高级调整，基础参数已重新推荐。';
       showSuggestion(result.recommended);
     } else if (result.improved) {
       const brightness = Math.max(-brightnessLimit.value, Math.min(brightnessLimit.value, result.recommended.brightness));
@@ -417,7 +474,7 @@ function sendLatest() {
     worker.postMessage({ ...message, reuse: true, fade: fade.value });
     return;
   }
-  if (!enabled.value || !Object.values(params).some(Boolean)) {
+  if (!advanced.value && (!enabled.value || !fields.some(f => params[f.key]))) {
     running = true;
     worker.postMessage(message);
     return;
@@ -426,7 +483,7 @@ function sendLatest() {
     const cached = current.value.edge;
     edge.value = cached.result;
     running = true;
-    worker.postMessage({ ...message, patch: cached.patch, fade: fade.value });
+    worker.postMessage({ ...message, patch: cached.patch, clipped: cached.result.reports[0]?.clipped, fade: fade.value });
     return;
   }
   clearTimeout(edgeTimer);
@@ -435,12 +492,12 @@ function sendLatest() {
     const blocks = current.value ? [current.value.block] : selectedBlockIndices.value.map(i => availableBlocks.value[i]);
     try {
       const { result, patch } = await previewEdges(meta.value!.token, message.params, blocks,
-        confirmMedium.value, request.signal, availableBlocks.value, current.value?.block);
+        confirmMedium.value, request.signal, availableBlocks.value, current.value?.block, !!enabled.value);
       if (request.signal.aborted || sequence !== targetSequence) return;
       edge.value = result;
       if (current.value) current.value.edge = cacheEdge({ result, patch });
       running = true;
-      worker!.postMessage({ ...message, patch, fade: fade.value }, current.value?.edge ? [] : [patch.buffer]);
+      worker!.postMessage({ ...message, patch, clipped: result.reports[0]?.clipped, fade: fade.value }, current.value?.edge ? [] : [patch.buffer]);
     } catch (err) {
       if (request.signal.aborted) return;
       error.value = err instanceof Error ? err.message : String(err);
@@ -448,7 +505,7 @@ function sendLatest() {
       changed.value = 0;
       after.value = before.value;
     }
-  }, 160);
+  }, advanced.value ? 42 : 160);
 }
 watch(fade, () => {
   // Pending requests read the latest switch state when the patch arrives.
@@ -457,15 +514,18 @@ watch(fade, () => {
   rendering.value = true;
   sendLatest();
 });
-watch(enabled, on => {
-  if (on && !selectedBlockIndices.value.includes(0)) selectedBlockIndices.value = [0];
+watch(needsPatch, on => {
+  if (on && selectedBlockIndices.value[0] !== 0) {
+    selectedBlockIndices.value = [0, ...selectedBlockIndices.value.filter(i => i !== 0)].slice(0, blockLimit);
+  }
 });
 watch([params, selectedBlockIndices, smart], () => { if (!opening.value) confirmMedium.value = false; });
-watch([params, smart, confirmMedium], () => {
+function invalidateRow() {
   const row = current.value;
   if (!row || opening.value) return;
   row.edge = undefined;
   row.quality=undefined;
+  row.candidate = undefined;
   row.params = { ...params };
   row.smart = smart.value;
   row.confirm = confirmMedium.value;
@@ -473,8 +533,10 @@ watch([params, smart, confirmMedium], () => {
   row.status = '已手动调整';
   row.message = '';
   row.valid = false;
-});
+}
 watch([params, selectedBlockIndices, smart, confirmMedium], () => {
+  // Clear the row cache before sendLatest can reuse its patch, even on the first edit.
+  invalidateRow();
   quality.value=undefined;
   edgeRequest?.abort();
   clearTimeout(edgeTimer);
@@ -501,6 +563,7 @@ async function open(draft?: FineTuneDraft) {
   error.value = '';
   sourceId = selection.id;
   scopedToRoi.value = !!selection.polygon;
+  advancedOpen.value = false;
   reset();
   boundaryBefore.value = boundaryAfter.value = null;
   changed.value = 0;
@@ -538,7 +601,7 @@ async function inspect(row: ReviewRow) {
   rendering.value = false;
   confirmMedium.value = row.confirm;
   sliderLimit.value = Math.max(60, Math.ceil(Math.abs(row.params.brightness) / 50) * 50);
-  Object.assign(params, row.params);
+  Object.assign(params, row.params, advancedValues(row.params));
   await loadDetail(++generation, () => review.read(row));
 }
 
@@ -563,7 +626,7 @@ async function restore() {
   const row = current.value!;
   if (!row.recommended) return;
   smart.value = row.recommendedSmart ?? row.smart;
-  Object.assign(params, row.recommended);
+  Object.assign(params, row.recommended, advancedValues(row.recommended));
   confirmMedium.value = false;
   await nextTick();
   row.manual = false;
@@ -677,8 +740,8 @@ async function publish(undo = false, applySelected = false) {
   error.value = '';
   const blocks = applySelected ? selectedBlockIndices.value.map(index => availableBlocks.value[index]) : undefined;
   if (blocks && (blocks.length < 2 || blocks.length > blockLimit)) return;
-  if (!undo && enabled.value && (!edge.value || applySelected !== (selectedBlockIndices.value.length > 1))) return;
-  const payload = edge.value ? { ...params, candidate: edge.value.candidate } : { ...params };
+  if (!undo && needsPatch.value && (!edge.value || applySelected !== (selectedBlockIndices.value.length > 1))) return;
+  const payload = edge.value ? { ...params, edge_compensation: !!enabled.value, candidate: edge.value.candidate } : { ...params };
   const report=props.compressionBlock&&!undo?snapshot(true):undefined;
   if(report&&blocks) {
     report.scope='已选范围';
@@ -713,7 +776,7 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
   </div>
   <Teleport to="body">
     <button v-if="adding" class="review-resume" @click="finishAdding">完成补选 · 返回批量复核</button>
-    <dialog v-if="active" ref="dialog" class="fine-dialog" :class="{ mapping: onCanvas, reviewing: current, analysis }" :aria-labelledby="titleId"
+    <dialog v-if="active" ref="dialog" class="fine-dialog" :class="{ mapping: onCanvas, reviewing: current, analysis, block: compressionBlock }" :aria-labelledby="titleId"
       @cancel.prevent="confirming ? confirming = false : onCanvas ? returnToList() : close()" @keydown.stop>
       <div v-if="onCanvas" class="review-map">
         <div v-if="overlay" class="review-layer" :style="overlay.style">
@@ -737,12 +800,17 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
       </header>
       <header v-else v-show="!onCanvas" class="fine-head">
         <h2 :id="titleId">{{ title }}</h2>
-        <span v-if="rows.length" class="review-title">{{ current ? '块 ' + current.id + ' · 高清复核' : '批量复核 · ' + rows.length + ' 块' }}</span>
+        <small v-if="compressionBlock" class="status-chip">预览 · 未写入</small>
+        <select v-if="current" aria-label="切换压缩块" :value="current.id" :disabled="rendering||opening||loading||fade" @change="changeBlock(rows.find(r=>r.id===($event.target as HTMLSelectElement).value))">
+          <option v-for="r in rows" :key="r.id" :value="r.id" :disabled="!r.before">压缩块 {{r.id}}</option>
+        </select>
+        <button v-if="compressionBlock && meta" class="outline-toggle" :aria-pressed="border" @click="border=!border">⛶ 选区轮廓</button>
+        <span v-if="listing" class="review-title">批量复核 · {{ rows.length }} 块</span>
         <button v-if="compressionBlock && (meta||listing)" class="qenter" :disabled="busy||opening||fade||tuning||confirming" @click="analysis=true;dialog?.scrollTo(0,0)">质量分析</button>
         <button type="button" aria-label="关闭" :disabled="busy || confirming" @click="close">×</button>
       </header>
       <section v-if="analysis && listing">
-        <div class="qtools">参与 {{evaluated.length}} / {{rows.length}} · 已选 {{selected.length}} · 已写入 0 · 待复核 {{rows.filter(r=>r.quality?.warnings.length||r.status==='建议复核').length}} · 参考不足 {{rows.filter(r=>r.status==='参考不足'||r.quality?.details.length===0).length}}
+        <div class="qtools">参与 {{evaluated.length}} / {{rows.length}} · 已选 {{selected.length}} · 已写入 0 · 待复核 {{rows.filter(r=>r.quality?.warnings.length||r.status==='建议复核').length}} · {{scoreSummary}}
           <select v-model="metric"><option v-for="(label,i) in labels" :value="i" :key="i">{{label}}</option></select>
           <label><input v-model="warningsOnly" type="checkbox">仅复核项</label>
         </div>
@@ -752,7 +820,7 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
           <div v-if="r.quality&&!r.pending">{{Number.isFinite(r.quality.metrics[metric].rate)?fmt(r.quality.metrics[metric].rate)+' %':'—'}}
             <progress v-if="Number.isFinite(r.quality.metrics[metric].rate)" :value="Math.abs(r.quality.metrics[metric].rate)" max="100" :style="{accentColor:r.quality.metrics[metric].rate<0?'#c65a2d':'#09644f'}"/>
           </div><span v-else>{{r.pending?'更新中':'未计算'}}</span>
-          <div>{{r.status}}<div class="fine-error">{{r.quality?.warnings[0]}}</div></div>
+          <div>{{r.status}} · {{r.pending?'更新中':compactScore(r.quality?.rating)}}<div class="fine-error">{{r.quality?.warnings[0]}}</div></div>
           <button :disabled="loading||!r.before" @click="changeBlock(r)">查看</button>
         </div>
       </section>
@@ -771,7 +839,7 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
             <span v-for="f in fields" :key="f.key">{{ f.label }}</span><span>状态</span>
           </div>
           <div v-for="r in rows" :key="r.id" class="review-grid review-row"
-            :class="{ focused: focused === r.id, outlined: outlines }" @click="focused = r.id">
+            :class="{ focused: focused === r.id, outlined: outlines }" @click="focused = r.id; if (!($event.target as Element).closest('button,input') && !loading) inspect(r)">
             <input v-model="r.selected" type="checkbox" :aria-label="'应用块 ' + r.id" :disabled="busy || r.pending || (!r.valid && !r.selected)">
             <button class="review-id" :disabled="r.pending || !r.before || busy" @click="inspect(r)">{{ r.id }}</button>
             <button v-for="(src,i) in [r.before,r.after]" :key="i" class="review-image" :disabled="r.pending || !r.before || busy"
@@ -780,9 +848,10 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
               <svg v-if="r.contour" :viewBox="r.viewBox"><path :d="r.contour" vector-effect="non-scaling-stroke"/></svg>
             </button>
             <span v-for="f in fields" :key="f.key">{{ r.manual || r.recommended ? signed(r.params[f.key]) : '—' }}</span>
-            <div :title="r.message">
+            <div :title="advancedCount(r.params) ? advancedLabel(r.params) : r.message">
               <span :key="r.status" class="review-status" :class="{ good:r.status === '推荐应用', warn:r.status === '建议复核',
-                bad:['参考不足','调参失败'].includes(r.status), pending:r.pending }">{{ r.status }}</span>
+                bad:['参考不足','调参失败'].includes(r.status), pending:r.pending }">{{ r.status }}{{ advancedCount(r.params) ? ' · 高级' : '' }}</span>
+              <button class="row-score" :class="{risk:!!r.quality?.rating.warnings.length}" :title="r.quality?.rating.warnings.join(' · ')||r.quality?.rating.reason" :disabled="r.pending||busy||!r.before" @click="inspect(r)">{{r.pending?'更新中':compactScore(r.quality?.rating)}}{{!r.pending&&r.quality?.rating.warnings.length?' ⚠':''}}</button>
               <button v-if="r.status !== '等待调参'" :disabled="loading || busy" @click="review.estimate(r)">重新估参</button>
             </div>
           </div>
@@ -819,7 +888,7 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
           <button v-if="shown?.peak" title="将剖面移至跳变最强的分段" @click="line=shown.peak.section;showLine=true;drawing=false">定位残余</button>
           <button :class="{chosen:drawing}" @click="showLine=true;drawing=!drawing">{{drawing?'点击两点或拖动':'自由绘制'}}</button>
         </div>
-        <p v-else-if="compressionBlock" class="fine-scope" role="status">
+        <p v-else-if="compressionBlock" class="fine-scope block-scope" role="status">
           当前预览整块掩码（{{ meta.region[2] }} × {{ meta.region[3] }} 原图像素），{{ fade ? '框外补偿仅供预览，关闭后才能应用框内修复。' : '仅修复掩码内的有效像素。' }}
         </p>
         <p v-else-if="scopedToRoi" class="fine-scope" role="status">
@@ -828,21 +897,15 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
         <p v-else-if="meta.mask_complete === false" class="fine-scope" role="status">
           原超分掩码超出单次微调范围，本次仅应用于轮廓内的掩码区域。
         </p>
-        <FineTuneComparison v-model:line="line" v-model:drawing="drawing" :analysis="analysis" :point="point" :show-line="showLine" :border="border" :width="meta.box[2]" :height="meta.box[3]" :before="displayPair?.[0]??before" :after="displayPair?.[1]??highlighted" :contour="outline" />
+        <FineTuneComparison :block="compressionBlock" :focus-box="previousLine?quality?.rating.risk?.box:undefined" v-model:line="line" v-model:drawing="drawing" :analysis="analysis" :point="point" :show-line="showLine" :border="border" :width="meta.box[2]" :height="meta.box[3]" :before="displayPair?.[0]??before" :after="displayPair?.[1]??highlighted" :contour="outline" />
+        <LiveScore v-if="compressionBlock" :key="current?.id??meta.revision" v-model:expanded="scoreExpanded"
+          :score="quality?.rating" :pending="rendering" :located="!!previousLine" @locate="locateRisk"
+          :unavailable="fade?'框外渐弱仅预览，关闭后评分':error?'候选不可用':''"/>
         <div v-if="analysis" class="qsliders">
           <label v-for="f in fields" :key="f.key">{{f.label}} <b>{{signed(params[f.key])}} {{f.unit}}</b>
             <input v-model.number="params[f.key]" type="range" :min="bound(f.key)[0]" :max="bound(f.key)[1]">
           </label>
           <button :disabled="!(current?.recommended??recommendation)" @click="current?restore():Object.assign(params,recommendation)">↺ 恢复推荐</button>
-        </div>
-        <QualityCharts v-if="analysis&&shown&&!rendering&&!invalid&&!error" v-model:point="point" :q="shown"/>
-        <p v-else-if="analysis && rendering">更新中…</p>
-        <div v-if="analysis&&shown" class="qtools">
-          显示拉伸
-          <label v-for="(value,i) in [shown.meta.black,shown.meta.white]" :key="i">{{i?'白场':'黑场'}}
-            <input type="number" style="width:80px" :value="value" @change="changeStretch(i,$event)">
-          </label>
-          <button @click="stretch=undefined">自动拉伸</button>
         </div>
         <fieldset v-show="!analysis" class="fine-parameters" :disabled="busy || tuning" aria-label="微调参数">
           <div v-for="field in fields" :key="field.key" class="fine-param">
@@ -859,9 +922,45 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
           </div>
           <div class="fine-reset">
             <button v-if="meta.undo_available && !current" type="button" @click="publish(true)">撤销微调</button>
-            <button type="button" @click="reset">重置</button>
+            <button v-if="compressionBlock && !current && recommendation" type="button" @click="Object.assign(params, recommendation)">恢复推荐</button>
+            <button type="button" @click="reset">{{ compressionBlock ? '重置全部' : '重置' }}</button>
           </div>
         </fieldset>
+        <fieldset v-if="compressionBlock" class="fine-parameters advanced" :disabled="busy || tuning">
+          <div class="advanced-head">
+            <button type="button" :aria-expanded="advancedOpen" @click="advancedOpen = !advancedOpen">
+              高级调整 <span v-if="advanced && !advancedOpen">· 已调整 {{ advancedCount(params) }} 项</span>
+              {{ advancedOpen ? '⌃' : '⌄' }}
+            </button>
+            <button v-if="advancedOpen" type="button" @click="resetAdvanced">重置高级调整</button>
+          </div>
+          <div class="advanced-body" :class="{expanded: advancedOpen}" :inert="!advancedOpen">
+            <div>
+              <div v-for="f in extras" :key="f.key" class="fine-param">
+                <label :for="'fine-' + f.key" :title="f.hint">{{ f.label }} ⓘ</label>
+                <input :id="'fine-' + f.key" type="range" :min="f.min" :max="f.max" :step="f.step"
+                  :value="params[f.key] ?? f.initial"
+                  :style="{ '--filled': 100 * ((params[f.key] ?? f.initial) - f.min) / (f.max - f.min) + '%' }"
+                  @input="params[f.key] = ($event.target as HTMLInputElement).valueAsNumber">
+                <label class="fine-value">
+                  <input :aria-label="f.label + '精确值'" inputmode="decimal" :value="exactText(f)"
+                    @blur="commitExtra(f, $event)" @keydown.enter.prevent="($event.target as HTMLInputElement).blur()">
+                  <span v-if="f.key !== 'gamma'">%</span>
+                </label>
+                <button type="button" :title="'恢复' + f.label" @click="params[f.key] = f.initial">↺</button>
+              </div>
+            </div>
+          </div>
+        </fieldset>
+        <QualityCharts v-if="analysis&&shown&&!rendering&&!invalid&&!error" v-model:point="point" :q="shown"/>
+        <p v-else-if="analysis && rendering">更新中…</p>
+        <div v-if="analysis&&shown" class="qtools">
+          显示拉伸
+          <label v-for="(value,i) in [shown.meta.black,shown.meta.white]" :key="i">{{i?'白场':'黑场'}}
+            <input type="number" style="width:80px" :value="value" @change="changeStretch(i,$event)">
+          </label>
+          <button @click="stretch=undefined">自动拉伸</button>
+        </div>
         <div v-if="meta.rectangle" class="fine-edge">
           <label><input v-model="smart" type="checkbox" :disabled="fade || busy || tuning">智能边缘补偿</label>
           <button type="button" v-show="!analysis" class="fine-fade" role="switch" :aria-checked="fade" @click="fade = !fade"
@@ -871,7 +970,7 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
           </button>
           <span v-if="fade && !rendering && !error" role="status">仅预览 · 框外改动 {{ exterior }} px</span>
           <span v-if="enabled && rendering">正在预览…</span>
-          <span v-else-if="edge" @mouseenter="hoverEdges = true" @mouseleave="hoverEdges = false"
+          <span v-else-if="edge && enabled" @mouseenter="hoverEdges = true" @mouseleave="hoverEdges = false"
             title="悬停查看当前块。青色为自动恢复，橙色为待确认区域">
             {{ totals.partial ? '部分检测不可用，保留调参结果' : current ? '当前块' : '选中块合计' }} · 参考可用 {{ totals.valid }}%
             · 窄带 {{ totals.bands }} 条 · 建议 {{ totals.high + totals.medium }} px
@@ -885,7 +984,7 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
           <div>
             <label v-for="(block, index) in availableBlocks" :key="index">
               <input v-model="selectedBlockIndices" :value="index" type="checkbox"
-                :disabled="fade || busy || (enabled && index === 0) || (!selectedBlockIndices.includes(index) && selectedBlockIndices.length >= blockLimit)">
+                :disabled="fade || busy || (needsPatch && index === 0) || (!selectedBlockIndices.includes(index) && selectedBlockIndices.length >= blockLimit)">
               {{ index === 0 ? '当前块' : `块 ${index + 1}` }}（原图 {{ block.center.join(', ') }}）
             </label>
           </div>
@@ -908,7 +1007,7 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
         <button v-if="compressionBlock && meta && !opening" type="button"
           :disabled="fade || busy || tuning || rendering || invalid || !changed || selectedBlockIndices.length < 2"
           @click="publish(false, true)">应用到所有选中块</button>
-        <button type="button" class="fine-apply" :disabled="fade || !meta || (enabled && selectedBlockIndices.length > 1) || busy || tuning || rendering || invalid || !changed" @click="publish()">
+        <button type="button" class="fine-apply" :disabled="fade || !meta || (needsPatch && selectedBlockIndices.length > 1) || busy || tuning || rendering || invalid || !changed" @click="publish()">
           {{ refreshing ? '正在刷新影像…' : busy ? '正在校验并写入…' : '应用本次微调' }}
         </button>
         </template>
@@ -987,6 +1086,20 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
 .fine-footer .fine-auto:hover:not(:disabled){background:var(--tb-primary-hover);transform:translateY(-1px);box-shadow:0 7px 15px color-mix(in srgb,var(--tb-primary) 22%,transparent),0 3px 0 var(--tb-primary-hover),inset 0 1px 0 #ffffff35}
 .fine-footer .fine-auto:active:not(:disabled){transform:translateY(1px) scale(.975);box-shadow:0 2px 5px color-mix(in srgb,var(--tb-primary) 16%,transparent),0 1px 0 var(--tb-primary-hover),inset 0 2px 4px color-mix(in srgb,var(--nav-bg) 44%,transparent);transition-duration:var(--motion-sr-press,100ms)}
 .fine-auto-status{color:var(--tb-muted);font-size:12px}
+.block:not(.analysis) :deep(.fine-images){height:clamp(200px,calc(100vh - 626px),460px)}
+@media(min-width:1050px){
+  .advanced-body>div{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px}
+  .advanced .advanced-body .fine-param{grid-template-columns:84px minmax(0,1fr) 68px 17px;gap:7px;font-size:13px}
+}
+.fine-parameters.advanced{border-top:1px solid var(--tb-border);margin-top:6px;gap:0}
+.advanced-head{display:flex;justify-content:space-between}
+.advanced button{background:transparent;border:0;color:var(--tb-primary);font:inherit;font-size:13px;font-weight:650;cursor:pointer;padding:5px 0}
+.advanced-body{display:grid;grid-template-rows:0fr;transition:grid-template-rows 230ms cubic-bezier(.22,1,.36,1)}
+.advanced-body.expanded{grid-template-rows:1fr}
+.advanced-body>div{overflow:hidden}
+.advanced .fine-param{grid-template-columns:97px minmax(0,1fr) 80px 20px;min-height:34px}
+.advanced .fine-value input{text-align:center}
+.advanced label[title]{cursor:help}
 .fine-parameters{min-width:0;margin:0;padding:0 8px;border:0;display:grid;gap:6px}
 .fine-param{display:grid;grid-template-columns:78px minmax(0,1fr) 91px;gap:13px;align-items:center;min-height:30px;font-size:14px;font-weight:650}
 .fine-param input[type=range]{appearance:none;margin:0;width:100%;height:6px;border-radius:9px;border:0;background:linear-gradient(to right,var(--tb-primary) 0 var(--filled),var(--tb-border) var(--filled) 100%);cursor:pointer}
@@ -1024,4 +1137,31 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
 .qsliders label{flex:1;min-width:110px}.qsliders b{float:right;color:#09644f}.qsliders input{display:block;width:100%}
 .qrow{display:grid;grid-template-columns:45px 1fr 1fr 15% 19% 65px;gap:10px;align-items:center;padding:10px 0;border-bottom:1px solid #dce8e3}
 .qrow img,.qrow progress{width:100%;border-radius:8px}
+.fine-dialog.block:not(.mapping){background:white;color:#18332e;--tb-primary:#09644f;--tb-border:#dde8e2;--tb-fg:#18332e;--tb-muted:#61756f;--tb-active-bg:#eff9f4;--surface:white;color-scheme:light}
+.block .fine-head{margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid #dde8e2;gap:10px;flex-wrap:wrap}
+.block .fine-head h2{font-size:20px;border-left:4px solid #09644f;padding-left:10px;line-height:22px}
+.status-chip{background:#eff9f4;color:#09644f;padding:5px 9px;border-radius:7px;margin-right:auto}
+.fine-head .outline-toggle,.fine-head select{background:white;border:1px solid #dde8e2;border-radius:9px;margin:0;color:#09644f;font:inherit;font-size:14px;padding:8px 12px}
+.fine-head .outline-toggle[aria-pressed=true]{background:#eff9f4}
+.block .fine-head .qenter{margin-left:0}
+.block .block-scope{margin:0 0 5px;font-size:12px}
+@media(max-height:950px) and (min-width:940px){.block .block-scope{position:absolute;clip-path:inset(50%);pointer-events:none}}
+.block :deep(.fine-view-tools){margin:6px 0}
+.review-row .row-score.risk{color:#a84612}
+.review-row .row-score{display:block;margin:2px auto;color:#09644f;font-size:12px;font-variant-numeric:tabular-nums}
+@media(min-width:940px){
+  .block .fine-parameters:not(.advanced){grid-template-columns:repeat(3,minmax(0,1fr));column-gap:26px;row-gap:0}
+  .block .fine-parameters:not(.advanced) .fine-param{grid-template-columns:1fr 90px;gap:6px;font-size:13px}
+  .block .fine-parameters:not(.advanced) input[type=range]{grid-column:1/-1;grid-row:2;margin:4px 0}
+  .block .fine-parameters:not(.advanced) .fine-value{font-size:14px;min-height:23px}
+  .block .fine-reset{grid-column:1/-1;margin-top:3px}
+}
+@media(max-height:805px) and (min-width:940px){
+  .fine-dialog.block:not(.analysis,.mapping){padding:11px 18px}
+  .block .fine-head{padding-bottom:6px;margin-bottom:6px}
+  .block .fine-footer{margin-top:6px;padding-top:6px}
+  .block .fine-edge{margin-top:4px}
+  .block .fine-parameters.advanced{margin-top:0}
+  .block .fine-footer button{padding:6px 9px}
+}
 </style>

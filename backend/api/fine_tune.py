@@ -9,7 +9,7 @@ import threading
 import time
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt
+from pydantic import Field, StrictFloat, field_validator, BaseModel, ConfigDict, StrictBool, StrictInt
 
 from SR_code.variants import repair_sr
 from backend.api.paths import scene_id_abs
@@ -49,7 +49,19 @@ class QualityCheck(SessionRequest):
     candidates: list[str]
 
 
-class ApplyRequest(SessionRequest):
+class Advanced(BaseModel):
+    gamma: StrictFloat = Field(1., ge=.5, le=2.)
+    midTexture: StrictInt = Field(0, ge=-100, le=100)
+    denoise: StrictInt = Field(0, ge=0, le=100)
+
+    @field_validator('gamma')
+    @classmethod
+    def hundredths(cls, value):
+        return round(value, 2)
+
+
+class ApplyRequest(SessionRequest, Advanced):
+    edge_compensation: StrictBool = True
     brightness: StrictInt
     sharpness: StrictInt
     contrast: StrictInt
@@ -66,7 +78,7 @@ class ApplyBlocksRequest(ApplyRequest):
     blocks: list[BlockSelection]
 
 
-class BlockAdjustment(BlockSelection):
+class BlockAdjustment(BlockSelection, Advanced):
     block_id: str
     brightness: StrictInt
     sharpness: StrictInt
@@ -96,6 +108,7 @@ def fine_tune_router(resolve):
     router = APIRouter(prefix='/api/fine-tune')
     sessions = {}
     candidates = {}
+    active_cache = {}
     windows = {}
     latest = {}
 
@@ -244,7 +257,11 @@ def fine_tune_router(resolve):
         if not (-upper <= req.brightness <= upper
                 and -100 <= req.sharpness <= 100 and -100 <= req.contrast <= 100):
             raise ValueError('微调参数超出范围')
-        return dict(brightness=req.brightness, sharpness=req.sharpness, contrast=req.contrast)
+        params = dict(brightness=req.brightness, sharpness=req.sharpness, contrast=req.contrast)
+        if not isinstance(req, AutoRequest) and (req.gamma != 1 or req.midTexture or req.denoise):
+            params.update(gamma=req.gamma, midTexture=req.midTexture, denoise=req.denoise,
+                          edge_compensation=req.edge_compensation)
+        return params
 
     def block_session(req):
         _, binding, center, polygon, upper = get_session(req.token)
@@ -265,6 +282,7 @@ def fine_tune_router(resolve):
         return sample
 
     def edge(req):
+        started = time.perf_counter()
         binding, center, polygon, upper = block_session(req)
         slot = req.token, tuple(polygon or ())
         key = secrets.token_urlsafe(18)
@@ -291,7 +309,14 @@ def fine_tune_router(resolve):
             return pixels, flags, meta
 
         tune.assert_binding(binding)
-        patches, changed, reports = tune.edge_preview(binding, blocks, params, req.confirm, snapshot)
+        cache = None
+        if 'gamma' in params:
+            with guard:
+                if slot not in active_cache:
+                    active_cache.clear()
+                    active_cache[slot] = {}
+                cache = active_cache[slot]
+        patches, changed, reports = tune.edge_preview(binding, blocks, params, req.confirm, snapshot, cache)
         size = sum(data.nbytes for _, data in patches)
         with guard:
             if latest.get(slot) != key:
@@ -303,8 +328,10 @@ def fine_tune_router(resolve):
                 candidates[slot] = size, key, params, blocks, patches, changed
         info = json.dumps(dict(candidate=key, reports=reports, changed=changed)).encode()
         info += b' ' * (-len(info) % 4)
-        return Response(struct.pack('<I', len(info)) + info + patches[0][1].astype('<u2', copy=False).tobytes(),
-                        media_type='application/octet-stream', headers={'Cache-Control': 'no-store'})
+        body = struct.pack('<I', len(info)) + info + patches[0][1].astype('<u2', copy=False).tobytes()
+        elapsed = (time.perf_counter() - started) * 1000
+        return Response(body, media_type='application/octet-stream',
+                        headers={'Cache-Control': 'no-store', 'Server-Timing': f'preview;dur={elapsed:.2f}'})
 
     def check_quality(req):
         _, binding, *_ = get_session(req.token)
@@ -338,7 +365,7 @@ def fine_tune_router(resolve):
         for block in req.blocks:
             params = parameters(block, upper)
             patch = None
-            if block.edge_compensation:
+            if block.edge_compensation or 'gamma' in params:
                 slot = req.token, tuple(block.polygon)
                 with guard:
                     cached = candidates.get(slot)
@@ -356,6 +383,8 @@ def fine_tune_router(resolve):
     def submit(store, req, undo):
         _, binding, center, polygon, upper = get_session(req.token)
         params = parameters(req, upper) if isinstance(req, ApplyRequest) else None
+        if params and 'gamma' in params and (not binding.polygon_only or not req.candidate):
+            raise ValueError('高级调整需要当前压缩块的准确预览')
         blocks = None
         if isinstance(req, ApplyBlocksRequest):
             blocks = [(block.center, block.polygon) for block in req.blocks]

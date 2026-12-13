@@ -64,6 +64,17 @@ def fixture(root):
                 core = pixels[96:192, 96:672]
                 core[:] = np.rint(core.mean() + 1.2*(core-core.mean()))
             pan_band.WriteArray(pixels, 2560 + 768*(i % 4), 3520 + 288*(i // 4))
+    if '--score' in sys.argv:
+        y, x = np.indices((288, 768))
+        for i in range(3):
+            waves = 9*np.sin(.49*x+.21*y)+6*np.cos(.85*x-.37*y)+3*np.cos(.12*x+.02*y)
+            pixels = np.rint(1000+waves+rng.normal(0, 3, x.shape)).astype('uint16')
+            if i == 2:
+                pixels[x > 340 + y*.25] += 170
+            pixels[96:192,96:672] += 55
+            if i == 1:
+                pixels[190:192,160:240] -= 55
+            pan_band.WriteArray(pixels, 2560+768*i, 3520)
     if '--block' in sys.argv:
         from scripts.bench_block_tuning import scene as stripe
         sample, _ = stripe(240)

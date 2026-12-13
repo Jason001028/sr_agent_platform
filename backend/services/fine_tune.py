@@ -19,7 +19,7 @@ from SR_code.variants import repair_sr
 from backend.services.edge_compensation import compensate
 from SR_code.variants.repair_samples import VALID, MASK, SELECTED, FineTuneConflict, array, sharpen_detail
 from backend.pathguard import ensure_allowed, is_preview_only
-from backend.services import scene_search
+from backend.services import block_advanced, scene_search
 from backend.services.mask import rasterize_polygons
 from backend.services.preview_jpg import source_revision
 from backend.services.raster_window import _gdal, _raster_io
@@ -374,10 +374,13 @@ def frozen_window(binding, center, polygon):
     }
 
 
-def adjust(pixels, flags, meta, params, *, check_nodata=True, preclip=None):
+def adjust(pixels, flags, meta, params, *, check_nodata=True, preclip=None, cache=None):
     target = (flags & SELECTED) != 0
-    original = pixels[target]
-    detail = sharpen_detail(pixels, flags, target) if params['sharpness'] else None
+    if block_advanced.active(params):
+        original, detail = block_advanced.transform(pixels, target, params, cache)
+    else:
+        original = pixels[target]
+        detail = sharpen_detail(pixels, flags, target) if params['sharpness'] else None
 
     def capture(values):
         preclip[target] = values
@@ -578,7 +581,7 @@ def prepare_block_patches(binding, blocks, params, *, independent=None):
     return patches, changed
 
 
-def edge_preview(binding, blocks, params, confirm, snapshot):
+def edge_preview(binding, blocks, params, confirm, snapshot, cache=None):
     if not binding.polygon_only or not 1 <= len(blocks) <= 16:
         raise ValueError('请选择 1–16 个压缩块')
     patches, reports, changed = [], [], 0
@@ -593,9 +596,12 @@ def edge_preview(binding, blocks, params, confirm, snapshot):
             raise ValueError('选中块的修复窗口重叠，请分批应用')
         ox, oy = meta['box'][:2]
         core = np.s_[y-oy:y-oy+h, x-ox:x-ox+w]
-        preclip = pixels.astype(np.float32) if meta['rectangle'] else None
-        first = adjust(pixels, flags, meta, params, check_nodata=False, preclip=preclip)
-        if meta['rectangle']:
+        advanced = block_advanced.active(params)
+        smart = params.get('edge_compensation', True)
+        preclip = pixels.astype(float if advanced else np.float32) if advanced or meta['rectangle'] else None
+        first = adjust(pixels, flags, meta, params, check_nodata=False, preclip=preclip,
+                       cache=cache if len(blocks) == 1 and w*h <= 1024**2 else None)
+        if smart and meta['rectangle']:
             # Other selected blocks cannot supply independent background samples.
             if len(blocks) > 1:
                 flags = flags.copy()
@@ -603,10 +609,15 @@ def edge_preview(binding, blocks, params, confirm, snapshot):
                 if other != polygon:
                     flags[polygon_pixels(meta['box'], other)] &= np.uint8(255-VALID)
             final, report = compensate(pixels, first, flags, meta, confirm, preclip=preclip)
-            del preclip
         else:
             final = first
             report = dict(bands=[], references={}, high=[], medium=[], restored=0, skipped=True)
+        if advanced:
+            rounded = np.rint(preclip[core])
+            clipped = ((rounded < 0) & (final[core] == 0)) | ((rounded > meta['upper']) & (final[core] == meta['upper']))
+            report['clipped'] = int(np.count_nonzero(clipped & (final[core] != pixels[core])))
+            report['disabled'] = not smart
+        del preclip
         report['invalid'] = bool(meta['nodata'] is not None and
                                  np.any(final[flags & SELECTED != 0] == meta['nodata']))
         changed += int(np.count_nonzero(final != pixels))

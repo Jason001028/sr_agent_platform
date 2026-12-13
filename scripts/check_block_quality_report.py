@@ -1,9 +1,11 @@
 """Cross-check paired downloads produced by .e2e/quality.js. No Office dependency."""
+import sys
 from pathlib import Path
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
-ROOT = Path(__file__).resolve().parents[1] / 'docs/planning/block-quality'
+ROOT = Path(__file__).resolve().parents[1] / 'docs/planning' / (
+    'block-score' if '--score-report' in sys.argv else 'block-advanced' if '--advanced' in sys.argv else 'block-quality')
 W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
 
 

@@ -803,3 +803,59 @@ def test_independent_block_suggestions_candidates_transaction_and_undo(pan_scene
         assert post('undo', token=response.json()['token']).status_code == 200
         with tune.raster(pan) as ds:
             np.testing.assert_array_equal(ds.ReadAsArray(), original)
+
+
+@pytest.mark.parametrize('count', [1, 6, 16])
+def test_advanced_candidates(pan_scene, count):
+    pan, _, original, _, _, store = pan_scene
+    blocks = []
+    for i in range(count):
+        x, y = 600+320*(i%4), 600+160*(i//4)
+        blocks.append(dict(center=[x,y], polygon=[[x,y],[x+199,y],[x+199,y+95],[x,y+95]]))
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.heavy_work = HeavyWork()
+        app.state.store = store
+        try:
+            yield
+        finally:
+            await app.state.heavy_work.close()
+
+    app = FastAPI(lifespan=lifespan)
+    app.include_router(fine_tune.fine_tune_router(lambda _: pan))
+
+    def post(action, **body):
+        return client.post('/api/fine-tune/'+action, json=body)
+
+    def unpack(response):
+        assert response.status_code == 200, response.content[:120]
+        end = 4 + int.from_bytes(response.content[:4], 'little')
+        return json.loads(response.content[4:end]), response.content[end:]
+
+    with TestClient(app) as client:
+        source = dict(scene_id='pan', revision=source_revision(pan), compression_block=True)
+        meta, _ = unpack(post('open', **source, **blocks[0]))
+        token = meta['token']
+        expected = original.copy()
+        selected = []
+        for i, block in enumerate(blocks):
+            p = dict(brightness=3+i, sharpness=5, contrast=2, gamma=1.13,
+                     midTexture=65-i, denoise=40+i, edge_compensation=bool(i%2))
+            info, raw = unpack(post('edge-preview', token=token, block=block, **p))
+            x, y = block['center']
+            expected[y:y+96, x:x+200] = np.frombuffer(raw, '<u2').reshape(96, 200)
+            selected.append(dict(**block, **p, block_id=str(i), candidate=info['candidate']))
+        if count == 1:
+            for delta in [dict(gamma=1.12), dict(midTexture=1), dict(denoise=2), dict(edge_compensation=True)]:
+                assert post('apply', token=token, **dict(p, candidate=info['candidate'], **delta)).status_code == 409
+            assert post('apply', token=token, **p).status_code == 422
+            response = post('apply', token=token, candidate=info['candidate'], **p)
+        else:
+            assert post('apply-blocks', token=token, blocks=[dict(selected[0], gamma=1.2)]).status_code == 409
+            response = post('apply-blocks', token=token, blocks=selected)
+        assert response.status_code == 200, response.text
+        with tune.raster(pan) as ds:
+            np.testing.assert_array_equal(ds.ReadAsArray(), expected)
+        assert post('undo', token=response.json()['token']).status_code == 200
+        with tune.raster(pan) as ds:
+            np.testing.assert_array_equal(ds.ReadAsArray(), original)

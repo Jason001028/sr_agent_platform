@@ -2,7 +2,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 module.exports = async (page) => {
-  const dir = path.resolve('docs/planning/block-quality');
+  const advanced = process.argv.includes('--advanced');
+  const dir = path.resolve(process.argv.includes('--score-report') ? 'docs/planning/block-score' : advanced ? 'docs/planning/block-advanced' : 'docs/planning/block-quality');
   fs.mkdirSync(dir, { recursive: true });
   const cdp = await page.createCDPSession();
   await cdp.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: dir });
@@ -30,6 +31,8 @@ module.exports = async (page) => {
             window.qualityTiming = {
               end: performance.now(),
               ms: e.data.quality.ms,
+              rating: e.data.quality.rating,
+              fingerprint: e.data.quality.fingerprint,
               params: e.data.quality.params,
             };
         });
@@ -51,6 +54,163 @@ module.exports = async (page) => {
   const auto = '[data-e2e="fine-auto-tune"]:enabled';
   await click(auto);
   await page.waitForSelector(auto);
+  async function refine() {
+    if (count > 1) {
+      await snap('review' + count, 1920, 1080);
+      await click('.review-row .review-id');
+    }
+    await click('.advanced-head button');
+    await delay(280);
+    await page.$eval('.advanced .fine-value input', e => {
+      e.focus(); e.value = '1.08'; e.blur();
+    });
+    await page.evaluate(() => {
+      for (const [id, v] of [['midTexture', 42], ['denoise', 35], ['sharpness', 8], ['contrast', 3]]) {
+        const el = document.querySelector('#fine-' + id);
+        el.value = v;
+        el.dispatchEvent(new Event('input'));
+      }
+    });
+    await page.waitForFunction(() => window.qualityTiming?.params.denoise === 35 &&
+      window.qualityTiming.params.gamma === 1.08);
+    if (count === 1) {
+      const heap = [];
+      for (let i = 0; i <= 30; i++) {
+        if (i % 10 === 0) {
+          await cdp.send('HeapProfiler.collectGarbage');
+          heap.push((await page.metrics()).JSHeapUsedSize);
+        }
+        if (i === 30) break;
+        await page.evaluate(async () => {
+          const button = document.querySelector('.advanced-head button');
+          button.click();
+          await new Promise(requestAnimationFrame);
+          button.click();
+          await new Promise(requestAnimationFrame);
+        });
+      }
+      fs.writeFileSync(path.join(dir, 'heap.json'), JSON.stringify(heap));
+      await click('[data-e2e="fine-auto-tune"]:enabled');
+      await page.waitForSelector('[data-e2e="fine-auto-tune"]:enabled');
+      assert.equal(await page.$eval('#fine-midTexture', e => e.value), '42');
+      await click('.advanced-body .fine-param button');
+      assert.equal(await page.$eval('#fine-gamma', e => e.value), '1');
+      await click('.advanced-head button:nth-child(2)');
+      assert.equal(await page.$eval('#fine-midTexture', e => e.value), '0');
+      await click('.qenter:enabled');
+      await click('.qsliders button:enabled');
+      await page.waitForFunction(() => document.querySelector('#fine-gamma').value === '1.08');
+      await click('.qreturn');
+    }
+    await snap('expanded' + count, 1366, 768);
+    assert.equal(await page.$$eval('.live-score .item',els=>els.length),6);
+    await click('.advanced-head button');
+    await snap('collapsed' + count, 1600, 900);
+    if (count > 1) await click('.fine-dialog > .fine-footer .fine-apply:enabled');
+  }
+  if (process.argv.includes('--drag-score')) {
+    await refine();
+    const result = await page.evaluate(async () => {
+      const list=[];
+      const slider=document.querySelector('#fine-brightness');
+      const frame=()=>new Promise(requestAnimationFrame);
+      for(let n=0;n<20;n++){
+        const initial=performance.now();
+        let last;
+        for(let j=0;j<12;j++){
+          slider.value=String(n+j-50);
+          window.qualityTiming=null;
+          last=performance.now();
+          slider.dispatchEvent(new Event('input'));
+          await new Promise(r=>setTimeout(r,8));
+          if(document.querySelector('.main.track')) throw Error('pending score visible');
+        }
+        while(!window.qualityTiming && performance.now()-last<2000) await frame();
+        await frame();
+        const q=window.qualityTiming;
+        if(q.params.brightness!==n-39 || q.rating.version!=='LC-1.0') throw Error('wrong score');
+        list.push({burst:last-initial,release:performance.now()-last,score:q.rating.ms,worker:q.ms});
+      }
+      return list;
+    });
+    fs.writeFileSync(path.join(dir,'drag.json'),JSON.stringify(result));
+    return;
+  }
+  if (advanced && process.argv.includes('--latency') && count === 1) {
+    await click('.fine-reset button:last-child');
+    await click('.advanced-head button');
+    await delay(350);
+    const samples = await page.evaluate(async () => {
+      const rows = [];
+      const frame = () => new Promise(requestAnimationFrame);
+      for (const key of ['gamma','midTexture','denoise','six']) {
+        for (let i=0; i<20; i++) {
+          const params = { gamma: 1, midTexture: 0, denoise: 0, brightness: 0, sharpness: 0, contrast: 0 };
+          if (key === 'six') Object.assign(params, { gamma: 1.08, midTexture: 42, denoise: i+30,
+            brightness: -50, sharpness: 8, contrast: 3 });
+          else params[key] = key === 'gamma' ? (110 + i)/100 : i+30;
+          window.qualityTiming = null;
+          const start = performance.now();
+          for (const [k,v] of Object.entries(params)) {
+            const el = document.querySelector('#fine-' + k);
+            el.value = v;
+            el.dispatchEvent(new Event('input'));
+          }
+          while (!window.qualityTiming && performance.now()-start < 3000) await frame();
+          await frame();
+          const timing = window.qualityTiming;
+          if (!timing || Object.entries(params).some(([k,v]) => timing.params[k] !== v)) throw Error('wrong preview');
+          rows.push({ key, i, total: performance.now()-start, worker: timing.ms });
+        }
+      }
+      return rows;
+    });
+    fs.writeFileSync(path.join(dir, 'latency.json'), JSON.stringify(samples));
+    return;
+  }
+  if (advanced && process.argv.includes('--commit-all')) {
+    for (let i = 0; i < count; i++) {
+      if (count > 1) await click('.review-row:nth-child(' + (i + 2) + ') .review-id');
+      await page.waitForSelector('#fine-brightness');
+      if (i === 0) await click('.advanced-head button');
+      if (i % 2) await click('.fine-edge input');
+      await page.evaluate(index => {
+        for (const [key, value] of [['gamma', 1.08], ['midTexture', 40 + index], ['denoise', 35]]) {
+          const el = document.querySelector('#fine-' + key);
+          el.value = value;
+          el.dispatchEvent(new Event('input'));
+        }
+      }, i);
+      await page.waitForFunction(n => window.qualityTiming?.params.midTexture === n, {}, 40 + i);
+      if (count > 1) await click('.fine-dialog > .fine-footer .fine-apply:enabled');
+    }
+    if (count > 1) {
+      await click('.review-tools button:enabled');
+      await click('.review > .fine-footer .fine-apply:enabled');
+    }
+    await snap('commit' + count, 1600, 900);
+    const saved = page.waitForResponse(r => r.url().endsWith(count > 1 ? '/apply-blocks' : '/apply'));
+    await click(count > 1 ? '.review-confirm .fine-apply' : '.fine-apply:enabled');
+    const result = await saved;
+    const body = JSON.parse(result.request().postData());
+    const items = body.blocks ?? [body];
+    assert.equal(items.length, count);
+    items.forEach((b, i) => {
+      assert.equal(b.midTexture, 40 + i);
+      assert.ok(b.candidate);
+      assert.equal(b.edge_compensation, i % 2 === 0);
+    });
+    assert.equal(result.status(), 200, await result.text());
+    await page.waitForSelector('.fine-dialog', { hidden: true });
+    await click('[data-e2e="compression-block-repair"]:enabled');
+    await page.waitForSelector(auto);
+    const undo = page.waitForResponse(r => r.url().endsWith('/undo'));
+    await click(count > 1 ? '.review > .fine-footer button:first-of-type' : '.fine-reset button:first-of-type');
+    assert.equal((await undo).status(), 200);
+    console.log(count, 'apply and undo passed');
+    return;
+  }
+  if (advanced) await refine();
   await click('.qenter:enabled');
   if (count > 1) {
     await snap('batch' + count, 1920, 1080);
@@ -95,6 +255,8 @@ module.exports = async (page) => {
   if (count !== 6) return;
   assert.equal(await page.evaluate(() => window.qualityTiming.params.brightness), 20);
   const same = await metrics();
+  const identity=()=>page.evaluate(()=>[window.qualityTiming.fingerprint,window.qualityTiming.rating.after]);
+  const frozen=await identity();
   await page.$eval('.qtools input[type=number]', (e) => {
     e.value = '870';
     e.dispatchEvent(new Event('change'));
@@ -143,6 +305,7 @@ module.exports = async (page) => {
   await delay(300);
   assert.equal(await page.evaluate(() => window.qualityTiming.params.brightness), 20);
   assert.equal(same, await metrics());
+  assert.deepEqual(await identity(),frozen);
   if (process.env.BENCH) {
     const samples = await page.evaluate(async () => {
       const result = [];
@@ -162,10 +325,12 @@ module.exports = async (page) => {
           .filter((e) => e.name.endsWith('edge-preview'))
           .at(-1);
         const now = performance.now();
-        result.push([ms, req.duration, now - end, now - start]);
+        result.push([ms, req.duration, now - end, now - start,
+          req.serverTiming[0]?.duration ?? 0, req.responseEnd - req.responseStart]);
       }
       return result;
     });
+    if (advanced) fs.writeFileSync(path.join(dir, 'browser.json'), JSON.stringify(samples));
     console.log(
       'P50/P95',
       JSON.stringify(
@@ -203,7 +368,11 @@ module.exports = async (page) => {
     }
     throw Error(await page.$eval('.exports', (e) => e.innerText));
   };
+  const [hash,score]=await identity();
   await save('preview', false);
+  const reportText=fs.readFileSync(path.join(dir,'preview.txt'),'utf8');
+  assert.ok(reportText.includes('LC-1.0') && reportText.includes(hash));
+  if(score!==null) assert.ok(reportText.includes('当前 '+score+' 分'));
   const rows = fs.readFileSync(path.join(dir, 'preview.txt'), 'utf8').split(/\r?\n/);
   const metricsText = await metrics();
   for (const name of ['亮度偏差', '边界跳变', '对比度偏差', '纹理偏差']) {
@@ -237,7 +406,7 @@ module.exports = async (page) => {
   assert.match(await page.$eval('.analysis details summary',e=>e.innerText),/补偿\s*关闭/);
   await click('.fine-edge input');
   await page.waitForSelector('.metrics');
-  await click('.qsliders button');
+  if (!advanced) await click('.qsliders button');
   await page.waitForSelector('.metrics');
   await click('.tabs button:nth-child(2):enabled');
   await click('.qreturn');
@@ -264,11 +433,16 @@ module.exports = async (page) => {
   await click('[data-e2e="compression-block-repair"]:enabled');
   await click(auto);
   await page.waitForSelector(auto);
+  if (advanced) {
+    await refine();
+    await page.$eval('.review-row input', e => { if (!e.checked) e.click(); });
+  }
   await click('.review > .fine-footer .fine-apply:enabled');
   await click('.review-confirm .fine-apply');
   await page.waitForSelector('.fine-dialog', { hidden: true, timeout: 12000 });
   await save('formal', false);
   await save('formal', true);
+  if (advanced) assert.match(fs.readFileSync(path.join(dir, 'formal.txt'), 'utf8'), /Gamma 1.08.*中频纹理 \+42%.*噪声抑制 \+35%/);
   await click('[data-e2e="compression-block-repair"]:enabled');
   await page.waitForSelector(auto);
   await click('.review > .fine-footer button:first-of-type');

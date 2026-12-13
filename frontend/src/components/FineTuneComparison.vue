@@ -6,7 +6,7 @@ import type { Line } from '../lib/blockQuality';
 const line=defineModel<Line>('line');
 const drawing=defineModel<boolean>('drawing');
 const props = defineProps<{
-  analysis?:boolean; showLine?:boolean; point?:{x:number;y:number}; border?:boolean;
+  block?:boolean; focusBox?:Line; analysis?:boolean; showLine?:boolean; point?:{x:number;y:number}; border?:boolean;
   width: number; height: number; before: Uint8ClampedArray | null; after: Uint8ClampedArray | null; contour: string;
 }>();
 const layout = ref<'pair' | 'split'>('pair');
@@ -52,6 +52,16 @@ function draw(index: number, rgba: Uint8ClampedArray | null) {
 }
 watch(() => props.before, async () => { await nextTick(); draw(0, props.before); }, { immediate: true });
 watch(() => props.after, async () => { await nextTick(); draw(1, props.after); }, { immediate: true });
+watch(()=>props.focusBox, box=>{
+  if(!box) return;
+  const [x,y,w,h]=box;
+  for(let i=0;i<2;i++){
+    const view=camera(i);
+    if(!view.zoom) continue;
+    view.x=(props.width/2-x-w/2)*scale(i);
+    view.y=(props.height/2-y-h/2)*scale(i);
+  }
+});
 watch(layout, async () => { wheelMotion.cancel(); await nextTick(); measure(); });
 watch(linked, enabled => { wheelMotion.cancel(); if (!enabled) views.value[1] = { ...views.value[0] }; });
 onMounted(() => {
@@ -141,9 +151,16 @@ function zoomTo(zoom: number) { wheelMotion.cancel(); views.value = [{ zoom, x: 
       @pointermove="move" @lostpointercapture="drag = undefined">
       <div class="fine-plane" :style="plane(index)">
         <canvas :ref="el => rememberCanvas(el, index)" :width="width" :height="height" :aria-label="label" />
-        <svg v-if="(analysis?border:outline) && contour" :viewBox="`0 0 ${width} ${height}`" aria-hidden="true">
+        <svg v-if="(analysis||block?border:outline) && contour" :viewBox="`0 0 ${width} ${height}`" aria-hidden="true">
           <path :d="contour" fill="none" stroke="var(--repair-outline,var(--accent-1))" :stroke-width="1.3 / scale(index)"
             :stroke-dasharray="`${5 / scale(index)} ${4 / scale(index)}`" />
+        </svg>
+        <svg v-if="focusBox" class="risk-mark" :viewBox="`0 0 ${width} ${height}`" aria-hidden="true">
+          <rect :x="focusBox[0]-4/scale(index)" :y="focusBox[1]-4/scale(index)"
+            :width="focusBox[2]+8/scale(index)" :height="focusBox[3]+8/scale(index)"
+            fill="none" stroke="#ffad42" :stroke-width="2/scale(index)"/>
+          <circle :cx="focusBox[0]+focusBox[2]/2" :cy="focusBox[1]+focusBox[3]/2" :r="15/scale(index)"
+            stroke="white" :stroke-width="1/scale(index)" fill="none"/>
         </svg>
         <svg v-if="analysis && line && showLine" :viewBox="`0 0 ${width} ${height}`"
           @pointerdown.stop="adjust($event,Number(($event.target as Element).getAttribute('data-end')))"
@@ -156,7 +173,7 @@ function zoomTo(zoom: number) { wheelMotion.cancel(); views.value = [{ zoom, x: 
           <circle v-if="point" :cx="point.x+.5" :cy="point.y+.5" :r="5/scale(index)" stroke="white" fill="#ed8433" :stroke-width="2/scale(index)"/>
         </svg>
       </div>
-      <span class="fine-image-label">{{ analysis ? (index?'修复预览':'修复前') : label }}</span>
+      <span class="fine-image-label">{{ analysis || block ? (index?'修复预览':'修复前') : label }}</span>
     </div>
     <button v-if="layout === 'split'" type="button" class="fine-divider" :style="{ left: divider + '%' }"
       aria-label="拖动对比分割线" @pointerdown.stop="splitDown" @pointermove.stop="splitAt"
@@ -167,7 +184,7 @@ function zoomTo(zoom: number) { wheelMotion.cancel(); views.value = [{ zoom, x: 
       <button type="button" :aria-pressed="layout === 'pair'" @click="layout = 'pair'">并排</button>
       <button type="button" :aria-pressed="layout === 'split'" @click="layout = 'split'">分割</button>
     </div>
-    <label v-if="!analysis"><input v-model="outline" type="checkbox" role="switch">掩码轮廓</label>
+    <label v-if="!analysis && !block"><input v-model="outline" type="checkbox" role="switch">掩码轮廓</label>
     <label><input v-model="linked" type="checkbox" role="switch" :disabled="layout === 'split'">视野同步</label>
     <div class="fine-zoom">
       <button type="button" @click="zoomTo(1)">1:1</button>

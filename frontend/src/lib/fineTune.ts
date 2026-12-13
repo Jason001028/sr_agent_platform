@@ -2,7 +2,20 @@ import { apiUrl, loadSrConfig } from './api';
 import { withRequestDeadline } from './signals';
 import type { AssetTileStats, PreviewAsset } from './imageOpen';
 
-export type FineTuneParams = { brightness: number; sharpness: number; contrast: number };
+export type FineTuneParams = { brightness: number; sharpness: number; contrast: number;
+  gamma?: number; midTexture?: number; denoise?: number };
+export function advancedValues(p: FineTuneParams) {
+  return { gamma: p.gamma ?? 1, midTexture: p.midTexture ?? 0, denoise: p.denoise ?? 0 };
+}
+export function advancedCount(p: FineTuneParams) {
+  const a = advancedValues(p);
+  return Number(a.gamma !== 1) + Number(!!a.midTexture) + Number(!!a.denoise);
+}
+export function advancedLabel(p: FineTuneParams) {
+  const a = advancedValues(p);
+  const percent = (n: number) => (n > 0 ? '+' : '') + n + '%';
+  return 'Gamma ' + a.gamma.toFixed(2) + '　中频纹理 ' + percent(a.midTexture) + '　噪声抑制 ' + percent(a.denoise);
+}
 export type FineTuneBlock = { center: [number, number]; polygon: [number, number][] };
 interface FineTuneAutoResult {
   recommended: FineTuneParams;
@@ -196,6 +209,8 @@ export async function checkQuality(token:string, revision:string, candidates:str
 }
 
 export interface EdgeReport {
+  clipped?: number;
+  disabled?: boolean;
   restored?: number;
   bands: unknown[];
   high: number[];
@@ -212,8 +227,8 @@ export interface EdgeResult {
 }
 
 export async function previewEdges(token: string, params: FineTuneParams, blocks: FineTuneBlock[],
-  confirm: boolean, signal: AbortSignal, neighbors?: FineTuneBlock[], block?: FineTuneBlock) {
-  const data = await (await send('edge-preview', { token, ...params, blocks, confirm, neighbors, block }, signal)).arrayBuffer();
+  confirm: boolean, signal: AbortSignal, neighbors?: FineTuneBlock[], block?: FineTuneBlock, edge_compensation = true) {
+  const data = await (await send('edge-preview', { token, ...params, edge_compensation, blocks, confirm, neighbors, block }, signal)).arrayBuffer();
   const end = 4 + new DataView(data).getUint32(0, true);
   const result: EdgeResult = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 4, end - 4)));
   return { result, patch: new Uint16Array(data, end) };

@@ -19,6 +19,7 @@ async function run() {
       await window.__viewer.openSceneJpg(meta, await response.blob());
       return meta.srcRev;
     });
+    if (process.argv.includes('--live-score')) return await require('./live-score')(page);
     if (process.argv.includes('--quality')) return await require('./quality')(page);
     if (process.argv.includes('--batch')) {
       await require('./review-blocks')(page);

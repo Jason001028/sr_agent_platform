@@ -4,7 +4,7 @@ import { createApp, h, nextTick, reactive } from 'vue';
 
 const state = vi.hoisted(() => ({ viewer: {} as any, edge: vi.fn(), eligible: vi.fn(), open: vi.fn(), suggest: vi.fn(), reference: vi.fn() }));
 vi.mock('../../stores/viewer', () => ({ useViewerStore: () => state.viewer }));
-vi.mock('../../lib/fineTune', () => ({ fineTuneEligible: state.eligible, openFineTune: state.open,
+vi.mock('../../lib/fineTune', async importOriginal => ({ ...await importOriginal<typeof import('../../lib/fineTune')>(), fineTuneEligible: state.eligible, openFineTune: state.open,
   previewEdges: state.edge, suggestFineTune: state.suggest, checkFineTuneReference: state.reference }));
 vi.mock('../FineTuneComparison.vue', () => ({ default: { render: () => null } }));
 vi.mock('../RestoreRepairButton.vue', () => ({ default: { render: () => null } }));
@@ -76,7 +76,7 @@ it.each(['polygon', 'enabled', 'disabled'])('batches explicitly checked blocks w
       expect([input.min, input.max, input.step]).toEqual(['-300', '300', '1']);
       expect(document.querySelector<HTMLInputElement>('#fine-brightness')!.value).toBe('-237');
       expect(messages).toHaveBeenCalledWith(expect.objectContaining({
-        params: { brightness: -237, sharpness: 0, contrast: 12 },
+        params: { gamma: 1, midTexture: 0, denoise: 0, brightness: -237, sharpness: 0, contrast: 12 },
       }));
       const contrast = document.querySelector<HTMLInputElement>('#fine-contrast')!;
       contrast.value = '0';
@@ -113,7 +113,7 @@ it.each(['polygon', 'enabled', 'disabled'])('batches explicitly checked blocks w
     } else expect(state.edge).not.toHaveBeenCalled();
     batch().click();
     await vi.waitFor(() => expect(publishFineTune).toHaveBeenCalledExactlyOnceWith(
-      1, 'batch', { brightness: 42, sharpness: 0, contrast: 0, ...(mode === 'enabled' ? { candidate: 'confirmed' } : {}) }, [first, second],
+      1, 'batch', { gamma: 1, midTexture: 0, denoise: 0, brightness: 42, sharpness: 0, contrast: 0, ...(mode === 'enabled' ? { candidate: 'confirmed', edge_compensation: true } : {}) }, [first, second],
     ));
   } finally {
     state.suggest.mockClear();

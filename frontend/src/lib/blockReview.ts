@@ -1,14 +1,14 @@
 ﻿import { computed, markRaw, ref, shallowRef } from 'vue';
-import { openFineTune, previewEdges, suggestFineTune, type FineTuneBlock, type FineTuneMeta,
+import { advancedCount, advancedValues, openFineTune, previewEdges, suggestFineTune, type FineTuneBlock, type FineTuneMeta,
   type FineTuneOpenTarget, type FineTuneParams } from './fineTune';
 
 import type { Quality } from './blockQuality';
 
 export function evidence(q:Quality,edge?:EdgePreview['result'],confirm=false) {
   const report=edge?.reports[0];
-  q.edge=report?(report.failed||report.skipped?'部分不可用':confirm?'含中置信度':'自动'):'关闭';
+  q.edge=report && !report.disabled?(report.failed||report.skipped?'部分不可用':confirm?'含中置信度':'自动'):'关闭';
   q.protected=report?.restored??0;
-  if(report?.failed||report?.skipped) q.warnings.push('补偿不可用');
+  if(!report?.disabled && (report?.failed||report?.skipped)) q.warnings.push('补偿不可用');
   if(report?.medium.length&&!confirm) q.warnings.push('中置信度待确认');
   return markRaw(q);
 }
@@ -93,7 +93,7 @@ export function useBlockReview() {
     }
     return sample;
   }
-  function render(row: ReviewRow, sample: Sample, patch: Uint16Array | undefined, signal: AbortSignal) {
+  function render(row: ReviewRow, sample: Sample, patch: Uint16Array | undefined, signal: AbortSignal, clipped?: number) {
     return new Promise<void>((resolve, reject) => {
       const worker = new Worker(new URL('./fineTune.worker.ts', import.meta.url), { type: 'module' });
       const stop = () => { worker.terminate(); signal.removeEventListener('abort', cancel); };
@@ -106,12 +106,8 @@ export function useBlockReview() {
             row.before ||= thumbnail(sample.meta, data.before);
             row.contour = data.contour;
             row.viewBox = '0 0 ' + sample.meta.box.slice(2).join(' ');
-            if (Object.values(row.params).some(Boolean)) {
-              worker.postMessage({ type: 'render', params: { ...row.params }, patch });
-              return;
-            }
-            row.after = row.before;
-            row.valid = false;
+            worker.postMessage({ type: 'render', params: { ...row.params }, patch, clipped });
+            return;
           } else {
             row.quality = data.quality && evidence(data.quality,row.edge?.result,row.confirm);
             row.after = thumbnail(sample.meta, data.after);
@@ -122,7 +118,7 @@ export function useBlockReview() {
           resolve();
         } catch (e) { stop(); reject(e); }
       };
-      worker.postMessage({ type: 'open', ...sample, neighbors:rows.value.filter(r=>r.id!==row.id).map(r=>JSON.parse(JSON.stringify(r.block))), originalOnly: !Object.values(row.params).some(Boolean) });
+      worker.postMessage({ type: 'open', ...sample, neighbors:rows.value.filter(r=>r.id!==row.id).map(r=>JSON.parse(JSON.stringify(r.block))) });
     });
   }
   async function run(queue: ReviewRow[], tune: boolean) {
@@ -155,16 +151,23 @@ export function useBlockReview() {
             const result = await suggestFineTune(sample.meta.token, zero, signal,
               { smart: row.smart, block: row.block, neighbors });
             signal.throwIfAborted();
-            const params = result.improved ? result.recommended : zero;
+            const advanced = advancedCount(row.params);
+            if (advanced && !result.improved) {
+              row.status = previous;
+              row.message = '无更优基础建议，已保留手动调整';
+              continue;
+            }
+            const params = result.improved ? { ...result.recommended, ...advancedValues(row.params) } : zero;
             let edge: EdgePreview | undefined;
             let review = result.message?.includes('截断');
-            if (row.smart && result.improved) {
-              edge = await previewEdges(sample.meta.token, params, [row.block], false, signal, neighbors, row.block);
+            if ((row.smart || advanced) && result.improved) {
+              edge = await previewEdges(sample.meta.token, params, [row.block], false, signal, neighbors, row.block, row.smart);
               signal.throwIfAborted();
               review ||= edge.result.reports.some(r => r.failed || r.skipped || r.medium.length);
             }
             const next:ReviewRow = { ...row, quality:undefined };
-            next.message = result.message ?? '';
+            next.message = advanced ? '已保留手动高级调整，请复核组合效果' : result.message ?? '';
+            review ||= !!advanced;
             next.params = { ...params };
             next.recommended = result.improved ? { ...params } : undefined;
             next.candidate = edge?.result.candidate;
@@ -174,7 +177,7 @@ export function useBlockReview() {
               : next.message.includes('不足') ? '参考不足' : next.message.includes('无需') ? '无需调整' : '建议复核';
             next.recommendedStatus = next.status;
             next.recommendedSmart = row.smart;
-            if (result.improved || !next.before) await render(next, sample, edge?.patch, signal);
+            await render(next, sample, edge?.patch, signal, edge?.result.reports[0]?.clipped);
             if(next.quality && edge && !next.edge) evidence(next.quality,edge.result);
             if(!result.improved) next.after = next.before;
             next.selected = next.valid && next.status === '推荐应用';
@@ -186,7 +189,7 @@ export function useBlockReview() {
           row.quality = undefined;
           if (signal.aborted) {
             row.status = previous;
-            if (row.smart && row.candidate) {
+            if (row.candidate) {
               row.valid = false;
               row.status = '建议复核';
               row.message = '预览已中断，请展开复核';

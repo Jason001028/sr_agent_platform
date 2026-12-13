@@ -1,3 +1,4 @@
+import { makeScore, scoreStrip } from './liveScore';
 import type { FineTuneMeta, FineTuneParams, FineTuneBlock } from './fineTune';
 
 export const labels = ['亮度偏差', '边界跳变', '对比度偏差', '纹理偏差'];
@@ -64,7 +65,9 @@ export function evaluator(raw: Uint16Array, flags: Uint8Array, meta: FineTuneMet
       excluded.fill(1, j * W + left, j * W + right);
   }
   const ref = new Set<number>();
-  type Reading = { bias: number; jump: number; values: number[] };
+  const strips:ReturnType<typeof scoreStrip>[]=[];
+  let setupMs=0;
+  type Reading = { width:number; bias: number; jump: number; values: number[] };
   const segments: { location: string; section: Line; measure: (d: Uint16Array) => Reading; noise: number; before: Reading }[] =
     [];
   let total = 0,
@@ -118,7 +121,7 @@ export function evaluator(raw: Uint16Array, flags: Uint8Array, meta: FineTuneMet
         const bias = median(diff.slice());
         const jump = diff.slice(0, 3).reduce((a, b) => (Math.abs(a) > Math.abs(b) ? a : b));
         return {
-          bias,
+          width:t.spread, bias,
           jump,
           values: [
             Math.abs(bias),
@@ -128,6 +131,12 @@ export function evaluator(raw: Uint16Array, flags: Uint8Array, meta: FineTuneMet
           ],
         };
       }
+      const before=measure(raw);
+      const started=performance.now();
+      const virtual=room>=size*2?outside.map(r=>r.map(i=>i-size*inward)):undefined;
+      const complete=virtual?.every(r=>r.every(i=>flags[i]===1 && !excluded[i] && raw[i]>0 && raw[i]<meta.upper));
+      strips.push(scoreStrip(raw,inside,outside,complete?virtual:undefined,step,inward,name,bg.spread,intercept,meta,before.width));
+      setupMs+=performance.now()-started;
       const at = inside[0][inside[0].length >> 1];
       const col = at % W, row = Math.floor(at / W);
       segments.push({
@@ -135,13 +144,17 @@ export function evaluator(raw: Uint16Array, flags: Uint8Array, meta: FineTuneMet
         location: name + ' (' + (ox + (base % W)) + ',' + (oy + Math.floor(base / W)) + ')',
         measure,
         noise: Math.max(1, noise * 2),
-        before: measure(raw),
+        before,
       });
     }
   }
   const refs = Uint32Array.from(ref);
+  const started=performance.now();
+  const score=makeScore(strips,100*used/possible,raw,flags,meta);
+  setupMs+=performance.now()-started;
   let scale = 1;
   return (dn: Uint16Array, params: FineTuneParams, clipped = 0) => {
+    let fingerprint = 2166136261;
     let changed = 0,
       outside = 0,
       invalid = 0,
@@ -155,6 +168,8 @@ export function evaluator(raw: Uint16Array, flags: Uint8Array, meta: FineTuneMet
         scale = Math.max(scale, Math.abs(dn[i] - raw[i]));
       }
       if (flags[i] & 4) {
+        fingerprint = Math.imul(fingerprint ^ i,16777619);
+        fingerprint = Math.imul(fingerprint ^ dn[i],16777619);
         min = Math.min(min, raw[i], dn[i]);
         max = Math.max(max, raw[i], dn[i]);
       }
@@ -203,7 +218,10 @@ export function evaluator(raw: Uint16Array, flags: Uint8Array, meta: FineTuneMet
     else if (metrics.some((m) => !m.n)) warnings.push('幅度、能量或有效支持不足');
     if (details.some((d) => d.overshoot)) warnings.push('反向过冲 ' + details.find((d) => d.overshoot)!.location);
     if (clipped || outside || invalid) warnings.push('检查截断、无效值或选区外改动');
+    const rating=score(dn,details,clipped,invalid,outside);
+    warnings.push(...rating.warnings);
     return {
+      rating, setupMs, fingerprint:(fingerprint>>>0).toString(16).padStart(8,'0'),
       raw,
       dn,
       flags,

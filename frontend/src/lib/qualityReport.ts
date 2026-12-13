@@ -1,5 +1,7 @@
+import { compactScore, points, scoreVersion } from './liveScore';
 import { fmt, labels, profile, summary, unionChanged, unit, type Quality } from './blockQuality';
 import { grayPixels } from './fineTuneDn';
+import { advancedLabel, type FineTuneParams } from './fineTune';
 import { chart } from './qualityChart';
 
 export interface Report {
@@ -10,7 +12,7 @@ export interface Report {
   scene: string;
   revision: string;
   commit?: string;
-  entries: { id: string; q?: Quality; note: string }[];
+  entries: { id: string; q?: Quality; note: string; recommended?: FineTuneParams }[];
 }
 const definitions = [
   '局部一致性 v1 · PAN 同源参考，无独立真值。预评估与发布记录均不代表业务验收。',
@@ -24,6 +26,7 @@ const definitions = [
 export function describeReport(r: Report) {
   const list = r.entries.flatMap((e) => (e.q ? [e.q] : []));
   const title = '压缩块修复效果' + (r.status.includes('预评估') ? '预评估' : '') + '报告';
+  const scored=list.flatMap(q=>q.rating.after===null?[]:[q.rating.after]);
   const overview = [
     r.status + '　' + r.scope + '　' + r.time,
     '影像 ' + r.image + ' · ' + r.scene,
@@ -37,9 +40,11 @@ export function describeReport(r: Report) {
       list.filter((q) => q.warnings.length).length +
       ' 块',
     '已评价范围去重修改 ' + unionChanged(list) + ' px',
+    '局部一致性试验评分 '+scoreVersion+' · 同源 PAN，现场阈值待校准 · 可评分 '+scored.length+
+      ' 块 · 参考不足 '+(list.length-scored.length)+' 块 · 均分 '+(scored.length?fmt(scored.reduce((a,b)=>a+b,0)/scored.length):'—'),
     ...labels.map((_, k) => summary(list, k)),
   ];
-  const blocks = r.entries.map(({ id, q, note }) => {
+  const blocks = r.entries.map(({ id, q, note, recommended }) => {
     const heading = '压缩块 ' + id + '　' + note;
     if (!q) return { heading, lines: [], table: [], q };
     const p = q.params,
@@ -53,6 +58,14 @@ export function describeReport(r: Report) {
         fmt(m.black) +
         ' / ' +
         fmt(m.white),
+      (recommended ? '基础推荐 B ' + recommended.brightness + ' DN　S ' + recommended.sharpness + '%　C ' + recommended.contrast + '%' : '无基础推荐') + '　高级参数未自动推荐',
+      '实际使用　' + advancedLabel(p),
+      '局部一致性 '+q.rating.version+' · 掩码 DN 指纹 '+q.fingerprint+' · 修复前 '+(q.rating.before??'—')+
+        ' · 当前 '+compactScore(q.rating)+(q.rating.reason?' · '+q.rating.reason:''),
+      '亮度有符号残差 '+(q.rating.signedBefore===null?'—':fmt(q.rating.signedBefore)+' → '+fmt(q.rating.signedAfter!)+' DN'),
+      ...q.rating.items.map(i=>i.name+' '+i.weight+'% · '+i.n+' 段 · 参考 '+i.samples+' 段 · '+(i.before&&i.after?
+        fmt(i.before.error)+' → '+fmt(i.after.error)+' '+i.unit+' · '+Math.round(i.before.score)+' → '+
+        Math.round(i.after.score)+' 分 · '+points(i.before.score,i.after.score):'— '+i.reason)),
       'B ' +
         p.brightness +
         ' DN　S ' +
