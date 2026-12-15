@@ -154,7 +154,7 @@ def test_agent_verifies_finished_quality_job_in_same_monitor_pass(monkeypatch):
     from unittest.mock import Mock
 
     store = Mock()
-    store.get_sr_task.return_value = {"params": {"repair_quality": {"item_id": "i1"}}}
+    store.get_sr_task.return_value = {"job_id": 42, "params": {"repair_quality": {"item_id": "i1"}}}
     store.transition_goal_item.return_value = {"status": "VERIFYING", "checkpoint": {}}
     goal = {"goal_id": "g", "execution_owner": "local_agent"}
     item = {"item_id": "i1", "step_id": "s", "version": 1, "status": "WAITING_SR",

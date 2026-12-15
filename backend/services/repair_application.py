@@ -459,6 +459,128 @@ def _resource_assessment(store, resources, *, session_id, scope, mode,
     return public_plan(store.upsert_repair_plan(plan))
 
 
+def _prior_result(store, scene, session_id, policy, *, source_goal=None):
+    """Resolve a published product, keeping its approval with its original job."""
+    from backend.services import batch_quality, mss_land, mss_water
+    from backend.services.goal_worker import sr_contract
+
+    if not session_id or policy["mask_policy"] == "existing":
+        return None
+    for prior in store.list_scene_repair_plans(scene, session_id=session_id):
+        if not prior.get("goal_id") or (source_goal and prior["goal_id"] != source_goal):
+            continue
+        if "reuse_detection" not in prior:
+            # Older plans did not persist the workbench flag; recover it from the frozen detector.
+            try:
+                from backend.services.batch_difference import WORKBENCH_SSIM
+                manifest = batch_manifest.load_manifest(prior["manifest_ref"])
+                config = next(it["config"]["detection"] for it in manifest["items"]
+                              if Path(it["scene_ref"]) == scene)
+                prior["reuse_detection"] = {"draw": config["mask_draw_strategy"],
+                                            "workbench": config["version"] == WORKBENCH_SSIM,
+                                            "smart": config.get("smart_options") or {}}
+            except (batch_manifest.ManifestError, OSError, KeyError, StopIteration):
+                return None
+        if any(prior.get(key) != value for key, value in policy.items()):
+            return None
+        goal = store.get_goal(prior["goal_id"])
+        if not goal or goal["session_id"] != session_id or goal["status"] == "CANCELLED":
+            return None
+        row = next((r for r in prior["targets"]["items"]
+                    if Path(r["scene_ref"]) == scene and r["status"] != "SKIPPED"), None)
+        item = store.get_goal_item(goal["goal_id"], row["item_id"]) if row else None
+        if item and item["status"] == "SKIPPED" and item["checkpoint"].get("reused_result"):
+            continue
+        if not item or item["capacity_reserved"] or item["status"] not in {"SUCCEEDED", "AWAITING_REVIEW"}:
+            return None
+        cp = item["checkpoint"]
+        if (cp.get("quality_closure") or {}).get("state") == "restore_blocked":
+            return None
+        try:
+            task = store.get_sr_task(cp["sr_fingerprint"])
+            if not task:
+                return None
+            contract = sr_contract(task, cp["job_status"])
+            if not contract.get("ok") or contract.get("skip"):
+                return None
+            review = batch_quality.review_for_item(store, item)
+            if item["status"] == "AWAITING_REVIEW" and not review:
+                return None
+            if review and review["scene_decision"] != ("pending" if item["status"] == "AWAITING_REVIEW" else "approved"):
+                return None
+            binding = review["binding"] if review else cp.get("automatic_quality_binding")
+            verification = cp.get("verification") or item["verification"]
+            if not binding or batch_quality.make_binding(item, task, verification) != binding:
+                return None
+            output = Path(binding["output"]["path"])
+            if output.parent != scene.resolve() or store.batch_resource_active(binding["output"]["image_key"]):
+                return None
+            land = cp.get("land_constraint")
+            if land:
+                # Publication replaces PAN. Compare the unchanged external dependencies.
+                current = mss_land.preflight(output)
+                metadata = Path(cp["land_pan_metadata"]["path"])
+                published = cp.get("published_pan_metadata")
+                if not published:
+                    receipt = json.loads(Path(binding["receipt"]["path"]).read_text(encoding="utf-8"))
+                    digest = (receipt.get("mtfc") or {}).get("updated_sha256")
+                    if digest and batch_mask._sha256(metadata) != digest:
+                        return None
+                    published = repair_land.file_revision(metadata) if digest else cp["land_pan_metadata"]
+                if (current["version"] != land["version"] or
+                        any(current["sources"][key] != land["sources"][key]
+                            for key in ("mss","xml","profile")) or
+                        repair_land.file_revision(metadata) != published):
+                    return None
+            return {"plan_id": prior["plan_id"], "goal_id": goal["goal_id"],
+                    "item_id": item["item_id"], "job_id": binding["job_id"],
+                    "output_path": output.as_posix(), "binding_sha256": batch_manifest.canonical_hash(binding),
+                    "review_id": review["review_id"] if review else None,
+                    "pending_review": item["status"] == "AWAITING_REVIEW"}
+        except (ValueError, OSError, KeyError, TypeError, PathDeniedError, mss_water.WaterUnavailable):
+            return None
+    return None
+
+
+def concurrent_result(store, goal, item, owner):
+    """Read-only handoff for identical, already authorized inputs and effective masks."""
+    if goal["checkpoint"].get("mode") != "production" or not goal["checkpoint"].get("repair_plan_id"):
+        return None
+    plan = store.get_repair_plan(goal["checkpoint"]["repair_plan_id"])
+    previous = store.get_goal_item(owner["goal_id"], owner["item_id"])
+    if not plan or not previous or not plan.get("reuse_detection"):
+        return None
+    cp = item["checkpoint"]
+    old = previous["checkpoint"]
+    if any(old.get(key) != cp.get(key) for key in ("target_image", "reference_image", "config")):
+        return None
+    if not (cp.get("mask") or {}).get("sha256") or cp["mask"]["sha256"] != (old.get("mask") or {}).get("sha256"):
+        return None
+    policy = {k: plan.get(k) for k in ("mask_policy", "strategy_policy", "detection_method",
+                                        "tone_weight", "auto_approve_mask", "reuse_detection")}
+    return _prior_result(store, Path(cp["scene_ref"]), goal["session_id"], policy,
+                         source_goal=owner["goal_id"])
+
+
+def _current_reuse(store, plan):
+    results = []
+    saved_results = list(plan.get("reused_results", []))
+    if plan.get("goal_id"):
+        saved_results.extend(i["checkpoint"]["reused_result"] for i in
+                             store.list_goal_items(plan["goal_id"], statuses=("SKIPPED",))
+                             if i["checkpoint"].get("reused_result"))
+    for saved in saved_results:
+        current = _prior_result(store, Path(saved["output_path"]).parent,
+                                plan["session_id"], plan.get("reuse_policy") or {
+                                    k: plan.get(k) for k in ("mask_policy", "strategy_policy", "detection_method",
+                                                             "tone_weight", "auto_approve_mask", "reuse_detection")},
+                                source_goal=saved["goal_id"])
+        if not current or any(current[k] != saved[k] for k in saved if k != "pending_review"):
+            return None
+        results.append(current)
+    return results
+
+
 def prepare_repair(
     store,
     *,
@@ -609,6 +731,21 @@ def prepare_repair(
         except batch_manifest.ManifestError as exc:
             raise RepairError(str(exc)) from exc
 
+    reused = []
+    policy = {"mask_policy": mask_policy, "strategy_policy": strategy,
+              "detection_method": plan_detection, "tone_weight": tone_weight,
+              "auto_approve_mask": auto_approve_mask,
+              "reuse_detection": {"draw": mask_draw_strategy, "workbench": bool(workbench_ssim),
+                                  "smart": smart_options or {}}}
+    if mode == "production" and not manifest_ref and not skip_completed:
+        excluded = {e["line"] for e in normalized_exclusions}
+        for diagnostic in imported.get("diagnostics", []):
+            if diagnostic.get("code") != "pan_backup_exists" or diagnostic["line"] in excluded:
+                continue
+            prior = _prior_result(store, Path(diagnostic["scene_ref"]), session_id, policy)
+            if prior:
+                reused.append(prior)
+                normalized_exclusions.append({"line": diagnostic["line"], "reason": "复用已核验的历史成果"})
     planned = None
     planning_error = None
     try:
@@ -702,12 +839,19 @@ def prepare_repair(
             for item_id, value in land_items.items()}
     if auto_approve_mask is not None:
         binding["auto_approve_mask"] = auto_approve_mask
+    if reused:
+        binding["reused_results"] = reused
     plan_id = _plan_hash(binding)
     now = _now()
     execution = probe_execution(mode)
     if any(row["code"] == "land_constraint_unavailable" for row in blocking):
         execution = {**execution, "allowed": False, "reason": "可信陆地约束不可用"}
     skipped_completed=[row for row in diagnostics if row.get('code')=='completed_scene_skipped']
+    if reused and not manifest.get("items") and not any(
+            r.get("severity") == "error" and r.get("line") not in excluded_lines for r in diagnostics):
+        status = "SKIPPED"
+        blocking = []
+        execution = {**execution, "allowed": False, "reason": "已核验历史成果，无需重复提交；复核仍归原计划"}
     if skipped_completed and not manifest.get('items') and not any(r.get('severity')=='error' for r in diagnostics):
         status='SKIPPED';blocking=[]
         execution={**execution,'allowed':False,'reason':'全部目标景已有 PAN 备份，已跳过'}
@@ -759,6 +903,15 @@ def prepare_repair(
         "expires_at": now + _env_float("SR_REPAIR_PLAN_TTL_SEC", PLAN_TTL_SEC),
         "confirmation": None,
     }
+    if not manifest_ref:
+        plan["reuse_detection"] = policy["reuse_detection"]
+    if reused:
+        plan.update(reused_results=reused, reuse_policy=policy)
+        reused_lines = {row["line"] for row in normalized_exclusions if row["reason"] == "复用已核验的历史成果"}
+        plan["diagnostics"] = [
+            {**row, "severity":"info", "code":"result_reused", "message":"已核验历史成果，沿用原计划复核"}
+            if row.get("code") == "pan_backup_exists" and row["line"] in reused_lines else row
+            for row in plan["diagnostics"]]
     if land_items:
         plan["land_items"] = land_items
     if auto_approve_mask is not None:
@@ -1316,6 +1469,8 @@ def start_repair(store, plan_id: str, *, session_id: Optional[str],
         _check_workspace(plan, workspace, workspace_version)
         manifest = _check_manifest(plan)
         _check_identities(plan)
+        if _current_reuse(store, plan) is None:
+            raise RepairPlanConflict("历史成果已变化，请重新准备计划", reason="stale_source")
         _check_land_items(plan)
     except RepairPlanConflict as exc:
         # A changed target/list/source invalidates this confirmation; preparing
@@ -1452,6 +1607,7 @@ def get_repair_status(store, plan_id: str) -> dict:
                           "monitor_done": bool(snapshot["goal"].get("monitoring_done"))}
         result["active_jobs"] = snapshot.get("active_jobs") or []
         result["quality"] = snapshot.get("quality")
+        result["lifecycle"] = snapshot.get("lifecycle")
         result["progress"] = snapshot.get("progress")
     items = store.list_goal_items(goal_id, limit=500)
     review_ids = []
@@ -1464,13 +1620,15 @@ def get_repair_status(store, plan_id: str) -> dict:
         if review_id:
             review_ids.append(review_id)
         blocker_scene = None
-        if item.get('status') == 'BLOCKED' and target.get('path') and (
+        if (item.get('status') == 'BLOCKED' or cp.get("phase") == "WAITING_RESOURCE") and target.get('path') and (
                 cp.get('blocker_code') == 'pan_resource_claim' or
                 str(item.get('error') or '').startswith('同一 PAN 已被另一个修复任务占用')):
             from backend.api.paths import scene_id_abs
             blocker_scene = scene_id_abs(target['path'])
         result["items"].append({
             "blocker_scene_id": blocker_scene,
+            "reused_result": cp.get("reused_result"),
+            "next_wake_at": item.get("next_wake_at"),
             "item_id": item.get("item_id"),
             "ordinal": item.get("ordinal"),
             "name": item.get("name"),
@@ -1501,6 +1659,13 @@ def get_repair_status(store, plan_id: str) -> dict:
         goal_id, review_ids=review_ids)
     result["acceptance"] = _acceptance(
         plan, result["goal"], result["quality_reviews"])
+    life = result.get("lifecycle") or {}
+    if goal.get("phase") == "waiting_quality_review" and life.get("compute_finished"):
+        result["acceptance"]["computed"] = True
+    if (any(row.get("pending_review") for row in plan.get("reused_results", []))
+            or any((row.get("reused_result") or {}).get("pending_review") for row in result["items"])):
+        # The live result endpoint verifies historical bindings before granting acceptance.
+        result["acceptance"]["quality_passed"] = False
     result["report"] = (snapshot["report"] if snapshot and snapshot["report"].get("repair_quality")
                         else _report_info(goal_id))
     return result
@@ -1542,6 +1707,12 @@ def get_repair_result(store, plan_id: str) -> dict:
     status = get_repair_status(store, plan_id)
     plan = status["plan"]
     goal = status["goal"]
+    reused = _current_reuse(store, plan)
+    if not goal and plan.get("reused_results") and plan.get("status") == "SKIPPED":
+        pending = any(row["pending_review"] for row in reused or [])
+        return {"plan_id": plan_id, "state": "stale" if not reused else "pending_review" if pending else "reused",
+                "goal": None, "report": None, "reused_results": reused or [],
+                "production_verified": bool(reused), "quality_passed": bool(reused) and not pending}
     if not goal:
         return {"plan_id": plan_id, "state": "not_started",
                 "goal": None, "report": None,
@@ -1562,10 +1733,19 @@ def get_repair_result(store, plan_id: str) -> dict:
     mode = plan.get("mode") or "demo"
     verified = int((status.get("counts") or {}).get("verified") or 0)
     failed = int((status.get("counts") or {}).get("failed") or 0)
-    acceptance = status.get("acceptance") or {}
+    acceptance = dict(status.get("acceptance") or {})
+    pending = any(row["pending_review"] for row in reused or []) or (
+        goal.get("phase") == "waiting_quality_review" and (status.get("lifecycle") or {}).get("pending_quality"))
+    if reused and not pending:
+        acceptance["quality_passed"] = _acceptance(plan, goal, status["quality_reviews"])["quality_passed"]
+    if pending or reused is None:
+        acceptance["quality_passed"] = False
     return {
         "plan_id": plan_id,
-        "state": "running" if not acceptance.get("computed") else "settled",
+        "state": ("stale" if reused is None else "running" if not acceptance.get("computed")
+                  else "pending_review" if pending else "settled"),
+        "reused_results": reused or [],
+        "lifecycle": status.get("lifecycle"),
         "goal": goal,
         "counts": status.get("counts"),
         "items": status.get("items") or [],

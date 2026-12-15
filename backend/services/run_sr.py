@@ -423,6 +423,13 @@ def build_batch_script(config_xml_path, out_dir, python=None, bundle_dir=None,
         "# assigns CUDA_VISIBLE_DEVICES, it only reports what Slurm injected.",
         "# Contract verifier exit codes: 0 = satisfied, 90 = not satisfied.",
         "export PYTHONUNBUFFERED=1",
+        # The UUID config identifies this physical attempt even if sbatch's
+        # response never reaches the submitter. Publish only a complete line.
+        *([] if job_id is not None or not repair else [
+            'if [[ "$SLURM_JOB_ID" =~ ^[1-9][0-9]*$ ]]; then',
+            f'    ( set -C; printf "%s\\n" "$SLURM_JOB_ID" > {shlex.quote(str(config_xml_path) + ".jobid")} ) || true',
+            'fi',
+        ]),
         'sr_wall() {',
         '    local label=$1; shift',
         '    local TIMEFORMAT="[SR WALL] ${label}: %3Rs"',
@@ -713,6 +720,27 @@ def task_failure_reason(task: dict, status: dict) -> Optional[str]:
         if wrapper_error:
             return wrapper_error[:2048]
     return (status.get("reason") or "")[:2048] or None
+
+
+def recover_repair_job(task):
+    """Read only evidence tied to the exact attempt, never infer from scene names."""
+    if not task.get("batch_script") or not task.get("config_xml"):
+        return None
+    script = Path(task["batch_script"])
+    config = Path(task["config_xml"])
+    if script != config.with_suffix(".sh") or not config.stem.startswith("run_sr_"):
+        return None
+    if sr_runtime().executor == "local":
+        from backend.services import local_exec
+        return local_exec.job_for_script(script)
+    try:
+        with Path(str(config) + ".jobid").open("rb") as file:
+            data = file.read(32)
+    except OSError:
+        return None
+    if data.endswith(b"\n") and data[:-1].isdigit() and 0 < int(data[:-1]) < 2**63:
+        return int(data[:-1])
+    return None
 
 
 class SubmissionUnknown(RuntimeError):

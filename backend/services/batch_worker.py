@@ -27,7 +27,7 @@ Submission identity
 that the generic tool boundary uses.  The intent key embeds the SR task
 fingerprint, and the intent is committed *before* the external submit.  Recovery
 always reconciles those records first; it never blindly resubmits.  An item
-whose external outcome cannot be confirmed becomes ``BLOCKED`` and keeps its
+whose external outcome cannot be confirmed stays in reconciliation and keeps its
 capacity slot reserved across restarts.
 
 Event contract (stable for PR F)
@@ -98,7 +98,7 @@ PRE_SUBMIT = {"PENDING", "RETRY_WAIT", "OPENING", "DETECTING", "MASK_READY"}
 MAX_UNKNOWN_CHECKS = 3
 MAX_DETECTION_ATTEMPTS = 3
 # K4: a read-only status query gets the first attempt plus three retries
-# (1s / 2s / 4s backoff); a fourth consecutive failure parks the Item.
+# (1s / 2s / 4s backoff); subsequent failures use slower probes.
 MAX_MONITOR_QUERY_FAILURES = 4
 
 # Verification layers (E3).  ``passed`` is the only state that can contribute
@@ -315,6 +315,8 @@ def _detection_provenance_gate(detection, mode):
 
 
 def _detection_job(snapshot):
+    if "opening" in snapshot:
+        _open_item(snapshot["opening"])
     target = dict(snapshot["target_image"])
     mode = snapshot.get("mode") or "demo"
     if mode == "production":
@@ -392,7 +394,7 @@ def _open_item(snapshot):
     except PathDeniedError as exc:
         raise ItemBlocked(f"PAN 不在允许的盘阵前缀内：{exc}") from exc
     if not path.is_file():
-        raise ItemBlocked(f"PAN 文件不存在：{path}")
+        raise FileNotFoundError(f"PAN 文件不存在：{path}")
     revision = preview_jpg.source_revision(path)
     if target.get("revision") and revision != target["revision"]:
         raise ItemBlocked("PAN 输入修订已变化，拒绝按冻结清单继续")
@@ -410,7 +412,7 @@ def _open_item(snapshot):
     except PathDeniedError as exc:
         raise ItemBlocked(f"NOSR 不在允许的盘阵前缀内：{exc}") from exc
     if not ref_path.is_file():
-        raise ItemBlocked(f"NOSR 文件不存在：{ref_path}")
+        raise FileNotFoundError(f"NOSR 文件不存在：{ref_path}")
     if (reference.get("revision")
             and preview_jpg.source_revision(ref_path) != reference["revision"]):
         raise ItemBlocked("NOSR 输入修订已变化，拒绝按冻结清单继续")
@@ -464,6 +466,7 @@ def _io_timeout(record, cfg, *, submission=False):
 def _defer_io_capacity(state, goal, item, lease, reason):
     cp = dict(item["checkpoint"])
     waits = int(cp.get("io_capacity_waits") or 0) + 1
+    cp["recovery_code"] = "io_capacity"
     cp["io_capacity_waits"] = waits
     cp["last_io_capacity_error"] = reason
     # Keep DETECTING/MASK_READY and frozen quality facts. Admission is not an
@@ -478,6 +481,7 @@ def _defer_io_capacity(state, goal, item, lease, reason):
 def _start_detection(state, goal, item, lease, cfg, *, build_mask=False):
     """Record the active action and hand bounded work to the IO executor."""
     cp = dict(item["checkpoint"])
+    cp.pop("recovery_code", None)
     cp["phase"] = "DETECTING"
     # A restart replays a DETECTING item with the same round: detection is
     # read-only, and ``build_mask_result`` validates/reuses an already
@@ -491,7 +495,7 @@ def _start_detection(state, goal, item, lease, cfg, *, build_mask=False):
         cp["phase"] = "BUILDING_MASK"
     updated = state.store.transition_goal_item(
         goal["goal_id"], step_id=item["step_id"],
-        expected_version=item["version"], status="DETECTING",
+        expected_version=item["version"], status="DETECTING", error=None,
         lease_token=lease.token, checkpoint=cp, next_wake_at=time.time())
     if not updated:
         return False
@@ -522,6 +526,8 @@ def _start_detection(state, goal, item, lease, cfg, *, build_mask=False):
         snapshot["detection"] = cp["detection"]
     executor = _ensure_io_executor(state)
     try:
+        if not build_mask:
+            snapshot["opening"] = cp
         work = _mask_job if build_mask else _detection_job
         future, timing = _submit_io(executor, work, snapshot, cfg.get("io_queue_timeout_sec", 300))
     except WorkCapacityError as exc:
@@ -542,9 +548,10 @@ def _start_detection(state, goal, item, lease, cfg, *, build_mask=False):
     return True
 
 
-def _retry_detection(state, goal, item, lease, cfg, reason):
+def _retry_detection(state, goal, item, lease, cfg, reason, category="detection"):
     cp = dict(item["checkpoint"])
     failures = int(cp.get("detection_failures") or 0) + 1
+    cp["recovery_code"] = category
     cp["detection_failures"] = failures
     cp["last_detection_error"] = reason
     if failures >= MAX_DETECTION_ATTEMPTS:
@@ -611,11 +618,17 @@ def _collect_detections(state, goal, lease, cfg, *, allow_write=True):
                     ms, name = max(stages)
                     detail = f"，记录中最慢阶段 {name} {ms / 1000:.1f} 秒"
             _retry_detection(state, goal, item, lease, cfg,
-                             f"{operation}超时（执行超过 {cfg['detection_timeout_sec']:g} 秒，实际 {elapsed:.1f} 秒{detail}）")
+                             f"{operation}超时（执行超过 {cfg['detection_timeout_sec']:g} 秒，实际 {elapsed:.1f} 秒{detail}）",
+                             "execution_timeout")
+            continue
+        if isinstance(error, ItemBlocked):
+            _block_item(state, goal, item, lease, str(error), blocker_code="input_contract")
             continue
         if error is not None:
+            category = "input_io" if isinstance(error, OSError) else (
+                "mask" if item["checkpoint"].get("phase") == "BUILDING_MASK" else "detection")
             _retry_detection(state, goal, item, lease, cfg,
-                             f"检测/掩码失败：{type(error).__name__}: {error}")
+                             f"检测/掩码失败：{type(error).__name__}: {error}", category)
             continue
         payload = future.result()
         detection = payload["detection"]
@@ -725,9 +738,13 @@ def _finish_no_candidates(state, goal, item, lease, cp):
 
 def _advance_open(state, goal, item, lease, cfg):
     cp = dict(item["checkpoint"])
+    if not (cp.get("land_constraint") and not (cp.get("detection") or {}).get("candidates")):
+        return _start_detection(state, goal, item, lease, cfg)
     try:
         _open_item(cp)
-    except ItemBlocked as exc:
+    except OSError as exc:
+        return _retry_detection(state, goal, item, lease, cfg, str(exc), "input_io")
+    except (ItemBlocked, ValueError) as exc:
         cp["phase"] = "BLOCKED"
         state.store.transition_goal_item(
             goal["goal_id"], step_id=item["step_id"],
@@ -735,10 +752,8 @@ def _advance_open(state, goal, item, lease, cfg):
             lease_token=lease.token, checkpoint=cp, error=str(exc),
             capacity_reserved=0)
         return False
-    if cp.get("land_constraint") and not (cp.get("detection") or {}).get("candidates"):
-        _finish_no_candidates(state, goal, item, lease, cp)
-        return True
-    return _start_detection(state, goal, item, lease, cfg)
+    _finish_no_candidates(state, goal, item, lease, cp)
+    return True
 
 
 def _review_allows_submit(item):
@@ -754,6 +769,7 @@ def _review_allows_submit(item):
 def _preparing_count(items):
     # Human review can wait independently of the next scene's preparation.
     return sum(1 for item in items if item["status"] in PREPARING
+               and item["checkpoint"].get("phase") != "WAITING_RESOURCE"
                and (item["status"] != "MASK_READY" or _review_allows_submit(item)))
 
 
@@ -786,6 +802,8 @@ def _sync_nosr_stage(state, goal, lease, *, produce):
                     nosr_stage.discard(folder)
                 except OSError:
                     logging.getLogger(__name__).warning("暂存 NOSR 清理失败", exc_info=True)
+            continue
+        if cp.get("phase") == "WAITING_RESOURCE":
             continue
         if cp.get("review_required") and not _review_allows_submit(item):
             continue
@@ -826,26 +844,29 @@ def _produce_one(state, goal, lease, cfg, choose=None, waiting_nosr=()):
         return _advance_open(state, goal, opening, lease, cfg)
 
     jobs = getattr(state, "batch_io_jobs", None) or {}
+    pending_jobs = sum(r["goal_id"] == gid for r in jobs.values())
     orphan = next(
         (i for i in items if i["status"] == "DETECTING"
          and i["checkpoint"].get("phase") != "MASK_PENDING"
          and _io_key(gid, i) not in jobs
          and (i["next_wake_at"] is None or i["next_wake_at"] <= now)), None)
-    if orphan:
+    if orphan and pending_jobs < cfg["detection_concurrency"]:
         # Read-only detection is safe to replay after a restart.
         return _start_detection(state, goal, orphan, lease, cfg,
                                 build_mask=orphan["checkpoint"].get("phase") == "BUILDING_MASK")
 
     capacity_full = (store.count_reserved_slots(gid)
                      >= cfg["max_inflight_sr_jobs"])
+    preparing = getattr(state, "batch_submit_jobs", {})
     ready = [
         i for i in items if i["status"] == "MASK_READY" and _review_allows_submit(i)
+        and i["checkpoint"].get("phase") != "WAITING_RESOURCE"
         and i["item_id"] not in waiting_nosr
+        and _submit_prepare_key(gid, i) not in preparing
         and (i["next_wake_at"] is None or i["next_wake_at"] <= now)
     ] if not capacity_full else []
     if choose is None and ready:
         return _start_submit_preparation(state, goal, ready[0], lease, cfg)
-    pending_jobs = sum(1 for r in jobs.values() if r["goal_id"] == gid)
     if choose is None and pending_jobs < cfg["detection_concurrency"]:
         mask_pending = next((i for i in items if i["status"] == "DETECTING"
                              and i["checkpoint"].get("phase") == "MASK_PENDING"
@@ -860,8 +881,6 @@ def _produce_one(state, goal, lease, cfg, choose=None, waiting_nosr=()):
     ] if (prepared < cfg["max_prepared_items"]
           and pending_jobs < cfg["detection_concurrency"]) else []
     if choose is not None:
-        if pending_jobs:
-            return False
         recheck = [i for i in items if i["status"] == "VERIFYING"
                    and (i["next_wake_at"] is None or i["next_wake_at"] <= now)]
         if recheck:
@@ -873,7 +892,8 @@ def _produce_one(state, goal, lease, cfg, choose=None, waiting_nosr=()):
         else:
             choices = [(i, "submit_repair_item") for i in ready]
             choices += [(i, "build_repair_mask") for i in items
-                        if i["status"] == "DETECTING" and i["checkpoint"].get("phase") == "MASK_PENDING"
+                        if pending_jobs < cfg["detection_concurrency"]
+                        and i["status"] == "DETECTING" and i["checkpoint"].get("phase") == "MASK_PENDING"
                         and (i["next_wake_at"] is None or i["next_wake_at"] <= now)]
             choices += [(i, "detect_repair_item") for i in pending]
         selected = choose(state, goal, lease, choices) if choices else None
@@ -1082,7 +1102,78 @@ def _block_item(state, goal, item, lease, reason, *, blocker_code=None):
     return False
 
 
+def _resource_key(item):
+    return item.get("resource_key") or (item["checkpoint"].get("target_image") or {}).get("image_key")
+
+
+def _resource_conflict(store, goal, item):
+    owner = store.batch_resource_state(_resource_key(item))
+    if not owner or (owner["goal_id"], owner["item_id"]) == (goal["goal_id"], item["item_id"]):
+        return None
+    if owner["closure"] == "restore_blocked":
+        return owner
+    if owner["lock"] == "SETTLED":
+        return owner if goal["created_at"] <= (owner["settled_at"] or 0) else None
+    if (owner["lock"] in {"ACTIVE", "RESERVED"} and owner["item_status"]
+            and (owner["reserved"] or owner["goal_status"] not in
+                 {"COMPLETED", "FAILED", "CANCELLED", "BLOCKED"})):
+        return owner
+    return None
+
+
+def _wait_for_owner(state, goal, item, lease, owner):
+    if owner and owner["closure"] == "restore_blocked":
+        return _block_item(state, goal, item, lease, "历史修复尚未安全恢复原图，需人工核对",
+                           blocker_code="restore_blocked")
+    cp = dict(item["checkpoint"])
+    waits = int(cp.get("resource_waits", 0)) + 1
+    cp.update(phase="WAITING_RESOURCE", resource_waits=waits, blocker_code="pan_resource_claim")
+    delay = min(60, 2 ** min(waits, 6))
+    state.store.transition_goal_item(
+        goal["goal_id"], step_id=item["step_id"], expected_version=item["version"],
+        status="MASK_READY", checkpoint=cp, lease_token=lease.token, capacity_reserved=0,
+        error="同一 PAN 正在处理，后台等待资源释放", next_wake_at=time.time() + delay)
+    return False
+
+
+def _recover_resource_waits(state, goal, lease):
+    """Only revive pre-submit conflicts in live Goals. Re-run all preparation fences."""
+    store = state.store
+    gid = goal["goal_id"]
+    for item in store.list_goal_items(gid, statuses=("MASK_READY", "BLOCKED")):
+        cp = dict(item["checkpoint"])
+        if (cp.get("blocker_code") != "pan_resource_claim" or item["capacity_reserved"]
+                or item.get("external_job_id") or cp.get("job_id") or cp.get("intent_key")
+                or not cp.get("mask") or not _review_allows_submit(item)):
+            continue
+        if item["status"] == "MASK_READY" and (item.get("next_wake_at") or 0) > time.time():
+            continue
+        owner = _resource_conflict(store, goal, item)
+        if owner and owner["lock"] != "SETTLED":
+            _wait_for_owner(state, goal, item, lease, owner)
+            continue
+        cp.pop("blocker_code", None)
+        cp["phase"] = "MASK_READY"
+        store.transition_goal_item(
+            gid, step_id=item["step_id"], expected_version=item["version"],
+            status="MASK_READY", checkpoint=cp, lease_token=lease.token,
+            error=None, next_wake_at=time.time())
+
+
+def _check_concurrent_result(snapshot):
+    from backend.services.repair_application import concurrent_result
+
+    store = snapshot["store"]
+    try:
+        return concurrent_result(store, snapshot["goal"], snapshot["item"], snapshot["owner"])
+    finally:
+        store.close_thread()
+
+
 def _start_submit_preparation(state, goal, item, lease, cfg):
+    owner = _resource_conflict(state.store, goal, item)
+    if owner and (owner["lock"] != "SETTLED" or owner["closure"] == "restore_blocked"):
+        return _wait_for_owner(state, goal, item, lease, owner)
     executor = _ensure_io_executor(state)
     key = _submit_prepare_key(goal["goal_id"], item)
     snapshot = {
@@ -1091,7 +1182,10 @@ def _start_submit_preparation(state, goal, item, lease, cfg):
         "mode": (goal.get("checkpoint") or {}).get("mode") or "demo",
     }
     try:
-        future, timing = _submit_io(executor, _prepare_submission, snapshot, cfg.get("io_queue_timeout_sec", 300))
+        if owner:
+            snapshot.update(store=state.store, goal=goal, owner=owner)
+        work = _check_concurrent_result if owner else _prepare_submission
+        future, timing = _submit_io(executor, work, snapshot, cfg.get("io_queue_timeout_sec", 300))
     except WorkCapacityError as exc:
         return _defer_io_capacity(state, goal, item, lease, str(exc))
     except Exception as exc:  # executor shutdown is a worker bug, not an item fact
@@ -1099,6 +1193,7 @@ def _start_submit_preparation(state, goal, item, lease, cfg):
             state, goal, item, lease,
             f"提交前复核任务启动失败：{type(exc).__name__}: {exc}")
     state.batch_submit_jobs[key] = {
+        "owner": owner,
         "future": future,
         "timing": timing,
         "started": time.monotonic(),
@@ -1109,6 +1204,20 @@ def _start_submit_preparation(state, goal, item, lease, cfg):
     return True
 
 
+def _retry_preparation(state, goal, item, lease, reason, code):
+    cp = dict(item["checkpoint"])
+    failures = int(cp.get("submit_prepare_failures") or 0) + 1
+    cp.update(submit_prepare_failures=failures, last_submit_prepare_error=reason,
+              recovery_code=code)
+    exhausted = failures >= 3
+    cp["phase"] = "BLOCKED" if exhausted else "MASK_READY"
+    state.store.transition_goal_item(
+        goal["goal_id"], step_id=item["step_id"], expected_version=item["version"],
+        status=cp["phase"], lease_token=lease.token, checkpoint=cp, error=reason,
+        capacity_reserved=0, next_wake_at=None if exhausted else time.time() + 2 ** (failures - 1))
+    return False
+
+
 def _finish_submit_preparation(state, goal, item, lease, cfg, record):
     future = record["future"]
     error = future.exception()
@@ -1116,9 +1225,22 @@ def _finish_submit_preparation(state, goal, item, lease, cfg, record):
         return _defer_io_capacity(state, goal, item, lease, str(error))
     if error is not None:
         reason = f"提交前复核失败：{type(error).__name__}: {error}"
+        if isinstance(error, OSError) or isinstance(error.__cause__, OSError):
+            return _retry_preparation(state, goal, item, lease, reason, "prepare_io")
         if isinstance(error, ItemBlocked):
             reason = str(error)
         return _block_item(state, goal, item, lease, reason)
+    if record.get("owner"):
+        result = future.result()
+        if not result or _resource_conflict(state.store, goal, item) != record["owner"]:
+            return _block_item(state, goal, item, lease, "旧计划已完成该景，成果无法安全复用，请重新准备",
+                               blocker_code="prior_result")
+        cp = dict(item["checkpoint"], phase="REUSED", reused_result=result, exclusion_reason="已复用同一修复成果")
+        state.store.transition_goal_item(
+            goal["goal_id"], step_id=item["step_id"], expected_version=item["version"],
+            status="SKIPPED", checkpoint=cp, lease_token=lease.token, capacity_reserved=0,
+            error=None, next_wake_at=None)
+        return True
     return _submit_ready(state, goal, item, lease, cfg, future.result())
 
 
@@ -1143,26 +1265,13 @@ def _collect_submit_preparation(state, goal, lease, cfg):
                 return _defer_io_capacity(state, goal, current, lease, "提交前复核排队超时")
             if timeout == "running":
                 record["timed_out"] = True
-            return False
+            continue
         if future.cancelled():
             jobs.pop(key, None)
             return _defer_io_capacity(state, goal, current, lease, "提交前复核排队已取消")
         if record.get("timed_out") or timeout == "running":
             jobs.pop(key, None)
-            # Read-only verification can be replayed; back off instead of
-            # spinning on the same large/broken Mask every scheduler pass.
-            failures = int(
-                (current["checkpoint"] or {}).get("submit_prepare_failures")
-                or 0) + 1
-            cp = dict(current["checkpoint"])
-            cp["submit_prepare_failures"] = failures
-            cp["last_submit_prepare_error"] = "提交前复核超时"
-            state.store.transition_goal_item(
-                gid, step_id=current["step_id"],
-                expected_version=current["version"], status="MASK_READY",
-                lease_token=lease.token, checkpoint=cp,
-                next_wake_at=time.time() + min(30, 2 ** (failures - 1)))
-            return False
+            return _retry_preparation(state, goal, current, lease, "提交前复核超时", "prepare_timeout")
         jobs.pop(key, None)
         return _finish_submit_preparation(state, goal, current, lease, cfg,
                                          record)
@@ -1317,7 +1426,9 @@ def _submit_ready(state, goal, item, lease, cfg, prepared):
         return _block_item(state, goal, current, lease, "可信陆地修复计划或确认已过期")
     try:
         identities = _input_identities(current["checkpoint"] or {})
-    except (OSError, ItemBlocked) as exc:
+    except OSError as exc:
+        return _retry_preparation(state, goal, current, lease, str(exc), "commit_io")
+    except ItemBlocked as exc:
         return _block_item(
             state, goal, current, lease,
             f"提交前输入文件不可读：{type(exc).__name__}: {exc}")
@@ -1347,18 +1458,13 @@ def _submit_ready(state, goal, item, lease, cfg, prepared):
     # across plans and across the tool-panel / Agent entries.  The claim is a
     # single SQLite transaction; a check-then-write in Python would still let
     # two concurrent ticks both pass.
-    resource_key = (item.get("resource_key")
-                    or ((current.get("checkpoint") or {}).get("target_image")
-                        or {}).get("image_key"))
+    resource_key = _resource_key(current)
     if not resource_key:
         return _block_item(
             state, goal, current, lease,
             "缺少 PAN 资源身份，无法证明跨计划独占；拒绝提交")
     if not store.claim_batch_resource(gid, item["item_id"], resource_key):
-        return _block_item(
-            state, goal, current, lease,
-            "同一 PAN 已被另一个修复任务占用，拒绝并发提交；"
-            "请等待该任务结束或核对已有成果", blocker_code="pan_resource_claim")
+        return _wait_for_owner(state, goal, current, lease, store.batch_resource_state(resource_key))
     if mode == "demo" and sr_runtime().executor == "local":
         from backend.services import demo_exec
         params = {**params, demo_exec.MARKER: 1}
@@ -1369,6 +1475,7 @@ def _submit_ready(state, goal, item, lease, cfg, prepared):
     attempt = _item_attempt(item) + 1
     intent_key = f"batch:{gid}:{item['item_id']}:a{attempt}:{fingerprint}"
     cp = dict(item["checkpoint"])
+    cp.pop("recovery_code", None)
     cp["sr_fingerprint"] = fingerprint
     reserved = store.reserve_item_submission(
         gid, step_id=item["step_id"], expected_version=item["version"],
@@ -1389,8 +1496,9 @@ def _submit_ready(state, goal, item, lease, cfg, prepared):
         _reconcile_submitting(state, goal, lease)
         return False
     except Exception as exc:  # noqa: BLE001 — ledger decides what is safe next
+        logging.getLogger(__name__).exception("SR submit failed for %s/%s", gid, item["item_id"])
         # The ledger is authoritative: if run_sr committed a task row the item
-        # is blocked; if nothing was committed it returns to MASK_READY.
+        # is reconciled; only a proven non-submit returns to MASK_READY.
         _reconcile_submitting(state, goal, lease)
         return False
     finally:
@@ -1412,7 +1520,7 @@ def _submit_ready(state, goal, item, lease, cfg, prepared):
     store.transition_goal_item(
         gid, step_id=current["step_id"],
         expected_version=current["version"], status="WAITING_SR",
-        lease_token=lease.token, checkpoint=cp, external_job_id=job_id,
+        lease_token=lease.token, checkpoint=cp, external_job_id=job_id, error=None,
         capacity_reserved=1,
         next_wake_at=time.time() + cfg["monitor_poll_interval"],
         extra_events=[(EVT_SR_RECEIPT, {
@@ -1425,16 +1533,11 @@ def _submit_ready(state, goal, item, lease, cfg, prepared):
 
 
 def _reconcile_submitting(state, goal, lease):
-    """Resolve every SUBMITTING item from the durable SR ledger, then park.
-
-    The order is fixed: adopt an existing job id first, return a provably
-    side-effect-free item to MASK_READY second, and only mark BLOCKED when the
-    records cannot confirm the outcome. No path here calls submit again.
-    """
+    """Reconcile due intents without replaying an uncertain external write."""
     store = state.store
     gid = goal["goal_id"]
     changed = False
-    for item in store.list_goal_items(gid, statuses=("SUBMITTING",)):
+    for item in store.list_due_goal_items(gid, statuses=("SUBMITTING",)):
         cp = dict(item["checkpoint"])
         fingerprint = cp.get("sr_fingerprint")
         intent_key = cp.get("intent_key")
@@ -1442,7 +1545,23 @@ def _reconcile_submitting(state, goal, lease):
         intent = (store.get_tool_intent(gid, intent_key)
                   if intent_key else None)
         job_id = task.get("job_id") if task else None
-        if job_id:
+        if task and not job_id and intent and intent["status"] == "EXECUTING":
+            recovered = sr_service.recover_repair_job(task)
+            if recovered:
+                with store.worker_transaction():
+                    lease.check(store)
+                    latest = store.get_sr_task(fingerprint)
+                    if not latest or latest["config_xml"] != task["config_xml"]:
+                        continue
+                    job_id = latest.get("job_id") or recovered
+                    if not latest.get("job_id"):
+                        store.update_sr_task_job(
+                            fingerprint, job_id=job_id, status="submitted",
+                            config_xml=task["config_xml"], batch_script=task["batch_script"],
+                            log_dir=task["log_dir"])
+        expected = (intent or {}).get("external_job_id") or item.get("external_job_id")
+        if job_id and (not expected or str(expected) == str(job_id)):
+            cp.pop("recovery_code", None)
             cp.update({"phase": "WAITING_SR", "job_id": job_id,
                        "sr_status": "RECOVERED"})
             if intent and not intent.get("external_job_id"):
@@ -1453,36 +1572,33 @@ def _reconcile_submitting(state, goal, lease):
             store.transition_goal_item(
                 gid, step_id=item["step_id"], expected_version=item["version"],
                 status="WAITING_SR", lease_token=lease.token, checkpoint=cp,
-                external_job_id=int(job_id), capacity_reserved=1,
-                next_wake_at=time.time() + 1,
+                external_job_id=int(job_id), capacity_reserved=1, error=None,
+                next_wake_at=time.time(),
                 extra_events=[(EVT_SR_RECEIPT, {
                     "item_id": item["item_id"], "job_id": int(job_id),
                     "fingerprint": fingerprint, "status": "RECOVERED",
                     "recovered": True})])
             changed = True
             continue
-        if task is None and (intent is None or intent["status"] == "INTENDED"):
-            # Nothing was committed to sr_tasks, so no external submit can have
-            # happened. The INTENDED intent is reused by the next reservation.
-            cp["phase"] = "MASK_READY"
+        if (task is None and intent and intent["status"] == "INTENDED"
+                and not expected and not cp.get("receipt_checks")):
+            # Reuse the same intent key only when the external boundary was never crossed.
+            cp["attempt"] = max(0, _item_attempt(item) - 1)
             cp.pop("submitted_at", None)
-            store.transition_goal_item(
-                gid, step_id=item["step_id"], expected_version=item["version"],
-                status="MASK_READY", lease_token=lease.token, checkpoint=cp,
-                capacity_reserved=0, next_wake_at=time.time())
+            _retry_preparation(state, goal, {**item, "checkpoint": cp}, lease,
+                               "SR 提交前未产生外部作业，重新复核", "pre_submit")
             changed = True
             continue
-        cp["phase"] = "BLOCKED"
-        cp["sr_status"] = "UNKNOWN"
-        cp["blocked_reason"] = "submission outcome could not be confirmed"
+        checks = int(cp.get("receipt_checks") or 0) + 1
+        cp.update(phase="RECONCILING", sr_status="UNKNOWN", receipt_checks=checks,
+                  recovery_code="submission_unknown")
         store.transition_goal_item(
             gid, step_id=item["step_id"], expected_version=item["version"],
-            status="BLOCKED", lease_token=lease.token, checkpoint=cp,
-            error=("外部提交可能已发生但未取得 Job ID；已保留容量位，"
-                   "请先核对调度器/ SR 记录，不要盲目重投"),
-            capacity_reserved=1,
+            status="SUBMITTING", lease_token=lease.token, checkpoint=cp,
+            error="提交回执待确认，后台对账中，保留容量且不重投",
+            capacity_reserved=1, next_wake_at=time.time() + min(300, 2 ** min(checks, 9)),
             extra_events=[(EVT_BATCH_CONTROL, {
-                "item_id": item["item_id"], "reason": "submission_unknown"})])
+                "item_id": item["item_id"], "reason": "submission_unknown"})] if checks == 1 else [])
         changed = True
     return changed
 
@@ -1496,40 +1612,33 @@ def _success_scope(mode):
 
 
 def _record_monitor_failure(state, goal, item, lease, exc):
-    """Bound a failing read-only status query; park after K4's budget."""
+    """Switch repeated read errors to low-frequency reconciliation."""
     store = state.store
     cp = dict(item["checkpoint"])
     failures = int(cp.get("monitor_failures") or 0) + 1
     cp["monitor_failures"] = failures
     cp["last_monitor_error"] = f"{type(exc).__name__}: {exc}"
+    cp.pop("unknown_checks", None)
     if failures >= MAX_MONITOR_QUERY_FAILURES:
-        cp["phase"] = "BLOCKED"
-        cp["sr_status"] = "UNKNOWN"
-        return store.transition_goal_item(
-            goal["goal_id"], step_id=item["step_id"],
-            expected_version=item["version"], status="BLOCKED",
-            lease_token=lease.token, checkpoint=cp,
-            error=(f"外部 SR 状态查询连续失败 {failures} 次，需人工核对："
-                   f"{cp['last_monitor_error']}"),
-            capacity_reserved=1)
-    delay = min(30, 2 ** (failures - 1))
+        cp.update(phase="RECONCILING", sr_status="UNKNOWN", recovery_code="monitor_io")
+    delay = min(300, 2 ** min(9, failures - 1))
     return store.transition_goal_item(
         goal["goal_id"], step_id=item["step_id"],
         expected_version=item["version"], status="WAITING_SR",
         lease_token=lease.token, checkpoint=cp, capacity_reserved=1,
+        error=f"SR 状态查询连续失败 {failures} 次，后台重试中",
         next_wake_at=time.time() + delay)
 
 
 def _query_status_or_park(state, goal, item, lease, task, job_id):
     """Run the existing status query; a failure is a durable Item fact."""
     try:
-        return sr_service.query_job_status(job_id, task=task)
-    except Exception as exc:  # noqa: BLE001 — bounded by _record_monitor_failure
-        item = _record_monitor_failure(state, goal, item, lease, exc)
-        if item is not None and item["status"] != "WAITING_SR":
-            logging.getLogger(__name__).warning(
-                "Batch item %s parked after status query failures: %s",
-                item["item_id"], exc)
+        result = sr_service.query_job_status(job_id, task=task)
+        if not isinstance(result, dict) or str(result.get("job_id", job_id)) != str(job_id):
+            raise ValueError("SR 状态回执与作业不匹配")
+        return result
+    except Exception as exc:  # status queries are read-only
+        _record_monitor_failure(state, goal, item, lease, exc)
         return None
 
 
@@ -1703,12 +1812,9 @@ def _verify_item(state, goal, item, lease, cfg, mode, *, defer_effect=False):
     task = store.get_sr_task(cp.get("sr_fingerprint") or "")
     status = cp.get("job_status")
     if not status:
-        if not task or job_id is None:
-            cp["phase"] = "BLOCKED"
-            return store.transition_goal_item(
-                gid, step_id=item["step_id"], expected_version=item["version"],
-                status="BLOCKED", lease_token=lease.token, checkpoint=cp,
-                error="外部作业记录或 Job ID 缺失", capacity_reserved=1)
+        if not task or job_id is None or str(task.get("job_id")) != str(job_id):
+            return _record_monitor_failure(
+                state, goal, item, lease, ValueError("SR 账本缺失或 Job ID 不一致"))
         status = _query_status_or_park(state, goal, item, lease, task, job_id)
         if status is None:
             return store.get_goal_item(gid, item["item_id"])
@@ -1850,6 +1956,9 @@ def _verify_quality_job(state, goal, item, lease, task, job_id, cp, verification
                     or receipt.get("publication_version") != record.get("publication_version")
                     or (record.get("qc2") or record.get("qc1") or {}).get("verdict") != "PASSED"):
                 raise ValueError("合格候选的正式发布尚未确认")
+            if cp.get("land_pan_metadata"):
+                from backend.services import repair_land
+                cp["published_pan_metadata"] = repair_land.file_revision(cp["land_pan_metadata"]["path"])
             cp["quality_closure"] = {**record, "state": "passed", "job_id": str(job_id), "handling_finalized": True,
                                      "automatic_finished_at": time.time()}
             cp.pop("effect_review", None)
@@ -1990,10 +2099,11 @@ def _assess_item(state, goal, item, lease):
     from backend.services import batch_quality, repair_effect
 
     cp = dict(item["checkpoint"])
+    cp.pop("recovery_code", None)
     cp["effect_review"] = {**cp["effect_review"], "status": "assessing"}
     active = state.store.transition_goal_item(
         goal["goal_id"], step_id=item["step_id"], expected_version=item["version"],
-        status="VERIFYING", lease_token=lease.token, checkpoint=cp, capacity_reserved=0)
+        status="VERIFYING", lease_token=lease.token, checkpoint=cp, capacity_reserved=0, error=None)
     if active is None:
         return None
     item = active
@@ -2011,7 +2121,16 @@ def _assess_item(state, goal, item, lease):
         return batch_quality.enqueue(
             state.store, goal, {**item, "checkpoint": cleaned}, lease, task,
             verification, binding=binding, effect=effect)
-    except (ValueError, OSError, KeyError, TypeError) as exc:
+    except OSError as exc:
+        failures = int(cp.get("effect_io_failures") or 0) + 1
+        if failures >= 3:
+            return _park_effect(state, goal, item, lease, str(exc))
+        cp.update(effect_io_failures=failures, recovery_code="effect_io")
+        return state.store.transition_goal_item(
+            goal["goal_id"], step_id=item["step_id"], expected_version=item["version"],
+            status="VERIFYING", lease_token=lease.token, checkpoint=cp, error=str(exc),
+            capacity_reserved=0, next_wake_at=time.time() + 2 ** failures)
+    except (ValueError, KeyError, TypeError) as exc:
         return _park_effect(state, goal, item, lease, str(exc))
 
 
@@ -2054,15 +2173,14 @@ def _monitor_item(state, goal, item, lease, cfg, mode):
     job_id = item.get("external_job_id") or cp.get("job_id")
     fingerprint = cp.get("sr_fingerprint")
     task = store.get_sr_task(fingerprint) if fingerprint else None
-    if not task or job_id is None:
-        cp["phase"] = "BLOCKED"
-        return store.transition_goal_item(
-            gid, step_id=item["step_id"], expected_version=item["version"],
-            status="BLOCKED", lease_token=lease.token, checkpoint=cp,
-            error="找不到该 Item 对应的 SR 任务记录", capacity_reserved=1)
+    if not task or job_id is None or str(task.get("job_id")) != str(job_id):
+        return _record_monitor_failure(
+            state, goal, item, lease, ValueError("SR 账本缺失或 Job ID 不一致"))
     status = _query_status_or_park(state, goal, item, lease, task, job_id)
     if status is None:
         return store.get_goal_item(gid, item["item_id"])
+    cp.pop("recovery_code", None)
+    cp["phase"] = "WAITING_SR"
     if status.get("active"):
         cp["sr_status"] = status.get("state")
         cp.pop("unknown_checks", None)
@@ -2070,7 +2188,7 @@ def _monitor_item(state, goal, item, lease, cfg, mode):
         return store.transition_goal_item(
             gid, step_id=item["step_id"], expected_version=item["version"],
             status="WAITING_SR", lease_token=lease.token, checkpoint=cp,
-            capacity_reserved=1,
+            capacity_reserved=1, error=None,
             next_wake_at=time.time() + cfg["monitor_poll_interval"],
             extra_events=_quality_progress(task, item, job_id, cp))
     if status.get("state") == "UNKNOWN" or status.get("active") is None:
@@ -2078,19 +2196,16 @@ def _monitor_item(state, goal, item, lease, cfg, mode):
         cp["unknown_checks"] = checks
         cp["sr_status"] = "UNKNOWN"
         cp.pop("monitor_failures", None)
+        delay = cfg["monitor_poll_interval"]
         if checks >= MAX_UNKNOWN_CHECKS:
-            cp["phase"] = "BLOCKED"
-            return store.transition_goal_item(
-                gid, step_id=item["step_id"],
-                expected_version=item["version"], status="BLOCKED",
-                lease_token=lease.token, checkpoint=cp,
-                error="外部 SR 状态连续 UNKNOWN，需人工核对",
-                capacity_reserved=1)
+            cp.update(phase="RECONCILING", recovery_code="sr_unknown")
+            delay = max(delay, min(300, 2 ** min(checks, 9)))
         return store.transition_goal_item(
             gid, step_id=item["step_id"], expected_version=item["version"],
             status="WAITING_SR", lease_token=lease.token, checkpoint=cp,
-            capacity_reserved=1,
-            next_wake_at=time.time() + cfg["monitor_poll_interval"])
+            capacity_reserved=1, error="SR 状态未知，后台对账中",
+            next_wake_at=time.time() + delay)
+    cp.pop("monitor_failures", None)
     cp.update({"phase": "VERIFYING", "job_status": status,
                "sr_status": status.get("state"), "unknown_checks": 0})
     local = goal.get("execution_owner") == "local_agent"
@@ -2103,7 +2218,7 @@ def _monitor_item(state, goal, item, lease, cfg, mode):
     verifying = store.transition_goal_item(
         gid, step_id=item["step_id"], expected_version=item["version"],
         status="VERIFYING", lease_token=lease.token, checkpoint=cp,
-        capacity_reserved=not local, next_wake_at=time.time(),
+        capacity_reserved=not local, error=None, next_wake_at=time.time(),
         extra_events=_quality_progress(task, item, job_id, cp) + [(EVT_JOB_TERMINAL, {
             "item_id": item["item_id"], "job_id": job_id,
             "state": status.get("state"),
@@ -2118,11 +2233,8 @@ def _monitor_item(state, goal, item, lease, cfg, mode):
 def _monitor_due(state, goal, lease, cfg, mode):
     recheck_created = False
     items = state.store.list_due_goal_items(
-        goal["goal_id"], statuses=("SUBMITTING", "WAITING_SR", "VERIFYING"))
+        goal["goal_id"], statuses=("WAITING_SR", "VERIFYING"))
     for item in items:
-        if item["status"] == "SUBMITTING":
-            _reconcile_submitting(state, goal, lease)
-            continue
         if goal.get("execution_owner") == "local_agent" and item["status"] == "VERIFYING":
             effect = item["checkpoint"].get("effect_review")
             if not effect:
@@ -2154,6 +2266,7 @@ def _build_report(goal, items, counts, mode):
             "name": item["name"],
             "status": item["status"],
             "attempt": _item_attempt(item),
+            "reused_result": item["checkpoint"].get("reused_result"),
             "external_job_id": item.get("external_job_id"),
             "verification": item.get("verification"),
             "error": item.get("error"),
@@ -2209,68 +2322,6 @@ def _verify_batch(items, mode):
     }
 
 
-def _block_capacity_deadlock(state, goal, lease, cfg, mode, items, counts):
-    """Park a batch whose capacity is permanently held by unknown submits.
-
-    A ``BLOCKED`` item deliberately keeps its capacity slot across restarts so
-    an unknown external submit cannot be duplicated.  When all slots are held
-    that way and no monitored item can release one, no remaining item can ever
-    be submitted.  Waiting forever hides the failure; the batch is therefore
-    finalized as ``BLOCKED``, the unreachable items become explicit
-    ``SKIPPED`` rows, and the report records why.  The reserved slots are not
-    released: recovery requires a human to reconcile the scheduler/SR records,
-    after which the remaining scenes are imported as a new batch.
-    """
-    store = state.store
-    gid = goal["goal_id"]
-    jobs = getattr(state, "batch_io_jobs", None) or {}
-    for key, record in list(jobs.items()):
-        if record.get("goal_id") == gid:
-            jobs.pop(key, None)
-            record["future"].cancel()
-    submit_jobs = getattr(state, "batch_submit_jobs", None) or {}
-    for key, record in list(submit_jobs.items()):
-        if record.get("goal_id") == gid:
-            submit_jobs.pop(key, None)
-            record["future"].cancel()
-    for item in items:
-        if item["status"] in CONVERGED or item["status"] in PARKED:
-            continue
-        cp = dict(item["checkpoint"])
-        cp["phase"] = "SKIPPED"
-        cp["exclusion_reason"] = "capacity_deadlock"
-        store.transition_goal_item(
-            gid, step_id=item["step_id"], expected_version=item["version"],
-            status="SKIPPED", lease_token=lease.token, checkpoint=cp,
-            capacity_reserved=0,
-            event_payload={"reason": "capacity_deadlock"})
-    items = store.list_goal_items(gid)
-    counts = store.goal_item_status_counts(gid)
-    report = _build_report(goal, items, counts, mode)
-    try:
-        report_ref = _write_report(gid, report)
-    except OSError:
-        report_ref = None
-    cp = dict(goal["checkpoint"])
-    cp.update({
-        "report": report, "report_ref": report_ref, "phase": "blocked",
-        "producer_status": "DONE", "monitoring_done": True,
-        "blocked_reason": "capacity_deadlock", "counts": counts,
-    })
-    store.transition_goal(
-        gid, "BLOCKED", checkpoint=cp, phase="blocked",
-        expected_version=lease.version, lease_token=lease.token,
-        release=True,
-        error=("无法确认的外部提交占满了并发容量，且没有可释放容量的活动 Job；"
-               "剩余 Item 已标记为 capacity_deadlock，请先核对调度器/SR 记录，"
-               "再重新导入剩余景"),
-        event_type=EVT_BATCH_PHASE,
-        event_payload={"status": "BLOCKED", "phase": "blocked",
-                       "counts": counts, "reason": "capacity_deadlock"},
-        extra_events=[(EVT_BATCH_REPORT, report)])
-    return True
-
-
 def _settle(state, goal, lease, cfg, mode):
     store = state.store
     gid = goal["goal_id"]
@@ -2290,24 +2341,17 @@ def _settle(state, goal, lease, cfg, mode):
     remaining = {status for status in counts
                  if status not in CONVERGED and status not in PARKED}
     if remaining:
-        monitored = sum(counts.get(name, 0) for name in MONITORED)
-        held_by_blocked = sum(
-            1 for item in items
-            if item["status"] == "BLOCKED" and item.get("capacity_reserved"))
-        if (monitored == 0
-                and held_by_blocked >= cfg["max_inflight_sr_jobs"]):
-            # Every slot is held by an unconfirmable submit and no active job
-            # can release one: no remaining item can ever be submitted.
-            return _block_capacity_deadlock(
-                state, goal, lease, cfg, mode, items, counts)
         reserved = store.count_reserved_slots(gid)
         capacity_full = reserved >= cfg["max_inflight_sr_jobs"]
         prepared = _preparing_count(items)
         can_prepare = (
             prepared < cfg["max_prepared_items"]
             and (counts.get("PENDING", 0) + counts.get("RETRY_WAIT", 0)) > 0)
+        resource_waits = [i for i in items if i["status"] == "MASK_READY"
+                          and i["checkpoint"].get("phase") == "WAITING_RESOURCE"]
         can_submit = (not capacity_full) and any(
-            i["status"] == "MASK_READY" and _review_allows_submit(i) for i in items)
+            i["status"] == "MASK_READY" and i["checkpoint"].get("phase") != "WAITING_RESOURCE"
+            and _review_allows_submit(i) for i in items)
         # "Draining" means the Producer genuinely cannot advance. An inflight
         # job alone must not stop N+1: keep dispensing until capacity and the
         # prepared window are both saturated.
@@ -2319,7 +2363,9 @@ def _settle(state, goal, lease, cfg, mode):
         target = "WAITING_EXTERNAL" if draining else "RUNNING"
         phase = "draining" if draining else "dispatching"
         copy = getattr(state, "nosr_copy", None)
-        review_only = (remaining <= {"MASK_READY", "AWAITING_REVIEW"} and not can_submit
+        if draining and resource_waits:
+            phase = "waiting_resource"
+        review_only = (not resource_waits and remaining <= {"MASK_READY", "AWAITING_REVIEW"} and not can_submit
                        and (not copy or copy[0] != gid))
         if review_only and counts.get("AWAITING_REVIEW"):
             phase = "waiting_quality_review"
@@ -2327,7 +2373,13 @@ def _settle(state, goal, lease, cfg, mode):
             phase = "waiting_review"
         wake = (time.time() + cfg["monitor_poll_interval"]
                 if draining else time.time())
+        # Local futures need collecting on the next scheduler pass, independently
+        # of external SR polling and delayed resource probes.
+        if any(r["goal_id"] == gid for r in (getattr(state, "batch_io_jobs", None) or {}).values()):
+            wake = time.time()
         changed = goal["status"] != target or goal["phase"] != phase
+        if draining and resource_waits:
+            wake = min(wake, min(i.get("next_wake_at") or wake for i in resource_waits))
         with store.worker_transaction():
             if review_only:
                 # A concurrent decision may already have woken this batch.
@@ -2433,7 +2485,7 @@ def _process_batch(state, claimed, lease, allow_produce, choose=None):
         manifest, mode = _load(goal)
         cfg = batch_config(manifest)
         if choose is not None:
-            cfg.update(max_inflight_sr_jobs=1, detection_concurrency=1)
+            cfg["max_inflight_sr_jobs"] = 1
         if allow_produce and mode != "production":
             ensure_execution_allowed(mode)
         # A resumed Goal must not inherit a stale monitoring_done marker from
@@ -2449,6 +2501,7 @@ def _process_batch(state, claimed, lease, allow_produce, choose=None):
         _reconcile_submitting(state, goal, lease)
         _collect_detections(state, goal, lease, cfg)
         recheck_created = _monitor_due(state, goal, lease, cfg, mode)
+        _recover_resource_waits(state, goal, lease)
         waiting_nosr = _sync_nosr_stage(state, goal, lease, produce=allow_produce) if mode == "production" else ()
         produced = False
         if allow_produce and not recheck_created:

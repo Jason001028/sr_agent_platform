@@ -608,6 +608,16 @@ def _ensure_columns(db: sqlite3.Connection) -> None:
                   AND s.status='AWAITING_REVIEW' AND s.capacity_reserved=0
                   AND COALESCE(json_extract(s.checkpoint,'$.quality_closure.state'),'') != 'restore_blocked')
         """)
+        # A previous producer may have parked a conflict alongside review-only
+        # items. Wake live batches once for lease-fenced reconciliation.
+        db.execute("""
+            UPDATE agent_goals SET next_wake_at=?
+            WHERE kind='batch' AND status='WAITING_EXTERNAL' AND next_wake_at IS NULL
+              AND phase IN ('waiting_review','waiting_quality_review')
+              AND EXISTS (SELECT 1 FROM agent_goal_steps s WHERE s.goal_id=agent_goals.goal_id
+                AND s.kind='batch_item' AND s.status='BLOCKED' AND s.capacity_reserved=0
+                AND json_extract(s.checkpoint,'$.blocker_code')='pan_resource_claim')
+        """, (time.time(),))
         # Apply the parent check to existing databases without rebuilding their tables.
         for table in _SESSION_DATA_TABLES:
             db.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_requires_session "
@@ -1541,6 +1551,39 @@ class Store:
         ).fetchall()
         return [self._sr_task_row(row) for row in rows]
 
+    def batch_resource_state(self, image_key):
+        row = self._db().execute("""
+            SELECT l.goal_id,l.item_id,l.status,l.settled_at,g.status,s.status,
+                   s.capacity_reserved,json_extract(s.checkpoint,'$.quality_closure.state')
+            FROM batch_resource_locks l
+            LEFT JOIN agent_goals g ON g.goal_id=l.goal_id
+            LEFT JOIN agent_goal_steps s ON s.goal_id=l.goal_id AND s.item_id=l.item_id
+            WHERE l.resource_key=?""", (image_key,)).fetchone()
+        return dict(zip(("goal_id","item_id","lock","settled_at","goal_status",
+                         "item_status","reserved","closure"), row)) if row else None
+
+    def pending_repair_reviews(self, session_id, limit=100, offset=0):
+        """Project only live, currently bound reviews, across plans in this session."""
+        rows = self._db().execute("""
+            SELECT g.goal_id,json_extract(g.checkpoint,'$.repair_plan_id'),s.item_id,
+                   s.name,s.version,s.updated_at,s.status,r.review_id,r.version
+            FROM agent_goals g JOIN agent_goal_steps s ON s.goal_id=g.goal_id
+            LEFT JOIN batch_quality_reviews r ON r.goal_id=g.goal_id AND r.item_id=s.item_id
+              AND r.review_id=json_extract(s.checkpoint,'$.quality_review_id')
+            WHERE g.session_id=? AND g.kind='batch' AND s.kind='batch_item'
+              AND g.status NOT IN ('CANCELLED','COMPLETED','BLOCKED','FAILED')
+              AND ((s.status='AWAITING_REVIEW' AND r.scene_decision='pending')
+                OR (s.status='MASK_READY' AND json_extract(s.checkpoint,'$.review_required')=1
+                    AND NOT (COALESCE(json_extract(s.checkpoint,'$.review.decision'),'')='approve'
+                      AND COALESCE(json_extract(s.checkpoint,'$.review.mask_sha256'),'')=
+                          COALESCE(json_extract(s.checkpoint,'$.mask.sha256'),'missing'))))
+            ORDER BY s.updated_at,s.step_id LIMIT ? OFFSET ?""",
+            (session_id, max(1,min(limit,500)), max(0,offset)))
+        keys = ("goal_id","plan_id","item_id","name","item_version","updated_at",
+                "status","review_id","review_version")
+        return [{**dict(zip(keys,row)), "kind":"mask" if row[6]=="MASK_READY" else "quality"}
+                for row in rows]
+
     def batch_resource_active(self, image_key: str) -> bool:
         return self._db().execute(
             "SELECT 1 FROM batch_resource_locks WHERE resource_key=? AND status='ACTIVE'",
@@ -2355,13 +2398,16 @@ class Store:
         return self._db().execute("""
             SELECT 1 FROM agent_goals g WHERE g.goal_id=? AND g.kind='batch'
               AND (g.status IN ('FAILED','BLOCKED','CANCELLED') OR
-                   (g.status='WAITING_EXTERNAL' AND g.phase='waiting_quality_review'))
+                   (g.status='WAITING_EXTERNAL' AND g.phase IN ('waiting_quality_review','waiting_review')))
               AND NOT EXISTS (
                 SELECT 1 FROM agent_goal_steps s WHERE s.goal_id=g.goal_id AND s.kind='batch_item'
                   AND (s.capacity_reserved=1 OR s.status IN ('SUBMITTING','WAITING_SR','VERIFYING')
                        OR json_extract(s.checkpoint,'$.quality_closure.state')='restore_blocked'
+                       OR (g.status='WAITING_EXTERNAL' AND s.status='MASK_READY' AND
+                           (COALESCE(json_extract(s.checkpoint,'$.review_required'),0)!=1 OR
+                            COALESCE(json_extract(s.checkpoint,'$.review.decision'),'')='approve'))
                        OR (g.status='WAITING_EXTERNAL' AND s.status NOT IN
-                           ('AWAITING_REVIEW','SUCCEEDED','NO_ISSUE','FAILED','BLOCKED','SKIPPED','REVIEW_REJECTED')))
+                           ('MASK_READY','AWAITING_REVIEW','SUCCEEDED','NO_ISSUE','FAILED','BLOCKED','SKIPPED','REVIEW_REJECTED')))
               )
         """, (goal_id,)).fetchone() is not None
 

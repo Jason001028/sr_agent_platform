@@ -295,7 +295,7 @@ class BatchWorkerTest(unittest.TestCase):
         self.store._db().execute(
             "UPDATE agent_goal_steps SET next_wake_at=0 "
             "WHERE goal_id=? AND kind='batch_item' "
-            "AND status IN ('WAITING_SR','VERIFYING')",
+            "AND status IN ('SUBMITTING','WAITING_SR','VERIFYING')",
             (goal_id,))
         self.store._db().commit()
 
@@ -344,6 +344,43 @@ class BatchWorkerTest(unittest.TestCase):
         self.assertTrue(checkpoint["detection"]["requires_geometry_review"])
         self.assertFalse(checkpoint["review_required"])
 
+    def test_old_parked_resource_conflict_rechecks_after_restart(self):
+        goal, _ = self.make_goal(1)
+        gid = goal["goal_id"]
+        self.run_until(lambda: self.statuses(gid) == {"MASK_READY"})
+        item = self.items(gid)[0]
+        cp = dict(item["checkpoint"], phase="BLOCKED", blocker_code="pan_resource_claim")
+        db = self.store._db()
+        db.execute("UPDATE agent_goal_steps SET status='BLOCKED',checkpoint=? WHERE step_id=?",
+                   (json.dumps(cp), item["step_id"]))
+        db.execute("UPDATE agent_goals SET status='WAITING_EXTERNAL',phase='waiting_review',next_wake_at=NULL WHERE goal_id=?", (gid,))
+        db.commit()
+        self.state.batch_io_executor.shutdown(wait=True)
+        self.store.close()
+        self.store = Store(self.root / "test.db")
+        self.state = SimpleNamespace(store=self.store)
+        self.run_until(lambda: self.store.get_goal(gid)["status"] == "COMPLETED")
+        self.assertEqual(len(self.submits), 1)
+
+    def test_resource_wait_releases_window_and_resumes_after_owner_releases(self):
+        goal, _ = self.make_goal(2, frozen_config={"max_prepared_items": 1})
+        gid = goal["goal_id"]
+        first = self.items(gid)[0]
+        owner = self.manual_plan_goal(931)
+        owner_id = owner["goal_id"]
+        other = self.items(owner_id)[0]
+        self.store.transition_goal(owner_id, "PAUSED")
+        self.assertTrue(self.store.claim_batch_resource(owner_id, other["item_id"], first["resource_key"]))
+        self.run_until(lambda: self.items(gid)[1]["status"] == "SUCCEEDED")
+        waiting = self.items(gid)[0]
+        self.assertEqual(waiting["checkpoint"]["phase"], "WAITING_RESOURCE")
+        self.assertFalse(waiting["capacity_reserved"])
+        self.assertEqual(self.store.get_goal(gid)["phase"], "waiting_resource")
+        self.assertEqual(len(self.submits), 1)
+        self.store.release_batch_resource(owner_id, other["item_id"], first["resource_key"])
+        self.run_until(lambda: self.store.get_goal(gid)["status"] == "COMPLETED")
+        self.assertEqual(len(self.submits), 2)
+
     def test_waiting_mask_does_not_hold_preparation_slot(self):
         goal, _ = self.make_goal(count=2)
         gid = goal["goal_id"]
@@ -355,6 +392,8 @@ class BatchWorkerTest(unittest.TestCase):
         self.run_until(lambda: [i["status"] for i in self.items(gid)] == ["MASK_READY", "SUCCEEDED"])
         self.assertEqual(self._submitted_count(), 1)
         self.assertEqual(self.store.get_goal(gid)["phase"], "waiting_review")
+        self.assertTrue(self.store.repair_goal_allows_retry(gid))
+        self.assertEqual(self.store.batch_snapshot(gid)["lifecycle"]["pending_mask"], 1)
         self.assertFalse(self.store.list_goals(kinds=("batch",), runnable_at=time.time()))
         ready = self.items(gid)[0]
         self.store.review_batch_item(gid, ready["item_id"], ready["version"], "exclude")
@@ -557,8 +596,6 @@ class BatchWorkerTest(unittest.TestCase):
             selected = next((row for row in context["eligible"]
                              if row["action"] == "submit_repair_item"),
                             context["eligible"][0])
-            if selected["ordinal"] == 2 and selected["action"] == "detect_repair_item":
-                self.assertTrue(any(e["event"] == "sr_receipt_recorded" for e in recent))
             return {"finish_reason": "tool_calls", "tool_calls": [{
                 "id": "call_test", "name": selected["action"],
                 "arguments": json.dumps({"item_id": selected["item_id"]}),
@@ -571,7 +608,7 @@ class BatchWorkerTest(unittest.TestCase):
 
         self.tick = tick
         self.status = {"active": True, "state": "RUNNING", "exit_code": None}
-        self.run_until(lambda: self.items(gid)[1]["status"] in {"DETECTING", "MASK_READY"})
+        self.run_until(lambda: len(self.submits) == 1 and self.items(gid)[1]["status"] in {"DETECTING", "MASK_READY"})
         original_job = self.items(gid)[0]["external_job_id"]
         self.assertIsNotNone(original_job)
         self.assertEqual(len(self.submits), 1)
@@ -655,78 +692,120 @@ class BatchWorkerTest(unittest.TestCase):
             "SELECT COUNT(*),COUNT(DISTINCT job_id) FROM sr_tasks").fetchone()
         self.assertEqual(jobs, (3, 3))
 
-    def test_accepted_without_job_id_blocks_and_never_resubmits(self):
-        goal, _ = self.make_goal(
-            2, frozen_config={"max_inflight_sr_jobs": 1})
-        self.sbatch_error = True
-        self.run_until(
-            lambda: any(i["status"] == "BLOCKED"
-                        for i in self.items(goal["goal_id"])))
-        blocked = [i for i in self.items(goal["goal_id"])
-                   if i["status"] == "BLOCKED"][0]
-        self.assertTrue(blocked["capacity_reserved"])
-        self.assertEqual(len(self.submits), 1)
-        self.assertEqual(self.store.count_reserved_slots(goal["goal_id"]), 1)
-        # Restart, then many more passes: the ledger still cannot confirm a job
-        # id, so the item stays parked and no second physical submit happens.
-        self.state = SimpleNamespace(store=self.store)
-        for _ in range(20):
-            self.tick()
-            time.sleep(0.01)
-        self.assertEqual(len(self.submits), 1)
-        self.assertEqual(self.store.count_reserved_slots(goal["goal_id"]), 1)
-        self.assertEqual(
-            [i["status"] for i in self.items(goal["goal_id"])][0], "BLOCKED")
-
-    def test_capacity_deadlock_is_finalized_with_blocked_report(self):
-        goal, _ = self.make_goal(
-            2, frozen_config={"max_inflight_sr_jobs": 1})
+    def test_missing_receipt_survives_restart_and_releases_capacity_on_recovery(self):
+        goal, _ = self.make_goal(2, frozen_config={"max_inflight_sr_jobs": 1})
         gid = goal["goal_id"]
         self.sbatch_error = True
-        self.run_until(
-            lambda: self.store.get_goal(gid)["status"] == "BLOCKED")
-        final = self.store.get_goal(gid)
-        self.assertEqual(final["phase"], "blocked")
-        self.assertEqual(
-            final["checkpoint"]["blocked_reason"], "capacity_deadlock")
-        items = self.items(gid)
-        self.assertEqual({i["status"] for i in items},
-                         {"BLOCKED", "SKIPPED"})
-        skipped = [i for i in items if i["status"] == "SKIPPED"][0]
-        self.assertEqual(skipped["checkpoint"]["exclusion_reason"],
-                         "capacity_deadlock")
-        # The unknown submit keeps its slot: reconciliation is manual.
-        self.assertEqual(self.store.count_reserved_slots(gid), 1)
-        self.assertEqual(len(self.submits), 1)
-        report = final["checkpoint"]["report"]
-        self.assertEqual(report["counts"]["BLOCKED"], 1)
-        self.assertEqual(report["counts"]["SKIPPED"], 1)
-        self.assertTrue(Path(final["checkpoint"]["report_ref"]).is_file())
-        types = [e["event_type"]
-                 for e in self.store.list_goal_events(gid)]
-        self.assertIn("batch_report_updated", types)
-        for _ in range(5):
+        self.run_until(lambda: self.items(gid)[0]["checkpoint"].get("receipt_checks")
+                       and self.items(gid)[1]["status"] == "MASK_READY")
+        self.state.batch_io_executor.shutdown(wait=True)
+        self.state = SimpleNamespace(store=self.store)
+        script = Path(self.submits[0])
+        receipt = script.with_suffix(".xml.jobid")
+        self.assertIn(str(receipt), script.read_text(encoding="utf8"))
+        for invalid in ("", "1", "0\n", "1\n2\n"):
+            receipt.write_bytes(invalid.encode())
+            self.make_monitor_due(gid)
             self.tick()
-            time.sleep(0.01)
-        self.assertEqual(self.store.get_goal(gid)["status"], "BLOCKED")
+            self.assertEqual(len(self.submits), 1)
+            self.assertEqual(self.store.count_reserved_slots(gid), 1)
+            self.assertEqual(self.statuses(gid), {"SUBMITTING", "MASK_READY"})
+        self.sbatch_error = False
+        receipt.write_bytes(b"1\n")
+        self.make_monitor_due(gid)
+        self.run_until(lambda: self.store.get_goal(gid)["status"] == "COMPLETED")
+        self.assertEqual(len(self.submits), 2)
+        self.assertEqual(self.store.count_reserved_slots(gid), 0)
+        self.assertEqual([int(i["external_job_id"]) for i in self.items(gid)], [1, 2])
+
+    def test_paused_batch_adopts_late_receipt_without_dispatching_peer(self):
+        goal, _ = self.make_goal(2, frozen_config={"max_inflight_sr_jobs": 1})
+        gid = goal["goal_id"]
+        self.sbatch_error = True
+        self.run_until(lambda: self.items(gid)[0]["checkpoint"].get("receipt_checks"))
+        self.store.transition_goal(gid, "PAUSED")
+        Path(self.submits[0]).with_suffix(".xml.jobid").write_bytes(b"1\n")
+        self.make_monitor_due(gid)
+        self.run_until(lambda: self.items(gid)[0]["status"] == "SUCCEEDED")
+        self.assertEqual(self.store.get_goal(gid)["status"], "PAUSED")
+        self.assertEqual(self.store.count_reserved_slots(gid), 0)
         self.assertEqual(len(self.submits), 1)
+
+    def test_local_agent_slow_scene_does_not_stop_other_stages(self):
+        goal, _ = self.make_goal(3, execution_owner="local_agent")
+        gid = goal["goal_id"]
+        first = self.items(gid)[0]["item_id"]
+        release = threading.Event()
+        original = batch_detector.detect
+
+        def slow(target):
+            if target["item_id"] == first:
+                release.wait(15)
+            return original(target)
+
+        self.tick = lambda: asyncio.run(batch_worker.batch_tick(
+            self.state, execution_owner="local_agent", choose=lambda s, g, l, choices: choices[0]))
+        try:
+            with mock.patch.object(batch_detector, "detect", side_effect=slow):
+                self.run_until(lambda: len(self.submits) == 1)
+                self.assertEqual(self.items(gid)[0]["status"], "DETECTING")
+                self.assertEqual(self.items(gid)[1]["status"], "WAITING_SR")
+        finally:
+            release.set()
+
+    def test_temporary_input_failure_is_retried_without_stalling_peer(self):
+        goal, _ = self.make_goal(2)
+        gid = goal["goal_id"]
+        original = batch_worker._open_item
+        first = self.items(gid)[0]["checkpoint"]["scene_ref"]
+        def transient(cp):
+            if cp["scene_ref"] == first:
+                raise OSError("storage offline")
+            return original(cp)
+        with mock.patch.object(batch_worker, "_open_item", side_effect=transient):
+            self.run_until(lambda: len(self.submits) == 1)
+            self.assertEqual(self.items(gid)[0]["checkpoint"]["recovery_code"], "input_io")
+        self.run_until(lambda: self.store.get_goal(gid)["status"] == "COMPLETED")
+        self.assertEqual(len(self.submits), 2)
 
     def test_reservation_without_side_effect_is_released_and_retried(self):
         goal, _ = self.make_goal(1)
-        with mock.patch(
-                "backend.services.run_sr.submit_run_sr",
-                side_effect=RuntimeError("crash before external effect")):
-            self.run_until(
-                lambda: any(i["status"] == "MASK_READY"
-                            for i in self.items(goal["goal_id"])))
-        item = self.items(goal["goal_id"])[0]
+        gid = goal["goal_id"]
+        with mock.patch("backend.services.run_sr.submit_run_sr",
+                        side_effect=RuntimeError("crash before external effect")):
+            self.run_until(lambda: self.items(gid)[0]["checkpoint"].get("recovery_code") == "pre_submit")
+        item = self.items(gid)[0]
         self.assertEqual(item["status"], "MASK_READY")
-        self.assertFalse(item["capacity_reserved"])
-        self.assertEqual(self.store.count_reserved_slots(goal["goal_id"]), 0)
+        self.assertEqual(self.store.count_reserved_slots(gid), 0)
         self.assertEqual(self.submits, [])
-        self.run_until(
-            lambda: self.store.get_goal(goal["goal_id"])["status"] == "COMPLETED")
+        self.run_until(lambda: self.store.get_goal(gid)["status"] == "COMPLETED")
+        self.assertEqual(self.items(gid)[0]["checkpoint"]["intent_key"], item["checkpoint"]["intent_key"])
         self.assertEqual(len(self.submits), 1)
+
+    def test_prepare_io_exhaustion_isolates_one_scene(self):
+        goal, _ = self.make_goal(2)
+        gid = goal["goal_id"]
+        original = batch_worker._prepare_submission
+        def prepare(snapshot):
+            if snapshot["item"]["ordinal"] == 1:
+                raise OSError("unreadable mask")
+            return original(snapshot)
+        with mock.patch.object(batch_worker, "_prepare_submission", side_effect=prepare):
+            self.run_until(lambda: self.store.get_goal(gid)["status"] == "BLOCKED")
+        failed, success = self.items(gid)
+        self.assertEqual(failed["checkpoint"]["submit_prepare_failures"], 3)
+        self.assertEqual(failed["checkpoint"]["recovery_code"], "prepare_io")
+        self.assertEqual(success["status"], "SUCCEEDED")
+        self.assertEqual(len(self.submits), 1)
+
+    def test_local_receipt_lookup_requires_unique_exact_script(self):
+        from backend.services import local_exec
+        jobs = {7: {"script": "attempt.sh"}, 8: {"script": "another.sh"}}
+        with mock.patch.object(local_exec, "_ensure_loaded"), mock.patch.object(local_exec, "_JOBS", jobs):
+            self.assertEqual(local_exec.job_for_script("attempt.sh"), 7)
+            self.assertIsNone(local_exec.job_for_script("missing.sh"))
+            jobs[9] = {"script": "attempt.sh"}
+            self.assertIsNone(local_exec.job_for_script("attempt.sh"))
 
     def test_pause_stops_producer_but_monitor_keeps_the_accepted_job(self):
         goal, _ = self.make_goal(2)
@@ -836,20 +915,19 @@ class BatchWorkerTest(unittest.TestCase):
         self.assertEqual([i["status"] for i in self.items(goal["goal_id"])],
                          ["SUCCEEDED", "SKIPPED"])
 
-    def test_unknown_sr_state_converges_to_blocked_after_bounded_checks(self):
-        goal, _ = self.make_goal(1)
-        self.status = {"active": True, "state": "RUNNING", "exit_code": None}
-        self.run_until(lambda: len(self.submits) == 1)
+    def test_unknown_sr_state_recovers_without_duplicate_submission(self):
+        goal, _ = self.make_goal(2, frozen_config={"max_inflight_sr_jobs": 1})
+        gid = goal["goal_id"]
         self.status = {"active": None, "state": "UNKNOWN", "exit_code": None}
-        self.run_until(
-            lambda: self.items(goal["goal_id"])[0]["status"] == "BLOCKED",
-            ticks=40)
-        item = self.items(goal["goal_id"])[0]
-        self.assertEqual(item["status"], "BLOCKED")
+        self.run_until(lambda: self.items(gid)[0]["checkpoint"].get("unknown_checks") == 3)
+        item = self.items(gid)[0]
+        self.assertEqual(item["status"], "WAITING_SR")
         self.assertTrue(item["capacity_reserved"])
-        self.assertEqual(item["checkpoint"]["unknown_checks"], 3)
-        self.assertEqual(
-            self.store.get_goal(goal["goal_id"])["status"], "BLOCKED")
+        self.assertEqual(item["checkpoint"]["phase"], "RECONCILING")
+        self.status = {"active": False, "state": "COMPLETED", "exit_code": "0:0"}
+        self.make_monitor_due(gid)
+        self.run_until(lambda: self.store.get_goal(gid)["status"] == "COMPLETED")
+        self.assertEqual(len(self.submits), 2)
 
     def test_no_candidate_never_submits(self):
         goal, _ = self.make_goal(1)
@@ -1258,7 +1336,7 @@ class BatchWorkerTest(unittest.TestCase):
             {"FAILED": 1})
 
     def test_status_query_failures_are_bounded_and_never_a_success(self):
-        """E4/K4: first attempt + three retries, then park; no verdict."""
+        """Fast retries give way to low-frequency probes without a verdict."""
         goal, _ = self.make_goal(1)
         gid = goal["goal_id"]
         self.status = {"active": True, "state": "RUNNING", "exit_code": None}
@@ -1276,17 +1354,20 @@ class BatchWorkerTest(unittest.TestCase):
                 self.make_monitor_due(gid)
                 self.tick()
                 item = self.items(gid)[0]
-                if item["status"] == "BLOCKED":
+                if item["checkpoint"].get("phase") == "RECONCILING":
                     break
                 time.sleep(0.01)
         item = self.items(gid)[0]
-        self.assertEqual(item["status"], "BLOCKED")
+        self.assertEqual(item["status"], "WAITING_SR")
         self.assertEqual(item["checkpoint"]["monitor_failures"], 4)
         self.assertTrue(item["capacity_reserved"])
         self.assertIn("连续失败 4 次", item["error"])
         self.assertEqual(calls, [1, 1, 1, 1])
         self.assertEqual(len(self.submits), 1)
-        self.assertEqual(self.store.get_goal(gid)["status"], "BLOCKED")
+        self.make_monitor_due(gid)
+        self.run_until(lambda: self.items(gid)[0]["checkpoint"].get("sr_status") == "RUNNING")
+        self.assertIsNone(self.items(gid)[0]["error"])
+        self.assertEqual(len(self.submits), 1)
 
     def test_successful_query_resets_the_monitor_failure_cycle(self):
         """K4: one success ends the fault cycle and zeroes the counter."""

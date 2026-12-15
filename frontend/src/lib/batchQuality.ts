@@ -30,3 +30,11 @@ export const qualityDocument=(goal:string,item:string,signal?:AbortSignal,effect
   request<QualityDocument>(encodeURIComponent(goal)+'/items/'+encodeURIComponent(item)
     +'/quality-review'+(effect?'?comparison=effect':''),undefined,signal);
 export const qualityDecide=(goal:string,item:string,body:unknown)=>request(encodeURIComponent(goal)+'/items/'+encodeURIComponent(item)+'/quality-review',body);
+
+export interface PendingReview {
+  goal_id: string; item_id: string; name: string; kind: 'quality' | 'mask'; review_id?: string;
+}
+export const pendingReviews = (session: string, offset: number) =>
+  request<PendingReview[]>('pending-reviews?' + new URLSearchParams({
+    session_id: session, limit: '51', offset: String(offset),
+  }));

@@ -39,11 +39,11 @@ import ReasoningBlock from './ReasoningBlock.vue';
 import { phaseLabel } from '../lib/executionOverview.js';
 import ThinkingIndicator from './ThinkingIndicator.vue';
 import ChatAttachTray from './ChatAttachTray.vue';
+import AgentReviewInbox from './AgentReviewInbox.vue';
 import GoalClarifications from './GoalClarifications.vue';
 import ChatImagePicker from './ChatImagePicker.vue';
 import ChatBubbleImages from './ChatBubbleImages.vue';
 import AppIcon from './AppIcon.vue';
-import AgentBotIcon from './AgentBotIcon.vue';
 import { useScenesStore } from '../stores/scenes.js';
 import {
   agentPayload, buildContextNote, splitAgentPayload,
@@ -57,7 +57,6 @@ import AgentToolPresentation from './AgentToolPresentation.vue';
 import { useChatScroll } from '../lib/chatScroll';
 import { useRepairClosingTargets } from '../lib/repairClosingTargets';
 import { projectAgentActivity } from '../lib/agentActivity';
-import { ACTIVITY_LINE_LIMIT } from '../lib/activityDisplay';
 import { requestAgentRepair, type BatchAgentHandoff } from '../lib/batchHandoff';
 import { agentRepairSettings } from '../lib/agentRepairSettings';
 
@@ -407,14 +406,13 @@ watch(scrollEl, (el, _, cleanup) => {
         </HoldConfirmButton>
         <AgentRepairSettings />
       </div>
-      <span class="at-record-limit">操作摘要每条最多 {{ ACTIVITY_LINE_LIMIT }} 字符</span>
+      <AgentReviewInbox v-if="chat.sessionId" :key="chat.sessionId" :session="chat.sessionId" />
     </div>
 
     <!-- 会话菜单（下拉）+ 点外部关闭的透明捕手 -->
     <template v-if="menuOpen">
       <div class="at-menu-catch" @click="menuOpen = false"></div>
       <div class="at-menu" role="menu" aria-label="历史会话">
-        <div class="at-menu-cap">历史会话</div>
         <p v-if="sessLoading && !chat.sessions.length" class="at-menu-empty">载入中…</p>
         <p v-else-if="!chat.sessions.length" class="at-menu-empty">暂无历史会话。</p>
         <ul v-else class="at-sess-list">
@@ -445,10 +443,6 @@ watch(scrollEl, (el, _, cleanup) => {
     <!-- 会话区 -->
       <div ref="scrollEl" class="at-scroll" data-agent-transcript @scroll.passive="onScroll">
         <p v-if="(creating || chat.loading) && !chat.messages.length" class="at-desc" role="status">{{ creating ? '正在创建 Agent 会话…' : '正在恢复 Agent 会话…' }}</p>
-        <div v-else-if="!chat.messages.length && !chat.sending" class="at-welcome">
-          <AgentBotIcon :status="chat.agentStatus" :size="24" label="遥感影像助手" />
-          <div class="bubble assistant">你好，我是遥感影像助手。你可以让我检索场景、打开影像或规划处理任务。</div>
-        </div>
 
         <div v-for="(m, i) in chat.messages" :key="msgKey(m, i)" class="at-row agent-message" :class="m.role">
           <!-- user：截图在上；原话为空（纯图消息）时不渲染空段 -->
@@ -576,7 +570,6 @@ watch(scrollEl, (el, _, cleanup) => {
   background: var(--surface);
 }
 .at-sess-tools { display: flex; align-items: center; gap: 2px; }
-.at-record-limit { color: var(--ink-sub); font-size: 11px; white-space: nowrap; }
 /* 设置键并进左侧三键一组：外壳与 .at-hbtn 同为 24×24，四颗图标中心与右边界齐平
    （AgentRepairSettings 默认 28×28，只在这个头部里收一档）。 */
 .at-sess-tools :deep(.settings-trigger) {
@@ -629,13 +622,6 @@ watch(scrollEl, (el, _, cleanup) => {
   border-radius: var(--r-ctrl);
   box-shadow: 0 6px 18px rgba(20, 30, 26, 0.14);
 }
-.at-menu-cap {
-  flex: none;
-  padding: 7px 10px 4px;
-  font-size: var(--text-meta, 11px);
-  font-weight: 600;
-  color: var(--ink-faint);
-}
 .at-menu-empty { margin: 0; padding: 2px 10px 9px; font-size: 11px; color: var(--ink-faint); }
 .at-sess-list {
   flex: 1;
@@ -685,8 +671,6 @@ watch(scrollEl, (el, _, cleanup) => {
 .at-input-lock { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: 7px; padding: var(--space-3, 12px); background: rgba(244, 248, 246, .25); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); border: 1px solid rgba(185, 204, 196, .28); border-radius: 10px 10px 0 0; }
 .at-foot { position: relative; }
 .at-foot.locked { min-height: 132px; display: grid; align-items: end; }
-.at-welcome { display: flex; align-items: flex-start; gap: 10px; padding: var(--space-2, 8px) 0; }
-.at-welcome .bubble { flex: 1; min-width: 0; margin: 0; line-height: 1.8; font-size: var(--text-body, 12.5px); }
 .at-desc { margin: 0; font-size: var(--text-body, 12.5px); color: var(--ink); font-weight: 600; }
 .at-reason {
   margin: 0; font-size: var(--text-body, 12.5px); color: var(--ink-sub); line-height: 1.7;

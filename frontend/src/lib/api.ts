@@ -1936,6 +1936,7 @@ export interface RepairLandItem extends RepairLandCounts {
   height?: number;
 }
 export interface RepairPlan {
+  reused_results?: { goal_id: string; item_id: string; pending_review: boolean }[];
   kind?: string;
   contract_version: string;
   plan_id: string;

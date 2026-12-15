@@ -578,7 +578,7 @@ it('shows progress and pause icons during execution and clears the status from r
 
 it('shows the plan stage and confirms/starts on the same card', async () => {
   await mount(plan({ mask_policy: 'auto_diff' }));
-  expect(root.textContent).toContain('修复计划 · 2 景');
+  expect(root.querySelector('.task-title')?.textContent?.trim()).toBe('修复计划');
   expect(root.textContent).not.toContain('MSS 校验关闭');
   expect(root.querySelector('[data-e2e=repair-plan-confirm]')).toBeNull();
   expect(root.querySelector('[data-e2e=repair-plan-start]')).not.toBeNull();

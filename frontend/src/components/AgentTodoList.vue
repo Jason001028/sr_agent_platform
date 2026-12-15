@@ -1,4 +1,4 @@
-﻿<script setup lang="ts">
+<script setup lang="ts">
 import AgentStatusCheckbox from './AgentStatusCheckbox.vue';
 import { nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import type { BatchTodo } from '../lib/api';
@@ -89,9 +89,8 @@ onBeforeUnmount(() => clearTimeout(completionTimer));
       <li v-for="row in rows" :key="row.todo_id" :data-todo-id="row.todo_id"
         class="todo-row" :class="{ 'is-focused': row.todo_id === focusedId, 'is-complete': showsCheck(row) }">
         <AgentStatusCheckbox :checked="showsCheck(row)" />
-        <span class="todo-title todo-ordinal">第 {{ row.ordinal }} 景</span>
-        <span class="todo-title todo-status" :title="describe?.(row) || row.error || label(row)">{{ label(row) }}</span>
         <span class="todo-title todo-name" :title="row.name">{{ row.name }}</span>
+        <span class="todo-title todo-status" :title="describe?.(row) || row.error || label(row)">{{ label(row) }}</span>
         <div v-if="$slots.default" class="todo-actions"><slot :row="row" /></div>
       </li>
     </ul>
@@ -111,7 +110,6 @@ header { display: flex; align-items: center; }
   border-bottom: 1px solid var(--line, #e4ebe6);
 }
 .is-focused { background: #edf5f1; color: var(--accent-deep, #285b50); }
-.todo-ordinal { flex: none; white-space: nowrap; }
 .todo-status { flex: 0 1 auto; max-width: 34%; }
 .todo-name { flex: 1 1 0; }
 .todo-status, .todo-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

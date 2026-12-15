@@ -98,9 +98,9 @@ def fake_inference(argv):
     (debug / 'PAN_SRLOG.txt').write_text('Run finished.\n', encoding='utf-8')
 
 
-def prepare(case, scenes):
+def prepare(case, scenes, **options):
     return repair_application.prepare_repair(
-        case.store, session_id='land-test', mode='production',
+        case.store, session_id='land-test', mode='production', **options,
         sources=[{'path': str(pan), 'name': pan.parent.name} for pan, _, _ in scenes])
 
 
@@ -111,7 +111,7 @@ def test_confirmed_land_plan_publishes_only_eligible_pixels(case, count):
     mock_detector(monkeypatch)
     receipts = []
 
-    def accept_synthetic_quality(_gdal, _path, record, _body, _nosr, _mask, _model, _candidate, compensation, _recompose):
+    def accept_synthetic_quality(_gdal, _path, record, _body, _nosr, _mask, _model, _candidate, compensation, _recompose, *, verification):
         # Fake inference uses a flat DN fill. Keep the quality verdict deterministic
         # while exercising the real land mask, publication, and receipt checks.
         record.update(state='quality_passed', qc1={'verdict': 'PASSED'})
@@ -125,13 +125,20 @@ def test_confirmed_land_plan_publishes_only_eligible_pixels(case, count):
         return case._sbatch(script, *args, **kwargs)
 
     monkeypatch.setattr(slurm, 'sbatch_submit', fake_executor)
-    plan = prepare(case, scenes)
+    plan = prepare(case, scenes, strategy="review", auto_approve_mask=True)
     assert plan['status'] == 'READY', plan.get('blocking')
     plan_id = plan['plan_id']
     repair_application.confirm_repair(case.store, plan_id, session_id='land-test')
     started = repair_application.start_repair(case.store, plan_id, session_id='land-test')
     gid = started['goal']['goal_id']
     assert repair_application.start_repair(case.store, plan_id, session_id='land-test')['reused']
+    if count == 1:
+        # A second confirmed plan includes the same frozen scene and a water-only peer.
+        second = prepare(case, [scenes[0], scene(case, 9, water_only=True)],
+                         strategy="review", auto_approve_mask=True)
+        repair_application.confirm_repair(case.store, second["plan_id"], session_id="land-test")
+        peer = repair_application.start_repair(case.store, second["plan_id"], session_id="land-test")["goal"]
+        case.store.transition_goal(peer["goal_id"], "PAUSED")
     case.run_until(lambda: bool(receipts) or bool(case.statuses(gid) & {'BLOCKED', 'FAILED'}))
     assert len(receipts) == 1, case.items(gid)
     case.run_until(lambda: bool(case.statuses(gid) & {'AWAITING_REVIEW', 'FAILED', 'BLOCKED'}))
@@ -146,7 +153,7 @@ def test_confirmed_land_plan_publishes_only_eligible_pixels(case, count):
         if index == 0:
             assert final.any()
             assert evidence['stats']['excluded'] == evidence['stats']['clipped'] == 1
-            assert evidence['version'] == 'mss-land.v3'
+            assert evidence['version'] == mss_land.VERSION
             assert receipts[0]['land_constraint']['mask_sha256'] == evidence['final_mask']['sha256']
         else:
             assert not final.any()
@@ -156,6 +163,33 @@ def test_confirmed_land_plan_publishes_only_eligible_pixels(case, count):
     case.store = case.state.store = Store(case.root / 'test.db')
     item = next(item for item in case.items(gid) if item['status'] == 'AWAITING_REVIEW')
     review = batch_quality.review_for_item(case.store, item)
+    if count == 1:
+        case.store.transition_goal(peer["goal_id"], "RUNNING")
+        case.run_until(lambda: case.store.get_goal(peer["goal_id"])["status"] in {"BLOCKED","COMPLETED","FAILED"})
+        linked = case.items(peer["goal_id"])[0]
+        assert linked["checkpoint"]["phase"] == "REUSED", linked["error"]
+        assert repair_application.get_repair_result(case.store, second["plan_id"])["state"] == "pending_review"
+    assert case.store.pending_repair_reviews("other-session") == []
+    pending = case.store.pending_repair_reviews("land-test")
+    assert [r["review_id"] for r in pending] == [review["review_id"]]
+    status = repair_application.get_repair_status(case.store, plan_id)
+    assert status["lifecycle"]["compute_finished"] and status["lifecycle"]["pending_quality"] == 1
+    assert status["acceptance"]["computed"] and not status["acceptance"]["quality_passed"]
+    reuse = prepare(case, scenes[:1], strategy="review", auto_approve_mask=True)
+    assert reuse["status"] == "SKIPPED", reuse.get("blocking")
+    assert reuse["reused_results"][0]["review_id"] == review["review_id"]
+    assert repair_application.get_repair_result(case.store, reuse["plan_id"])["state"] == "pending_review"
+    assert prepare(case, scenes[:1])["status"] == "BLOCKED"
+    if count == 1:
+        another = scene(case, 7)
+        mixed = prepare(case, [scenes[0], another], strategy="review", auto_approve_mask=True)
+        assert mixed["status"] == "READY", mixed.get("blocking")
+        assert mixed["targets"]["applicable"] == 1
+        assert mixed["reused_results"][0]["goal_id"] == gid
+        repair_application.confirm_repair(case.store, mixed["plan_id"], session_id="land-test")
+        new_goal = repair_application.start_repair(case.store, mixed["plan_id"], session_id="land-test")["goal"]
+        assert len(case.items(new_goal["goal_id"])) == 1
+        case.store.transition_goal(new_goal["goal_id"], "PAUSED")
     for region in review['regions']:
         review = batch_quality.decide(case.store, gid, item['item_id'], {
             'review_id': review['review_id'], 'expected_version': review['version'],
@@ -170,6 +204,10 @@ def test_confirmed_land_plan_publishes_only_eligible_pixels(case, count):
     })
     case.run_until(lambda: case.store.get_goal(gid)['status'] == 'COMPLETED')
     assert case._submitted_count() == len(case.submits) == 1
+    assert not case.store.pending_repair_reviews("land-test")
+    assert repair_application.get_repair_result(case.store, reuse["plan_id"])["state"] == "reused"
+    scenes[0][0].write_bytes(b"replaced")
+    assert repair_application.get_repair_result(case.store, reuse["plan_id"])["state"] == "stale"
 
 
 def test_confirmed_land_plan_rejects_mss_drift(case):

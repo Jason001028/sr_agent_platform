@@ -49,8 +49,8 @@ class BatchManifestTest(unittest.TestCase):
         self.patch.stop()
         self.tmp.cleanup()
 
-    def scene(self, index: int) -> str:
-        stem = BASE.format(scene=index)
+    def scene(self, index: int, *, template=BASE) -> str:
+        stem = template.format(scene=index)
         directory = self.root / (stem + "_PAN")
         directory.mkdir()
         # 空 <SolarAzimuth> = RC 场景，本体是 PAN.tif（与下面两份夹具一致）。
@@ -123,6 +123,16 @@ class BatchManifestTest(unittest.TestCase):
             # Pending input has not been detected: it cannot be pre-approved.
             self.assertEqual(client.post(endpoint, json={"expected_version": item["version"], "decision": "approve"}).status_code, 409)
 
+            # Only this session sees the Mask waiting for approval.
+            db = self.store._db()
+            db.execute("UPDATE agent_goal_steps SET status='MASK_READY' WHERE step_id=?", (item["step_id"],))
+            db.commit()
+            endpoint = "/api/goals/pending-reviews"
+            inbox = client.get(endpoint, params={"session_id": sid})
+            self.assertEqual(inbox.status_code, 200, inbox.text)
+            self.assertEqual([(r["kind"], r["goal_id"]) for r in inbox.json()], [("mask", gid)])
+            self.assertEqual(client.get(endpoint, params={"session_id":"another"}).json(), [])
+
     def test_explicit_viewer_sources_never_infer_names(self):
         name = self.scene(801)
         path = self.root / (name + "_PAN") / "PAN.tif"
@@ -159,7 +169,8 @@ class BatchManifestTest(unittest.TestCase):
         使用同一个本体判据（meta.xml 的 SolarAzimuth）。
         """
         from backend.services import batch_difference
-        name = self.scene(804)
+        # GF07 explicitly prefers PAN.tif even in mixed SC directories.
+        name = self.scene(804, template=BASE.replace("JXGF07", "JXGF06"))
         directory = self.root / (name + "_PAN")
         (directory / (directory.name + "_meta.xml")).write_text(
             "<meta><SolarAzimuth>137.8424</SolarAzimuth></meta>", encoding="utf-8")
@@ -550,8 +561,10 @@ class BatchManifestTest(unittest.TestCase):
             self.store, session_id=sid, manifest_ref=prod["manifest_ref"],
             mode="production")
         self.assertFalse(plan["execution"]["allowed"])
-        repair_application.confirm_repair(
-            self.store, plan["plan_id"], session_id=sid)
+        with self.assertRaises(repair_application.RepairPlanConflict) as denied:
+            repair_application.confirm_repair(
+                self.store, plan["plan_id"], session_id=sid)
+        self.assertEqual(denied.exception.reason, "plan_blocked")
         with TestClient(app) as client:
             blocked = client.post(
                 "/api/goals",

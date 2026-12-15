@@ -206,6 +206,11 @@ def list_goals(request: Request, limit: int=100, session_id: Optional[str]=None,
     return goals
 
 
+@router.get("/pending-reviews")
+def pending_reviews(request: Request, session_id: str, limit: int = 100, offset: int = 0):
+    return request.app.state.store.pending_repair_reviews(session_id, limit, offset)
+
+
 @router.get("/{goal_id}/clarifications")
 def clarifications(goal_id: str, request: Request):
     store = request.app.state.store

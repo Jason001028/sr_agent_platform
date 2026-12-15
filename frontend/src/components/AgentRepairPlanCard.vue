@@ -109,6 +109,7 @@ const showToolRecords = computed(() => {
 const todoLabels: Record<string, string> = {
   PENDING: '待检查', OPENING: '正在检查', DETECTING: '正在检查',
   MASK_PENDING: '等待生成 Mask', BUILDING_MASK: '正在生成 Mask',
+  REUSED: '复用历史成果', WAITING_RESOURCE: '等待其他计划释放影像', RECONCILING: '后台对账中',
   MASK_READY: '等待提交或区域复核', SUBMITTING: '正在提交',
   WAITING_SR: '修复中', VERIFYING: '等待回检', AWAITING_REVIEW: '待人工验收',
   SUCCEEDED: '已通过', SKIPPED: '已跳过', NO_ISSUE: '无需修复',
@@ -271,8 +272,6 @@ function resetTargets(keepOpen = false) {
   drawerLoading.value = false; drawerError.value = '';
   if (drawerOpen.value) void openTargets();
 }
-const targetCount = computed(() => (plan.value?.status === 'BLOCKED' ? plan.value.targets.total : plan.value?.targets?.applicable)
-  ?? counts.value?.eligible ?? 0);
 const blockedReason = computed(() => {
   const p = plan.value;
   if (!p) return '';
@@ -371,7 +370,7 @@ const stateLabel = computed(() => {
   if (stage.value === 'plan') {
     if (plan.value?.mode !== 'production') return '历史演示计划';
     if (planStatus.value === 'BLOCKED') return conflicts.value.length ? `${conflicts.value.length} 项冲突` : '待处理冲突';
-    if (planStatus.value === 'SKIPPED') return '已跳过';
+    if (planStatus.value === 'SKIPPED') return plan.value.reused_results?.length ? '复用历史成果' : '已跳过';
     if (planStatus.value === 'EXPIRED' || planStatus.value === 'SUPERSEDED') return '已失效';
     if (!plan.value?.execution?.allowed) return '暂不可执行';
     if (props.autoStart && !confirmed.value) return '计划已就绪';
@@ -379,6 +378,7 @@ const stateLabel = computed(() => {
   }
   if (goalStatus.value) {
     if (terminalMission(goalStatus.value) && !settled.value) return '收尾中';
+    if (phase.value === 'waiting_resource') return '等待其他计划释放影像';
     if (phase.value === 'waiting_quality_review') return '等待人工验收';
     if (phase.value === 'waiting_review') return '等待掩码复核';
     if (['RUNNING', 'WAITING_EXTERNAL', 'VERIFYING'].includes(goalStatus.value)) {
@@ -701,7 +701,7 @@ onBeforeUnmount(() => {
   <div v-if="plan" ref="cardRoot" class="repair-task"
     data-e2e="agent-repair-task" :data-stage="stage" :data-repair-goal="goalId" :data-repair-plan="planId">
     <header class="task-head">
-      <span class="task-title"><AppIcon v-if="stage !== 'plan'" name="layers" :size="18" tint /><strong>{{ stage === 'done' ? '修复结果' : stage === 'running' ? '自动修复' : '修复计划' }} · {{ targetCount }} 景</strong></span>
+      <span class="task-title"><AppIcon v-if="stage !== 'plan'" name="layers" :size="18" tint /><strong>{{ stage === 'done' ? '修复结果' : stage === 'running' ? '自动修复' : '修复计划' }}</strong></span>
       <span v-if="stage !== 'done'" class="task-state">
         <span class="state-ring" :class="stateIcon" :data-state-icon="stateIcon" data-e2e="repair-state-ring" aria-hidden="true">
           <svg viewBox="0 0 20 20">
@@ -720,6 +720,7 @@ onBeforeUnmount(() => {
     <Transition name="repair-stage" mode="out-in">
     <section v-if="stage === 'plan'" :key="planId" class="plan-body">
       <p class="plan-meta">{{ scopeLabel }} · {{ detectionLabel }} · {{ plan.strategy.mask === 'existing' ? '已有掩码' : '自动掩码' }}{{ maskDrawLabel ? ' · ' + maskDrawLabel : '' }}</p>
+      <p v-if="plan.reused_results?.length" class="plan-meta">复用 {{ plan.reused_results.length }} 景已核验成果，验收记录保留在原计划。</p>
       <p v-if="plan.skipped_completed?.length" class="plan-meta">已跳过 {{ plan.skipped_completed.length }} 景已有 PAN 备份的影像</p>
       <RepairLandSummary v-if="plan.land_constraint" :plan="plan" embedded />
       <div v-if="blockedReason" class="conflict-section">
@@ -753,8 +754,7 @@ onBeforeUnmount(() => {
         </ul>
       </div>
       <div v-if="planStatus === 'SKIPPED'" class="conflict-section" data-e2e="repair-plan-skipped">
-        <strong class="conflict-title">已跳过</strong>
-        <p>全部目标景已有 PAN 备份，已跳过，不会提交任何作业。</p>
+        <p v-if="!plan.reused_results?.length">全部目标景已有 PAN 备份，已跳过，不会提交任何作业。</p>
         <div class="actions">
           <button data-e2e="repair-plan-reprepare" :disabled="preparing || !synchronized || !chat.sessionId" @click="reprepare()">
             {{ preparing ? '正在重新准备…' : reprepareLabel }}

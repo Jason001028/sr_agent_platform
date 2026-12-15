@@ -277,6 +277,14 @@ def _ensure_loaded() -> None:
             _DISPATCH_BLOCKED.clear()
 
 
+def job_for_script(script):
+    """Recover a lost submit response using the persisted, per-attempt script."""
+    _ensure_loaded()
+    with _LOCK:
+        matches = [jid for jid, rec in _JOBS.items() if rec.get("script") == str(script)]
+    return matches[0] if len(matches) == 1 else None
+
+
 def reserve_job_id(work_dir=None) -> int:
     """Allocate the next job id and persist the counter.
 

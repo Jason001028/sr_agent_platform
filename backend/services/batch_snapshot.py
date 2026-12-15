@@ -154,7 +154,7 @@ def count_items(items: Iterable[dict]) -> dict:
             counts["verifying"] += 1
         if status in ACTIVE_JOB_STATUSES:
             counts["in_flight_sr"] += 1
-        if status == "WAITING_SR":
+        if status in {"SUBMITTING", "WAITING_SR"}:
             sr_status = str(cp.get("sr_status") or "")
             if sr_status == "UNKNOWN" or int(cp.get("unknown_checks") or 0) > 0:
                 counts["unknown_jobs"] += 1
@@ -314,6 +314,28 @@ def control_revision(goal: dict) -> int:
         return 0
 
 
+def review_lifecycle(items):
+    mask = quality = waiting = 0
+    for item in items:
+        cp = _cp(item)
+        if item["status"] == "AWAITING_REVIEW":
+            quality += 1
+        elif item["status"] == "MASK_READY":
+            if cp.get("phase") == "WAITING_RESOURCE":
+                waiting += 1
+            elif cp.get("review_required"):
+                review = cp.get("review") or {}
+                sha = (cp.get("mask") or {}).get("sha256")
+                if not sha or review.get("decision") != "approve" or review.get("mask_sha256") != sha:
+                    mask += 1
+    finished = bool(items) and all(
+        not item.get("capacity_reserved") and item["status"] in {
+            "SUCCEEDED","NO_ISSUE","SKIPPED","FAILED","BLOCKED","REVIEW_REJECTED","AWAITING_REVIEW"}
+        for item in items)
+    return {"compute_finished": finished, "pending_mask": mask,
+            "pending_quality": quality, "waiting_resource": waiting}
+
+
 def build_snapshot(
     goal: dict,
     items: Iterable[dict],
@@ -368,6 +390,7 @@ def build_snapshot(
         "active_jobs": active_jobs(items, tasks),
         "recent_jobs": recent_jobs(items, tasks),
         "quality": quality_summary(items),
+        "lifecycle": review_lifecycle(items),
         "report": {
             "available": bool(report_available),
             "updated_at": report_updated_at,
@@ -490,6 +513,7 @@ def item_todo(item: dict) -> dict:
         "status": item["status"],
         "version": item["version"],
         "phase": _cp(item).get("phase"),
+        "next_wake_at": item.get("next_wake_at"),
         "job_id": item_job_id(item),
         "error": item.get("error"),
         "effect_review": current_effect_review(item),
