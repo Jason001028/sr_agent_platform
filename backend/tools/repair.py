@@ -247,10 +247,10 @@ def _goal_items(ctx, goal_id, item_id=None, *, status=None, limit=10, cursor=0,
     try:
         goal = store.get_goal(goal_id)
         if not goal:
-            return err("batch goal not found")
+            return err(workspace_tools.unavailable_batch_message(store, ctx.session_id))
         if (ctx.session_id is not None and goal.get("session_id") is not None
                 and goal["session_id"] != ctx.session_id):
-            return err("当前会话没有可读取的关联批次")
+            return err(workspace_tools.unavailable_batch_message(store, ctx.session_id))
         if item_id is not None:
             item = store.get_goal_item(goal_id, item_id)
             if not item:
@@ -633,10 +633,22 @@ def inspection_tool(snapshot,store,session_id,*,raster_runner=None,on_progress=N
                     thumbnail=_inspection_thumbnail(detected)
                     if thumbnail:
                         images['difference']=thumbnail
+                    accounting = detected.get('candidate_accounting') or {}
+                    rejected = accounting.get('refill_failures') or accounting.get('rejected') or []
+                    over_budget = sum(r.get('reason') == 'source_export_budget' for r in rejected)
+                    skipped_budget = len(accounting.get('source_budget_skipped') or [])
+                    notes = []
+                    if over_budget or skipped_budget:
+                        notes.append(f'{over_budget + skipped_budget} 个候选超出源像素校验预算')
+                    if len(rejected) > over_budget:
+                        notes.append(f'{len(rejected) - over_budget} 个候选未通过几何校验')
+                    if accounting.get('strategy_skipped', 0) > skipped_budget:
+                        notes.append('已按档位选取排名靠前的合格区域')
                     rows.append({'item_id':item['item_id'],'name':item['name'],'ordinal':item['ordinal'],
                         'status':'candidates' if detected_count else 'no_candidate','candidate_count':detected_count,
                         'draw_count':len(candidates),
-                        'draw_truncated':bool((detected.get('candidate_accounting') or {}).get('budget_exhausted')),
+                        'draw_truncated':bool(accounting.get('budget_exhausted')),
+                        'reason':'；'.join(notes),
                         'source_revisions':[item['target_image'].get('revision'), item['reference_image'].get('revision')],
                         'images':images,
                         'source':analysis.get('source'),'candidates':[{'candidate_id':c['candidate_id'],'bbox':c.get('bbox'),'label':c.get('label')} for c in candidates[:12]],

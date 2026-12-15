@@ -25,10 +25,11 @@ const props = defineProps<{ data?: Record<string, unknown>; embedded?: boolean }
 const rows = computed(() => (props.data?.items ?? []) as InspectionRow[]);
 const repair = computed(() => props.data?.kind === 'repair_quality');
 const repairTotals = computed(() => props.data?.totals as {
-  total: number; qualified: number; no_repair?: number; manual: number; processing: number;
+  total: number; qualified: number; no_repair?: number; failed?: number; skipped?: number; manual: number; processing: number;
 } | undefined);
 const inlineRepair = computed(() => repair.value && props.embedded === true);
 const multipleInlineRows = computed(() => inlineRepair.value && rows.value.length > 1);
+const allNoRepair = computed(() => !!repairTotals.value?.total && repairTotals.value.no_repair === repairTotals.value.total);
 const page = ref(0);
 const pageSize = 5;
 const pageCount = computed(() => Math.max(1, Math.ceil(rows.value.length / pageSize)));
@@ -92,19 +93,24 @@ const unavailableThumbnails = ref(new Set<string>());
   <section ref="cardRoot" class="inspection-card" :class="{ 'inline-repair': inlineRepair }">
     <template v-if="repair && repairTotals">
       <p v-if="inlineRepair" class="inline-repair-summary">
-        <strong>通过 {{ repairTotals.qualified + (repairTotals.no_repair ?? 0) }} 景</strong>
+        <strong v-if="allNoRepair">修复完成</strong>
+        <strong v-else>通过 {{ repairTotals.qualified + (repairTotals.no_repair ?? 0) }} 景</strong>
         <span v-if="multipleInlineRows && repairTotals.no_repair">其中 {{ repairTotals.no_repair }} 景无需修复</span>
         <span v-if="repairTotals.manual" class="needs-attention">{{ repairTotals.manual }} 景需人工处理</span>
+        <span v-if="repairTotals.failed">{{ repairTotals.failed }} 景未通过</span>
+        <span v-if="repairTotals.skipped">{{ repairTotals.skipped }} 景已跳过</span>
         <span v-if="repairTotals.processing">{{ repairTotals.processing }} 景待审核或处理</span>
         <button v-if="rows.length" type="button" class="result-table-button" aria-haspopup="dialog"
           @click="openFullTable">查看整表</button>
       </p>
       <template v-else>
-      <header><strong>修复结果</strong></header>
+      <header><strong>{{ allNoRepair ? '修复完成' : '修复结果' }}</strong></header>
       <dl class="repair-totals">
         <div><dt>影像总数</dt><dd>{{ repairTotals.total }}</dd></div>
         <div><dt>通过</dt><dd>{{ repairTotals.qualified + (repairTotals.no_repair ?? 0) }}</dd></div>
         <div><dt>需要人工处理</dt><dd>{{ repairTotals.manual }}</dd></div>
+        <div v-if="repairTotals.failed"><dt>未通过</dt><dd>{{ repairTotals.failed }}</dd></div>
+        <div v-if="repairTotals.skipped"><dt>已跳过</dt><dd>{{ repairTotals.skipped }}</dd></div>
         <div><dt>仍在处理中</dt><dd>{{ repairTotals.processing }}</dd></div>
       </dl>
       </template>
@@ -147,7 +153,8 @@ const unavailableThumbnails = ref(new Set<string>());
         <tr v-for="row in visibleRows" :key="row.item_id">
           <td v-if="!repair">
             <span class="scene-name" :title="row.name">{{ row.name }}</span>
-            <span>{{ row.status === 'failed' ? (row.reason || '检测失败') : row.candidate_count ? row.candidate_count + ' 处候选' : '未检出候选' }}<template v-if="row.draw_count != null && row.status !== 'failed'"> · {{ row.draw_count }} 处入选绘制<template v-if="row.draw_truncated">（达到绘制上限）</template></template></span>
+            <span>{{ row.status === 'failed' ? (row.reason || '检测失败') : row.candidate_count ? row.candidate_count + ' 处候选' : '未检出候选' }}<template v-if="row.draw_count != null && row.status !== 'failed'"> · {{ row.draw_count }} 处入选绘制<template v-if="row.draw_truncated">（达到候选处理预算）</template></template></span>
+            <small v-if="row.status !== 'failed' && row.reason">{{ row.reason }}</small>
             <button
               type="button"
               class="jump-scene"
@@ -168,7 +175,7 @@ const unavailableThumbnails = ref(new Set<string>());
             </template>
             <template v-else>
               <img v-if="row.images?.[column.role]" :src="row.images[column.role]" :alt="column.label" loading="lazy" />
-              <span v-else>{{ repair ? '暂无可信 ROI' : '—' }}</span>
+              <span v-else>{{ repair ? '局部预览暂不可用' : '—' }}</span>
               <small v-if="repair && column.role === 'nosr' && row.candidate_label && row.candidate_label !== '未采用的微调候选'">
                 {{ row.candidate_label }}
               </small>
@@ -177,9 +184,9 @@ const unavailableThumbnails = ref(new Set<string>());
           <td v-if="repair">
             <strong class="repair-state" :aria-label="`${row.name} · ${row.no_repair ? '无需修复' : row.status}`">{{ row.no_repair ? '无需修复' : row.status }}</strong>
             <span v-if="expanded || inlineRepair" class="scene-name" :title="row.name">{{ row.name }}</span>
+            <p v-if="row.reason">{{ row.reason }}</p>
             <template v-if="expanded">
               <small v-if="row.region_id">区域 {{ row.region_id }}</small>
-              <p v-if="row.reason">{{ row.reason }}</p>
               <button v-if="row.scene_url" type="button" class="jump-scene" :disabled="!!jumping" @click="onJump(row)">{{ jumping === row.item_id ? '跳转中…' : '跳转至对应景' }}</button>
             </template>
           </td>

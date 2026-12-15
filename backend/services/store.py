@@ -597,6 +597,17 @@ def _ensure_columns(db: sqlite3.Connection) -> None:
         # the index before _ensure_columns() had added item_id.
         db.execute("CREATE INDEX IF NOT EXISTS idx_agent_goal_steps_item "
                    "ON agent_goal_steps(goal_id, item_id)")
+        # Older workers retained execution locks throughout human review.
+        db.execute("""
+            UPDATE batch_resource_locks AS l SET status='SETTLED',
+                settled_at=(SELECT s.updated_at FROM agent_goal_steps s
+                            WHERE s.goal_id=l.goal_id AND s.item_id=l.item_id)
+            WHERE l.status='ACTIVE' AND EXISTS (
+                SELECT 1 FROM agent_goal_steps s
+                WHERE s.goal_id=l.goal_id AND s.item_id=l.item_id
+                  AND s.status='AWAITING_REVIEW' AND s.capacity_reserved=0
+                  AND COALESCE(json_extract(s.checkpoint,'$.quality_closure.state'),'') != 'restore_blocked')
+        """)
         # Apply the parent check to existing databases without rebuilding their tables.
         for table in _SESSION_DATA_TABLES:
             db.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_requires_session "
@@ -1536,6 +1547,14 @@ class Store:
             (image_key,),
         ).fetchone() is not None
 
+    def batch_resource_owner(self, image_key: str):
+        row = self._db().execute(
+            "SELECT g.goal_id,g.session_id,g.title,g.status,json_extract(g.checkpoint,'$.repair_plan_id') "
+            "FROM batch_resource_locks l JOIN agent_goals g ON g.goal_id=l.goal_id "
+            "WHERE l.resource_key=? AND l.status='ACTIVE'", (image_key,)).fetchone()
+        return (dict(zip(('goal_id', 'session_id', 'title', 'status', 'plan_id'), row))
+                if row else None)
+
     def active_sr_job_ids(self) -> frozenset[int]:
         rows = self._db().execute(
             "SELECT DISTINCT job_id FROM sr_tasks WHERE job_id IS NOT NULL "
@@ -1857,6 +1876,9 @@ class Store:
             where.append("kind NOT IN (" + ",".join("?" for _ in vals) + ")")
             args.extend(vals)
         if runnable_at is not None:
+            # Review decisions explicitly wake parked batches. Filter before LIMIT.
+            where.append("NOT (kind='batch' AND status='WAITING_EXTERNAL' AND "
+                         "phase IN ('waiting_review','waiting_quality_review') AND next_wake_at IS NULL)")
             where.extend(("(next_wake_at IS NULL OR next_wake_at<=?)",
                           "(lease_until IS NULL OR lease_until<=?)"))
             args.extend((runnable_at, runnable_at))
@@ -2150,6 +2172,9 @@ class Store:
             db.execute("UPDATE agent_goal_steps SET checkpoint=?, status=?, version=version+1, "
                        "updated_at=? WHERE goal_id=? AND item_id=? AND kind='batch_item'",
                        (json.dumps(cp, ensure_ascii=False), status, time.time(), goal_id, item_id))
+            if cp.get("review"):
+                db.execute("UPDATE agent_goals SET next_wake_at=? WHERE goal_id=? "
+                           "AND phase IN ('waiting_review','waiting_quality_review')", (time.time(), goal_id))
             self._append_goal_event_tx(db, goal_id, "batch_item_reviewed",
                 {"item_id": item_id, "region_id": region_id, "decision": decision,
                  "region_reviews": cp.get("region_reviews", {}), **(cp.get("review") or {})}, step_id=item["step_id"])
@@ -2324,6 +2349,21 @@ class Store:
             (session_id, scene.as_posix(), str(scene)),
         ).fetchall()
         return [self._repair_plan_row(row) for row in rows]
+
+    def repair_goal_allows_retry(self, goal_id: str) -> bool:
+        """Only finished attempts or review-only results can yield to a new plan."""
+        return self._db().execute("""
+            SELECT 1 FROM agent_goals g WHERE g.goal_id=? AND g.kind='batch'
+              AND (g.status IN ('FAILED','BLOCKED','CANCELLED') OR
+                   (g.status='WAITING_EXTERNAL' AND g.phase='waiting_quality_review'))
+              AND NOT EXISTS (
+                SELECT 1 FROM agent_goal_steps s WHERE s.goal_id=g.goal_id AND s.kind='batch_item'
+                  AND (s.capacity_reserved=1 OR s.status IN ('SUBMITTING','WAITING_SR','VERIFYING')
+                       OR json_extract(s.checkpoint,'$.quality_closure.state')='restore_blocked'
+                       OR (g.status='WAITING_EXTERNAL' AND s.status NOT IN
+                           ('AWAITING_REVIEW','SUCCEEDED','NO_ISSUE','FAILED','BLOCKED','SKIPPED','REVIEW_REJECTED')))
+              )
+        """, (goal_id,)).fetchone() is not None
 
     def upsert_repair_plan(self, plan: dict) -> dict:
         """Persist a prepared plan; re-preparing the same binding is idempotent.
@@ -2596,10 +2636,7 @@ class Store:
                     # the external outcome is not safely known.
                     return False
             if status == "SETTLED":
-                if item_status not in {"SUCCEEDED", "NO_ISSUE"}:
-                    return False
-                if owner_goal.get("status") not in {
-                        "COMPLETED", "FAILED", "CANCELLED", "BLOCKED"}:
+                if item_status not in {"SUCCEEDED", "NO_ISSUE", "AWAITING_REVIEW", "REVIEW_REJECTED"}:
                     return False
                 if settled_at is None:
                     settled_at = now
@@ -2941,6 +2978,7 @@ class Store:
             "WHERE g.goal_id=agent_goal_steps.goal_id) FROM agent_goal_steps "
             "WHERE kind='batch_item' AND goal_id IN ("
             "SELECT goal_id FROM agent_goals WHERE session_id=? "
+            "AND COALESCE(json_extract(checkpoint, '$.pipeline'), '') != 'inspection' "
             "AND COALESCE(json_extract(checkpoint, '$.mode'), 'production')='production') "
             "AND json_extract(checkpoint, '$.scene_ref') IN (?, ?) ORDER BY updated_at DESC",
             (session_id, scene.as_posix(), str(scene)),
@@ -3163,7 +3201,9 @@ class Store:
             resource_key = (item.get("resource_key")
                             or (cp.get("target_image") or {}).get("image_key"))
             if resource_key:
-                if status in {"SUCCEEDED", "NO_ISSUE"}:
+                if (status in {"SUCCEEDED", "NO_ISSUE"}
+                        or (status == "AWAITING_REVIEW" and not reserved
+                            and (cp.get("quality_closure") or {}).get("state") != "restore_blocked")):
                     db.execute(
                         "UPDATE batch_resource_locks SET status='SETTLED',"
                         "settled_at=COALESCE(settled_at,?),updated_at=? "

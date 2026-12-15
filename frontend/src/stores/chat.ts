@@ -435,7 +435,6 @@ export const useChatStore = defineStore('chat', () => {
   async function reconcileTurn(sid = sessionId.value, attempts = 1): Promise<void> {
     const entry = sid ? recoveries.value.get(sid) : undefined;
     if (!sid || !entry || entry.checking || entry.resolved) return;
-    const resumed = entry.waiting || entry.running;
     entry.waiting = false;
     entry.checking = true;
     const checking = '正在同步本轮服务端结果';
@@ -468,7 +467,7 @@ export const useChatStore = defineStore('chat', () => {
             feedbackRating.value = null;
             return;
           }
-          if (resumed && entry.running) messages.value = historyMessages(body, cfg);
+          if (entry.running) messages.value = historyMessages(body, cfg);
           entry.message = run?.status === 'running' ? '服务端仍在处理本轮，可继续查询状态'
             : '暂未核对到本轮结果，可再次查询状态';
         } catch {
@@ -478,7 +477,7 @@ export const useChatStore = defineStore('chat', () => {
     } finally {
       entry.checking = false;
       if (entry.message === checking) entry.message = '尚未核对本轮结果，可继续查询状态';
-      if (resumed && entry.running && sessionId.value === sid && !entry.resolved) {
+      if (entry.running && sessionId.value === sid && !entry.resolved) {
         clearTimeout(recoveryTimer);
         recoveryTimer = setTimeout(() => {
           if (sid === sessionId.value) void reconcileTurn(sid);

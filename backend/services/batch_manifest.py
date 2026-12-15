@@ -530,6 +530,9 @@ def import_manifest(*, data: Optional[bytes] = None, text: Optional[str] = None,
             if workbench_ssim and detection_method == "ssim":
                 from backend.services.batch_difference import WORKBENCH_SSIM
                 item["config"]["detection"]["version"] = WORKBENCH_SSIM
+                if mask_draw_strategy == "efficient":
+                    item["config"]["detection"].update(
+                        preview_div=8, max_edge=1024, min_area_px=32)
             item['config']['detection']['tone_weight']=tone_weight
             item['config']['detection']['mask_draw_strategy']=mask_draw_strategy
             if detection_method == "smart":

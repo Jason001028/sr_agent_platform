@@ -421,11 +421,22 @@ def repair_report(items, goal=None):
         elif state == "SUCCEEDED" and verification_ok(item):
             status, bucket = "已验收通过", "qualified"
             reason = "已完成必要验收。"
+            if cp.get("automatic_quality_binding"):
+                status, reason = "自动质检通过", "修复完成，自动质检和发布校验通过。"
         elif state == "AWAITING_REVIEW" and qc.get("state") == "passed":
             status, reason = "质检通过·待验收", "自动质检已通过，等待人工验收。"
         elif state == "AWAITING_REVIEW":
             reason = "等待人工质检。"
-        elif state in {"FAILED", "BLOCKED", "REVIEW_REJECTED", "SKIPPED"}:
+        elif state == "SKIPPED":
+            status, bucket = "已跳过", "skipped"
+            reason = item.get("error") or cp.get("exclusion_reason") or "本景已跳过。"
+        elif state == "REVIEW_REJECTED":
+            status, bucket = "人工验收未通过", "failed"
+            reason = item.get("error") or status
+        elif state == "FAILED" and qc.get("restore") in {"unchanged", "restored"}:
+            status, bucket = "尝试修复且失败", "failed"
+            reason = qc.get("reason") or ("已恢复原图" if qc["restore"] == "restored" else "已保留原图")
+        elif state in {"FAILED", "BLOCKED"}:
             status, bucket = "需要人工处理", "manual"
             if ((recheck in {"FAILED", "INCONCLUSIVE"} and base_sr_retained)
                     or (recheck == "FAILED" and qc.get("restore") in {"unchanged", "restored"})):
@@ -434,7 +445,11 @@ def repair_report(items, goal=None):
                 "人工验收未通过。" if state == "REVIEW_REJECTED" else
                 "外部作业状态尚未确认，需人工核对。" if cp.get("sr_status") == "UNKNOWN" else
                 "本项未形成可验收结果，请检查任务记录。")
-        totals[bucket] += 1
+        totals[bucket] = totals.get(bucket, 0) + 1
+        accounting = (cp.get("detection") or {}).get("candidate_accounting") or {}
+        if accounting.get("source_budget_skipped"):
+            ids = "、".join(str(row["region_id"]) for row in accounting["source_budget_skipped"])
+            reason = (reason or status) + f"；效率档已选满，以下候选因源像素校验超预算跳过：{ids}"
         candidate_label = None
         if evidence.get("images") and qc.get("state") != "passed":
             candidate_label = (

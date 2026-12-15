@@ -516,8 +516,12 @@ def compensate_dn(values, detail, pivot, brightness, sharpness, contrast, lower,
 
 def compose(gdal, pan, nosr, mask, model, destination, work, *, constrained=False,
             brightness_dn=0, sharpness_pct=0, contrast_pct=0, candidate_ready=False,
-            quality_pivot=False, verified_pivot=None, quality_mask_samples=False):
-    """Keep PAN's TIFF layout and byte size, replace pixels in bounded blocks."""
+            quality_pivot=False, verified_pivot=None, quality_mask_samples=False, verification_pool=None):
+    """Compose bounded blocks and verify the candidate.
+
+    With verification_pool, return (stats, future). The caller must join the
+    comparison before tuning or publishing. Otherwise return verified stats.
+    """
     import numpy as np
     current = _open(gdal, pan)
     original = _open(gdal, nosr)
@@ -743,8 +747,40 @@ def compose(gdal, pan, nosr, mask, model, destination, work, *, constrained=Fals
                            ('compose_flush', flushed - flush_start)):
         repair_elapsed(stage, elapsed)
 
+    if quality_pivot and not contrast_pct and verified_pivot is None and count:
+        pivot = total / count
+    stats = {'repair_brightness_dn': brightness_dn,
+            'repair_sharpness_pct': sharpness_pct, 'repair_contrast_pct': contrast_pct,
+            'brightness_clipped_low': clipped_low, 'brightness_clipped_high': clipped_high,
+            **({'quality_contrast_pivot': pivot} if quality_pivot else {}),
+            **({'quality_mask_samples': mask_samples} if quality_mask_samples else {})}
+    args = (gdal, pan, destination, mask, constrained, rewritten_blocks if verified_pivot is not None else None)
+    if verification_pool is not None:
+        return stats, verification_pool.submit(_verify_candidate, *args)
+    verified_bytes = _verify_candidate(*args)
+    if verified_pivot is not None:
+        stats['quality_recomposition_io'] = {'candidate_written_bytes': written_bytes,
+                                             'pan_comparison_read_bytes': verified_bytes,
+                                             'mask_scan_pixels': width * height}
+    return stats
+
+
+def _verify_candidate(gdal, pan, destination, mask, constrained, rewritten_blocks):
+    # Open independent read-only handles: first QC may sample the same files concurrently.
+    import numpy as np
+
     started = time.monotonic()
+    current = _open(gdal, pan)
     staged = _open(gdal, destination)
+    selection = _open(gdal, mask)
+    width, height = _size(current)
+    if _size(staged) != (width, height) or _size(selection) != (width, height):
+        raise ValueError('Candidate or publication mask dimensions changed')
+    current_band = current.GetRasterBand(1)
+    selection_band = selection.GetRasterBand(1)
+    current_nodata = current_band.GetNoDataValue()
+    validity_band = (None if current_band.GetMaskFlags() & gdal.GMF_ALL_VALID
+                     else current_band.GetMaskBand())
     staged_band = staged.GetRasterBand(1)
     block_width, block_height = current_band.GetBlockSize()
     # Read full strips or adjacent tiles in one call, targeting ~1M samples
@@ -754,7 +790,7 @@ def compose(gdal, pan, nosr, mask, model, destination, work, *, constrained=Fals
     verification_read_time = verification_compare_time = 0.0
     # The first candidate passed a full comparison. A second composition writes
     # only these blocks on that same file, so untouched blocks need no reread.
-    to_verify = rewritten_blocks if verified_pivot is not None else (
+    to_verify = rewritten_blocks if rewritten_blocks is not None else (
         (x, y, min(read_width, width - x), min(read_height, height - y))
         for y in range(0, height, read_height) for x in range(0, width, read_width))
     verified_bytes = 0
@@ -765,31 +801,26 @@ def compose(gdal, pan, nosr, mask, model, destination, work, *, constrained=Fals
         verified_bytes += before.nbytes + after.nbytes
         compare_start = time.monotonic()
         verification_read_time += compare_start - read_start
-        selected = selected_pixels(x, y, w, h)
-        if selected.any():
-            allowed = allowed_pixels(selected, before, x, y, w, h)
-            # Mask the permitted changes in memory before comparing bytes.
-            after[allowed] = before[allowed]
+        # Equal windows need no mask decompression or validity reads.
         if not np.array_equal(before.view(np.uint8), after.view(np.uint8)):
-            raise ValueError('Candidate PAN changed pixels outside the publication mask')
+            selected = selection_band.ReadAsArray(x, y, w, h)
+            if constrained and np.any((selected != 0) & (selected != 255)):
+                raise ValueError('Land constraint requires a binary 0/255 publication mask')
+            allowed = (selected != 0) & np.isfinite(before)
+            if current_nodata is not None:
+                allowed &= before != current_nodata
+            if validity_band is not None:
+                allowed &= validity_band.ReadAsArray(x, y, w, h) != 0
+            after[allowed] = before[allowed]
+            if not np.array_equal(before.view(np.uint8), after.view(np.uint8)):
+                raise ValueError('Candidate PAN changed pixels outside the publication mask')
         verification_compare_time += time.monotonic() - compare_start
-    staged_band = staged = validity_band = selection_band = current_band = model_band = None
-    selection = inferred = original = current = None
     if os.path.getsize(str(destination)) != os.path.getsize(str(pan)):
         raise ValueError('Candidate byte size differs from current PAN; nothing published')
     repair_timing('verify_candidate', started)
     repair_elapsed('verify_read_pan_and_candidate', verification_read_time)
     repair_elapsed('verify_mask_and_compare', verification_compare_time)
-    if quality_pivot and not contrast_pct and verified_pivot is None and count:
-        pivot = total / count
-    return {'repair_brightness_dn': brightness_dn,
-            'repair_sharpness_pct': sharpness_pct, 'repair_contrast_pct': contrast_pct,
-            'brightness_clipped_low': clipped_low, 'brightness_clipped_high': clipped_high,
-            **({'quality_contrast_pivot': pivot} if quality_pivot else {}),
-            **({'quality_recomposition_io': {'candidate_written_bytes': written_bytes,
-                  'pan_comparison_read_bytes': verified_bytes, 'mask_scan_pixels': width * height}}
-               if verified_pivot is not None else {}),
-            **({'quality_mask_samples': mask_samples} if quality_mask_samples else {})}
+    return verified_bytes
 
 
 def inference_errors(private):
@@ -1093,13 +1124,17 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None, warm_idle=0):
         if pan_identity(body) != body_identity:
             raise ValueError('PAN changed before composition; nothing published')
         # Read the original in the compositor so GDAL sees its existing sidecars.
-        compensation = compose(gdal, body, nosr, full_mask, verdict.output, candidate, work,
+        composition = compose(gdal, body, nosr, full_mask, verdict.output, candidate, work,
                                constrained=proof is not None, brightness_dn=brightness_dn,
                                sharpness_pct=sharpness_pct, contrast_pct=contrast_pct,
                                candidate_ready=True, **({'quality_pivot': True,
-                                   'quality_mask_samples': not quality['regions']} if quality is not None else {}))
+                                   'quality_mask_samples': not quality['regions'],
+                                   'verification_pool': copy_pool} if quality is not None else {}))
         publish_candidate = candidate
-        if quality is not None:
+        if quality is None:
+            compensation = composition
+        else:
+            compensation, verification = composition
             quality['sr_elapsed_seconds'] = round(time.monotonic() - sr_started, 3)
             initial_pivot = compensation['quality_contrast_pivot']
 
@@ -1115,11 +1150,12 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None, warm_idle=0):
 
             passed, assessed_compensation = sr_quality.assess_candidate(
                 gdal, quality_path, quality, body, nosr, full_mask, verdict.output,
-                candidate, compensation, recompose)
-            if passed:
-                compensation = assessed_compensation
-                if tuned_candidate is not None:
-                    publish_candidate = tuned_candidate
+                candidate, compensation, recompose, verification=verification)
+            if not passed:
+                raise ValueError("Automatic quality check failed before publication")
+            compensation = assessed_compensation
+            if tuned_candidate is not None:
+                publish_candidate = tuned_candidate
             quality['publication_version'] = 'base_sr' if publish_candidate == candidate else 'tuned'
             sr_quality.save(quality_path, quality)
         started = time.monotonic()

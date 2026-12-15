@@ -30,10 +30,16 @@ VIEWER_PROJECTION_SECONDS = 2
 
 
 class GeometryBudget:
-    def __init__(self, request_deadline, *, mark=None, response_reserve=2):
+    def __init__(self, request_deadline, *, mark=None, response_reserve=2, batch=False):
         # Leave time for returning the analysis and encoding the HTTP response.
         self.deadline = request_deadline - response_reserve
         self.mark = mark or (lambda _phase: None)
+        self.batch = batch
+
+    def geometry_expired(self, viewer_seconds):
+        if self.batch:
+            return lambda: time.monotonic() >= self.deadline
+        return self.expired_after(viewer_seconds)
 
     def expired_after(self, seconds):
         deadline = min(self.deadline, time.monotonic() + seconds)
@@ -63,7 +69,7 @@ def _measure(points, original):
 
 
 def build_auto_mask(labels, regions, *, margin="standard", limit=MAX_REGIONS, policy=None,
-                    cancel_check=None, budget=None, priority=None):
+                    cancel_check=None, budget=None, priority=None, selected_labels=None, group_cache=None):
     """One polygon per *sorted independent label*, never a mixed mask contour.
 
     Callers supply regions with label/x/y/w/h/area attributes. Coordinates in
@@ -78,7 +84,8 @@ def build_auto_mask(labels, regions, *, margin="standard", limit=MAX_REGIONS, po
         raise ValueError(f"auto mask region limit must be in 1..{MAX_BATCH_REGIONS}")
     policy = adaptive_polygon.geometry_policy(policy)
     if policy == adaptive_polygon.POLICY:
-        return _build_adaptive(labels, regions, margin, limit, cancel_check, budget, priority)
+        return _build_adaptive(labels, regions, margin, limit, cancel_check, budget, priority,
+                               selected_labels, group_cache)
     started = time.perf_counter()
     output = []
     height, width = labels.shape
@@ -173,7 +180,8 @@ def build_auto_mask(labels, regions, *, margin="standard", limit=MAX_REGIONS, po
             "elapsed_ms": round((time.perf_counter() - started) * 1000, 2)}
 
 
-def _build_adaptive(labels, regions, margin, limit, cancel_check, budget, priority):
+def _build_adaptive(labels, regions, margin, limit, cancel_check, budget, priority,
+                    selected_labels=None, group_cache=None):
     from backend.services.repair_regions import group_regions
 
     start = time.perf_counter()
@@ -182,7 +190,7 @@ def _build_adaptive(labels, regions, margin, limit, cancel_check, budget, priori
 
     extra_regions = limit - min(limit, len(regions))
     small_fits = {}
-    expired = budget.expired_after(VIEWER_FIT_SECONDS) if budget else None
+    expired = budget.geometry_expired(VIEWER_FIT_SECONDS) if budget else None
 
     def check_fit():
         if cancel_check:
@@ -276,20 +284,32 @@ def _build_adaptive(labels, regions, margin, limit, cancel_check, budget, priori
                     extra_regions -= len(parts) - 1
         return proposals
 
-    groups = group_regions(labels, regions[:limit], cancel_check=check_fit if budget else None)
     processed = 0
     try:
-        if priority:
-            groups = sorted(groups, key=lambda group: min(priority[r.label] for r in group))
+        if group_cache is not None and group_cache:
+            groups = group_cache
+        else:
+            groups = group_regions(labels, regions[:limit], cancel_check=check_fit if budget else None)
+            if priority:
+                groups = sorted(groups, key=lambda group: min(priority[r.label] for r in group))
+            if group_cache is not None:
+                group_cache.extend(groups)
+                groups = group_cache
     except _GeometryBudgetReached:
         groups = ()
     for group in groups:
+        # Pair against the full ranked window, as in Viewer. Only fit groups
+        # containing a requested label; keep every part of a split leader.
+        if selected_labels is not None and not any(r.label in selected_labels for r in group):
+            continue
         tick = time.perf_counter()
         try:
             proposals = propose(group)
         except _GeometryBudgetReached:
             break
         for members, options, attempts, count, partition in proposals:
+            if selected_labels is not None and not any(r.label in selected_labels for r in members):
+                continue
             seeds = []
             digest = hashlib.sha256()
             for r in members:
@@ -335,12 +355,13 @@ def _build_adaptive(labels, regions, margin, limit, cancel_check, budget, priori
                 yy, xx = np.unravel_index(original.argmax(), original.shape)
                 output[-1]["analysis_member_seeds"] = [[int(r.x+xx), int(r.y+yy)]]
             output[-1].pop("score", None)
-        processed += len(group)
+        processed += len(group) if selected_labels is None else sum(r.label in selected_labels for r in group)
+    total = len(regions) if selected_labels is None else len(selected_labels)
     return {"parameter_version": adaptive_polygon.POLICY, "geometry_policy": adaptive_polygon.POLICY,
             "margin": margin, "polygons": output, "analysis_size": [w, h],
-            "coordinate_space": "analysis_pixel", "total_regions": len(regions),
+            "coordinate_space": "analysis_pixel", "total_regions": total,
             "processed_regions": processed, "detected_regions": processed,
-            "unprocessed_regions": len(regions)-processed, "truncated": len(regions)>processed,
+            "unprocessed_regions": total-processed, "truncated": total>processed,
             "elapsed_ms": round((time.perf_counter()-start)*1000, 2)}
 
 
@@ -360,18 +381,22 @@ def _adaptive_source_polygon(polygon, alternatives, source, evidence, top, left,
     sample_rows = project(evidence_rows + top, sy, oy, sh)
     seen = set()
     first_error = None
+    tolerated = []
 
-    def check(points):
+    def check(points, allow_boundary=False):
         if len(points) < 4 or len(points) > 6:
             return "source_projection_degenerate"
-        error = adaptive_polygon.verify_export(points, sh, rasterize_polygons, cancel_check=cancel_check)
+        differences = [] if allow_boundary else None
+        error = adaptive_polygon.verify_export(points, sh, rasterize_polygons, cancel_check=cancel_check,
+                                              boundary_differences=differences)
         if error:
             return error
-        # Export verification established that these spans match the TIFF rasterizer.
+        # All evidence must be inside the scanline mask and outside the XOR
+        # of the two masks, including when several samples map to one pixel.
         ymin = min(p[1] for p in points)
         ymax = max(p[1] for p in points)
         if sample_rows[0] < ymin or sample_rows[-1] > ymax:
-            return "source_projection_coverage"
+            return "source_export_raster_conflict" if differences else "source_projection_coverage"
         span_left, span_right = adaptive_polygon.convex_spans(points, sample_rows)
         for start in range(0, len(evidence_rows), 128):
             if cancel_check:
@@ -380,7 +405,13 @@ def _adaptive_source_polygon(polygon, alternatives, source, evidence, top, left,
             dy, dx = np.nonzero(evidence[block_rows])
             sample_x = project(dx + left, sx, ox, sw)
             if not np.all((sample_x >= span_left[start+dy]) & (sample_x <= span_right[start+dy])):
-                return "source_projection_coverage"
+                return "source_export_raster_conflict" if differences else "source_projection_coverage"
+            for x, y in differences or ():
+                if np.any((sample_x == x) & (sample_rows[start+dy] == y)):
+                    return "source_export_raster_conflict"
+        if differences:
+            tolerated.append((points, len(differences)))
+            return "source_export_raster_conflict"
         return None
 
     for index, candidate in enumerate((polygon["points"], *alternatives)):
@@ -391,7 +422,7 @@ def _adaptive_source_polygon(polygon, alternatives, source, evidence, top, left,
         if key in seen:
             continue
         seen.add(key)
-        error = check(points)
+        error = check(points, allow_boundary=True)
         if not error:
             fallback = {"fallback": "verified_alternative"} if index else {}
             return {**doc, "points": points, "coverage_ratio": 1., "drawable": True, **fallback}
@@ -410,10 +441,43 @@ def _adaptive_source_polygon(polygon, alternatives, source, evidence, top, left,
         if not check(rectangle):
             return {**doc, "points": rectangle, "coverage_ratio": 1., "drawable": True,
                     "fallback": "verified_tight_rectangle"}
+    def within_limit(points, extra=0):
+        first, last = min(y for _, y in points), max(y for _, y in points)
+        pixels = extra
+        for start in range(first, last + 1, 4096):
+            if cancel_check:
+                cancel_check()
+            rows = np.arange(start, min(start + 4096, last + 1))
+            lo, hi = adaptive_polygon.convex_spans(points, rows)
+            pixels += int((hi - lo + 1).sum())
+            if pixels > limit:
+                return False
+        return True
+
+    # Try quantizing the same vertices on either side of the pixel boundary.
+    # Accept only after both rasterizers agree AND every evidence pixel fits.
+    if first_error == "source_export_raster_conflict":
+        vertices = np.asarray(polygon["points"])
+        for rounding in (np.floor, np.ceil):
+            points = adaptive_polygon.canonical_polygon(np.column_stack((
+                np.clip(rounding(vertices[:, 0] * sx + ox), 0, sw - 1),
+                np.clip(rounding(vertices[:, 1] * sy + oy), 0, sh - 1))))
+            if not points or tuple(map(tuple, points)) in seen:
+                continue
+            if check(points):
+                continue
+            if within_limit(points):
+                return {**doc, "points": points, "coverage_ratio": 1., "drawable": True,
+                        "fallback": "verified_rounding"}
+    for points, count in sorted(tolerated, key=lambda candidate: candidate[1]):
+        if not within_limit(points, count):
+            continue
+        return {**doc, "points": points, "coverage_ratio": 1., "drawable": True,
+                "fallback": "verified_boundary", "boundary_difference_pixels": count}
     return {**doc, "reason": first_error}
 
 
-def bind_auto_mask(result, specs, *, preview_grid=None, source_windows=None, cancel_check=None, budget=None):
+def bind_auto_mask(result, specs, *, preview_grid=None, source_windows=None, cancel_check=None, budget=None, labels=None):
     """Attach source identity and grid->source affine transforms for BOTH sides.
 
     Pre-cropped browser PNGs must declare their full grid and crop origin.
@@ -465,7 +529,7 @@ def bind_auto_mask(result, specs, *, preview_grid=None, source_windows=None, can
                            "transform": transform})
     from backend.services.repair_regions import consolidate
     adaptive = auto.get("geometry_policy") == adaptive_polygon.POLICY
-    expired = (budget.expired_after(VIEWER_PROJECTION_SECONDS)
+    expired = (budget.geometry_expired(VIEWER_PROJECTION_SECONDS)
                if budget and adaptive and "weightedDifferenceMap" in result else None)
     if not adaptive:
         consolidate(auto, transforms)
@@ -475,10 +539,11 @@ def bind_auto_mask(result, specs, *, preview_grid=None, source_windows=None, can
         "sources": transforms, "size": auto["analysis_size"], "margin": auto["margin"],
         "version": VERSION,
         **({"geometry_policy": adaptive_polygon.POLICY, "config": vars(adaptive_polygon.CONFIG),
-            "source_projection_version": 2} if adaptive else {}),
+            "source_projection_version": 4} if adaptive else {}),
     }, sort_keys=True).encode()).hexdigest()[:24]
-    mask = np.asarray(Image.open(io.BytesIO(base64.b64decode(result["binaryMask"].split(",", 1)[1])))) > 0
-    labels, _ = label(mask, structure=np.ones((3, 3), bool))
+    if labels is None:
+        mask = np.asarray(Image.open(io.BytesIO(base64.b64decode(result["binaryMask"].split(",", 1)[1])))) > 0
+        labels, _ = label(mask, structure=np.ones((3, 3), bool))
     def check_projection():
         if cancel_check:
             cancel_check()
@@ -499,7 +564,7 @@ def bind_auto_mask(result, specs, *, preview_grid=None, source_windows=None, can
         # analysis pixel centres are asserted (not unobserved sub-grid defects).
         source_polygons = []
         partition = polygon.get("analysis_partition", polygon.get("analysis_bounds"))
-        left, top, right, bottom = partition or (0, 0, mask.shape[1], mask.shape[0])
+        left, top, right, bottom = partition or (0, 0, labels.shape[1], labels.shape[0])
         if adaptive:
             tile = labels[top:bottom, left:right]
             evidence = tile == target_labels[0] if len(target_labels) == 1 else np.isin(tile, target_labels)
@@ -556,11 +621,15 @@ def bind_auto_mask(result, specs, *, preview_grid=None, source_windows=None, can
             # A region split into several polygons is available only once every
             # part has been checked. Drop earlier parts of any unfinished label.
             unfinished = {rank["raw"] for p in polygons[index:] for rank in p["region_ranks"]}
+            selected = auto.get("selected_raw_ranks")
+            if selected is not None:
+                unfinished.intersection_update(selected)
             auto["polygons"] = [p for p in polygons[:index]
                                 if not any(rank["raw"] in unfinished for rank in p["region_ranks"])]
             auto["processed_regions"] -= len(unfinished)
             auto["detected_regions"] = auto["processed_regions"]
             auto["unprocessed_regions"] += len(unfinished)
+            auto["projection_unfinished"] = len(unfinished)
             auto["truncated"] = True
             break
     auto["projection_elapsed_ms"] = round((time.perf_counter() - started) * 1000, 2)

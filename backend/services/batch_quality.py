@@ -133,6 +133,12 @@ def get_review(store,review_id):
     return _decode(store._db().execute("SELECT review_id,goal_id,item_id,job_id,binding,regions,scene_decision,version,created_at,updated_at FROM batch_quality_reviews WHERE review_id=?",(review_id,)).fetchone())
 
 
+def recheck_events(checkpoint, item_id, job_id):
+    if (checkpoint.get("quality_closure") or {}).get("publication_version") == "tuned":
+        return [("repair_quality_rechecked", {"item_id": item_id, "job_id": str(job_id)})]
+    return []
+
+
 def enqueue(store,goal,item,lease,task,verification, *, binding=None, effect=None):
     if binding is None:
         binding = make_binding(item, task, verification)
@@ -140,9 +146,7 @@ def enqueue(store,goal,item,lease,task,verification, *, binding=None, effect=Non
     regions=[{"region_id":c["candidate_id"],"decision":"pending","reason":"","reviewer":""} for c in binding["regions"]]
     events = [("quality_review_ready", {"item_id": item["item_id"], "review_id": rid,
                                         "job_id": binding["job_id"], "regions": len(regions)})]
-    closure = item["checkpoint"].get("quality_closure") or {}
-    if closure.get("publication_version") == "tuned":
-        events.append(("repair_quality_rechecked", {"item_id": item["item_id"], "job_id": binding["job_id"]}))
+    events.extend(recheck_events(item["checkpoint"], item["item_id"], binding["job_id"]))
     with store.worker_transaction() as db:
         now=time.time()
         db.execute("INSERT OR IGNORE INTO batch_quality_reviews(review_id,goal_id,item_id,job_id,binding,regions,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
@@ -299,7 +303,7 @@ def decide(store,goal_id,item_id,body):
                 raise ReviewConflict("重复请求键对应不同审核内容")
             return review
         goal=store.get_goal(goal_id)
-        if goal["status"] in {"CANCELLED","FAILED","BLOCKED","COMPLETED"} or item["status"] not in {"AWAITING_REVIEW","REVIEW_REJECTED"}:
+        if goal["status"] in {"CANCELLED","FAILED","BLOCKED","COMPLETED"} or item["status"] != "AWAITING_REVIEW":
             raise ReviewConflict("任务状态已改变，不能修改历史审核")
         if review["version"]!=version:
             raise ReviewConflict("审核版本冲突，请刷新")
@@ -326,7 +330,10 @@ def decide(store,goal_id,item_id,body):
         db.execute("INSERT INTO batch_quality_events VALUES(?,?,?,?)",(rid,key,json.dumps(payload,ensure_ascii=False),now))
         if status=="NO_ISSUE":
             db.execute("UPDATE agent_goal_steps SET verification=? WHERE step_id=?",(json.dumps({"ok":True,"provenance":"human","reason":"no-candidate-scene-approved","review_id":rid}),item["step_id"]))
-        if status in {"VERIFYING","NO_ISSUE"}:
+        if status == "REVIEW_REJECTED":
+            db.execute("UPDATE batch_resource_locks SET status='RELEASED',updated_at=? WHERE goal_id=? AND item_id=? AND status='ACTIVE'",
+                       (now,goal_id,item_id))
+        if status in {"VERIFYING","NO_ISSUE","REVIEW_REJECTED"}:
             db.execute("UPDATE agent_goals SET monitor_done=0,next_wake_at=? WHERE goal_id=?",(now,goal_id))
         store._append_goal_event_tx(db,goal_id,"quality_review_changed",{"item_id":item_id,"review_id":rid,"version":version+1,"scene_decision":scene,"status":status},step_id=item["step_id"])
     return get_review(store,rid)
@@ -348,6 +355,16 @@ def verify_goal(store,goal):
                     if _file(ref["path"],raster=True)["image_key"]!=ref["image_key"]:reasons.append("无异常源影像已改变")
                 except (KeyError,OSError,ValueError) as e:reasons.append(str(e))
             continue
+        cp = item["checkpoint"]
+        if goal["checkpoint"].get("automatic_quality_acceptance") and cp.get("automatic_quality_binding"):
+            try:
+                task = store.get_sr_task(cp["sr_fingerprint"])
+                if (item["status"] != "SUCCEEDED" or not task or
+                        make_binding(item, task, item["verification"]) != cp["automatic_quality_binding"]):
+                    reasons.append("自动质检产物与发布记录不一致")
+            except (ValueError, OSError, KeyError) as exc:
+                reasons.append(str(exc))
+            continue
         layer=quality_layer(store,item)
         if item["status"]!="SUCCEEDED" or layer["status"]!="passed": reasons.append(f"{item['item_id']}: {layer.get('reason')}")
-    return {"ok":not reasons,"reasons":reasons,"quality_policy":"human"}
+    return {"ok":not reasons,"reasons":reasons,"quality_policy":"automatic" if goal["checkpoint"].get("automatic_quality_acceptance") else "human"}

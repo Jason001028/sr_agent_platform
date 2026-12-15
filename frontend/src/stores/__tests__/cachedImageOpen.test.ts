@@ -8,11 +8,11 @@ import ImagePickerDialog from '../../components/ImagePickerDialog.vue';
 vi.mock('../../router/index.js',()=>({default:{}}));
 vi.mock('../../lib/api.js',async original=>({...await original<typeof import('../../lib/api.js')>(),apiResolveScene:vi.fn(),fetchSceneJpg:vi.fn(),ensureScenePreviewReady:vi.fn()}));
 vi.mock('../../lib/imageOpen',async original=>({...await original<typeof import('../../lib/imageOpen')>(),createPreviewAsset:vi.fn(),uploadPreviewFile:vi.fn(),fetchPreviewAsset:vi.fn(),waitPicker:vi.fn()}));
-vi.mock('../../lib/fineTune', async original => ({ ...await original<typeof import('../../lib/fineTune')>(), writeFineTune: vi.fn() }));
+vi.mock('../../lib/fineTune', async original => ({ ...await original<typeof import('../../lib/fineTune')>(), writeFineTune: vi.fn(), prepareStagedBlocks: vi.fn() }));
 vi.mock('../../lib/local_preview',async original=>({...await original<typeof import('../../lib/local_preview')>(),sourceFingerprint:vi.fn().mockResolvedValue({name:'a.tif',size:3,samples:['','','']})}));
 vi.mock('../../lib/localDecodeWorker',()=>({decodeLocalFile:vi.fn()}));
 import { createPreviewAsset, uploadPreviewFile, fetchPreviewAsset, ImageOpenError, waitPicker } from '../../lib/imageOpen';
-import { writeFineTune } from '../../lib/fineTune';
+import { writeFineTune, prepareStagedBlocks, type StagedBlock } from '../../lib/fineTune';
 import type { PreviewAsset } from '../../lib/imageOpen';
 import { apiResolveScene,fetchSceneJpg,ensureScenePreviewReady } from '../../lib/api';
 import type { SceneResolveResult } from '../../lib/api';
@@ -84,6 +84,31 @@ it('keeps a launched native picker alive after its dialog component unmounts', a
   await pending;
   expect(store.nativePicker.pending).toBe(false);
   expect(store.recs.some(rec => rec.previewAsset?.id === asset().id)).toBe(true);
+});
+
+it('stages by revision and writes all pending blocks once, retaining them on failure', async () => {
+  const store = useViewerStore();
+  store.recs.push({ id: 81, sceneId: 'pan', srcRev: 'v1', previewOnly: true } as never);
+  store.activeId = 81;
+  const entry = (x: number): StagedBlock => ({
+    scene_id: 'pan', revision: 'v1', region: [x,0,5,5], block: { center: [x,0], polygon: [] },
+    neighbors: [], params: { brightness: 1, sharpness: 0, contrast: 0 }, regions: [], smart: false, confirm: false,
+  });
+  store.stageBlock(entry(0));
+  store.stageBlock(entry(0));
+  expect(store.stageBlock(entry(2))).toContain('重叠');
+  store.stageBlock(entry(10));
+  expect(store.activeBlocks.map(item => item.region[0])).toEqual([10,0]);
+  expect(writeFineTune).not.toHaveBeenCalled();
+  vi.mocked(prepareStagedBlocks).mockRejectedValueOnce(new Error('expired'));
+  expect(await store.applyStagedBlocks()).toBe(false);
+  expect(store.activeBlocks).toHaveLength(2);
+  const blocks = store.activeBlocks.map((item,i) => ({ ...item.block, ...item.params, block_id: String(i), edge_compensation: false, candidate: undefined }));
+  vi.mocked(prepareStagedBlocks).mockResolvedValueOnce({ token: 'fresh', blocks });
+  vi.mocked(writeFineTune).mockResolvedValueOnce({ token: 'latest', scene_id: 'pan', revision: 'new', undo_available: true, version: 'v', changed: 2 });
+  expect(await store.applyStagedBlocks()).toBe(true);
+  expect(writeFineTune).toHaveBeenCalledExactlyOnceWith('fresh', undefined, blocks);
+  expect(store.activeBlocks).toHaveLength(0);
 });
 
 it('keeps the committed micro-adjustment receipt with no viewer canvas attached', async () => {
@@ -509,6 +534,44 @@ it('never borrows a PAN from a different scene to sharpen an unverified NOSR siz
   expect(fetchPreviewAsset).toHaveBeenLastCalledWith(expect.anything(),2,expect.any(AbortSignal));
 });
 
+it('holds new sidebar reads during detection and resumes the queue afterwards', async () => {
+  const store = useViewerStore();
+  await store.openPreviewAsset(asset(), true);
+  store.setSidebarDetectionBusy(true);
+  const job = store.preloadSidebarCard(store.recs[0].id);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(fetchPreviewAsset).not.toHaveBeenCalled();
+  store.setSidebarDetectionBusy(false);
+  await job;
+  expect(fetchPreviewAsset).toHaveBeenCalledTimes(1);
+  expect(store.recs[0].thumb).toBeTruthy();
+});
+
+it('preloads later scenes and standalone assets while the first scene is stalled', async () => {
+  const store = useViewerStore();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  vi.mocked(createPreviewAsset).mockImplementation(async ({ sceneId }) => {
+    if (sceneId === 'a1') await gate;
+    return { ...asset(), id: sceneId!, name: sceneId! };
+  });
+  const jobs = ['a1', 'a2', 'b1', 'b2', 'c1'].map(name => {
+    const dir = '/scenes/' + name[0];
+    const id = store.insertSceneCard({ name, sceneId: name, W: 64, H: 32, sceneDir: dir, lqPath: dir },
+      { id: name, name, W: 64, H: 32, srcRev: 'rev' } as import('../../lib/scene').SceneRow);
+    return store.preloadSidebarCard(id);
+  });
+  await store.openPreviewAsset(asset(), true);
+  await store.preloadSidebarCard(store.recs.at(-1)!.id);
+  await Promise.all(jobs.slice(2));
+  expect(store.recs.map(r => !!r.thumb)).toEqual([false, false, true, true, true, true]);
+  release();
+  await Promise.all(jobs);
+  expect(store.recs.every(r => r.thumb)).toBe(true);
+  expect(store.activeId).toBeNull();
+  expect(fetchPreviewAsset).toHaveBeenCalledTimes(6);
+});
+
 it('diff-style A/B preload shares each large card request without cancellation or legacy full-JPG preparation',async()=>{
   const store=useViewerStore();store.setPreviewDiv(4);
   const images=['pan','product'].map((name,i)=>({...asset(),id:String(i+1).repeat(64),name,W:49474,H:49454,uploaded:false,serverPath:'/DiskArray/scene/'+name+'.tif'}));
@@ -521,6 +584,9 @@ it('diff-style A/B preload shares each large card request without cancellation o
   const ids=images.map((image,i)=>store.insertSceneCard({name:image.name,W:image.W,H:image.H,sceneId:image.name,
     lqPath:i===0?'/DiskArray/scene':null,sceneDir:'/DiskArray/scene',srcRev:'rev',stageKind:i===0?'input':'product'},
     {id:image.name,name:image.name,W:image.W,H:image.H,srcRev:'rev'} as import('../../lib/scene').SceneRow));
+  const sidebar = ids.map(id => store.preloadSidebarCard(id));
+  await vi.waitFor(() => expect([...pending.keys()]).toEqual(['pan']));
+  expect(store.activeId).toBeNull();
   const loads=ids.flatMap(id=>[store.ensureCardPixels(id),store.ensureCardPixels(id)]);
   await vi.waitFor(()=>expect(pending.size).toBe(2));
   expect(createPreviewAsset).toHaveBeenCalledTimes(2);expect(fetchPreviewAsset).toHaveBeenCalledTimes(2);
@@ -530,6 +596,8 @@ it('diff-style A/B preload shares each large card request without cancellation o
   await vi.waitFor(()=>expect(store.recs[1].src).toBeTruthy());expect(store.recs[0].thumb).toBeNull();
   pending.get('pan')!({blob:new Blob(['jpeg-a']),width:4096,height:4094});
   expect(await Promise.all(loads)).toEqual([true,true,true,true]);
+  await Promise.all(sidebar);
+  expect(fetchPreviewAsset).toHaveBeenCalledTimes(2);
   expect(store.recs[0].lqPath).toBe('/DiskArray/scene');expect(store.recs[1].lqPath).toBeNull();
   expect(store.recs.every(rec=>rec.detailDiv===4&&rec.layout.includes('实际约'))).toBe(true);
   expect(decodeLocalFile).not.toHaveBeenCalled();

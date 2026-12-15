@@ -65,9 +65,10 @@ async function requestSurfaceClip(url: string, body: object, signal: AbortSignal
 }
 
 export async function clipToPanLand(cfg: SrConfig, sceneId: string, sourceRevision: string,
-                                    candidates: Poly[], adaptive: boolean, signal: AbortSignal) {
+                                    candidates: Poly[], adaptive: boolean, signal: AbortSignal,
+                                    selection?: { ranks: number[][]; limit: number }) {
   const result = await requestSurfaceClip(landUrl(cfg, sceneId),
-    { source_revision: sourceRevision, candidates, adaptive }, signal, '仅修复地物不可用：陆地裁剪请求失败');
+    { source_revision: sourceRevision, candidates, adaptive, selection }, signal, '仅修复地物不可用：陆地裁剪请求失败');
   if (result.status !== 'ready' || result.policy !== 'land-intersection-v1' || typeof result.land_revision !== 'string') {
     throw surfaceError('仅修复地物不可用：' + (result.detail || '缺少可信陆地约束'), result.reason);
   }

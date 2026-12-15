@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/** Prefer existing lazy thumbnails; fall back to pixels already opened by the user. */
+/** Show the disk thumbnail until the sidebar overview is available. */
 import { onBeforeUnmount, computed, ref, watch } from 'vue';
 import { loadSrConfig, sceneImageUrl } from '../lib/scene';
 import type { ViewerRec } from '../stores/viewer';
@@ -16,7 +16,8 @@ const props = defineProps<{
 const diskSrc = computed(() => sceneImageUrl(loadSrConfig(), props.rec?.card?.row.thumbnail_url ?? null));
 const failed = ref(false);
 watch(diskSrc, () => { failed.value = false; });
-const showDisk = computed(() => !props.standbyPhase && !!diskSrc.value && !failed.value);
+const showDisk = computed(() => !!diskSrc.value && !failed.value
+  && (!props.standbyPhase || (!props.rec?.thumb && !hasDrawing.value)));
 
 const BOX_H = 96;                       // 横幅形态的高度（与 CSS 一致）
 
@@ -93,13 +94,13 @@ onBeforeUnmount(() => {
     :class="{ compact: !!size, scanning: scanActive }"
     :style="size ? { width: size + 'px', height: size + 'px' } : undefined"
   >
-    <img v-if="showDisk" :key="diskSrc" class="ft-preview" :src="diskSrc" alt="" loading="lazy" decoding="async" draggable="false" @error="failed = true" />
+    <img v-if="showDisk" :key="diskSrc" class="ft-preview" :src="diskSrc" alt="" :loading="standbyPhase ? 'eager' : 'lazy'" decoding="async" draggable="false" @error="failed = true" />
     <template v-else-if="previewSrc">
       <img class="ft-preview" :src="previewSrc" alt="" draggable="false" />
       <img v-if="detailSrc" class="ft-preview ft-detail" :src="detailSrc" alt="" draggable="false" />
     </template>
     <canvas v-else-if="rec?.thumb || hasDrawing || !rec?.card" ref="cv" class="ft-cv"></canvas>
-    <div v-if="standbyPhase" class="ft-standby" aria-hidden="true">
+    <div v-if="standbyPhase && !showDisk" class="ft-standby" aria-hidden="true">
       <i class="ft-frame" />
       <i class="ft-corners" />
       <i class="ft-search" />

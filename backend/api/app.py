@@ -2515,11 +2515,23 @@ def create_app() -> FastAPI:
                 or not isinstance(source_revision, str) or not source_revision):
             raise HTTPException(422, '陆地裁剪参数无效')
 
+        selection = body.get('selection')
+        if selection is not None:
+            if not isinstance(selection, dict):
+                raise HTTPException(422, '陆地候选排序无效')
+            ranks, limit = selection.get('ranks'), selection.get('limit')
+            if (type(limit) is not int or not 1 <= limit <= MAX_POLYGONS
+                    or not isinstance(ranks, list) or len(ranks) != len(candidates)
+                    or any(not isinstance(group, list) or any(type(rank) is not int or rank < 0
+                           for rank in group) for group in ranks)):
+                raise HTTPException(422, '陆地候选排序无效')
+
         async def draw_land(check):
             def clip_land():
                 check()
                 pan = _diff_source_path(scene_id, root)
-                return mss_land.clip_candidates(pan, source_revision, candidates, adaptive, cancel_check=check)
+                return mss_land.clip_candidates(pan, source_revision, candidates, adaptive, cancel_check=check,
+                                                selection=selection)
 
             revision, polygons = await app.state.heavy_work.run(clip_land, cancel_unobserved=True)
             return {'status': 'ready', 'policy': 'land-intersection-v1',

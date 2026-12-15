@@ -19,6 +19,8 @@ async function run() {
       await window.__viewer.openSceneJpg(meta, await response.blob());
       return meta.srcRev;
     });
+    if (process.argv.includes('--restore')) return await require('./local-restore')(page);
+    if (process.argv.includes('--band')) return await require('./residual-band')(page);
     if (process.argv.includes('--live-score')) return await require('./live-score')(page);
     if (process.argv.includes('--quality')) return await require('./quality')(page);
     if (process.argv.includes('--batch')) {

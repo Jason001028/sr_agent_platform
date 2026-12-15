@@ -4,13 +4,14 @@ Reads stripped TIFFs through the existing bounded reader. Only two common-grid
 float arrays are retained; raw source buffers are limited by window_rows.
 No viewer PNGs, full-resolution arrays, files or SR submissions here.
 """
+import logging
 from pathlib import Path
 import time
 
 import numpy as np
 
 from backend.services import adaptive_polygon, image_diff, batch_contracts as contracts, preview_jpg
-from backend.services.auto_mask_geometry import MAX_BATCH_REGIONS, bind_auto_mask, supplement_auto_mask
+from backend.services.auto_mask_geometry import GeometryBudget, MAX_BATCH_REGIONS, bind_auto_mask, supplement_auto_mask
 from backend.services.tour_identity import image_identity
 from backend.services.spatial_identity import resource_identity
 
@@ -103,7 +104,76 @@ def validate_pair(target, reference):
 WORKBENCH_SSIM = "workbench-ssim.v1"
 
 
-def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None):
+def _pan_candidate(polygon, image_id):
+    source = next((s for s in polygon["source_polygons"] if s["image_id"] == image_id), None)
+    if (polygon["coverage_ratio"] == polygon["supersample_coverage_ratio"] == 1
+            and source and source["drawable"] and source["coverage_ratio"] == 1):
+        return source, None
+    reason = source.get("reason") if source else "adaptive_enclosure_failed"
+    return None, {"region_id": polygon["region_id"], "reason": reason or "coverage_or_degeneracy",
+                  "diagnostics": polygon.get("diagnostics", [])}
+
+
+def _fill_ranked(result, order, fit, bind, image_id, limit, check, budget):
+    """Fill slots by detector rank, never by count of split polygon parts."""
+    required = min(limit, len(order))
+    accepted, failures = [], []
+    covered, failed, selected = set(), {}, set()
+    cursor = 0
+    while True:
+        if check:
+            check()
+        requested = []
+        while cursor < len(order) and len(selected) + len(requested) < required:
+            rank = order[cursor]
+            cursor += 1
+            if rank in covered:
+                selected.add(rank)
+            elif rank not in failed:
+                requested.append(rank)
+        if not requested and cursor:
+            break
+        if budget:
+            budget.mark("geometry")
+        auto = fit(requested)
+        result["autoMask"] = auto
+        bind(result)
+        parts = []
+        for polygon in auto["polygons"]:
+            ranks = {r["raw"] for r in polygon["region_ranks"]}
+            parts.append((polygon, ranks))
+            _, error = _pan_candidate(polygon, image_id)
+            if error:
+                failure = {**error, "region_ranks": polygon["region_ranks"]}
+                failures.append(failure)
+                for rank in ranks:
+                    failed.setdefault(rank, failure)
+        # A failed partition invalidates every sibling of the same region.
+        for polygon, ranks in parts:
+            if not ranks.intersection(failed):
+                covered.update(ranks)
+                accepted.append(polygon)
+        selected.update(covered.intersection(requested))
+        if (len(selected) >= required or auto["truncated"] or cursor >= len(order)
+                or (budget and time.monotonic() >= budget.deadline)):
+            break
+    missing = required - len(selected)
+    rejected = [failed[r] for r in order if r in failed][:max(0, missing - auto["unprocessed_regions"])]
+    pending = missing - len(rejected)
+    positions = {rank: i for i, rank in enumerate(order)}
+    accepted.sort(key=lambda p: min(positions[r["raw"]] for r in p["region_ranks"]))
+    for index, polygon in enumerate(accepted, 1):
+        polygon["rank"] = index
+    auto.update(polygons=accepted, total_regions=required, processed_regions=required-missing,
+                selected_raw_ranks=sorted(selected), unprocessed_regions=pending,
+                strategy_skipped=result["regionAccounting"]["eligible"]-required,
+                truncated=bool(pending), refill_failures=failures, rejected=rejected)
+    return auto
+
+
+def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None,
+                      geometry_top_k=None,
+                      preview_div=preview_jpg.LEGACY_PREVIEW_DIV, max_edge=image_diff.DEFAULT_MAX_EDGE):
     """The whole-scene workbench SSIM calculation, independent of viewer zoom."""
     from backend.api import paths
 
@@ -112,7 +182,7 @@ def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None):
     arrays = []
     shape = image_diff.common_grid_shape(*[
         (spec["sourceHeight"], spec["sourceWidth"]) for spec in specs
-    ])
+    ], max_edge=image_diff.resolve_max_edge(max_edge))
     for side, path, spec in zip(("a", "b"), (pan, nosr), specs):
         if check:
             check()
@@ -120,26 +190,39 @@ def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None):
             budget.mark(f"preview_prepare_{side}")
         if preview_jpg.source_revision(path) != spec.get("sourceRevision"):
             raise contracts.DetectionError("PAN/NOSR 源版本已变化，请重新分析")
-        preview = preview_jpg.ensure_preview_jpg(
-            path, paths.preview_jpg_for(path, root or paths.scenes_root()),
-            div=preview_jpg.LEGACY_PREVIEW_DIV)
+        timing = options.get("_io_timing")
+        if timing is not None:
+            prepared = timing.get("preview", (0.0, None))[0]
+            started = time.monotonic()
+            timing["preview"] = (prepared, started)
+        try:
+            preview = preview_jpg.ensure_preview_jpg(
+                path, paths.preview_jpg_for(path, root or paths.scenes_root()),
+                div=preview_div)
+        finally:
+            if timing is not None:
+                elapsed = time.monotonic() - started
+                timing["preview"] = (prepared + elapsed, None)
+        if timing is not None:
+            logging.getLogger(__name__).info(
+                "batch_preview image=%s side=%s div=%s status=%s seconds=%.3f",
+                spec["id"], side, preview_div, preview.get("status"), elapsed)
         if check:
             check()
         if budget:
             budget.mark(f"preview_decode_{side}")
-        gray, valid = image_diff.load_gray_image(preview["path"])
-        arrays.append(image_diff.resize_to(shape, gray, valid))
+        arrays.append(image_diff.load_gray_image(preview["path"], shape=shape))
     if check:
         check()
     (a, va), (b, vb) = arrays
-    common = np.flatnonzero(va & vb)
-    if not common.size:
-        raise contracts.DetectionError("PAN/NOSR 没有共同有效像素")
     step = max(1, a.size // 100_000)
     # Match Viewer jointRange, including its advance to the next valid sample.
-    if common.size == a.size:
-        indices = common[::step]
+    if va.all() and vb.all():
+        indices = np.arange(0, a.size, step)
     else:
+        common = np.flatnonzero(va & vb)
+        if not common.size:
+            raise contracts.DetectionError("PAN/NOSR 没有共同有效像素")
         sampled = []
         index = 0
         while index < common.size:
@@ -157,6 +240,19 @@ def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None):
     def quantize(gray):
         return np.floor(np.clip((gray.astype(np.float64) - lo) / (hi - lo), 0, 1) * 255 + .5).astype(np.float32) / 255
 
+    def bind(result, labels=None):
+        gh, gw = shape
+        for side, spec in zip(("A", "B"), specs):
+            result[f"image{side}"] = {**{key: spec.get(key) for key in (
+                "id", "name", "sourceWidth", "sourceHeight", "thumbWidth", "thumbHeight")},
+                "gridWidth": gw, "gridHeight": gh}
+        result["analysisGrid"]["mode"] = "preview"
+        bind_auto_mask(result, specs, cancel_check=check, budget=budget, labels=labels)
+
+    def select(result, order, fit, labels):
+        return _fill_ranked(result, order, fit, lambda current: bind(current, labels),
+                            specs[0]["id"], geometry_top_k, check, budget)
+
     supplement_evidence = []
     result = image_diff.analyze_arrays(
         quantize(a), quantize(b), valid_a=va, valid_b=vb,
@@ -168,16 +264,11 @@ def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None):
         source="preview", auto_mask=True, auto_mask_geometry_policy=adaptive_polygon.POLICY,
         debug_morphology=options.get("debugMorphology") is True,
         tone_priority=options.get('toneWeight', False) is True, tone_grid=(a, b), cancel_check=check,
-        geometry_budget=budget,
+        geometry_budget=budget, geometry_selector=select if geometry_top_k else None,
         auto_mask_evidence_sink=supplement_evidence.append if options.get("supplementStrongSsim") is True else None,
-        warnings=["整景 SSIM 使用服务端 1/2 档预览灰度。"])
-    gh, gw = shape
-    for side, spec in zip(("A", "B"), specs):
-        result[f"image{side}"] = {**{key: spec.get(key) for key in (
-            "id", "name", "sourceWidth", "sourceHeight", "thumbWidth", "thumbHeight")},
-            "gridWidth": gw, "gridHeight": gh}
-    result["analysisGrid"]["mode"] = "preview"
-    bind_auto_mask(result, specs, cancel_check=check, budget=budget)
+        warnings=[f"整景 SSIM 使用服务端 1/{preview_div} 档预览灰度。"])
+    if not geometry_top_k:
+        bind(result)
     if supplement_evidence:
         if budget:
             budget.mark("strong_ssim_supplement")
@@ -192,6 +283,9 @@ def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None):
 
 def detect(target, reference, base, config):
     started = time.perf_counter()
+    strategy = str(config.get("mask_draw_strategy") or "fine").strip().lower()
+    if strategy not in ("fine", "balanced", "efficient"):
+        raise contracts.DetectionError("mask_draw_strategy 只支持 fine、balanced、efficient")
     version_policy = None
     if config.get("method") == "smart":
         from backend.services.blur_detection import VERSION
@@ -205,8 +299,38 @@ def detect(target, reference, base, config):
         specs = [{"id": ref["image_key"], "sourceRevision": ref["revision"],
                   "sourceWidth": width, "sourceHeight": height}
                  for ref, (width, height) in zip((target, reference), ((w, h), (rw, rh)))]
-        result = analyze_workbench(pan, nosr, specs, {'toneWeight': bool(config.get('tone_weight'))},
-                                   check=config.get("cancel_check"))
+        timing = config.get("_io_timing")
+        if timing is None:
+            timing = {}
+        phases = []
+        deadline = (timing.get("started_at") or time.monotonic()) + config.get("_execution_seconds", 120)
+
+        def mark(phase):
+            phases.append((phase, time.perf_counter()))
+            if phase == "difference":
+                # Preview generation has its own worker budget. Decoding and
+                # normalization still count towards the execution deadline.
+                budget.deadline = deadline + timing.get("preview", (0, None))[0]
+
+        budget = GeometryBudget(deadline, mark=mark, response_reserve=0, batch=True)
+        div = config.get("preview_div", preview_jpg.LEGACY_PREVIEW_DIV)
+        edge = config.get("max_edge", image_diff.DEFAULT_MAX_EDGE)
+        try:
+            result = analyze_workbench(
+                pan, nosr, specs, {"_io_timing": timing, "_geometry_budget": budget,
+                                   "toneWeight": bool(config.get("tone_weight")),
+                                   "minAreaPx": config.get("min_area_px", 64)},
+                preview_div=div, max_edge=edge, check=config.get("cancel_check"),
+                geometry_top_k=None if strategy == "fine" else 5)
+        finally:
+            mark("end")
+            durations = [(name, round((end - begin) * 1000))
+                         for (name, begin), (_, end) in zip(phases, phases[1:])]
+            if timing is not None:
+                timing["phases_ms"] = durations
+            logging.getLogger(__name__).info(
+                "batch_diff image=%s div=%s max_edge=%s phases_ms=%s",
+                target["image_key"], div, edge, durations)
         gw, gh = result["imageA"]["gridWidth"], result["imageA"]["gridHeight"]
     else:
         max_edge = image_diff.resolve_max_edge(config.get("max_edge", 2048))
@@ -246,14 +370,12 @@ def detect(target, reference, base, config):
         tone={'tone_weight':True,'tone_weight_version':TONE_VERSION,
             'weightedDifferenceMap':image_diff._b64_png(np.rint(np.clip(difference*weights,0,1)*255).astype(np.uint8)),
             'tone_weight_semantics':'display_and_ranking_only; binaryMask and mask eligibility unchanged'}
-    candidates=[]; rejected=[]
+    candidates=[]; rejected=list(auto.get("rejected", []))
     for p in auto["polygons"]:
-        source = next((s for s in p["source_polygons"] if s["image_id"] == target["image_key"]), None)
-        if (p["coverage_ratio"] != 1 or p["supersample_coverage_ratio"] != 1
-                or not source or not source["drawable"] or source["coverage_ratio"] != 1):
-            reason = source.get("reason") if source else "adaptive_enclosure_failed"
-            rejected.append({"region_id":p["region_id"],"reason":reason or "coverage_or_degeneracy",
-                             "diagnostics":p.get("diagnostics", [])}); continue
+        source, error = _pan_candidate(p, target["image_key"])
+        if error:
+            rejected.append(error)
+            continue
         candidates.append({"candidate_id":p["region_id"],"kind":"polygon","points":source["points"],
                            "label":"difference", "rasterizer":adaptive_polygon.POLICY,
                            "rank":p.get("rank")})
@@ -265,25 +387,32 @@ def detect(target, reference, base, config):
             candidates[-1]["score"] = float(weights[y:bottom, x:right][valid].mean()) if valid.any() else 1.
     if weights is not None:
         candidates.sort(key=lambda candidate: candidate["score"], reverse=True)
-    strategy = str(config.get("mask_draw_strategy") or "fine").strip().lower()
-    if strategy not in ("fine", "balanced", "efficient"):
-        raise contracts.DetectionError("mask_draw_strategy 只支持 fine、balanced、efficient")
-    strategy_skipped = 0
-    if strategy != "fine" and candidates:
+    strategy_skipped = auto.get("strategy_skipped", 0)
+    budget_skipped = []
+    if strategy != "fine" and workbench:
+        base["diagnostics"].append({"code": "mask_draw_strategy", "strategy": strategy,
+                                    "selected": len(candidates), "skipped": strategy_skipped})
+    elif strategy != "fine" and candidates:
         # Rank is the shared detector score (difference magnitude x area^0.65
         # x sensor priority). The raster mask is the union of the selected
         # polygons, so overlapping regions are merged by construction.
-        limit = 5 if strategy == "balanced" else 3
+        limit = 5
         if candidates[0].get('region_ranks'):
             rank_key = 'weighted' if config.get('tone_weight') else 'raw'
             ranks = sorted({r[rank_key] for c in candidates for r in c['region_ranks']})
             chosen = set(ranks[:limit])
+            selected_regions = len(chosen)
             ordered = sorted(candidates, key=lambda c: min(r[rank_key] for r in c['region_ranks']))
             candidates = [c for c in ordered if any(r[rank_key] in chosen for r in c['region_ranks'])]
         else:
             ordered = sorted(candidates, key=lambda c: (c.get("rank") is None, c.get("rank") or 0))
             candidates = ordered[:limit]
+            selected_regions = len(candidates)
         strategy_skipped = len(ordered) - len(candidates)
+        if strategy == "efficient" and selected_regions == limit:
+            budget_skipped = [r for r in rejected if r["reason"] == "source_export_budget"]
+            rejected = [r for r in rejected if r["reason"] != "source_export_budget"]
+            strategy_skipped += len(budget_skipped)
         base["diagnostics"].append({"code": "mask_draw_strategy", "strategy": strategy,
                                     "selected": len(candidates), "skipped": strategy_skipped})
     for ref in (target,reference):
@@ -293,12 +422,22 @@ def detect(target, reference, base, config):
     # A geometry can merge detector regions or split one region into multiple
     # masks. Count the resulting work units plus regions omitted by the budget.
     budget_omitted = auto["unprocessed_regions"]
-    counts={"total":len(auto["polygons"])+budget_omitted,"processed":len(candidates),
+    counts={"total":len(candidates)+len(rejected)+budget_omitted+strategy_skipped,"processed":len(candidates),
             "unprocessed":len(rejected)+budget_omitted,
             "rejected":rejected,
             "region_budget":MAX_BATCH_REGIONS,"budget_exhausted":auto["truncated"]}
     if strategy != "fine" or workbench:
         counts["strategy_skipped"]=strategy_skipped
+    if auto.get("projection_unfinished"):
+        counts["projection_unfinished"] = auto["projection_unfinished"]
+    if auto["total_regions"] > MAX_BATCH_REGIONS:
+        counts["over_region_limit"] = auto["total_regions"] - MAX_BATCH_REGIONS
+    if budget_skipped:
+        counts["source_budget_skipped"] = budget_skipped
+    if auto.get("refill_failures"):
+        counts["refill_failures"] = auto["refill_failures"]
+    if "selected_raw_ranks" in auto:
+        counts["selected_raw_ranks"] = auto["selected_raw_ranks"]
     return contracts.validate_detection_result({**base,"provenance":"real","detector_name":"shared-difference",
         "detector_version":"1.1.1","candidates":candidates,"candidate_accounting":counts,
         "source_revision":target["revision"],

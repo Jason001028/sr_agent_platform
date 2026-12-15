@@ -173,6 +173,15 @@ export function durationText(seconds: number): string {
 }
 
 /** 事件列表的一句话摘要。payload 只用于展示，不作为进度来源。 */
+export function qualityStageLabel(stage: unknown): string {
+  switch (stage) {
+    case 'qc1_started': return '开始首检';
+    case 'auto_repair_started': return '开始微调超分结果';
+    case 'qc2_started': return '开始微调后复检';
+    default: return '';
+  }
+}
+
 export function eventLabel(event: BatchEvent): string {
   const payload = event.payload || {};
   const ordinal = event.step_ordinal;
@@ -180,6 +189,8 @@ export function eventLabel(event: BatchEvent): string {
   const from = typeof payload.from === 'string' ? itemStatusLabel(payload.from) : '';
   const to = typeof payload.to === 'string' ? itemStatusLabel(payload.to) : '';
   switch (event.event_type) {
+    case 'repair_quality_stage': return [scene, qualityStageLabel(payload.stage)].filter(Boolean).join(' · ');
+    case 'repair_quality_rechecked': return [scene, '微调后复检通过'].filter(Boolean).join(' · ');
     case 'goal_created': return '批次已创建';
     case 'batch_imported': return '清单已冻结';
     case 'item_state_changed':

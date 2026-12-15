@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import RepairBlockerActions from './RepairBlockerActions.vue';
 import BatchResultReport from './BatchResultReport.vue';
 import RepairEvidenceEntry from './RepairEvidenceEntry.vue';
 import RepairLandSummary from './RepairLandSummary.vue';
@@ -25,10 +26,8 @@ import { apiPrepareRepair, apiRepairStatus, apiRepairTargets, HttpError } from '
 import type { RepairPlan, RepairPlanTargetItem, RepairStatus, RepairStatusItem } from '../lib/api';
 import ExplorerButton from './ExplorerButton.vue';
 import RepairTargetDrawer from './RepairTargetDrawer.vue';
-import BatchProgressTracks from './BatchProgressTracks.vue';
 import AppIcon from './AppIcon.vue';
 import { installButtonPress } from '../lib/buttonPress';
-import { batchDisplayProgress, displayPercent } from '../lib/batchDisplayProgress';
 import { repairPlanData } from '../lib/repairPlan';
 import { agentRepairSettings } from '../lib/agentRepairSettings';
 import AgentRepairToolCalls from './AgentRepairTrajectory.vue';
@@ -38,7 +37,7 @@ import { goalStatusLabel, itemStatusLabel } from '../lib/batchUi';
 import { missionItemLabel, terminalMission } from '../lib/batchMission';
 import type { MissionItem } from '../lib/batchMission';
 
-const props = defineProps<{ data: unknown; autoStart?: boolean; developerMode?: boolean }>();
+const props = defineProps<{ data: unknown; trajectoryTarget?: HTMLElement | null; autoStart?: boolean; developerMode?: boolean }>();
 const emit = defineEmits<{ planRevised: [plan: RepairPlan]; toolCallsUpdated: [] }>();
 const developerMode = computed(() => props.developerMode ?? isDeveloperMode());
 const chat = useChatStore();
@@ -101,6 +100,8 @@ const counts = computed(() => linkedSnapshot.value?.counts ?? status.value?.coun
 const progress = computed(() => linkedSnapshot.value?.progress ?? status.value?.progress ?? null);
 const quality = computed(() => linkedSnapshot.value?.quality ?? status.value?.quality);
 const items = computed<RepairStatusItem[]>(() => status.value?.items ?? []);
+const executionRows = computed<BatchTodo[]>(() => linkedSnapshot.value?.todos
+  ?? items.value.map(item => ({ ...item, todo_id: item.item_id })));
 const showToolRecords = computed(() => {
   const owner = status.value?.goal?.execution_owner;
   return !!goalId.value && (!owner || owner === 'local_agent');
@@ -370,7 +371,7 @@ const stateLabel = computed(() => {
   if (stage.value === 'plan') {
     if (plan.value?.mode !== 'production') return '历史演示计划';
     if (planStatus.value === 'BLOCKED') return conflicts.value.length ? `${conflicts.value.length} 项冲突` : '待处理冲突';
-    if (planStatus.value === 'SKIPPED') return '无需修复';
+    if (planStatus.value === 'SKIPPED') return '已跳过';
     if (planStatus.value === 'EXPIRED' || planStatus.value === 'SUPERSEDED') return '已失效';
     if (!plan.value?.execution?.allowed) return '暂不可执行';
     if (props.autoStart && !confirmed.value) return '计划已就绪';
@@ -447,8 +448,6 @@ function itemDisplayLabel(item: Pick<RepairStatusItem, 'status' | 'job_id' | 'sr
   }
   return itemStatusLabel(item.status);
 }
-const processed = computed(() => batchDisplayProgress(counts.value).processed);
-const primaryPercent = computed(() => displayPercent(processed.value));
 const waitingQuality = computed(() => quality.value?.waiting_scenes ?? 0);
 const approvedReviews = computed(() => status.value?.quality_reviews?.approved ?? 0);
 const rejectedReviews = computed(() => status.value?.quality_reviews?.rejected ?? 0);
@@ -700,7 +699,7 @@ onBeforeUnmount(() => {
 <template>
   <RepairEvidenceEntry v-if="goalId" :goal-id="goalId" />
   <div v-if="plan" ref="cardRoot" class="repair-task"
-    data-e2e="agent-repair-task" :data-stage="stage">
+    data-e2e="agent-repair-task" :data-stage="stage" :data-repair-goal="goalId" :data-repair-plan="planId">
     <header class="task-head">
       <span class="task-title"><AppIcon v-if="stage !== 'plan'" name="layers" :size="18" tint /><strong>{{ stage === 'done' ? '修复结果' : stage === 'running' ? '自动修复' : '修复计划' }} · {{ targetCount }} 景</strong></span>
       <span v-if="stage !== 'done'" class="task-state">
@@ -754,7 +753,7 @@ onBeforeUnmount(() => {
         </ul>
       </div>
       <div v-if="planStatus === 'SKIPPED'" class="conflict-section" data-e2e="repair-plan-skipped">
-        <strong class="conflict-title">无需修复</strong>
+        <strong class="conflict-title">已跳过</strong>
         <p>全部目标景已有 PAN 备份，已跳过，不会提交任何作业。</p>
         <div class="actions">
           <button data-e2e="repair-plan-reprepare" :disabled="preparing || !synchronized || !chat.sessionId" @click="reprepare()">
@@ -777,6 +776,10 @@ onBeforeUnmount(() => {
 
     <section v-else key="execution" class="execution-body"
       :aria-label="stage === 'done' ? '修复结果' : '修复进度'">
+      <div v-for="item in items.filter(row => row.blocker_scene_id)" :key="item.item_id">
+        <p>{{ item.name }} · {{ item.error }}</p>
+        <RepairBlockerActions :scene-id="item.blocker_scene_id!" />
+      </div>
       <div v-if="taskLinkMissing" class="conflict-section" data-e2e="repair-task-link-missing">
         <strong class="conflict-title">任务关联缺失</strong>
         <p>计划已标记为已启动，但没有读到关联的后台任务。</p>
@@ -793,14 +796,10 @@ onBeforeUnmount(() => {
       <template v-else>
       <RepairLandSummary v-if="plan.land_constraint" :plan="plan" />
       <p v-if="plan.mode !== 'production'" class="mode-note">Demo / Fake SR · 不产生真实修复成果</p>
-      <p v-if="presentation || currentItem" class="current"
+      <p v-if="stage === 'done' && (presentation || currentItem)" class="current"
         :title="[presentation?.name ?? currentItem?.name, presentation?.label ?? currentItem?.label].filter(Boolean).join(' · ')">
         <span class="current-prefix">{{ presentation ? '逐景展示' : ['后台处理', currentItem?.label].filter(Boolean).join(' · ') }}</span>
         <span class="current-name">{{ presentation ? [presentation.name, presentation.label].filter(Boolean).join(' · ') : currentItem?.name }}</span>
-      </p>
-      <p class="overall-summary" data-e2e="repair-overall-summary">
-        <template v-if="primaryPercent != null">已处理 <b>{{ processed.done }} / {{ processed.total }}</b> 景 · {{ Math.round(primaryPercent) }}%</template>
-        <template v-else>{{ processed.known ? '无适用影像' : '统计中' }}</template>
       </p>
       <p v-if="effectCounts.measured || effectCounts.blocked || effectCounts.waiting" class="overall-summary">
         效果回检 · {{ effectCounts.measured }} 景已测量 · {{ effectCounts.blocked }} 景受阻 · {{ effectCounts.waiting }} 景待完成
@@ -812,8 +811,8 @@ onBeforeUnmount(() => {
         <span>区域通过 <b>{{ regionCounts.approved }}</b></span>
         <span v-if="regionCounts.rejected" class="bad">区域驳回 <b>{{ regionCounts.rejected }}</b></span>
       </div>
-      <section v-if="stage === 'running' && (counts || linkedSnapshot?.todos?.length)" class="execution-details" aria-label="逐景进度">
-      <AgentTodoList v-if="linkedSnapshot?.todos" :rows="linkedSnapshot.todos"
+      <section v-if="stage === 'running' && executionRows.length" class="execution-details" aria-label="逐景进度">
+      <AgentTodoList :rows="executionRows"
         :label="todoLabel" :describe="describeTodo" :group="todoGroup">
         <template #default="{ row }">
           <button v-if="needsItemMaskReview(row.item_id)" :disabled="maskReviewOpening" title="复核候选区域"
@@ -826,7 +825,6 @@ onBeforeUnmount(() => {
             @click="openResult(items.find(item => item.item_id === row.item_id))">查看成果</button>
         </template>
       </AgentTodoList>
-      <BatchProgressTracks :counts="counts" :demo="plan.mode !== 'production'" />
       </section>
       <template v-if="stage === 'done' && !hasInlineResult && (settled || !!counts)">
         <dl class="result-counts">
@@ -866,12 +864,15 @@ onBeforeUnmount(() => {
       <RepairTargetDrawer v-if="drawerOpen" :rows="targetRows" :total="plan.targets.total" :loading="drawerLoading" :error="drawerError" @close="drawerOpen = false" />
     </Transition></Teleport>
   </div>
+  <Teleport :to="trajectoryTarget ?? undefined" :disabled="!trajectoryTarget || settled || batch.goalId !== goalId">
   <div v-if="showToolRecords" class="repair-tool-record" data-e2e="repair-tool-record">
+    <small v-if="trajectoryTarget && !settled && batch.goalId === goalId">修复任务 · {{ goalId }}</small>
     <AgentRepairToolCalls :key="goalId" :goal-id="goalId" :live-events="batch.events ?? []"
       :following="batch.goalId === goalId && batch.syncState === 'live'" :settled="settled" :developer-mode="developerMode"
       :session-key="chat.sessionId" :rows="linkedSnapshot?.todos ?? items" :presentation="presentation"
       @updated="emit('toolCallsUpdated')" />
   </div>
+  </Teleport>
   <slot v-if="closingMessage" name="closing" :text="closingMessage">
     <div class="bubble assistant" data-e2e="repair-closing-message" role="status">{{ closingMessage }}</div>
   </slot>
@@ -879,7 +880,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .repair-task { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; margin:6px 0; padding:12px; border:1px solid var(--tb-border); border-radius:12px; font-size:12px; background:var(--tb-bg); color:var(--tb-fg); min-width:0; width:100%; max-width:100%; box-sizing:border-box; overflow:hidden; }
 .plan-body, .execution-body { min-width:0; display:grid; gap:10px; }
-.execution-details { display:grid; gap:6px; min-width:0; }
+.execution-details { min-width:0; }
 .plan-facts { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px 16px; margin:0; }
 .plan-facts div { min-width:0; } .plan-facts dt { font-size:10px; color:var(--tb-muted); margin-bottom:3px; }
 .plan-facts dd { margin:0; font-weight:500; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .plan-facts dd.demo { color:var(--tb-active-fg); }

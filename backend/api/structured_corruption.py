@@ -13,6 +13,7 @@ from pathlib import Path
 import secrets
 from threading import Event
 import time
+from typing import Optional
 
 from fastapi import HTTPException, Response
 from PIL import Image
@@ -37,7 +38,7 @@ class Job:
     status: str = 'running'
     detail: str = ''
     presence: bool = False
-    result: dict | None = None
+    result: Optional[dict] = None
     progress: dict = field(default_factory=dict)
     last_poll: float = field(default_factory=time.monotonic)
 

@@ -74,6 +74,12 @@ describe('draftToForm（「以这行参数再提交」整组带回）', () => {
 });
 
 describe('isActiveState / taskElapsed（耗时列）', () => {
+  it('ticks during quality-enabled SR until its measured duration is available', () => {
+    const t = task({ state: 'RUNNING', started_at: 1000, sr_elapsed_seconds: null });
+    expect(taskElapsed(t, 1010)).toEqual({ seconds: 10, running: true });
+    expect(taskElapsed(t, 1011)).toEqual({ seconds: 11, running: true });
+    expect(taskElapsed({ ...t, sr_elapsed_seconds: 9 }, 1012)).toEqual({ seconds: 9, running: false });
+  });
   it('uses only the recorded SR duration for jobs with automatic quality checks', () => {
     const t = task({ state: 'COMPLETED', started_at: 1000, finished_at: 1200, sr_elapsed_seconds: 28.4 });
     expect(taskElapsed(t, 99999)).toEqual({ seconds: 28, running: false });

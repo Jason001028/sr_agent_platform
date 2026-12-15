@@ -23,6 +23,8 @@ import HistogramStretch from './HistogramStretch.vue';
 import AppIcon from './AppIcon.vue';
 import AgentStatusCheckbox from './AgentStatusCheckbox.vue';
 import SRSubmitFeedback from './SRSubmitFeedback.vue';
+import LocalRestoreTool from './LocalRestoreTool.vue';
+import ResidualBand from './ResidualBand.vue';
 import FineTuneTool from './FineTuneTool.vue';
 import { findProductionImages } from '../lib/viewerImport';
 import { useQueueStore } from '../stores/queue';
@@ -52,6 +54,14 @@ function submissionAccepted(_id: number, fresh: boolean) {
 }
 
 const store = useViewerStore();
+function startBand(restore=false) {
+  store.enterDraw();
+  if (store.drawMode) {
+    store.setDrawTool('rect');
+    store.pickingBand = !restore;
+    store.pickingRestore = restore;
+  }
+}
 const corruption = useStructuredCorruption();
 const compressionCandidates = computed(() => store.activeRec
   ? corruption.regionsFor(store.activeRec).map(region => region.bbox) : []);
@@ -323,6 +333,21 @@ function onPick(e: Event) {
     <AutoTourButton v-model:open="tourSettingsOpen" />
     <StructuredCorruptionButton />
     <FineTuneTool compression-block :compression-candidates="compressionCandidates" />
+    <button type="button" class="outbtn" data-e2e="residual-band" :class="{ on: store.pickingBand }"
+      :disabled="!store.pickingBand && (!store.fineTuneTarget() || store.fineTunePublication.busy)"
+      title="在 PAN 上拖框选择亮线或暗线，Esc 取消"
+      @click="store.pickingBand ? store.exitDraw() : startBand()">
+      <AppIcon name="waves-horizontal" tint />{{ store.pickingBand ? '拖框平滑 · Esc 取消' : '残余带平滑' }}
+    </button>
+    <button type="button" class="outbtn" data-e2e="local-restore" :class="{on:store.pickingRestore}"
+      :disabled="!store.pickingRestore && (!store.fineTuneTarget() || store.fineTunePublication.busy)"
+      title="框选需要恢复的区域，还原压缩块修复前的原始像元，并平滑处理周围边缘。"
+      @click="store.pickingRestore ? store.exitDraw() : startBand(true)">
+      <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="1" y="1" width="18" height="18" rx="3" stroke-dasharray="4 2"/><path d="M8 5 5 8l3 3M5 8h7a3 3 0 0 1 0 6H9"/></svg>
+      {{store.pickingRestore?'拖框还原 · Esc 取消':'局部还原'}}
+    </button>
+    <LocalRestoreTool v-if="store.restoreTarget" :target="store.restoreTarget" @close="store.restoreTarget=undefined"/>
+    <ResidualBand v-if="store.bandTarget" :target="store.bandTarget" @close="store.bandTarget=undefined"/>
     <span class="tb-sep" aria-hidden="true"></span>
 
     <div class="tb-work-actions">
@@ -382,7 +407,7 @@ function onPick(e: Event) {
           class="set-btn"
           :class="{ on: store.settingsOpen }"
           data-e2e="set-open"
-          title="设置：对比模式的后台预取、本地预览缓存"
+          title="设置：后台预取、本地预览缓存、瓦片性能"
           @click="store.setSettingsOpen(!store.settingsOpen)"
         >
           <AppIcon name="settings" :size="15" tint />

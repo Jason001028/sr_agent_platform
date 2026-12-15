@@ -59,7 +59,7 @@ def choose_action(state, goal, lease, choices, descriptions):
                    if e["event_type"] in {
                        "item_state_changed", "sr_receipt_recorded", "agent_action_selected",
                        "external_job_terminal", "repair_output_verified", "repair_quality_unresolved",
-                       "repair_quality_rechecked",
+                       "repair_quality_rechecked", "repair_quality_stage",
                        "repair_detection_ready", "inspection_result"}],
     }
     chat = getattr(state, "repair_action_chat", None) or _default_chat(state.cfg, store=store)

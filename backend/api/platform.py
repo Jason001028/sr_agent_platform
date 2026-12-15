@@ -174,6 +174,12 @@ def _task_state(state, task: dict, *, active_snapshot=None) -> tuple[str, bool, 
     except Exception:  # noqa: BLE001 — scheduler hiccup → keep last known
         return prev or "UNKNOWN", False, None
     state_name = _queue_state(st)
+    # Composition finishes before QC, while the scheduler still reports RUNNING.
+    if state_name == "RUNNING" and (task.get("params") or {}).get("repair_quality") and state.subscribers:
+        duration = _quality_sr_elapsed(task)
+        if duration is not None:
+            _broadcast(state, {"type": "sr_elapsed", "task_id": task_id,
+                               "job_id": task["job_id"], "seconds": duration})
     if state_name == prev:
         return state_name, False, None
     reason = run_sr_svc.task_failure_reason(task, st) if state_name == "FAILED" else None
@@ -608,6 +614,11 @@ def _project_message(seq: int, wire: dict, name_of_call: dict) -> dict:
             if tool_name == "get_current_image_info" and isinstance(data.get("image"), dict):
                 facts["image"] = {"name": data["image"].get("name")}
             if tool_name == "inspect_gf_repair_context":
+                if data.get('status') in ('active_work', 'blocked', 'needs_reconciliation'):
+                    for field, key in (('repair_target', 'scene_id'), ('repair_history', 'goal_id')):
+                        source = data.get(field)
+                        if isinstance(source, dict) and isinstance(source.get(key), str):
+                            facts[field] = {key: source[key]}
                 execution = data.get("execution")
                 if isinstance(execution, dict):
                     facts["execution"] = {"next_action": execution.get("next_action")}

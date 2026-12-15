@@ -527,6 +527,8 @@ describe('automatic polygon staging and identity isolation', () => {
       rows: Array.from({ length: H }, (_, y) => y === 2 ? [2, 8] : []) };
     mocks.clip.mockResolvedValue({ policy: 'water-intersection-v1', water_revision: 'mask-v1',
       validation_asset: 'water.tif', selection });
+    expect(d.addRegionToMask('region1')).toBe(false);
+    expect(mocks.clip).not.toHaveBeenCalled();
     expect(await d.autoDraw(['region1'])).toBe(true);
     // 水体已经是逐像素分类，候选 id 不再把水体矢量化裁剪成多边形。
     expect(mocks.clip.mock.calls[0].slice(3, 6)).toEqual([null, 0, false]);

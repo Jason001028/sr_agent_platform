@@ -140,7 +140,7 @@ function run() {
       data-press="auto-draw"
       :aria-disabled="drawing"
       :aria-busy="drawing"
-      :title="drawing ? diff.autoDrawPhase || '自动绘制进行中' : diff.autoDrawReason || '将符合条件的区域加入可编辑掩码'"
+      :title="drawing ? diff.autoDrawPhase || '自动绘制进行中' : diff.autoDrawReason || (agentRepairSettings.water_only ? '将当前 PAN 的整景水域加入可编辑掩码' : '将符合条件的区域加入可编辑掩码')"
       @click="run"
     >
       <img
@@ -152,7 +152,7 @@ function run() {
         aria-hidden="true"
         @error="readyIconFailed = readyIconFailed || showReadyIcon"
       />
-      {{ diff.autoDrawing?.reviewing && !diff.autoReviewBusy ? '待审批' : drawing ? diff.autoDrawPhase || '绘制中…' : '自动绘制' }}
+      {{ diff.autoDrawing?.reviewing && !diff.autoReviewBusy ? '待审批' : drawing ? diff.autoDrawPhase || '绘制中…' : agentRepairSettings.water_only ? '绘制整景水域' : '自动绘制' }}
     </button>
     <button
       v-if="drawing"

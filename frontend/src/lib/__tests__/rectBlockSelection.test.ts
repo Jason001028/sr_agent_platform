@@ -66,6 +66,30 @@ it('tolerates one noisy corner sample and a gradual right and bottom transition'
     v === Number(inside(i % width, Math.floor(i / width))))).toBe(true);
 });
 
+function fadingRight(x: number, y: number) {
+  const noise = ((x * 73856093 ^ y * 19349663) >>> 0) % 61;
+  const center = 360.5 + 2 * Math.sin(y / 8) - (y > 110 && y < 145 ? 8 : 0);
+  const level = x < 40 || y < 40 || y > 280 ? 0 : Math.max(0, Math.min(1, .5 + (center - x) / 24));
+  return 500 + noise + 1600 * level;
+}
+
+it('estimates a noisy fading right edge across rows despite a local indentation', () => {
+  const result = select(image(fadingRight));
+  if (result.strategy !== 'rect-block') throw Error(result.reason);
+  expect(result.polygons[0][0]).toEqual([40, 40]);
+  expect(result.polygons[0][2][1]).toBe(280);
+  expect(Math.abs(result.polygons[0][2][0] - 360)).toBeLessThanOrEqual(1);
+  expect(result.diagnostics).toMatchObject({ estimatedRight: true });
+});
+
+it('rejects a fade that recovers to a bright plateau or lacks exterior samples', () => {
+  const recovered = image((x,y) => x >= 380 && y >= 40 && y <= 280 ? 2100 : fadingRight(x,y));
+  expect(select(recovered).strategy).toBe('rect-rejected');
+  const clipped = image((x,y) => fadingRight(x - 33, y));
+  expect(selectRectBlock({ dn: clipped, width, height, seed: [200,160],
+    openEdges: { left: false, right: true, top: false, bottom: false } }).strategy).toBe('rect-rejected');
+});
+
 it('evaluates all 81 legal boxes in a three-ring scene', () => {
   const dn = image((x, y) => !inside(x, y) ? 0 : x < 70 || x > 330 || y < 70 || y > 250 ? 500
     : x < 100 || x > 300 || y < 100 || y > 220 ? 1000 : 1500);

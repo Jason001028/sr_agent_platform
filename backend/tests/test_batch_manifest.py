@@ -64,6 +64,16 @@ class BatchManifestTest(unittest.TestCase):
     def qc(self, *names: str) -> str:
         return "".join(f"{name}\t{DESC}\t张三\n" for name in names)
 
+    def test_agent_ssim_efficiency_profile(self):
+        name = self.scene(810)
+        for strategy in ("fine", "balanced", "efficient"):
+            result = self.import_text(self.qc(name), mode="production", detection_method="ssim",
+                                      workbench_ssim=True, mask_draw_strategy=strategy)
+            frozen = batch_manifest.load_manifest(result["manifest_ref"])
+            config = frozen["items"][0]["config"]["detection"]
+            self.assertEqual((config.get("preview_div", 2), config["max_edge"], config["min_area_px"]),
+                             (8, 1024, 32) if strategy == "efficient" else (2, 2048, 64))
+
     def test_smart_detection_is_frozen_and_forces_human_review(self):
         name = self.scene(809)
         result = self.import_text(self.qc(name), mode="production", detection_method="smart",

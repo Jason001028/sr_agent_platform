@@ -3,13 +3,14 @@ import type { ComponentPublicInstance } from 'vue';
 import type { AgentActivityProjection } from '../lib/agentActivity';
 import { toolPayload } from '../lib/agentActivity';
 import AgentInspectionCard from './AgentInspectionCard.vue';
+import RepairBlockerActions from './RepairBlockerActions.vue';
 import AgentActivityTimeline from './AgentActivityTimeline.vue';
 import AgentRepairPlanCard from './AgentRepairPlanCard.vue';
 import SceneSearchResultCard from './SceneSearchResultCard.vue';
 import AgentBatchReceipt from './AgentBatchReceipt.vue';
 import AgentAnnotationReference from './AgentAnnotationReference.vue';
 import AgentFineTuneDraftCard from './AgentFineTuneDraftCard.vue';
-const props = defineProps<{ planCardRef?: (key: string, index: number, card: InstanceType<typeof AgentRepairPlanCard> | null) => void; projection: AgentActivityProjection; index: number; sessionKey?: string | null; developerMode?: boolean; resolvePlan?: (data: unknown) => unknown; closingTarget?: HTMLElement }>();
+const props = defineProps<{ planCardRef?: (key: string, index: number, card: InstanceType<typeof AgentRepairPlanCard> | null) => void; projection: AgentActivityProjection; index: number; sessionKey?: string | null; developerMode?: boolean; resolvePlan?: (data: unknown) => unknown; trajectoryTarget?: HTMLElement | null; closingTarget?: HTMLElement }>();
 const emit = defineEmits<{ openScene: [item: Record<string, unknown>]; planRevised: [source: unknown, replacement: unknown]; toolCallsUpdated: [] }>();
 function registerPlanCard(key: string, card: Element | ComponentPublicInstance | null) {
   props.planCardRef?.(key, props.index, card as InstanceType<typeof AgentRepairPlanCard> | null);
@@ -21,8 +22,9 @@ function registerPlanCard(key: string, card: Element | ComponentPublicInstance |
       :session-key="sessionKey" :developer-mode="developerMode" :keep-latest="true" />
     <div v-for="step in projection.business.get(index)" :key="step.key" class="tool-result">
       <AgentInspectionCard v-if="step.business === 'inspection'" :data="step.inspection" />
+      <RepairBlockerActions v-else-if="step.business === 'blocker'" :data="toolPayload(step.result)" />
       <AgentRepairPlanCard v-else-if="step.business === 'plan'" :ref="card => registerPlanCard(step.key, card)" :data="resolvePlan ? resolvePlan(step.result?.data) : step.result?.data" :auto-start="step.result?.autoStartRepair === true"
-        :developer-mode="developerMode"
+        :trajectory-target="trajectoryTarget" :developer-mode="developerMode"
         @plan-revised="emit('planRevised', step.result?.data, $event)" @tool-calls-updated="emit('toolCallsUpdated')">
         <template #closing="{ text }">
           <Teleport :to="closingTarget" :disabled="!closingTarget">

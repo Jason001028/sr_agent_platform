@@ -162,14 +162,36 @@ it('maps a stitched raw-window rectangle back to the original PAN grid', async (
   expect(rasterMask(polygons, W, H).every((v, i) => v === expected[i])).toBe(true);
 });
 
+it('recovers the far end of a long block after an off-center click', async () => {
+  const W = 7000, H = 180;
+  const readRasters = vi.fn(async ({ window: [x, y, right, bottom] }) => {
+    const width = right - x;
+    const dn = new Uint16Array(width * (bottom - y)).fill(1100);
+    for (let row = 40; row <= 120; row++) {
+      const start = (row - y) * width;
+      dn.fill(3000, start + 2100 - x, start + Math.min(right, 6701) - x);
+    }
+    return dn;
+  });
+  Object.assign(store.activeRec!, { W, H, probe: markRaw({ W, H, image: { readRasters } }) });
+  store.setDrawTool('rectBlock');
+  await store.wandSelect(0, 0, [3000, 80]);
+  expect(store.buildMaskJson()!.polygons.map(p => p.points)).toEqual([
+    [[2100, 40], [6700, 40], [6700, 120], [2100, 120]],
+  ]);
+  expect(readRasters).toHaveBeenCalledTimes(2);
+});
+
 it('does not export a truncated ROI at a dark stripe inside the 4096-column window', async () => {
   const W = 4500, H = 321;
-  const dn = new Uint16Array(4096 * H).fill(1100);
-  for (let y = 40; y <= 280; y++) {
-    dn.fill(42000, y * 4096 + 40, (y + 1) * 4096);
-    dn.fill(1200, y * 4096 + 4084, y * 4096 + 4089);
-  }
-  const readRasters = vi.fn(async () => dn);
+  const readRasters = vi.fn(async ({ window: [, , width] }) => {
+    const dn = new Uint16Array(width * H).fill(1100);
+    for (let y = 40; y <= 280; y++) {
+      dn.fill(42000, y * width + 40, (y + 1) * width);
+      dn.fill(1200, y * width + 4084, y * width + 4089);
+    }
+    return dn;
+  });
   Object.assign(store.activeRec!, { W, H, probe: markRaw({ W, H, image: { readRasters } }) });
   store.setDrawTool('rectBlock');
   await store.wandSelect(0, 0, [200, 160]);

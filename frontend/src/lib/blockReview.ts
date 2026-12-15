@@ -21,6 +21,9 @@ export function cacheEdge(preview: EdgePreview) {
 }
 type Sample = Awaited<ReturnType<typeof openFineTune>>;
 export interface ReviewRow {
+  regions?: import('./fineTune').RestoreRegion[];
+  local?: import('./fineTune').RestoreStats;
+  original: FineTuneBlock;
   quality?:Quality;
   id: string; block: FineTuneBlock; params: FineTuneParams; recommended?: FineTuneParams; recommendedStatus?: string; recommendedSmart?: boolean;
   edge?: EdgePreview; smart: boolean; confirm: boolean; candidate?: string; selected: boolean; manual: boolean;
@@ -144,32 +147,40 @@ export function useBlockReview() {
           row.selected = false;
         }
         try {
-          const sample = await read(row, signal);
+          let sample = await read(row, signal);
           row.smart &&= !!sample.meta.rectangle;
           if (tune) {
             const neighbors = rows.value.filter(r => r !== row).map(r => r.block);
             const result = await suggestFineTune(sample.meta.token, zero, signal,
-              { smart: row.smart, block: row.block, neighbors });
+              { smart: row.smart, block: row.original, neighbors });
             signal.throwIfAborted();
             const advanced = advancedCount(row.params);
-            if (advanced && !result.improved) {
+            if ((advanced || row.regions?.length) && !result.improved) {
               row.status = previous;
               row.message = '无更优基础建议，已保留手动调整';
               continue;
             }
             const params = result.improved ? { ...result.recommended, ...advancedValues(row.params) } : zero;
+            const next:ReviewRow = { ...row, quality:undefined };
+            if (result.improved && result.aligned) {
+              next.block = result.aligned;
+              next.before = '';
+              sample = await openFineTune({ ...target, ...next.block }, sample.meta.token, signal);
+              signal.throwIfAborted();
+              next.meta = sample.meta;
+            }
             let edge: EdgePreview | undefined;
             let review = result.message?.includes('截断');
-            if ((row.smart || advanced) && result.improved) {
-              edge = await previewEdges(sample.meta.token, params, [row.block], false, signal, neighbors, row.block, row.smart);
+            if ((row.smart || advanced || row.regions?.length) && result.improved) {
+              edge = await previewEdges(sample.meta.token, { ...params, ...(row.regions?.length?{regions:row.regions}:{}) }, [next.block], false, signal, neighbors, next.block, row.smart);
               signal.throwIfAborted();
               review ||= edge.result.reports.some(r => r.failed || r.skipped || r.medium.length);
             }
-            const next:ReviewRow = { ...row, quality:undefined };
-            next.message = advanced ? '已保留手动高级调整，请复核组合效果' : result.message ?? '';
+            next.message = (result.message ?? '') + (advanced ? ' 已保留手动高级调整，请复核组合效果' : '');
             review ||= !!advanced;
             next.params = { ...params };
             next.recommended = result.improved ? { ...params } : undefined;
+            next.local = edge?.result.reports[0]?.local;
             next.candidate = edge?.result.candidate;
             next.edge = edge && cacheEdge(edge);
             next.confirm = next.manual = next.selected = next.valid = false;
@@ -182,6 +193,7 @@ export function useBlockReview() {
             if(!result.improved) next.after = next.before;
             next.selected = next.valid && next.status === '推荐应用';
             signal.throwIfAborted();
+            if (result.aligned) samples.delete(row.id);
             Object.assign(row, next);
           } else await render(row, sample, undefined, signal);
         } catch (e) {
@@ -220,7 +232,7 @@ export function useBlockReview() {
     const start = rows.value.length;
     for (const row of rows.value) { row.edge = undefined; row.quality=undefined; }
     rows.value.push(...blocks.map((block, i) => ({
-      block, id: String(start + i + 1).padStart(2, '0'), params: { ...zero }, smart: true,
+      block, original: block, id: String(start + i + 1).padStart(2, '0'), params: { ...zero }, smart: true,
       selected: false, manual: false, pending: false, valid: false, confirm: false,
       status: '等待调参', message: '', before: '', after: '', contour: '', viewBox: '',
     })));

@@ -1,0 +1,58 @@
+const assert = require('node:assert/strict');
+module.exports = async page => {
+  const dir = 'docs/planning/residual-band';
+  require('node:fs').mkdirSync(dir,{recursive:true});
+  page.on('pageerror',e=>console.error(e.message));
+  const click = async selector => {
+    await page.waitForSelector(selector,{visible:true,timeout:8000});
+    await page.click(selector);
+  };
+  const entry = '[data-e2e="residual-band"]:enabled';
+  await click(entry);
+  await page.keyboard.press('Escape');
+  await page.waitForSelector(entry+':not(.on)',{timeout:4000});
+  await click(entry);
+  await new Promise(r=>setTimeout(r,500));
+  const rect=await page.$eval('.view-canvas',e=>e.getBoundingClientRect().toJSON());
+  const x=rect.x+rect.width/2, y=rect.y+rect.height/2+13;
+  await page.mouse.move(x-28,y-6);
+  await page.mouse.down();
+  await page.mouse.move(x+28,y+6,{steps:8});
+  await page.mouse.up();
+  const ready=async name=>{
+    await page.waitForFunction(()=>document.querySelector('.band p')?.innerText.includes('…')===false,{timeout:12000});
+    const message=await page.$eval('.band p',e=>e.innerText);
+    console.log(message);
+    assert.match(message,name==='viewer'?/2,?080 像元/:/160 像元/);
+    await page.waitForSelector('.band .apply:enabled',{timeout:4000});
+    await new Promise(r=>setTimeout(r,300));
+    await page.screenshot({path:dir+'/'+name+'.png'});
+  };
+  await ready('viewer');
+  const slider='.band [aria-label="平滑强度"]';
+  await page.focus(slider);
+  await page.keyboard.press('Home');
+  await page.waitForFunction(()=>document.querySelector('.band p').innerText.includes('0%'));
+  assert.ok(await page.$('.band .apply:disabled'));
+  await page.keyboard.press('End');
+  await click('.band .apply:enabled');
+  await page.waitForSelector('.band',{hidden:true});
+  await page.waitForFunction(()=>Array.from(document.querySelectorAll('.outbtn')).some(e=>e.innerText==='撤销微调'));
+  const undo=page.waitForResponse(r=>r.url().endsWith('/fine-tune/undo'));
+  await page.evaluate(()=>Array.from(document.querySelectorAll('.outbtn')).find(e=>e.innerText==='撤销微调').click());
+  assert.ok((await undo).ok());
+  await page.waitForSelector(entry);
+  await page.evaluate(()=>{
+    const v=window.__viewer;
+    v.enterDraw();
+    v.commitRect({x0:3424,y0:3616,x1:3999,y1:3711});
+    v.exitDraw();
+  });
+  await click('[data-e2e="compression-block-repair"]:enabled');
+  await click('.fine-edge input');
+  await page.$eval('[aria-label="亮度精确 DN"]',e=>{e.value='-55'; e.dispatchEvent(new Event('change'))});
+  await click('.live-score .locate + .locate');
+  await ready('joint');
+  await click('.band .apply');
+  await page.waitForSelector('.band',{hidden:true});
+};

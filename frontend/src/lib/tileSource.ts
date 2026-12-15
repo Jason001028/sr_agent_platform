@@ -78,7 +78,13 @@ export function overviewDiv(width: number, height: number, requested: number) {
   return Math.min(32, Math.max(requested, 2 ** Math.ceil(Math.log2(required))));
 }
 
-const MAX_TILE_DECODES = 4;
+let maxTileDecodes = 4;
+export const tileDecodeLimit = () => maxTileDecodes;
+export function setTileDecodeLimit(limit: number) {
+  if (![4, 6, 8].includes(limit)) return;
+  maxTileDecodes = limit;
+  while (decoding < limit && decodeQueue.size) decodeQueue.values().next().value?.();
+}
 let decoding = 0;
 const decodeQueue = new Set<() => void>();
 
@@ -102,11 +108,11 @@ export async function decodeTileBitmap(blob: Blob, signal: AbortSignal): Promise
       }, reject).finally(() => {
         signal.removeEventListener('abort', abort);
         decoding--;
-        decodeQueue.values().next().value?.();
+        if (decoding < maxTileDecodes) decodeQueue.values().next().value?.();
       });
     };
     signal.addEventListener('abort', abort, { once: true });
-    if (decoding < MAX_TILE_DECODES) start();
+    if (decoding < maxTileDecodes) start();
     else decodeQueue.add(start);
   });
 }

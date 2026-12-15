@@ -247,6 +247,31 @@ class RepairApplicationTest(unittest.TestCase):
         self.assertEqual(
             len(self.store.list_goals(kinds=["batch"])), 1)
 
+    def test_reprepare_after_safe_stop_preserves_history_and_reuses_retry(self):
+        for number, status in enumerate(("FAILED", "BLOCKED", "CANCELLED", "WAITING_EXTERNAL"), 101):
+            scene = self.scene(number)
+            plan = self.prepared(scene)
+            svc.confirm_repair(self.store, plan["plan_id"], session_id="s1")
+            gid = svc.start_repair(self.store, plan["plan_id"], session_id="s1")["goal"]["goal_id"]
+            self.assertEqual(self.prepared(scene)["plan_id"], plan["plan_id"])
+            db = self.store._db()
+            db.execute("UPDATE agent_goals SET status=?, monitor_done=1 WHERE goal_id=?", (status, gid))
+            db.execute("UPDATE agent_goal_steps SET status='SKIPPED' WHERE goal_id=?", (gid,))
+            if status == "WAITING_EXTERNAL":
+                db.execute("UPDATE agent_goals SET phase='waiting_quality_review' WHERE goal_id=?", (gid,))
+                db.execute("UPDATE agent_goal_steps SET status='AWAITING_REVIEW' WHERE goal_id=?", (gid,))
+            db.execute("UPDATE agent_goal_steps SET capacity_reserved=1 WHERE goal_id=?", (gid,))
+            self.assertFalse(self.store.repair_goal_allows_retry(gid))
+            db.execute("UPDATE agent_goal_steps SET capacity_reserved=0 WHERE goal_id=?", (gid,))
+            db.commit()
+            retry = self.prepared(scene)
+            self.assertEqual(retry["status"], "READY")
+            self.assertNotEqual(retry["plan_id"], plan["plan_id"])
+            self.assertEqual(self.prepared(scene)["plan_id"], retry["plan_id"])
+            self.assertEqual(self.store.get_repair_plan(plan["plan_id"])["goal_id"], gid)
+            svc.confirm_repair(self.store, retry["plan_id"], session_id="s1")
+            self.assertNotEqual(svc.start_repair(self.store, retry["plan_id"], session_id="s1")["goal"]["goal_id"], gid)
+
     def test_local_agent_goal_survives_reopen_and_is_fenced_from_workers(self):
         scene_dir, inp = self.scene(2)
         plan = self.prepared((scene_dir, inp))

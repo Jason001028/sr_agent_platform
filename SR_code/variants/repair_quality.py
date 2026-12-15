@@ -13,8 +13,8 @@ from SR_code.variants import repair_sr, repair_samples as samples, repair_tuning
 from SR_code.variants import repair_effect_metrics as effect
 
 VERSION = "gf-pan-quality.v1"
-TUNABLE = {"radiometric_bias", "contrast_mismatch", "oversharpening",
-           "blur_regression", "clipping", "flat_noise", "radiometric_error"}
+ADVISORY = {"contrast_mismatch", "oversharpening", "flat_noise", "residual_banding"}
+TUNABLE = {"radiometric_bias", "blur_regression", "clipping", "radiometric_error"}
 
 
 def journal_path(config):
@@ -32,11 +32,16 @@ def save(path, record):
 
 
 def classify(samples, gaps):
-    findings = [{"type": key, "severity": "high", "region_id": row["region_id"], "window": row["window"]}
-                for row in samples for key in row["findings"]]
+    findings, advisories = [], []
+    for row in samples:
+        for key in row["findings"]:
+            advisory = key in ADVISORY
+            entries = advisories if advisory else findings
+            entries.append({"type": key, "severity": "low" if advisory else "high",
+                            "region_id": row["region_id"], "window": row["window"]})
     verdict = "FAILED" if findings else "INCONCLUSIVE" if gaps or not samples else "PASSED"
     tunable = bool(findings) and not gaps and all(row["type"] in TUNABLE for row in findings)
-    return {"verdict": verdict, "findings": findings, "evidence_gaps": gaps,
+    return {"verdict": verdict, "findings": findings, "advisories": advisories, "evidence_gaps": gaps,
             "repairability": "POSTPROCESS_CANDIDATE" if tunable else "NONE",
             "calibration": "adaptive_native_dn", "samples": samples}
 
@@ -105,13 +110,14 @@ def _assess(files, regions, size, reference, read, metrics, compensation):
             if row["new_invalid_pixels"]:
                 row["findings"].append("invalid_dn")
             samples.append(row)
-            if evidence and (evidence["finding"] or not row["findings"]):
+            blocking = any(key not in ADVISORY for key in row["findings"])
+            if evidence and (evidence["finding"] or not blocking):
                 continue
             before, valid, _ = read(files["backup"], core)
             after, after_valid, _ = read(files["output"], core)
             if (valid & after_valid).any():
                 evidence = {"region_id": row["region_id"], "bbox": list(core),
-                            "finding": bool(row["findings"]),
+                            "finding": blocking,
                             "images": _thumbnails(before, after, valid & after_valid)}
         if len(samples) == region_count:
             gaps.append("region_without_eligible_samples")
@@ -174,7 +180,8 @@ def _recommend(gdal, model, files, reference, qc, read, current, pivot):
             "windows": len(windows), "logical_model_bytes": read_bytes}
 
 
-def assess_candidate(gdal, path, record, body, nosr, mask, model, candidate, compensation, recompose):
+def assess_candidate(gdal, path, record, body, nosr, mask, model, candidate, compensation, recompose,
+                     *, verification):
     """Read frozen reference windows once and consume each stage before it runs."""
     files = {"backup": body, "output": candidate, "mask": mask}
     metrics = {"io_ms": 0., "metric_ms": 0., "read_pixels": 0,
@@ -182,6 +189,7 @@ def assess_candidate(gdal, path, record, body, nosr, mask, model, candidate, com
     record["sampling"] = metrics
     record["extra_llm_calls"] = 0
     record["state"] = "qc1_started"
+    record.setdefault("started_stages", []).append("qc1_started")
     save(path, record)
     stage_started = perf_counter()
     regions = record["regions"] or compensation.get("quality_mask_samples", [])
@@ -210,8 +218,14 @@ def assess_candidate(gdal, path, record, body, nosr, mask, model, candidate, com
             return result
 
         record["qc1"], record["evidence"] = _assess(files, regions, size, reference, read, metrics, compensation)
+        # The tuned copy relies on the full base comparison. Join before any
+        # adjustment or successful verdict, even if QC finished first.
+        wait_started = perf_counter()
+        verification.result()
+        metrics["verification_wait_ms"] = round((perf_counter() - wait_started) * 1000, 2)
         if record["qc1"]["repairability"] == "POSTPROCESS_CANDIDATE":
             record["state"] = "auto_repair_started"
+            record.setdefault("started_stages", []).append("auto_repair_started")
             record["auto_repair"] = {"outcome": "STARTED"}
             save(path, record)
             started = perf_counter()
@@ -230,6 +244,7 @@ def assess_candidate(gdal, path, record, body, nosr, mask, model, candidate, com
             attempt["outcome"] = "UNSUPPORTED" if attempt.get("reason") else "UNRESOLVED"
             if attempt.get("params"):
                 record["state"] = "qc2_started"
+                record.setdefault("started_stages", []).append("qc2_started")
                 save(path, record)
                 stage_started = perf_counter()
                 record["qc2"], record["evidence"] = _assess(

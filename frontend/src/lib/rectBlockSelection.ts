@@ -18,7 +18,7 @@ export function selectRectBlock({ dn, width: w, height: h, seed: [sx, sy], noDat
   const sides = ['left', 'top', 'right', 'bottom'] as const;
   const proposals: number[][] = [];
   const diagnostics = {
-    proposals, evaluated: 0, ranked: [] as ReturnType<typeof evaluate>[], localMad: [] as number[],
+    proposals, evaluated: 0, estimatedRight: false, ranked: [] as ReturnType<typeof evaluate>[], localMad: [] as number[],
     rejectedEdges: [] as { box: Box; side: string; reason: Reason }[],
   };
   const reject = (reason: Reason) => ({ strategy: 'rect-rejected' as const, reason, diagnostics });
@@ -182,7 +182,7 @@ export function selectRectBlock({ dn, width: w, height: h, seed: [sx, sy], noDat
   }
   const axes = sides.map((_, i) => axis(i));
   for (const a of axes) proposals.push(a.propose());
-  if (proposals.some(v => !v.length)) {
+  if (proposals.some((v, i) => i !== 2 && !v.length)) {
     const clipped = sides.some((s, i) => !proposals[i].length && openEdges?.[s]);
     return reject(clipped ? 'window-edge' : 'weak');
   }
@@ -246,7 +246,58 @@ export function selectRectBlock({ dn, width: w, height: h, seed: [sx, sy], noDat
     if (reason) failure ??= reason;
     else finalists.push(candidate);
   }
-  const best = finalists[0];
+  // A broad fade need not produce a single strong derivative. Require a
+  // resolved ramp on individual rows, not just a blurred average of a slope.
+  function fadingRight() {
+    if ([left, top, bottom].some(p => p.some(x => Math.abs(x - p[0]) > 3))) return;
+    const l = left[0], t = top[0], b = bottom[0];
+    if (b - t < 24 || sx - l < 8 || l < 4) return;
+    function straight(side: number, p: number, lo: number, hi: number) {
+      const edge = axes[side].verify(p, lo, hi);
+      return edge.ok && edge.center === p && edge.contrast > 0 &&
+        !axes[side].review(p, lo, hi, edge.contrast) ? edge.contrast : 0;
+    }
+    const contrast = straight(0, l, t, b);
+    if (!contrast) return;
+    const count = Math.min(65, b - t + 1);
+    const positions: number[] = [];
+    for (let j = 0; j < count; j++) {
+      const y = t + Math.round(j * (b - t) / (count - 1));
+      const outer = [1, 2, 3, 4].map(d => at(l - d, y));
+      const inner = [2, 3, 4, 5, 6].map(d => at(l + d, y));
+      if (!outer.every(valid) || !inner.every(valid)) continue;
+      const bg = median(outer), contrast = median(inner) - bg;
+      if (contrast < 8 * noise) continue;
+      let start = -1, half = -1, end = -1, previous = 1, levels = 0;
+      for (let x = sx; x < w; x++) {
+        const v = at(x, y);
+        if (!valid(v)) break;
+        const level = (v - bg) / contrast;
+        if (start < 0 && level >= .85) continue;
+        if (start < 0) start = x;
+        if (end < 0) {
+          if (x - start > 64 || level > previous + .15 || previous - level > .4) break;
+          if (level > .15 && level < .85) levels++;
+          if (half < 0 && level < .5) half = x - 1;
+          if (level <= .15) end = x;
+          previous = level;
+        } else if (Math.abs(level) > .25) break;
+        if (end >= 0 && x === Math.min(w - 1, end + 67)) {
+          if (levels >= 4 && x - end >= 8 && half >= sx) positions.push(half);
+          break;
+        }
+      }
+    }
+    if (positions.length < .75 * count) return;
+    const { center: r, mad } = stats(positions);
+    if (mad > 3 || positions.filter(x => Math.abs(x - r) <= 6).length < .7 * count) return;
+    if (!straight(1, t, l, r) || !straight(3, b, l, r)) return;
+    const box: Box = [l, t, r, b];
+    diagnostics.estimatedRight = true;
+    return { box, contrast };
+  }
+  const best = finalists[0] ?? (failure ? undefined : fadingRight());
+  if (!best && !right.length && openEdges?.right) return reject('window-edge');
   if (!best) return reject(failure ?? 'weak');
   const [l, t, r, b] = best.box;
   const area = (r - l + 1) * (b - t + 1);

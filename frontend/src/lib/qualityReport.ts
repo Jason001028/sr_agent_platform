@@ -1,4 +1,4 @@
-import { compactScore, points, scoreVersion } from './liveScore';
+import { compactScore, points, scoreVersion, scoreSummary } from './liveScore';
 import { fmt, labels, profile, summary, unionChanged, unit, type Quality } from './blockQuality';
 import { grayPixels } from './fineTuneDn';
 import { advancedLabel, type FineTuneParams } from './fineTune';
@@ -17,6 +17,7 @@ export interface Report {
 const definitions = [
   '局部一致性 v1 · PAN 同源参考，无独立真值。预评估与发布记录均不代表业务验收。',
   '沿矩形四边每 48 px 分段，匹配内外最多 12 行。有效列至少 4 且占 65%，排除无效列、已知邻块、外带饱和及不稳定趋势。覆盖率按可靠列 / 周长。',
+  '部分评分要求亮度与边界均可评价，原始有效权重至少 75%。修复前后按相同有效项归一化。仅三侧可靠时单独标注部分评分。',
   '亮度偏差取内带行中位数减外带线性外推的中位数绝对值。边界跳变取内侧前 3 行最大绝对残差。单位 DN。',
   '对比度以逐行去中位数后 P90−P10 为幅度，参考 ≥2 DN。偏差为 100 × |内 / 外 − 1|%。',
   '纹理取两级二项式高斯差分能量占比的总变差距离 × 100%。完整 5×5 支持 ≥8 个且均方能量 >0.25。',
@@ -26,7 +27,6 @@ const definitions = [
 export function describeReport(r: Report) {
   const list = r.entries.flatMap((e) => (e.q ? [e.q] : []));
   const title = '压缩块修复效果' + (r.status.includes('预评估') ? '预评估' : '') + '报告';
-  const scored=list.flatMap(q=>q.rating.after===null?[]:[q.rating.after]);
   const overview = [
     r.status + '　' + r.scope + '　' + r.time,
     '影像 ' + r.image + ' · ' + r.scene,
@@ -40,8 +40,7 @@ export function describeReport(r: Report) {
       list.filter((q) => q.warnings.length).length +
       ' 块',
     '已评价范围去重修改 ' + unionChanged(list) + ' px',
-    '局部一致性试验评分 '+scoreVersion+' · 同源 PAN，现场阈值待校准 · 可评分 '+scored.length+
-      ' 块 · 参考不足 '+(list.length-scored.length)+' 块 · 均分 '+(scored.length?fmt(scored.reduce((a,b)=>a+b,0)/scored.length):'—'),
+    '局部一致性试验评分 '+scoreVersion+' · 同源 PAN，现场阈值待校准 · '+scoreSummary(list.map(q=>q.rating)),
     ...labels.map((_, k) => summary(list, k)),
   ];
   const blocks = r.entries.map(({ id, q, note, recommended }) => {
@@ -63,7 +62,7 @@ export function describeReport(r: Report) {
       '局部一致性 '+q.rating.version+' · 掩码 DN 指纹 '+q.fingerprint+' · 修复前 '+(q.rating.before??'—')+
         ' · 当前 '+compactScore(q.rating)+(q.rating.reason?' · '+q.rating.reason:''),
       '亮度有符号残差 '+(q.rating.signedBefore===null?'—':fmt(q.rating.signedBefore)+' → '+fmt(q.rating.signedAfter!)+' DN'),
-      ...q.rating.items.map(i=>i.name+' '+i.weight+'% · '+i.n+' 段 · 参考 '+i.samples+' 段 · '+(i.before&&i.after?
+      ...q.rating.items.map(i=>i.name+' '+fmt(i.weight)+'% · '+i.n+' 段 · 参考 '+i.samples+' 段 · '+(i.before&&i.after?
         fmt(i.before.error)+' → '+fmt(i.after.error)+' '+i.unit+' · '+Math.round(i.before.score)+' → '+
         Math.round(i.after.score)+' 分 · '+points(i.before.score,i.after.score):'— '+i.reason)),
       'B ' +

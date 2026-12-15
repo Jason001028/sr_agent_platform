@@ -229,7 +229,7 @@ def _execution_rpc(stack, pan, mss, grid):
         raise WaterUnavailable('registration_required', str(exc)) from exc
 
 
-def clip_candidates(pan_path, source_revision, candidates, adaptive, cancel_check=None):
+def clip_candidates(pan_path, source_revision, candidates, adaptive, cancel_check=None, *, selection=None):
     """Intersect Viewer polygons with the execution classification in PAN windows."""
     from backend.services.water_auto_draw import clip_surface
 
@@ -289,7 +289,7 @@ def clip_candidates(pan_path, source_revision, candidates, adaptive, cancel_chec
                                 evidence['profile'], plan[4], (rx, ry), core)
             return classes == LAND
 
-        polygons = clip_surface(read_safe, width, height, candidates, adaptive, 'land', cancel_check=cancel_check)
+        polygons = clip_surface(read_safe, width, height, candidates, adaptive, 'land', cancel_check=cancel_check, selection=selection)
     if cancel_check:
         cancel_check()
     verify(pan_path, evidence)

@@ -110,8 +110,8 @@ it('reuses the same report table, with five repair rows and Viewer coordinates i
     expect(el.querySelector('.repair-totals div:nth-child(2)')?.textContent).toBe('通过1');
     const cleanRow = table.querySelector('tbody tr')!;
     expect([...cleanRow.querySelectorAll('img')].map(img => img.getAttribute('src'))).toEqual([overview, overview]);
-    expect(cleanRow.querySelector('td:last-child')?.textContent?.trim()).toBe('无需修复');
-    expect(table.textContent).not.toContain(rows[0]!.reason);
+    expect(cleanRow.querySelector('.repair-state')?.textContent?.trim()).toBe('无需修复');
+    expect(cleanRow.textContent).toContain(rows[0]!.reason);
     el.querySelector<HTMLButtonElement>('.repair-pages button:last-child')!.click();
     await nextTick();
     expect(table.querySelectorAll('tbody tr')).toHaveLength(1);

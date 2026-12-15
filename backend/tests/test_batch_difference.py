@@ -33,6 +33,103 @@ def test_nonlinear_prior_changes_display_not_candidate_geometry(tmp_path):
     assert raw['candidate_accounting']==weighted['candidate_accounting']
 
 
+def test_agent_ssim_uses_frozen_efficiency_settings(tmp_path):
+    target, reference, _ = refs(tmp_path, (2048, 512))
+    preview = batch_difference.preview_jpg
+    with patch.object(preview, "ensure_preview_jpg", wraps=preview.ensure_preview_jpg) as prepare:
+        detected = batch_detector.detect(target, reference, {
+            "mode": "diff", "method": "ssim", "version": batch_difference.WORKBENCH_SSIM,
+            "mask_draw_strategy": "efficient", "preview_div": 8, "max_edge": 1024, "min_area_px": 32})
+    assert [call.kwargs["div"] for call in prepare.call_args_list] == [8, 8]
+    assert detected["analysis"]["size"] == [1024, 256]
+    assert detected["analysis"]["parameters"]["minAreaPx"] == 32
+
+
+def test_agent_geometry_timeout_keeps_detection_but_blocks_partial_mask(tmp_path, monkeypatch):
+    from backend.services import auto_mask_geometry
+    target, reference, _ = refs(tmp_path)
+    config = {"mode": "diff", "method": "ssim", "version": batch_difference.WORKBENCH_SSIM}
+    full = batch_detector.detect(target, reference, config)
+    monkeypatch.setattr(auto_mask_geometry, "VIEWER_FIT_SECONDS", 0)
+    monkeypatch.setattr(auto_mask_geometry, "VIEWER_PROJECTION_SECONDS", 0)
+    unchanged = batch_detector.detect(target, reference, config)
+    assert unchanged["candidates"] == full["candidates"]
+    payload = batch_worker._detection_job({
+        "detection_timeout_sec": 0,
+        "mode": "production", "target_image": {**target, "reference_image": reference},
+        "detection_config": config, "detect_only": True})
+    assert payload["incomplete"] and payload["mask"] is None
+    partial = payload["detection"]
+    assert partial["analysis"]["differenceMap"] == full["analysis"]["differenceMap"]
+    assert partial["candidate_accounting"]["unprocessed"] > 0
+
+
+@pytest.mark.parametrize("strategy", ["balanced", "efficient"])
+@pytest.mark.parametrize("reject", [0, 2, 25])
+def test_top_five_limits_geometry_before_projection(tmp_path, monkeypatch, strategy, reject):
+    target, reference, _ = refs(tmp_path)
+    def separated(a, *_):
+        similarity = np.ones_like(a)
+        for y in range(12, 145, 32):
+            for x in range(12, 145, 32):
+                similarity[y:y+12, x:x+12] = .1
+        return similarity
+
+    from unittest.mock import Mock
+    ssim = Mock(side_effect=separated)
+    monkeypatch.setattr(image_diff, "_ssim_map", ssim)
+    original = batch_difference.bind_auto_mask
+    observed = []
+
+    def capture(result, *args, **kwargs):
+        observed.append(len(result["autoMask"]["polygons"]))
+        original(result, *args, **kwargs)
+        for polygon in result["autoMask"]["polygons"]:
+            rank = polygon["region_ranks"][0]["raw"]
+            if rank <= reject:
+                polygon["source_polygons"][0].update(drawable=False, reason=(
+                    "source_export_budget" if rank % 2 else "source_export_raster_conflict"))
+
+    monkeypatch.setattr(batch_difference, "bind_auto_mask", capture)
+    config = {"mode": "diff", "method": "ssim", "version": batch_difference.WORKBENCH_SSIM,
+              "mask_draw_strategy": strategy, "min_area_px": 1}
+    result = batch_detector.detect(target, reference, config)
+    eligible = result["analysis"]["detected_regions"]
+    assert eligible == 25 and ssim.call_count == 1
+    counts = result["candidate_accounting"]
+    if reject == 25:
+        assert observed == [5] * 5
+        assert not result["candidates"] and counts["unprocessed"] == 5
+        assert len(counts["refill_failures"]) == 25
+        return
+    assert observed == ([5, 2] if reject else [5])
+    assert len(counts.get("refill_failures", [])) == reject
+    assert counts["selected_raw_ranks"] == list(range(reject+1, reject+6))
+    assert counts["strategy_skipped"] == eligible - 5
+    assert counts["processed"] == 5 and counts["unprocessed"] == 0
+
+
+def test_refill_discards_failed_split_and_reuses_merged_region():
+    def part(name, ranks, valid=True):
+        return dict(region_id=name, region_ranks=[{"raw": r} for r in ranks],
+                    coverage_ratio=1, supersample_coverage_ratio=1,
+                    source_polygons=[dict(image_id="pan", drawable=valid, coverage_ratio=1)])
+
+    batches = []
+    def fit(requested):
+        batches.append(requested)
+        polygons = ([part("first", [4]), part("second", [4], False), part("pair", [1, 3])]
+                    if len(batches) == 1 else [part("replacement", [2])])
+        return dict(polygons=polygons, truncated=False, unprocessed_regions=0)
+
+    auto = batch_difference._fill_ranked(
+        {"regionAccounting": {"eligible": 4}}, [4, 1, 2, 3], fit, lambda _: None, "pan", 2, None, None)
+    assert batches == [[4, 1], [2]]
+    assert [p["region_id"] for p in auto["polygons"]] == ["pair", "replacement"]
+    assert auto["selected_raw_ranks"] == [1, 2]
+    assert auto["unprocessed_regions"] == 0
+
+
 def test_workbench_ssim_matches_agent_mask(tmp_path):
     target, reference, original = refs(tmp_path)
     specs = [
@@ -42,10 +139,16 @@ def test_workbench_ssim_matches_agent_mask(tmp_path):
     ]
     viewer = batch_difference.analyze_workbench(
         Path(target["path"]), Path(reference["path"]), specs)
+    timing = {}
     detected = batch_detector.detect(target, reference, {
+        "_io_timing": timing,
         "mode": "diff", "method": "ssim", "version": batch_difference.WORKBENCH_SSIM,
         "mask_draw_strategy": "balanced",
     })
+    # A warm cache hit can finish within one Windows monotonic clock tick.
+    assert timing["preview"][0] >= 0 and timing["preview"][1] is None
+    assert {"preview_prepare_a", "preview_prepare_b"} <= dict(timing["phases_ms"]).keys()
+    assert {"difference", "contours", "geometry", "source_projection"} <= dict(timing["phases_ms"]).keys()
     assert detected["analysis"]["differenceMap"] == viewer["differenceMap"]
     assert detected["analysis"]["detected_regions"] == viewer["regionAccounting"]["eligible"]
     polygons = [
@@ -98,12 +201,12 @@ def test_weighted_ssim_keeps_the_promoted_region_in_viewer_and_agent_masks(tmp_p
                                             {'toneWeight': False})
     assert workbench['binaryMask'] == raw['binaryMask']
     assert workbench['autoMask']['unprocessed_regions'] == 0
-    viewer_top_three = [p['source_polygons'][0]['points'] for p in workbench['autoMask']['polygons']
-                        if min(r['weighted'] for r in p['region_ranks']) <= 3]
-    viewer_mask = rasterize_polygons(*original.shape[::-1], viewer_top_three) > 0
+    viewer_top_five = [p['source_polygons'][0]['points'] for p in workbench['autoMask']['polygons']
+                       if min(r['weighted'] for r in p['region_ranks']) <= 5]
+    viewer_mask = rasterize_polygons(*original.shape[::-1], viewer_top_five) > 0
     config = {'mode': 'diff', 'method': 'ssim', 'version': batch_difference.WORKBENCH_SSIM}
     raw_fast = batch_detector.detect(target, reference, {**config, 'mask_draw_strategy': 'efficient'})
-    for strategy, expected in [('fine', 25), ('balanced', 5), ('efficient', 3)]:
+    for strategy, expected in [('fine', 25), ('balanced', 5), ('efficient', 5)]:
         selected = batch_detector.detect(target, reference, {**config, 'tone_weight': True, 'mask_draw_strategy': strategy})
         assert selected['candidate_count'] == expected
         assert selected['candidate_accounting']['unprocessed'] == 0
@@ -153,7 +256,7 @@ def test_http_and_batch_share_core_and_batch_keeps_more_than_16(tmp_path):
         batch_mask.build_mask_result(detection,{**target,'image_key':'different-image'},{'path':str(tmp_path/'bad'/'mask.tif')})
 
 
-@pytest.mark.parametrize('strategy,expected', [('balanced', 5), ('efficient', 3)])
+@pytest.mark.parametrize('strategy,expected', [('balanced', 5), ('efficient', 5)])
 def test_mask_draw_strategy_limits_candidates_by_rank(tmp_path, strategy, expected):
     target, reference, _ = refs(tmp_path)
     config = {'mode':'diff','min_area_px':1,'blur':False,'open_kernel':1,'close_kernel':1,
@@ -168,6 +271,32 @@ def test_mask_draw_strategy_limits_candidates_by_rank(tmp_path, strategy, expect
     assert accounting['strategy_skipped'] == 25 - expected
     assert accounting['processed'] + accounting['unprocessed'] + accounting['strategy_skipped'] \
         == accounting['total'] == 25
+
+
+@pytest.mark.parametrize("strategy,valid,blocked", [
+    ("efficient", 5, False), ("efficient", 4, True), ("efficient", 0, True),
+    ("balanced", 5, True), ("fine", 5, True),
+])
+def test_source_budget_with_valid_alternatives(tmp_path, monkeypatch, strategy, valid, blocked):
+    target, reference, _ = refs(tmp_path)
+    original = batch_difference.bind_auto_mask
+
+    def reject_tail(result, *args, **kwargs):
+        original(result, *args, **kwargs)
+        for polygon in result["autoMask"]["polygons"][valid:]:
+            pan = next(s for s in polygon["source_polygons"] if s["image_id"] == target["image_key"])
+            pan.update(drawable=False, reason="source_export_budget")
+
+    monkeypatch.setattr(batch_difference, "bind_auto_mask", reject_tail)
+    result = batch_worker._detection_job({
+        "target_image": {**target, "reference_image": reference}, "mode": "production", "detect_only": True,
+        "detection_config": {"mask_draw_strategy": strategy, "min_area_px": 1, "blur": False,
+                             "open_kernel": 1, "close_kernel": 1}})
+    assert bool(result.get("incomplete")) == blocked
+    counts = result["detection"]["candidate_accounting"]
+    assert counts["processed"] == valid
+    if not blocked:
+        assert result["mask_pending"] and len(counts["source_budget_skipped"]) == 20
 
 
 def test_final_mask_unions_overlapping_regions_without_filling_gaps(tmp_path):

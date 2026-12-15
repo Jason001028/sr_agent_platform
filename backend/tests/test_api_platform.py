@@ -1099,6 +1099,26 @@ class TestQueue(PlatformBase):
         self.assertEqual(_queue_state({"active": None, "state": "UNKNOWN"}),
                          "UNKNOWN")
 
+    def test_queue_freezes_sr_time_while_quality_is_running(self):
+        from SR_code.variants import repair_quality
+        app, client = self.app_client()
+        task = app.state.store.get_sr_task_by_id(self._submit(client).json()["task_id"])
+        spec = {"item_id": "scene", "version": "v1", "baseline": [1, 2]}
+        task["params"]["repair_quality"] = spec
+        task["status"] = "RUNNING"
+        path = repair_quality.journal_path(task["config_xml"])
+        path.parent.mkdir(exist_ok=True)
+        with mock.patch.object(svc, "query_job_status", return_value={"active": True, "state": "RUNNING"}), \
+                mock.patch("backend.api.platform._broadcast") as send:
+            app.state.subscribers.add(object())
+            repair_quality.save(path, {**spec, "state": "inference_started"})
+            _task_state(app.state, task)
+            send.assert_not_called()
+            repair_quality.save(path, {**spec, "state": "qc1_started", "sr_elapsed_seconds": 12.5})
+            self.assertEqual(_task_state(app.state, task), ("RUNNING", False, None))
+            send.assert_called_once_with(app.state, {"type": "sr_elapsed", "task_id": task["task_id"],
+                                                     "job_id": task["job_id"], "seconds": 12.5})
+
     def test_job_update_frame_carries_updated_at(self):
         """状态变化帧必须带上这次写库的时间戳（updated_at + 运行窗两端）。
 

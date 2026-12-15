@@ -184,6 +184,7 @@ def test_projection_budget_discards_all_parts_of_an_unfinished_region(monkeypatc
     partial = image_diff.analyze_payload({**body, "_geometry_budget": budget})["autoMask"]
     assert expired
     assert partial["unprocessed_regions"] == 1
+    assert partial["projection_unfinished"] == 1
     assert partial["processed_regions"] + partial["unprocessed_regions"] == partial["total_regions"] == 2
     assert partial["truncated"]
     assert len(partial["polygons"]) == 1

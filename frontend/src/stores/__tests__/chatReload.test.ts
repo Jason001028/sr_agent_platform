@@ -60,3 +60,34 @@ it('restores the selected session and waits for Continue before reconciling its 
     disposePinia(second);
   }
 });
+
+it('keeps polling an interrupted stream until the original turn completes', async () => {
+  vi.useFakeTimers();
+  const pinia = createPinia();
+  setActivePinia(pinia);
+  let checks = 0;
+  vi.stubGlobal('fetch', vi.fn(async (url: string, options?: RequestInit) => {
+    if (options?.method === 'POST') throw new TypeError('disconnected');
+    if (url.includes('?request_id=')) {
+      checks++;
+      return Response.json({ run: { run_id: 'r', status: checks <= 3 ? 'running' : 'succeeded' },
+        messages: [{ seq: 1, role: 'assistant', content: '已同步' }] });
+    }
+    return Response.json({ messages: [] });
+  }));
+  try {
+    const chat = useChatStore();
+    chat.sessionId = 'stream';
+    const sent = chat.send('检查');
+    await vi.advanceTimersByTimeAsync(3000);
+    await sent;
+    expect(chat.recovery?.running).toBe(true);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(checks).toBe(4);
+    expect(chat.recovery?.resolved).toBe(true);
+    expect(chat.messages[0].content).toBe('已同步');
+  } finally {
+    disposePinia(pinia);
+    vi.useRealTimers();
+  }
+});

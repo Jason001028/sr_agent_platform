@@ -33,6 +33,7 @@ import ImagePickerDialog from './ImagePickerDialog.vue';
 import AppIcon from './AppIcon.vue';
 import LayerSwitch from './LayerSwitch.vue';
 import SettingsOptionSlider from './SettingsOptionSlider.vue';
+import TilePerformance from './TilePerformance.vue';
 
 const store = useViewerStore();
 const diff = useDiffStore();
@@ -376,6 +377,7 @@ onUnmounted(() => {
               @click="clearCache"
             >清空</button>
           </div>
+          <TilePerformance />
 
         </section>
         <section class="set-section" aria-labelledby="set-agent-title">

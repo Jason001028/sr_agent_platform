@@ -1242,3 +1242,19 @@ def test_compressed_u16_preview_keeps_native_values_until_mapping(tmp_path):
         values=preview[preview.shape[0]//2,edge//8::edge//4]
         assert len(set(values.tolist()))==4
         assert np.all(np.diff(values.astype(int))>0)
+
+
+def test_tile_settings(image_api, monkeypatch):
+    _, client, manager = image_api
+    calls = []
+    monkeypatch.setattr("backend.services.image_tiles.set_block_cache", calls.append)
+    url = "/api/image-open/tile-settings"
+    original = client.get(url).json()
+    changed = dict(original, workers=8, pending=16, cache=512, gdal=2048)
+    assert client.put(url, json=changed).json() == changed
+    assert manager.tiles.cache_bytes == 512 * 1024**2
+    assert manager.tiles.max_stats_per_source == 8
+    assert client.put(url, json=dict(changed, workers=99)).status_code == 422
+    assert client.get(url).json() == changed
+    assert client.put(url, json=original).json() == original
+    assert calls == [2048, 0]

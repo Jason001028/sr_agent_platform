@@ -763,7 +763,17 @@ def prepare_repair(
         plan["land_items"] = land_items
     if auto_approve_mask is not None:
         plan["auto_approve_mask"] = auto_approve_mask
-    stored = store.upsert_repair_plan(plan)
+    # Keep historical starts immutable. Concurrent prepares after a safe stop
+    # derive the same successor, with its own confirmation and request key.
+    with store.worker_transaction():
+        while True:
+            previous = store.get_repair_plan(plan["plan_id"])
+            if not previous or previous["status"] != "STARTED" or not previous.get("goal_id"):
+                break
+            if not store.repair_goal_allows_retry(previous["goal_id"]):
+                break
+            plan["plan_id"] = _plan_hash({"retry_of": previous["plan_id"], "goal_id": previous["goal_id"]})
+        stored = store.upsert_repair_plan(plan)
     return public_plan(stored)
 
 
@@ -1009,6 +1019,7 @@ def _batch_checkpoint(manifest: dict, plan: dict) -> dict:
         "repair_plan_binding": _plan_binding_hash(plan),
         "repair_scope": plan.get("scope"),
         "review_strategy": review,
+        "automatic_quality_acceptance": (manifest.get("config") or {}).get("strategy") == "automatic" and not review,
     }
     return cp
 
@@ -1452,7 +1463,14 @@ def get_repair_status(store, plan_id: str) -> dict:
         review_id = cp.get("quality_review_id")
         if review_id:
             review_ids.append(review_id)
+        blocker_scene = None
+        if item.get('status') == 'BLOCKED' and target.get('path') and (
+                cp.get('blocker_code') == 'pan_resource_claim' or
+                str(item.get('error') or '').startswith('同一 PAN 已被另一个修复任务占用')):
+            from backend.api.paths import scene_id_abs
+            blocker_scene = scene_id_abs(target['path'])
         result["items"].append({
+            "blocker_scene_id": blocker_scene,
             "item_id": item.get("item_id"),
             "ordinal": item.get("ordinal"),
             "name": item.get("name"),

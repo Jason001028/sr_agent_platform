@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { agentRepairSettings } from '../lib/agentRepairSettings';
 /**
  * DiffOverlay.vue — 差异候选的编号锚点 / 选中轮廓 / 信息浮层
  * ------------------------------------------------------------------
@@ -213,7 +214,7 @@ onBeforeUnmount(() => window.removeEventListener('pointerdown', outside));
         复核 ×{{ p.selected.tone.weight.toFixed(2) }}
       </p>
       <footer>
-        <button type="button" :disabled="diff.stale || (diff.result?.method === 'smart' && !diff.selectedRegion?.maskEligible)" @click="addMask(p.selected.id, $event)">加入修复掩码</button>
+        <button v-if="!agentRepairSettings.water_only" type="button" :disabled="diff.stale || (diff.result?.method === 'smart' && !diff.selectedRegion?.maskEligible)" @click="addMask(p.selected.id, $event)">加入修复掩码</button>
         <button v-if="diff.result?.method === 'smart'" type="button" :disabled="diff.busy || diff.stale || !diff.aRec?.sceneId || !diff.bRec?.sceneId" @click="diff.refineRegion(p.selected.id)">原图精算</button>
         <button type="button" @click="flicker($event)">交替对比</button>
       </footer>

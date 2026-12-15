@@ -18,6 +18,7 @@ export function advancedLabel(p: FineTuneParams) {
 }
 export type FineTuneBlock = { center: [number, number]; polygon: [number, number][] };
 interface FineTuneAutoResult {
+  aligned?: FineTuneBlock;
   recommended: FineTuneParams;
   improved: boolean;
   message?: string;
@@ -97,7 +98,7 @@ export class FineTuneRequestError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
 }
 
-async function send(action: string, body: object, signal?: AbortSignal) {
+export async function send(action: string, body: object, signal?: AbortSignal) {
   const path = `/api/fine-tune/${action}`;
   const response = await fetch(apiUrl(loadSrConfig(), path), {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -129,7 +130,7 @@ async function send(action: string, body: object, signal?: AbortSignal) {
 export async function suggestFineTune(token: string, params: FineTuneParams, signal: AbortSignal, options?: { block?: FineTuneBlock; smart: boolean; neighbors: FineTuneBlock[] }): Promise<FineTuneAutoResult> {
   return withRequestDeadline(30_000, async request => {
     try {
-      return await (await send('auto-tune', { token, ...params, ...options }, request)).json();
+      return await (await send('auto-tune', { token, ...params, ...options, adaptive: options ? true : undefined }, request)).json();
     } catch (error) {
       if (request.reason?.name === 'TimeoutError') throw new Error('智能调参等待超时，可重试或继续手动微调');
       throw error;
@@ -208,7 +209,50 @@ export async function checkQuality(token:string, revision:string, candidates:str
   await send('quality-check',{token,revision,candidates});
 }
 
+export interface StagedBlock {
+  scene_id: string;
+  revision: string;
+  region: FineTuneMeta['region'];
+  block: FineTuneBlock;
+  neighbors: FineTuneBlock[];
+  params: FineTuneParams;
+  regions: RestoreRegion[];
+  smart: boolean;
+  confirm: boolean;
+}
+
+// Candidates belong to a short-lived session. Rebuild them together from saved settings.
+export async function prepareStagedBlocks(id: number, entries: StagedBlock[]) {
+  const first = entries[0];
+  const { meta } = await openFineTune({ id, scene_id: first.scene_id, revision: first.revision,
+    compression_block: true, ...first.block });
+  const blocks = [];
+  const signal = new AbortController().signal;
+  for (const entry of entries) {
+    const { block, params, regions, smart, confirm, neighbors } = entry;
+    if (meta.revision !== entry.revision || first.scene_id !== entry.scene_id)
+      throw new Error('影像版本已变化，请重新微调');
+    const settings = { ...params, ...(regions.length ? { regions } : {}) };
+    let candidate;
+    if (smart || advancedCount(params) || regions.length) {
+      const { result } = await previewEdges(meta.token, settings, [block], confirm, signal, neighbors, block, smart);
+      if (result.reports.some(r => r.invalid) || !result.changed) throw new Error('暂存预览无效，请重新检查该块');
+      candidate = result.candidate;
+    }
+    blocks.push({ ...block, ...settings, block_id: String(blocks.length + 1), edge_compensation: smart, candidate });
+  }
+  return { token: meta.token, blocks };
+}
+
+export type RestoreRegion = { x:number; y:number; width:number; height:number; strength:number; padding:number };
+export type RestoreStats = { core:number; padding:number; missing:number; before:number; after:number; algorithm:string };
+export function restoreNote(list?:RestoreRegion[], stats?:RestoreStats){
+  if(!list?.length || !stats) return '';
+  return ' · 局部还原 '+list.length+' 处 · 边界残差融合 '+stats.algorithm+' · 核心 '+stats.core+' px · 外围 '+stats.padding+' px '+list.map(r=>
+    '('+r.x+','+r.y+') '+r.width+'×'+r.height+' '+r.strength+'% 过渡 '+r.padding+' px').join(' / ');
+}
 export interface EdgeReport {
+  local?: RestoreStats;
   clipped?: number;
   disabled?: boolean;
   restored?: number;

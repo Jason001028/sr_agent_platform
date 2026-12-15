@@ -40,6 +40,13 @@ async function json<T>(path: string, init: RequestInit = {}): Promise<T> {
   return response.json();
 }
 const post = (value: unknown, signal?: AbortSignal): RequestInit => ({ method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(value),signal });
+export interface TileSettings {
+  workers: number; pending: number; cache: number; gdal: number; defaultWorkers: number;
+}
+export function tileSettings(options?: TileSettings) {
+  return withRequestDeadline(TILE_REQUEST_TIMEOUT_MS, signal =>
+    json<TileSettings>('/tile-settings', options ? { ...post(options, signal), method: 'PUT' } : { signal }));
+}
 export function createPreviewAsset(value: { path?: string; sceneId?: string; expectedSourceRev?: string;
   followMaskRevision?: boolean; fingerprint?: PreviewAsset['fingerprint'] }, signal?: AbortSignal) {
   return withRequestDeadline(TILE_REQUEST_TIMEOUT_MS, requestSignal =>

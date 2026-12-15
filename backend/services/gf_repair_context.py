@@ -1,6 +1,7 @@
 """Read-only preflight for the current message's GF repair scene."""
 
 import hashlib
+import json
 import os
 import re
 import time
@@ -166,9 +167,12 @@ def _history(store, session_id, scene, body, nosr, backup_names, mask, mask_path
                          (row['checkpoint'].get('sr_status') == 'UNKNOWN'
                           or row['checkpoint'].get('unknown_checks'))
                          and row['status'] not in batch_snapshot.CONVERGED), None)
-    attention = next((row for row in items if row['status'] in {'AWAITING_REVIEW', 'REVIEW_REJECTED', 'BLOCKED'}
-                      or (row['status'] in _ITEM_ACTIVE and row['goal_status'] not in TERMINAL_GOAL_STATUSES)), None)
-    item = unknown_item or attention or (items[0] if items else None)
+    attention = next((row for row in items if row['status'] in _ITEM_ACTIVE
+                      and row['goal_status'] not in TERMINAL_GOAL_STATUSES), None)
+    unresolved = next((row for row in items if row['status'] == 'BLOCKED' and (
+        row.get('capacity_reserved') or
+        (row['checkpoint'].get('quality_closure') or {}).get('state') == 'restore_blocked')), None)
+    item = unknown_item or unresolved or attention or (items[0] if items else None)
     if item:
         summary = item_summary(store, item)
         checkpoint = item['checkpoint']
@@ -204,15 +208,29 @@ def _history(store, session_id, scene, body, nosr, backup_names, mask, mask_path
                           'mask_revision_matches': mask_bound if plan_mask else None}
         mask['frozen_plan'] = stable and mask_bound
 
-    if uncertain or unknown_item:
+    if uncertain or unknown_item or unresolved:
         return result, 'needs_reconciliation'
     if active or result.get('resource_busy'):
         return result, 'active_work'
-    if lock or ((backup_names or completed) and not result['receipt_verified']):
+    restored = False
+    if completed and body and not backup_names and not lock:
+        # A successful restore consumes the backup and invalidates the publication verdict.
+        try:
+            config = _scene_file(Path(completed[0]['config_xml']))
+            publication = '_SRREPAIR_' + hashlib.sha256(config.read_bytes()).hexdigest() + '.json'
+            for path in (body.parent / 'Debug').glob('_SRRESTORE_*.json'):
+                receipt = json.loads(_scene_file(path).read_text(encoding='utf-8'))
+                if (receipt.get('version') == 'pan-restore-v1' and receipt.get('body') == body.name
+                        and receipt.get('repair_receipt') == publication
+                        and receipt.get('body_signature_after') == repair_sr.signature(body)
+                        and receipt.get('revision_after') == preview_jpg.source_revision(body)):
+                    restored = True
+                    break
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, PathDeniedError):
+            pass
+    if lock or ((backup_names or completed) and not result['receipt_verified'] and not restored):
         return result, 'needs_reconciliation'
     if attention:
-        if attention['status'] in {'AWAITING_REVIEW', 'REVIEW_REJECTED', 'BLOCKED'}:
-            return result, 'blocked'
         return result, 'active_work'
     return result, 'blocked' if backup_names else None
 
@@ -333,7 +351,7 @@ def inspect_gf_repair_context(current, store, session_id, preferences, *, raster
             return finish(history_status, 'query_existing_job', 'repair_in_progress',
                           '本景已有当前会话可读取的 SR Job，可查询作业状态')
         return finish(history_status, 'wait_for_existing_repair', 'repair_in_progress',
-                      '本景已有进行中修复，当前会话没有可查询的批次或作业，请等待原修复结束')
+                      '本景已有进行中的修复。可在阻塞提示中查看所属对话；若占用方是活动批次，可在当前对话取消后续派发。')
     if history_status == 'blocked':
         reason = {'AWAITING_REVIEW': '本景等待人工质量审核',
                   'REVIEW_REJECTED': '本景人工审核已驳回，请核对审核意见',

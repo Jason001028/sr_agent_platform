@@ -56,8 +56,18 @@ def _gdal():
             raise RasterUnavailable(requirement)
     except (ImportError, OSError, RuntimeError, AttributeError, ValueError) as exc:
         raise RasterUnavailable(requirement) from exc
-    gdal.SetCacheMax(min(gdal.GetCacheMax(), BLOCK_CACHE_BYTES))
+    gdal.SetCacheMax(_initial_cache(gdal))
     return gdal
+
+
+@lru_cache(maxsize=1)
+def _initial_cache(gdal):
+    return min(gdal.GetCacheMax(), BLOCK_CACHE_BYTES)
+
+
+def set_block_cache(mib):
+    gdal = _gdal()
+    gdal.SetCacheMax(mib * 1024**2 if mib else _initial_cache(gdal))
 
 
 @lru_cache(maxsize=1)

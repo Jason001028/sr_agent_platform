@@ -56,9 +56,69 @@ def test_split_retains_original_pixel_union():
     assert len(safe) in (2, 3) or all(p["needs_review"] for p in safe)
 
 
+def test_large_axis_aligned_rectangle_needs_no_dense_export():
+    points = [[0, 0], [12000, 0], [12000, 9999], [0, 9999]]
+    assert verify_export(points, 10000, None) is None
+    points[1][1] = 1
+    assert verify_export(points, 10000, None) == "source_export_budget"
+
+
 def test_export_gate_measures_pillow_corner_disagreement():
     points = [[3, 0], [13, 1], [21, 6], [22, 10], [20, 11]]
     assert verify_export(points, 24, rasterize_polygons) == "source_export_raster_conflict"
+
+
+def test_boundary_fallback_preserves_both_masks_on_evidence():
+    points = [[3, 0], [13, 1], [21, 6], [22, 10], [20, 11]]
+    source = {"image_id": "PAN", "source_size": [24, 24],
+              "transform": {"scale": [1, 1], "offset": [0, 0]}}
+    evidence = rasterize_polygons(24, 24, [points]).astype(bool)
+    polygon = {"points": points, "polygon_area_px": int(evidence.sum())}
+    assert not _adaptive_source_polygon(polygon, [], source, evidence, 0, 0)["drawable"]
+    evidence[0, 4] = False
+    result = _adaptive_source_polygon(polygon, [], source, evidence, 0, 0)
+    assert result["fallback"] == "verified_boundary"
+    assert result["boundary_difference_pixels"] == 1
+    assert result["coverage_ratio"] == 1
+
+
+@pytest.mark.parametrize("offset,count,accepted", [(0, 8, True), (0, 9, False), (3, 1, False)])
+def test_boundary_limit_across_stripes(offset, count, accepted):
+    from backend.services.adaptive_polygon import convex_spans
+    points = [[0, 0], [20, 0], [19, 199], [0, 199]]
+    def render(width, height, polygons):
+        shifted = polygons[0]
+        left, right = convex_spans(shifted, np.arange(height))
+        columns = np.arange(width)
+        mask = (columns >= left[:, None]) & (columns <= right[:, None])
+        rows = np.arange(height) - shifted[0][1]
+        mask[(rows >= 124) & (rows < 124 + count), offset] = False
+        return mask
+    error = verify_export(points, 200, render, boundary_differences=[])
+    assert error == (None if accepted else "source_export_raster_conflict")
+
+
+def test_projection_budget_includes_120_million_pixels():
+    points = [[0, 0], [11999, 0], [11998, 9999], [0, 9999]]
+    def stop_at_first_strip():
+        raise InterruptedError()
+    with pytest.raises(InterruptedError):
+        verify_export(points, 10000, None, cancel_check=stop_at_first_strip)
+    points[1][0] += 1
+    assert verify_export(points, 10000, None) == "source_export_budget"
+
+
+def test_conflict_recovers_only_after_verified_requantization():
+    expected = [[4, 0], [13, 1], [21, 6], [22, 10], [20, 11]]
+    evidence = rasterize_polygons(24, 24, [expected]).astype(bool)
+    source = {"image_id": "PAN", "source_size": [24, 24],
+              "transform": {"scale": [1, 1], "offset": [0, 0]}}
+    polygon = {"points": [[3.2, 0], *expected[1:]], "polygon_area_px": 80}
+    result = _adaptive_source_polygon(polygon, [], source, evidence, 0, 0)
+    assert result["fallback"] == "verified_rounding"
+    assert result["points"] == expected and result["coverage_ratio"] == 1
+    polygon["polygon_area_px"] = 60
+    assert not _adaptive_source_polygon(polygon, [], source, evidence, 0, 0)["drawable"]
 
 
 def test_source_projection_recovers_a_raster_conflict_with_verified_alternative():

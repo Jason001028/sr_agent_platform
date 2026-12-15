@@ -762,7 +762,7 @@ export const useDiffStore = defineStore('diff', () => {
   function autoDrawRefusal(regionIds?: string[]) {
     const res = result.value, auto = res?.autoMask, target = autoTarget.value;
     if (busy.value || autoPreparing.value || autoDrawing.value || viewer.merging) return '正在处理，请稍候';
-    if (agentRepairSettings.value.water_only && !regionIds) {
+    if (agentRepairSettings.value.water_only) {
       const pan = viewer.activeRec;
       if (pan?.stageKind !== 'input' || (pan.tourIdentity && pan.tourIdentity.role !== 'pan')) {
         return '请先打开并选中 PAN 本体';
@@ -979,8 +979,11 @@ export const useDiffStore = defineStore('diff', () => {
           const cfg = loadSrConfig(), sceneId = target.sceneId!, sourceRev = target.srcRev!;
           const sourcePolygons = ranked.map(poly => poly.map(([x, y]) => thumbToOrig(x, y, target.W, target.H, thumb.width, thumb.height)));
           const adaptive = !directWater && auto?.parameter_version === 'adaptive-4to6-v1';
+          const rankMap = new Map(auto?.polygons.map(p => [p.region_id, autoRegionRanks(p)]));
+          const selection = landOnly && strategy !== 'fine'
+            ? { ranks: ranked.map(p => rankMap.get(p.autoDiff!.region_id) ?? []), limit } : undefined;
           const clipped = landOnly
-            ? await clipToPanLand(cfg, sceneId, sourceRev, sourcePolygons, adaptive, controller.signal)
+            ? await clipToPanLand(cfg, sceneId, sourceRev, sourcePolygons, adaptive, controller.signal, selection)
             // 仅修复水面：整景水体栅格直接转 water_rows，不再传候选多边形。
             : await clipToPanWater(cfg, sceneId, sourceRev, null, 0, false, controller.signal, () => {
               if (epoch === autoEpoch) autoDrawPhase.value = '正在生成整景水域选区…';
@@ -2086,6 +2089,10 @@ export const useDiffStore = defineStore('diff', () => {
 
   /** 候选轮廓加入**人工确认**的掩码区域（不自动，只有用户显式点击才走这里）。 */
   function addRegionToMask(id: string): boolean {
+    if (agentRepairSettings.value.water_only) {
+      error.value = '仅修复水面时，请使用「绘制整景水域」';
+      return false;
+    }
     const res = result.value;
     const reg = res?.regions.find((r) => r.id === id);
     if (res?.method === 'smart' && reg?.maskEligible !== true) {

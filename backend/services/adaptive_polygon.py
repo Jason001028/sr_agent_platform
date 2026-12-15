@@ -20,7 +20,8 @@ class GeometryConfig:
     excess_review: float = .8
     adjustments: tuple = (0., .5, 1., 1.5)
     max_pixels: int = 4_500_000
-    max_projection_pixels: int = 96_000_000
+    max_projection_pixels: int = 120_000_000
+    max_boundary_differences: int = 8
 
 
 CONFIG = GeometryConfig()
@@ -158,10 +159,19 @@ def convex_spans(points, rows):
     return np.floor(left + .5).astype(int), np.ceil(right - .5).astype(int)
 
 
-def verify_export(points, source_height, rasterize, *, config=CONFIG, cancel_check=None):
+def verify_export(points, source_height, rasterize, *, config=CONFIG, cancel_check=None,
+                  boundary_differences=None):
+    """Strict by default. Callers collecting differences must check target coverage."""
     xmin, xmax = min(p[0] for p in points), max(p[0] for p in points)
     ymin, ymax = min(p[1] for p in points), max(p[1] for p in points)
     width, height = xmax - xmin + 1, ymax - ymin + 1
+    # Axis-aligned integer rectangles fill the inclusive interval [xmin,xmax]
+    # on every row in both Pillow and convex_spans. Require perimeter order:
+    # the same four corners in a bow tie do not have this property.
+    if (len(points) == 4 and width > 1 and height > 1
+            and set(map(tuple, points)) == set(product((xmin, xmax), (ymin, ymax)))
+            and all(x == xx or y == yy for (x, y), (xx, yy) in zip(points, points[1:] + points[:1]))):
+        return None
     if width * height > config.max_projection_pixels:
         return "source_export_budget"
     stripe = max(1, min(128, 524288 // width))
@@ -175,8 +185,24 @@ def verify_export(points, source_height, rasterize, *, config=CONFIG, cancel_che
         expected = (columns >= left[:, None]) & (columns <= right[:, None])
         guard = int(y+count < source_height)
         actual = rasterize(width, count+guard, [[[x-xmin, yy-y] for x, yy in points]])[:count]
-        if not np.array_equal(actual, expected):
+        if np.array_equal(actual, expected):
+            continue
+        if boundary_differences is None:
             return "source_export_raster_conflict"
+        delta = actual != expected
+        if len(boundary_differences) + np.count_nonzero(delta) > config.max_boundary_differences:
+            return "source_export_raster_conflict"
+        for row in np.flatnonzero(delta.any(axis=1)):
+            filled = np.flatnonzero(actual[row])
+            if (not filled.size or filled[-1] - filled[0] + 1 != filled.size
+                    or abs(xmin + filled[0] - left[row]) > 1
+                    or abs(xmin + filled[-1] - right[row]) > 1):
+                return "source_export_raster_conflict"
+        for row, col in zip(*np.nonzero(delta)):
+            x = int(xmin + col)
+            if right[row] < left[row] or x not in (left[row]-1, left[row], right[row], right[row]+1):
+                return "source_export_raster_conflict"
+            boundary_differences.append((x, int(y + row)))
     return None
 
 

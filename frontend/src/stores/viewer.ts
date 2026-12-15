@@ -74,7 +74,7 @@ import {
   apiSceneCardStatus, forgetScenePreviewBlobs,
 } from '../lib/api.js';
 import type { FineTuneBlock, FineTuneDraft, FineTuneOpenTarget, FineTuneParams, FineTuneRevision, FineTuneTarget } from '../lib/fineTune';
-import { fineTuneCompare as fetchFineTunePair, fineTuneCompareDisplay, FineTuneRequestError, writeFineTune, type FineTuneCompareVersion } from '../lib/fineTune';
+import { fineTuneCompare as fetchFineTunePair, fineTuneCompareDisplay, FineTuneRequestError, prepareStagedBlocks, type StagedBlock, writeFineTune, type FineTuneCompareVersion } from '../lib/fineTune';
 import type { RepairCompensationBounds, RepairCompensationKey, RepairCompensationSettings, SceneResolveResult, SceneSibling, SceneSiblings } from '../lib/api.js';
 import { classifyImages, imageKindOf, isZeroLengthImageFile,
   zeroLengthImageMessage } from '../lib/imageFiles.js';
@@ -2904,6 +2904,13 @@ export const useViewerStore = defineStore('viewer', () => {
     noteCompareEntry(id);                // 对比模式下露面的这张要进点选清单（幂等）
     const previewReady = isPreviewTierReady(rec, readyDiv);
     if (rec.previewAsset && (!rec.thumb || !previewReady)) {
+      const loading = sidebarAssets.get(id);
+      if (loading) {
+        const owner = loadControlFor(rec);
+        await loading.catch(() => {});
+        if (!owner || owner.signal.aborted || loadControlFor(rec) !== owner || !recs.value.includes(rec)
+          || (rec.thumb && isPreviewTierReady(rec, readyDiv))) return;
+      }
       await loadPreviewAsset(rec,rec.previewAsset,loadControlFor(rec)!);return;
     }
     if (rec.thumb && rec.route === 'jpg' && rec.sceneId && rec.detailDiv !== undefined && !previewReady) {
@@ -3992,7 +3999,62 @@ export const useViewerStore = defineStore('viewer', () => {
     return tracked;
   }
 
-  /** Complete metadata-only list preparation. Detailed previews are fetched on open.
+  // 每景串行，最多两景同时取图。每完成一张，把该景排回队尾。
+  const sidebarAssets = new Map<number, Promise<void>>();
+  const sidebarGroups = new Map<string, Array<{ id: number; done: () => void }>>();
+  const runningGroups = new Set<string>();
+  let sidebarDetectionBusy = false;
+  function setSidebarDetectionBusy(busy: boolean) {
+    sidebarDetectionBusy = busy;
+    if (!busy) pumpSidebar();
+  }
+  function preloadSidebarCard(id: number) {
+    const rec = recs.value.find(item => item.id === id);
+    if (!rec || rec.thumb) return Promise.resolve();
+    const key = imageGroupKey(rec.sceneDir || rec.lqPath) || String(id);
+    return new Promise<void>(done => {
+      const queue = sidebarGroups.get(key) ?? [];
+      queue.push({ id, done });
+      sidebarGroups.set(key, queue);
+      pumpSidebar();
+    });
+  }
+
+  function pumpSidebar() {
+    if (sidebarDetectionBusy) return;
+    for (const [key, queue] of sidebarGroups) {
+      if (runningGroups.size >= 2) break;
+      if (runningGroups.has(key)) continue;
+      runningGroups.add(key);
+      const { id, done } = queue.shift()!;
+      void loadSidebarCard(id).finally(() => {
+        runningGroups.delete(key);
+        sidebarGroups.delete(key);
+        if (queue.length) sidebarGroups.set(key, queue);
+        done();
+        pumpSidebar();
+      });
+    }
+  }
+
+  async function loadSidebarCard(id: number) {
+      const rec = recs.value.find(item => item.id === id);
+      if (!rec || rec.pending || rec.thumb || rec.statusCls === 'err' || loadControlFor(rec)) return;
+      const token = rec.token;
+      const status = rec.status;
+      try {
+        if (rec.card) await fetchCardPixels(rec, () => recs.value.includes(rec), true);
+        else if (rec.previewAsset) {
+          const loading = loadPreviewAsset(rec, rec.previewAsset, new LoadControl());
+          sidebarAssets.set(id, loading);
+          try { await loading; } finally { sidebarAssets.delete(id); }
+        }
+      } catch {
+        if (!rec.thumb && rec.token === token + 1 && !rec.statusCls) rec.status = status;
+      }
+  }
+
+  /** Complete metadata-only list preparation. The sidebar schedules pixel loading.
    * The legacy name is retained for qclist callers; this never bakes pixels. */
   async function bakeCardPixels(id: number): Promise<void> {
     const rec = recs.value.find((r) => r.id === id);
@@ -4244,6 +4306,26 @@ export const useViewerStore = defineStore('viewer', () => {
   }
 
   const fineTunePublication = ref({ busy: false, refreshing: false, error: '' });
+  const stagedBlocks = shallowRef<StagedBlock[]>([]);
+  const requestedBlock = shallowRef<StagedBlock>();
+  const activeBlocks = computed(() => stagedBlocks.value.filter(item =>
+    item.scene_id === activeRec.value?.sceneId && item.revision === activeRec.value?.srcRev));
+
+  function stageBlock(entry: StagedBlock, previous?: StagedBlock) {
+    const [x,y,w,h] = entry.region;
+    const keep = activeBlocks.value.filter(item => item !== previous && item.region.join() !== entry.region.join());
+    if (keep.length >= 16) return '最多暂存 16 个块，请先应用或移除部分记录';
+    if (keep.some(({ region: [a,b,c,d] }) => x < a+c && a < x+w && y < b+d && b < y+h))
+      return '与暂存块重叠，请先移除冲突的记录';
+    stagedBlocks.value = [entry, ...stagedBlocks.value.filter(item => !activeBlocks.value.includes(item) || keep.includes(item))];
+    showToast('已暂存，可在消息中心查看和统一应用');
+  }
+
+  function applyStagedBlocks() {
+    if (!activeRec.value || !activeBlocks.value.length) return;
+    return publishFineTune(activeRec.value.id, '', undefined, undefined, activeBlocks.value);
+  }
+
   const requestedFineTuneDraft = shallowRef<FineTuneDraft>();
   function canPreviewFineTuneDraft(draft: FineTuneDraft): boolean {
     const rec = activeRec.value;
@@ -4251,12 +4333,19 @@ export const useViewerStore = defineStore('viewer', () => {
       && rec.sceneId === draft.scene_id && rec.srcRev === draft.revision;
   }
   const lastFineTunePublication = shallowRef<{ id: number; revision: FineTuneRevision }>();
-  async function publishFineTune(id: number, token: string, params?: FineTuneParams, blocks?: FineTuneBlock[]): Promise<boolean> {
+  async function publishFineTune(id: number, token: string, params?: FineTuneParams, blocks?: FineTuneBlock[], staged?: StagedBlock[]): Promise<boolean> {
     if (fineTunePublication.value.busy) return false;
     fineTunePublication.value = { busy: true, refreshing: false, error: '' };
-    const label = blocks ? '已应用选中块的微调' : params ? '微调已应用' : '已撤销微调';
+    const label = staged ? '已应用 ' + staged.length + ' 个暂存块' : blocks ? '已应用选中块的微调' : params ? '微调已应用' : '已撤销微调';
     try {
+      if (staged) {
+        const batch = await prepareStagedBlocks(id, staged);
+        if (activeRec.value?.id !== id || activeBlocks.value !== staged) throw new Error('当前影像或暂存记录已变化，请重新应用');
+        token = batch.token;
+        blocks = batch.blocks;
+      }
       const result = blocks ? await writeFineTune(token, params, blocks) : await writeFineTune(token, params);
+      if (staged) stagedBlocks.value = stagedBlocks.value.filter(item => !staged.includes(item));
       lastFineTunePublication.value = { id, revision: result };
       fineTunePublication.value.refreshing = true;
       let displayed = false;
@@ -5816,7 +5905,13 @@ export const useViewerStore = defineStore('viewer', () => {
     renderTick.value++;
   }
 
+  const restoreTarget = shallowRef<FineTuneOpenTarget>();
+  const pickingRestore = ref(false);
+  const pickingBand = ref(false);
+  const bandTarget = shallowRef<FineTuneOpenTarget>();
   function exitDraw() {
+    pickingRestore.value = false;
+    pickingBand.value = false;
     wandRead?.abort();
     drawMode.value = false;
     pendingRect.value = null; pendingPts.value = null; hoverPt.value = null;
@@ -5825,6 +5920,7 @@ export const useViewerStore = defineStore('viewer', () => {
   }
 
   function setDrawTool(tool: DrawTool) {
+    if (tool !== 'rect') pickingRestore.value = pickingBand.value = false;
     if (tool !== drawTool.value) wandRead?.abort();
     drawTool.value = tool;
     if (tool === 'rect') { pendingPts.value = null; pendingRect.value = null; }
@@ -5844,6 +5940,16 @@ export const useViewerStore = defineStore('viewer', () => {
     if (!r) { renderTick.value++; return; }
     const x0 = Math.min(r.x0, r.x1), y0 = Math.min(r.y0, r.y1);
     const x1 = Math.max(r.x0, r.x1), y1 = Math.max(r.y0, r.y1);
+    if (pickingBand.value || pickingRestore.value) {
+      const destination = pickingRestore.value ? restoreTarget : bandTarget;
+      const target = fineTuneTarget(true);
+      exitDraw();
+      if (target && x1 > x0 && y1 > y0) destination.value = {
+        ...target, compression_block: true, center: [x0, y0],
+        polygon: [[x0,y0],[x1,y0],[x1,y1],[x0,y1]],
+      };
+      return;
+    }
     commitManualMask([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]);
     renderTick.value++;
   }
@@ -5989,13 +6095,14 @@ export const useViewerStore = defineStore('viewer', () => {
     const seed = sourcePixelAt(sourceAtClick, W, H);
     if (!seed) return;
     const [sx, sy] = seed;
-    const w = Math.min(WAND_WIN, W), h = Math.min(WAND_WIN, H);
-    const x0 = Math.max(0, Math.min(W - w, sx - (WAND_WIN >> 1)));
-    const y0 = Math.max(0, Math.min(H - h, sy - (WAND_WIN >> 1)));
+    let w = Math.min(WAND_WIN, W), h = Math.min(WAND_WIN, H);
+    let x0 = Math.max(0, Math.min(W - w, sx - (WAND_WIN >> 1)));
+    let y0 = Math.max(0, Math.min(H - h, sy - (WAND_WIN >> 1)));
     const revision = rec.srcRev;
     const mode = drawMode.value, tool = drawTool.value;
     const tol = isFinite(wandTol.value) ? Math.max(0, Math.min(255, wandTol.value)) : 20;
-    const openEdges = { left: x0 > 0, top: y0 > 0, right: x0 + w < W, bottom: y0 + h < H };
+    const edges = () => ({ left: x0 > 0, top: y0 > 0, right: x0 + w < W, bottom: y0 + h < H });
+    let openEdges = edges();
     const viewport = {
       ...view.value, devicePixelRatio: window.devicePixelRatio || 1,
       backingDpr: Math.min(window.devicePixelRatio || 1, 2),
@@ -6013,40 +6120,73 @@ export const useViewerStore = defineStore('viewer', () => {
     let noData: number | string | null | undefined;
     let result: Awaited<ReturnType<typeof runNativeWand>>;
     try {
-      const localTiff = rec.route === 'utif' || rec.route === 'chunked' || rec.route === 'sparse';
-      if (localTiff || rec.probe && !rec.tileSource) {
-        // The worker-backed preview has pixels and metadata but no GeoTIFF reader.
-        const probe = rec.probe ?? await probeImage(rec.file);
+      for (let attempt = 0; ; attempt++) {
+        const localTiff = rec.route === 'utif' || rec.route === 'chunked' || rec.route === 'sparse';
+        if (localTiff || rec.probe && !rec.tileSource) {
+          // The worker-backed preview has pixels and metadata but no GeoTIFF reader.
+          const probe = rec.probe ?? await probeImage(rec.file);
+          if (!current()) return;
+          if (probe.W !== W || probe.H !== H) throw new Error('原图尺寸与当前影像不一致');
+          const { image } = probe;
+          const window: [number, number, number, number] = [x0, y0, x0 + w, y0 + h];
+          dn = await image.readRasters({ window, samples: [0], interleave: true });
+          reader = 'local-tiff';
+          noData = probe.noData ?? image.getGDALNoData?.();
+        } else if (rec.tileSource || rec.previewAsset || rec.sceneId && (rec.route === 'jpg' || rec.serverSourceVerified)) {
+          const asset = rec.tileSource?.asset ?? rec.previewAsset
+            ?? await createPreviewAsset({ sceneId: rec.sceneId!, expectedSourceRev: revision ?? undefined }, request.signal);
+          const source = rec.tileSource ?? await openTileSource(asset, request.signal);
+          if (!current()) return;
+          if (!source || source.info.width !== W || source.info.height !== H
+              || (revision && source.asset.sourceRev !== revision)) throw new Error('当前影像没有可用的原生像素窗');
+          dn = await readNativeDnWindow(source, x0, y0, w, h, request.signal);
+          reader = 'raw-window';
+          noData = source.info.nodata;
+        } else if (rec.src && rec.srcw === W && rec.srch === H) {
+          reader = 'native-raster';
+          const { src, nbands } = rec;
+          dn = Float32Array.from({ length: w * h }, (_, i) => {
+            const offset = ((y0 + Math.floor(i / w)) * W + x0 + i % w) * nbands;
+            return nbands >= 3 ? .299 * src[offset] + .587 * src[offset + 1] + .114 * src[offset + 2] : src[offset];
+          });
+        } else throw new Error('当前影像没有可用的原生像素窗');
         if (!current()) return;
-        if (probe.W !== W || probe.H !== H) throw new Error('原图尺寸与当前影像不一致');
-        const { image } = probe;
-        const window: [number, number, number, number] = [x0, y0, x0 + w, y0 + h];
-        dn = await image.readRasters({ window, samples: [0], interleave: true });
-        reader = 'local-tiff';
-        noData = probe.noData ?? image.getGDALNoData?.();
-      } else if (rec.tileSource || rec.previewAsset || rec.sceneId && (rec.route === 'jpg' || rec.serverSourceVerified)) {
-        const asset = rec.tileSource?.asset ?? rec.previewAsset
-          ?? await createPreviewAsset({ sceneId: rec.sceneId!, expectedSourceRev: revision ?? undefined }, request.signal);
-        const source = rec.tileSource ?? await openTileSource(asset, request.signal);
-        if (!current()) return;
-        if (!source || source.info.width !== W || source.info.height !== H
-            || (revision && source.asset.sourceRev !== revision)) throw new Error('当前影像没有可用的原生像素窗');
-        dn = await readNativeDnWindow(source, x0, y0, w, h, request.signal);
-        reader = 'raw-window';
-        noData = source.info.nodata;
-      } else if (rec.src && rec.srcw === W && rec.srch === H) {
-        reader = 'native-raster';
-        const { src, nbands } = rec;
-        dn = Float32Array.from({ length: w * h }, (_, i) => {
-          const offset = ((y0 + Math.floor(i / w)) * W + x0 + i % w) * nbands;
-          return nbands >= 3 ? .299 * src[offset] + .587 * src[offset + 1] + .114 * src[offset + 2] : src[offset];
-        });
-      } else throw new Error('当前影像没有可用的原生像素窗');
-      if (!current()) return;
-      result = await runNativeWand({ dn, width: w, height: h, seed: [sx - x0, sy - y0],
-        tolerance: tol, edge: WAND_EDGE, noData,
-        openEdges, rectBlock,
-      }, request.signal);
+        result = await runNativeWand({ dn, width: w, height: h, seed: [sx - x0, sy - y0],
+          tolerance: tol, edge: WAND_EDGE, noData,
+          openEdges, rectBlock,
+        }, request.signal);
+        if (!current() || attempt || result?.strategy !== 'rect-rejected' || result.reason !== 'window-edge') break;
+        const { proposals, rejectedEdges } = result.diagnostics;
+        const missing = (side: keyof typeof openEdges, index: number) => openEdges[side] &&
+          (!proposals[index].length || rejectedEdges.some(e => e.side === side && e.reason === 'window-edge'));
+        const left = missing('left', 0), top = missing('top', 1);
+        const right = missing('right', 2), bottom = missing('bottom', 3);
+        // Only extend a single uncertain axis. Preserve the transverse candidates
+        // and their review margin within the original pixel budget.
+        const horizontal = left || right;
+        if (horizontal === (top || bottom)) break;
+        const cross = horizontal ? sy - y0 : sx - x0;
+        const a = horizontal ? 1 : 0;
+        if (!proposals[a].length || !proposals[a + 2].length) break;
+        const lo = Math.max(0, Math.min(cross, ...proposals[a]) - 96);
+        const hi = Math.min(horizontal ? h : w, Math.max(cross, ...proposals[a + 2]) + 97);
+        const length = Math.min(16384, horizontal ? W : H, Math.floor(WAND_WIN ** 2 / (hi - lo)));
+        const extra = length - (horizontal ? w : h);
+        if (extra <= 0) break;
+        const shift = left || top ? (right || bottom ? Math.floor(extra / 2) : extra) : 0;
+        if (horizontal) {
+          x0 = Math.max(0, Math.min(W - length, x0 - shift));
+          y0 += lo;
+          w = length;
+          h = hi - lo;
+        } else {
+          y0 = Math.max(0, Math.min(H - length, y0 - shift));
+          x0 += lo;
+          h = length;
+          w = hi - lo;
+        }
+        openEdges = edges();
+      }
     } catch (error) {
       if (current()) showErr(label + '处理失败：' + (error instanceof Error ? error.message : String(error)));
       return;
@@ -6060,7 +6200,7 @@ export const useViewerStore = defineStore('viewer', () => {
         weak: '未找到可靠的水平和垂直矩形边界',
         ambiguous: '矩形边界归属不明确或存在多个候选范围',
         nodata: '点击位置或候选矩形内存在无效像素',
-        'window-edge': '未找到完整边界，矩形可能超出原图读取窗口',
+        'window-edge': '读取范围内未确认完整边界',
       }[result.reason];
       messages.report(rectRejectedMessage({
         ...messageGroupFor(rec), reason, detail: {
@@ -6070,7 +6210,7 @@ export const useViewerStore = defineStore('viewer', () => {
             reason: result.reason, ...result.diagnostics }, null, 2),
         },
       }));
-      showErr(reason + '，请换点或使用手动矩形');
+      showErr(reason + (result.reason === 'window-edge' ? '，请点击块中央或手动框选' : '，请换点或使用手动矩形'));
       return;
     }
     if (result.strategy === 'incomplete') {
@@ -6108,7 +6248,8 @@ export const useViewerStore = defineStore('viewer', () => {
     selectRoi(before.length);
     if (result.strategy === 'rect-block') {
       messages.dismiss('rect-rejected:' + messageGroupFor(rec).groupKey);
-      showToast('已选择矩形块（' + result.width + ' × ' + result.height + '，' + result.width * result.height + ' 像素）');
+      showToast('已选择矩形块（' + result.width + ' × ' + result.height + '，' + result.width * result.height + ' 像素）'
+        + (result.diagnostics.estimatedRight ? '，右界按过渡带中点估计，请复核' : ''));
     } else showToast('魔棒已添加选区（' + polygons.length + ' 个区域，容差 ' + tol + '）');
   }
 
@@ -6866,6 +7007,7 @@ export const useViewerStore = defineStore('viewer', () => {
       if (!pendingPts.value.length) pendingPts.value = null;
       renderTick.value++;
     } else if (e.key === 'Escape') {
+      if (pickingBand.value || pickingRestore.value) return exitDraw();
       pendingPts.value = null; pendingRect.value = null; hoverPt.value = null;
       hoverRoi.value = -1; flashRoi.value = -1;
       renderTick.value++;
@@ -6953,7 +7095,8 @@ export const useViewerStore = defineStore('viewer', () => {
     importPanel, importSubmitting, importError, importPreference, importSelection, saveImportPreference,
     openImportPreferences, confirmImportPanel, cancelImportPanel,
     removeRec, activate, openSceneJpg, fetchTiledSceneOverview, openLocalImage, openPreviewAsset, displayImageRefresh, restoreWorkspace,
-    fineTuneTarget, fineTuneMaskTarget, compressionBlockSelection, refreshFineTunedPan, fineTunePublication, lastFineTunePublication, publishFineTune,
+    stagedBlocks, requestedBlock, activeBlocks, stageBlock, applyStagedBlocks,
+    pickingRestore, restoreTarget, pickingBand, bandTarget, fineTuneTarget, fineTuneMaskTarget, compressionBlockSelection, refreshFineTunedPan, fineTunePublication, lastFineTunePublication, publishFineTune,
     requestedFineTuneDraft, canPreviewFineTuneDraft,
     fineTuneCompare, fineTuneCompareSources, fineTuneCompareVersion,
     fineTuneCompareWanted, fineTuneCompareAvailable, fineTuneCompareOpening, toggleFineTuneCompare, closeFineTuneCompare, selectFineTuneCompare,
@@ -6963,7 +7106,7 @@ export const useViewerStore = defineStore('viewer', () => {
     toggleFavorite, removeRedundant, removeAll, removeSelected, refreshingCards, refreshCardLabels,
     canUndo, undoLabel, undo,
     // 一键解析：清空暂存区 + 批量入列的「空卡」 + 点亮联动
-    clearRecs, insertSceneCard, bakeCardPixels, litIds, litTick, lightCards, clearLights,
+    clearRecs, insertSceneCard, bakeCardPixels, preloadSidebarCard, setSidebarDetectionBusy, litIds, litTick, lightCards, clearLights,
     // 场景聚焦遮罩：模式（持久化）+ 聚焦中的卡片
     canvasBackground, setCanvasBackground,
     spotlightMode, setSpotlightMode, spotlightIds, sceneCardIds, setSpotlight, clearSpotlight,

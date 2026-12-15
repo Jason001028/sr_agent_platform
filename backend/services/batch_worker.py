@@ -163,8 +163,8 @@ def batch_config(manifest):
     # ``max_attempts_per_item`` is frozen for PR D/F; PR C physically submits
     # an item at most once and a failed verification is final for this item.
     io_timeout = _env_float("SR_BATCH_IO_TIMEOUT_SEC", 30.0)
-    detection_timeout = (_env_float("SR_BATCH_DETECTION_TIMEOUT_SEC",
-                                    _env_float("SR_BATCH_IO_TIMEOUT_SEC", 120.0))
+    # A short generic I/O deadline must not truncate whole-scene detection.
+    detection_timeout = (_env_float("SR_BATCH_DETECTION_TIMEOUT_SEC", max(120.0, io_timeout))
                          if manifest.get("mode") == "production" else io_timeout)
     return {
         "max_inflight_sr_jobs": integer("max_inflight_sr_jobs", 1, 1, 64),
@@ -318,7 +318,9 @@ def _detection_job(snapshot):
     target = dict(snapshot["target_image"])
     mode = snapshot.get("mode") or "demo"
     if mode == "production":
-        target["detection_config"] = {**snapshot.get("detection_config",{}), "mode":"diff", "execution_mode":"production"}
+        target["detection_config"] = {**snapshot.get("detection_config",{}), "mode":"diff",
+                                      "execution_mode":"production", "_io_timing": snapshot.get("_io_timing"),
+                                      "_execution_seconds": snapshot.get("detection_timeout_sec", 120)}
     elif snapshot.get("detection_config"):
         target["detection_config"] = {**snapshot["detection_config"], "execution_mode":mode}
     # Keep the single positional argument: existing tests patch ``detect`` with
@@ -428,10 +430,21 @@ def _submit_io(executor, fn, snapshot, queue_timeout=300):
             raise WorkCapacityError("后台任务排队已过期，请稍后重试")
         timing["started_at"] = time.monotonic()
         try:
+            if fn is _detection_job:
+                return fn({**snapshot, "_io_timing": timing})
             return fn(snapshot)
         finally:
             timing["finished_at"] = time.monotonic()
     return executor.submit(execute), timing
+
+
+def _io_elapsed(timing):
+    # The worker publishes both values together, including while a TIFF is being read.
+    prepared, since = timing.get("preview", (0.0, None))
+    end = timing["finished_at"] or time.monotonic()
+    if since is not None:
+        prepared += end - since
+    return prepared, end - timing["started_at"] - prepared
 
 
 def _io_timeout(record, cfg, *, submission=False):
@@ -442,8 +455,10 @@ def _io_timeout(record, cfg, *, submission=False):
     started = timing["started_at"]
     if started is None:
         return "queued" if time.monotonic() - timing["queued_at"] > cfg.get("io_queue_timeout_sec", 300) else None
-    end = timing["finished_at"] or time.monotonic()
-    return "running" if end - started > limit else None
+    prepared, execution = _io_elapsed(timing)
+    if prepared > limit:
+        return "preview"
+    return "running" if execution > limit else None
 
 
 def _defer_io_capacity(state, goal, item, lease, reason):
@@ -499,6 +514,7 @@ def _start_detection(state, goal, item, lease, cfg, *, build_mask=False):
         "rows_per_strip": item_config.get("mask_rows_per_strip"),
         "overlay_max_edge": item_config.get("mask_overlay_max_edge"),
         "detection_config": item_config.get("detection") or {},
+        "detection_timeout_sec": cfg["detection_timeout_sec"],
         "detect_only": (goal.get("execution_owner") == "local_agent"
                         or (goal.get("checkpoint") or {}).get("mode") == "production"),
     }
@@ -565,10 +581,10 @@ def _collect_detections(state, goal, lease, cfg, *, allow_write=True):
                 jobs.pop(key, None)
                 if allow_write:
                     _defer_io_capacity(state, goal, item, lease, "检测排队超时")
-            elif timeout == "running":
+            elif timeout in ("running", "preview"):
                 # Native work cannot be killed. Retain this record until it
                 # exits, so an execution timeout never launches another copy.
-                record["timed_out"] = True
+                record["timed_out"] = timeout
             continue
         jobs.pop(key, None)
         if not allow_write:
@@ -580,10 +596,22 @@ def _collect_detections(state, goal, lease, cfg, *, allow_write=True):
         if isinstance(error, WorkCapacityError):
             _defer_io_capacity(state, goal, item, lease, str(error))
             continue
-        if record.get("timed_out") or timeout == "running":
+        if record.get("timed_out") or timeout in ("running", "preview"):
             operation = "生成掩码" if item["checkpoint"].get("phase") == "BUILDING_MASK" else "检测"
+            timing = record.get("timing")
+            prepared, elapsed = _io_elapsed(timing) if timing else (0, time.monotonic() - record["started"])
+            if (record.get("timed_out") or timeout) == "preview":
+                operation, elapsed = "检测预览准备", prepared
+            detail = ""
+            if timing and timing.get("phases_ms"):
+                preview_timeout = (record.get("timed_out") or timeout) == "preview"
+                stages = [(ms, name) for name, ms in timing["phases_ms"]
+                          if name.startswith("preview_prepare_") == preview_timeout]
+                if stages:
+                    ms, name = max(stages)
+                    detail = f"，记录中最慢阶段 {name} {ms / 1000:.1f} 秒"
             _retry_detection(state, goal, item, lease, cfg,
-                             f"{operation}超时（执行超过 {cfg['detection_timeout_sec']:g} 秒）")
+                             f"{operation}超时（执行超过 {cfg['detection_timeout_sec']:g} 秒，实际 {elapsed:.1f} 秒{detail}）")
             continue
         if error is not None:
             _retry_detection(state, goal, item, lease, cfg,
@@ -599,7 +627,15 @@ def _collect_detections(state, goal, lease, cfg, *, allow_write=True):
             rejected = len(accounting.get("rejected") or [])
             detail = []
             if accounting.get("budget_exhausted") and remaining > rejected:
-                detail.append(f"{remaining - rejected} 个超出候选处理上限 {accounting['region_budget']}")
+                projection = accounting.get("projection_unfinished", 0)
+                overflow = accounting.get("over_region_limit", 0)
+                fit = remaining - rejected - projection - overflow
+                if overflow:
+                    detail.append(f"{overflow} 个超出候选处理上限 {accounting['region_budget']}")
+                if fit:
+                    detail.append(f"{fit} 个多边形拟合未完成")
+                if projection:
+                    detail.append(f"{projection} 个源图投影校验未完成")
             if rejected:
                 reasons = {
                     "adaptive_enclosure_failed": "分析网格无法拟合",
@@ -613,6 +649,9 @@ def _collect_detections(state, goal, lease, cfg, *, allow_write=True):
                                    for row in accounting["rejected"])
                 detail.extend(f"{count} 个{message}" for message, count in failures.items())
             reason = f"差异候选有 {remaining} 个未处理"
+            if not detection.get("candidates") and any(
+                    row.get("reason") == "source_export_budget" for row in accounting.get("rejected", [])):
+                reason = "检测到差异，本景未生成可验证掩码"
             if detail:
                 reason += "（" + "，".join(detail) + "）"
             cp["phase"]="BLOCKED"
@@ -712,6 +751,12 @@ def _review_allows_submit(item):
                 and review.get("mask_sha256") == sha)
 
 
+def _preparing_count(items):
+    # Human review can wait independently of the next scene's preparation.
+    return sum(1 for item in items if item["status"] in PREPARING
+               and (item["status"] != "MASK_READY" or _review_allows_submit(item)))
+
+
 def _sync_nosr_stage(state, goal, lease, *, produce):
     """One copy in flight per scheduler; mask work uses its own executor."""
     gid = goal["goal_id"]
@@ -741,6 +786,8 @@ def _sync_nosr_stage(state, goal, lease, *, produce):
                     nosr_stage.discard(folder)
                 except OSError:
                     logging.getLogger(__name__).warning("暂存 NOSR 清理失败", exc_info=True)
+            continue
+        if cp.get("review_required") and not _review_allows_submit(item):
             continue
         if not produce or not (item["status"] == "MASK_READY" or (
                 item["status"] == "DETECTING" and cp.get("phase") in {"MASK_PENDING", "BUILDING_MASK"})):
@@ -806,7 +853,7 @@ def _produce_one(state, goal, lease, cfg, choose=None, waiting_nosr=()):
         if mask_pending:
             return _start_detection(state, goal, mask_pending, lease, cfg, build_mask=True)
 
-    prepared = sum(1 for i in items if i["status"] in PREPARING)
+    prepared = _preparing_count(items)
     pending = [
         i for i in items if i["status"] in {"PENDING", "RETRY_WAIT"}
         and (i["next_wake_at"] is None or i["next_wake_at"] <= now)
@@ -1022,9 +1069,11 @@ def _verified_nosr_stage(gid, item):
         raise ItemBlocked(f"NOSR 暂存验证失败：{exc}") from exc
 
 
-def _block_item(state, goal, item, lease, reason):
+def _block_item(state, goal, item, lease, reason, *, blocker_code=None):
     cp = dict(item["checkpoint"])
     cp["phase"] = "BLOCKED"
+    if blocker_code:
+        cp["blocker_code"] = blocker_code
     state.store.transition_goal_item(
         goal["goal_id"], step_id=item["step_id"],
         expected_version=item["version"], status="BLOCKED",
@@ -1309,7 +1358,7 @@ def _submit_ready(state, goal, item, lease, cfg, prepared):
         return _block_item(
             state, goal, current, lease,
             "同一 PAN 已被另一个修复任务占用，拒绝并发提交；"
-            "请等待该任务结束或核对已有成果")
+            "请等待该任务结束或核对已有成果", blocker_code="pan_resource_claim")
     if mode == "demo" and sr_runtime().executor == "local":
         from backend.services import demo_exec
         params = {**params, demo_exec.MARKER: 1}
@@ -1804,6 +1853,16 @@ def _verify_quality_job(state, goal, item, lease, task, job_id, cp, verification
             cp["quality_closure"] = {**record, "state": "passed", "job_id": str(job_id), "handling_finalized": True,
                                      "automatic_finished_at": time.time()}
             cp.pop("effect_review", None)
+            if goal["checkpoint"].get("automatic_quality_acceptance") and not cp.get("review_required"):
+                cp.update(phase="SUCCEEDED", automatic_quality_binding=binding)
+                verification["layers"]["quality"] = {"status": LAYER_PASSED, "reason": "自动质检通过"}
+                verification.update(ok=True, failed_layers=[], reasons=[])
+                return state.store.transition_goal_item(
+                    goal["goal_id"], step_id=item["step_id"], expected_version=item["version"],
+                    status="SUCCEEDED", lease_token=lease.token, checkpoint=cp,
+                    verification=verification, capacity_reserved=0,
+                    extra_events=batch_quality.recheck_events(cp, item["item_id"], job_id)
+                    + [(EVT_ITEM_VERIFIED, {"item_id": item["item_id"], "ok": True})])
             return batch_quality.enqueue(state.store, goal, {**item, "checkpoint": cp},
                                          lease, task, verification, binding=binding)
         if record.get("publication_version"):
@@ -1956,6 +2015,36 @@ def _assess_item(state, goal, item, lease):
         return _park_effect(state, goal, item, lease, str(exc))
 
 
+def _quality_progress(task, item, job_id, cp):
+    spec = (task.get("params") or {}).get("repair_quality")
+    if not spec or not task.get("config_xml"):
+        return []
+    from SR_code.variants import repair_quality
+    from xml.etree.ElementTree import ParseError
+
+    stages = ("qc1_started", "auto_repair_started", "qc2_started")
+    previous = cp.get("quality_progress") or {}
+    seen = previous.get("count", 0) if previous.get("job_id") == str(job_id) else 0
+    if seen == len(stages):
+        return []
+    try:
+        path = repair_quality.journal_path(Path(task["config_xml"]))
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError, ParseError):
+        return []
+    if (not isinstance(record, dict) or record.get("item_id") != item["item_id"]
+            or record.get("version") != spec.get("version") or record.get("baseline") != spec.get("baseline")
+            or not isinstance(record.get("body"), str) or not (cp.get("target_image") or {}).get("path")
+            or Path(record["body"]) != Path(cp["target_image"]["path"])):
+        return []
+    started = record.get("started_stages", [])
+    if not isinstance(started, list) or tuple(started) != stages[:len(started)] or len(started) <= seen:
+        return []
+    cp["quality_progress"] = {"job_id": str(job_id), "count": len(started)}
+    return [("repair_quality_stage", {"item_id": item["item_id"], "job_id": job_id, "stage": stage})
+            for stage in started[seen:]]
+
+
 def _monitor_item(state, goal, item, lease, cfg, mode):
     store = state.store
     gid = goal["goal_id"]
@@ -1982,7 +2071,8 @@ def _monitor_item(state, goal, item, lease, cfg, mode):
             gid, step_id=item["step_id"], expected_version=item["version"],
             status="WAITING_SR", lease_token=lease.token, checkpoint=cp,
             capacity_reserved=1,
-            next_wake_at=time.time() + cfg["monitor_poll_interval"])
+            next_wake_at=time.time() + cfg["monitor_poll_interval"],
+            extra_events=_quality_progress(task, item, job_id, cp))
     if status.get("state") == "UNKNOWN" or status.get("active") is None:
         checks = int(cp.get("unknown_checks") or 0) + 1
         cp["unknown_checks"] = checks
@@ -2004,7 +2094,8 @@ def _monitor_item(state, goal, item, lease, cfg, mode):
     cp.update({"phase": "VERIFYING", "job_status": status,
                "sr_status": status.get("state"), "unknown_checks": 0})
     local = goal.get("execution_owner") == "local_agent"
-    if local and not (task.get("params") or {}).get("repair_quality") and _terminal_layer(status)["status"] == LAYER_PASSED:
+    has_quality = bool((task.get("params") or {}).get("repair_quality"))
+    if local and not has_quality and _terminal_layer(status)["status"] == LAYER_PASSED:
         cp["effect_review"] = {
             "todo_id": f'{item["step_id"]}:{_item_attempt(item)}:{job_id}',
             "job_id": str(job_id), "status": "pending",
@@ -2013,13 +2104,14 @@ def _monitor_item(state, goal, item, lease, cfg, mode):
         gid, step_id=item["step_id"], expected_version=item["version"],
         status="VERIFYING", lease_token=lease.token, checkpoint=cp,
         capacity_reserved=not local, next_wake_at=time.time(),
-        extra_events=[(EVT_JOB_TERMINAL, {
+        extra_events=_quality_progress(task, item, job_id, cp) + [(EVT_JOB_TERMINAL, {
             "item_id": item["item_id"], "job_id": job_id,
             "state": status.get("state"),
             "exit_code": status.get("exit_code"),
             "provenance": "mock" if mode == "demo" else "contract"})])
-    if verifying and not local:
-        _verify_item(state, goal, verifying, lease, cfg, mode)
+    # Automatic QC ran inside the SR job. Its journal is ready to verify now.
+    if verifying and (not local or has_quality):
+        return _verify_item(state, goal, verifying, lease, cfg, mode)
     return verifying
 
 
@@ -2210,7 +2302,7 @@ def _settle(state, goal, lease, cfg, mode):
                 state, goal, lease, cfg, mode, items, counts)
         reserved = store.count_reserved_slots(gid)
         capacity_full = reserved >= cfg["max_inflight_sr_jobs"]
-        prepared = sum(counts.get(name, 0) for name in PREPARING)
+        prepared = _preparing_count(items)
         can_prepare = (
             prepared < cfg["max_prepared_items"]
             and (counts.get("PENDING", 0) + counts.get("RETRY_WAIT", 0)) > 0)
@@ -2226,19 +2318,28 @@ def _settle(state, goal, lease, cfg, mode):
         draining = not (can_prepare or can_submit or can_build_mask or can_recheck)
         target = "WAITING_EXTERNAL" if draining else "RUNNING"
         phase = "draining" if draining else "dispatching"
-        if draining and not monitored and any(i["status"] == "AWAITING_REVIEW" for i in items):
+        copy = getattr(state, "nosr_copy", None)
+        review_only = (remaining <= {"MASK_READY", "AWAITING_REVIEW"} and not can_submit
+                       and (not copy or copy[0] != gid))
+        if review_only and counts.get("AWAITING_REVIEW"):
             phase = "waiting_quality_review"
-        elif draining and not monitored and any(i["status"] == "MASK_READY" and not _review_allows_submit(i) for i in items):
+        elif review_only:
             phase = "waiting_review"
         wake = (time.time() + cfg["monitor_poll_interval"]
                 if draining else time.time())
         changed = goal["status"] != target or goal["phase"] != phase
-        store.arm_goal(
-            gid, lease_token=lease.token, expected_version=lease.version,
-            status=target, phase=phase, next_wake_at=wake,
-            event_type=EVT_BATCH_PHASE if changed else None,
-            event_payload={"status": target, "phase": phase,
-                           "counts": counts} if changed else None)
+        with store.worker_transaction():
+            if review_only:
+                # A concurrent decision may already have woken this batch.
+                versions = {i["item_id"]: i["version"] for i in items}
+                if versions == {i["item_id"]: i["version"] for i in store.list_goal_items(gid)}:
+                    wake = None
+            store.arm_goal(
+                gid, lease_token=lease.token, expected_version=lease.version,
+                status=target, phase=phase, next_wake_at=wake,
+                event_type=EVT_BATCH_PHASE if changed else None,
+                event_payload={"status": target, "phase": phase,
+                               "counts": counts} if changed else None)
         return False
 
     # Every item reached a terminal/parked state. Verify, then aggregate with
@@ -2259,8 +2360,8 @@ def _settle(state, goal, lease, cfg, mode):
     report = _build_report(goal, items, counts, mode)
     cp.update({"producer_status": "DONE", "counts": counts,
                "monitoring_done": True})
-    blocked = [i for i in items if i["status"] in {"BLOCKED","REVIEW_REJECTED"}]
-    failed = [i for i in items if i["status"] == "FAILED"]
+    blocked = [i for i in items if i["status"] == "BLOCKED"]
+    failed = [i for i in items if i["status"] in {"FAILED", "REVIEW_REJECTED"}]
     if blocked:
         cp["report"] = report
         cp["phase"] = "blocked"

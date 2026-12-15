@@ -7,6 +7,19 @@ from backend.services import batch_mask, water_auto_draw
 from backend.tests.test_mss_water import geo, scene, write_mss
 
 
+def test_ranked_land_skips_windows_after_quota_and_keeps_tied_parts():
+    starts = [0, 32, 64, 96, 128]
+    candidates = [[[x, 0], [x+23, 0], [x+23, 23], [x, 23]] for x in starts]
+    visits = []
+    def read_land(x, y, w, h):
+        visits.append(x)
+        return np.full((h, w), x != 0, dtype=bool)
+    result = water_auto_draw.clip_surface(read_land, 160, 24, candidates, False, 'land',
+                                          selection={'ranks': [[1], [2, 8], [3], [3], [4]], 'limit': 2})
+    assert visits == starts[:4]
+    assert {piece['candidate'] for piece in result} == {1, 2, 3}
+
+
 class ArrayBand:
     def __init__(self, data):
         self.data = data

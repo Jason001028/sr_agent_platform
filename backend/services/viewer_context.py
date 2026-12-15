@@ -276,7 +276,8 @@ def bind_registry(registry, snapshot, *, store=None, session_id=None, raster_run
                 def session_batch(goal_id):
                     actual = store.batch_snapshot(goal_id) if session_id else None
                     if not actual or actual.get('goal', {}).get('session_id') != session_id:
-                        return err('当前会话没有可读取的关联批次')
+                        from backend.services.repair_workspace import unavailable_batch_message
+                        return err(unavailable_batch_message(store, session_id))
                     from backend.services.repair_workspace import batch_summary
                     return ok(batch_summary(actual))
                 result.register(replace(item, run=session_batch))

@@ -50,6 +50,7 @@ def quality(tmp_path,monkeypatch,request):
         try:return batch_worker._verify_item(state,store.get_goal(goal['goal_id']),store.get_goal_item(goal['goal_id'],'item'),lease,{},'production')
         finally:current_lease.reset(token)
     if not local:
+        assert store.claim_batch_resource(goal['goal_id'], 'item', target['image_key'])
         verify()
     q=SimpleNamespace(store=store,goal=goal,case=case,lease=lease,verify=verify,state=state,cp=cp)
     try:yield q
@@ -173,6 +174,11 @@ def test_no_candidate_review_http_has_input_pair_and_no_job_or_mask(clean_review
 def test_completed_sr_enters_review_releases_capacity_and_cannot_complete(quality):
     q=quality;i=q.store.get_goal_item(q.goal['goal_id'],'item')
     assert i['status']=='AWAITING_REVIEW' and i['capacity_reserved']==0
+    key = q.cp['target_image']['image_key']
+    assert not q.store.batch_resource_active(key)
+    later = q.store.create_batch_goal(title='next', request_key='next', content_sha256='next',
+        checkpoint={}, items=[{'item_id':'next', 'ordinal':1, 'name':'next', 'status':'PENDING', 'checkpoint':{}}])
+    assert q.store.claim_batch_resource(later['goal_id'], 'next', key)
     assert review(q)['regions'][0]['decision']=='pending'
     assert not goal_worker.verify_goal(q.state,q.store.get_goal(q.goal['goal_id']))['ok']
     with pytest.raises(ValueError,match='human quality'):

@@ -15,16 +15,26 @@ from typing import Callable, Literal, Optional
 from fastapi import HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from PIL import Image
+from pydantic import BaseModel
 
 from backend.pathguard import PathDeniedError
 from backend.services.preview_jpg import PreviewError
 from backend.services.raster_tone import Display, display_pixels, parse_display, sample_source_stats
 from backend.services.raster_window import (
     MAX_OUTPUT, MAX_TILE_BATCH, RasterReadError, RasterUnavailable, RasterWindow, RasterWindowReader,
-    json_nodata, raster_revision,
+    json_nodata, raster_revision, set_block_cache,
 )
 
 TILE_SIZE = MAX_OUTPUT
+
+
+class TileSettings(BaseModel):
+    workers: Literal[2, 3, 4, 6, 8]
+    pending: Literal[16, 32, 48]
+    cache: Literal[32, 128, 256, 512]
+    gdal: Literal[0, 256, 1024, 2048]
+
+
 STRETCH_VERSION = "source-tone-u16-stratified-v2"
 TILE_RULE = "grid-nearest-area-png-v3"
 TILE_HEADERS = ["ETag", "X-SR-Tile", "X-SR-Raster-Window", "X-SR-Tile-Unavailable", "Retry-After"]
@@ -175,7 +185,11 @@ class ImageTiles:
     def __init__(self, manager, workers=2, max_pending=32, cache_bytes=32 * 1024**2):
         self.manager = manager
         self.reader = RasterWindowReader()
-        self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="sr-tile")
+        # The dispatcher bounds active work. Executor threads start on demand.
+        self.pool = ThreadPoolExecutor(max_workers=max(8, workers), thread_name_prefix="sr-tile")
+        self.default_workers = workers
+        self.gdal_mib = 0
+        self.settings_lock = asyncio.Lock()
         self.statistics = _AuxQueue("sr-tile-stats", 1)
         self.metadata = _AuxQueue("sr-tile-meta", 2)
         self.workers = workers
@@ -576,10 +590,35 @@ class ImageTiles:
             if key not in self.tiles and len(data) <= self.cache_bytes:
                 self.tiles[key] = value
                 self.tile_bytes += len(data)
-                while self.tile_bytes > self.cache_bytes or len(self.tiles) > 512:
-                    _, (removed, _) = self.tiles.popitem(last=False)
-                    self.tile_bytes -= len(removed)
+                self._trim_tiles()
         return value
+
+    def _trim_tiles(self):
+        limit = max(512, self.cache_bytes // 65536)
+        while self.tile_bytes > self.cache_bytes or len(self.tiles) > limit:
+            _, (removed, _) = self.tiles.popitem(last=False)
+            self.tile_bytes -= len(removed)
+
+    def settings(self):
+        return dict(workers=self.workers, pending=self.max_pending, cache=self.cache_bytes // 1024**2,
+                    gdal=self.gdal_mib, defaultWorkers=self.default_workers)
+
+    async def configure(self, options):
+        async with self.settings_lock:
+            if options.gdal != self.gdal_mib:
+                try:
+                    await asyncio.to_thread(set_block_cache, options.gdal)
+                except (RasterUnavailable, RuntimeError, OverflowError) as exc:
+                    raise HTTPException(503, "GDAL 缓存调整失败") from exc
+                self.gdal_mib = options.gdal
+            self.workers = options.workers
+            self.max_pending = options.pending
+            self.max_stats_per_source = min(16, options.pending // 2)
+            with self.lock:
+                self.cache_bytes = options.cache * 1024**2
+                self._trim_tiles()
+            self._schedule()
+            return self.settings()
 
     @contextmanager
     def _asset_raster(self, ident, band):
@@ -745,6 +784,14 @@ class ImageTiles:
 
 
 def add_tile_routes(router, service):
+    @router.get("/tile-settings")
+    async def tile_settings():
+        return JSONResponse(service.settings(), headers={"Cache-Control": "no-store"})
+
+    @router.put("/tile-settings")
+    async def configure_tiles(options: TileSettings):
+        return await service.configure(options)
+
     @router.get("/assets/{ident}/tiles")
     async def info(ident: str, request: Request, band: int = Query(1, ge=1)):
         return await service.serve(request, (ident, "info", band))

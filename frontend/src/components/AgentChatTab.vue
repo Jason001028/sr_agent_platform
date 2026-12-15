@@ -3,10 +3,10 @@ import { imageRef } from '../lib/spatial';
 import ThinkingSlider from "./ThinkingSlider.vue";
 import AgentRepairSettings from './AgentRepairSettings.vue';
 import HoldConfirmButton from './HoldConfirmButton.vue';
-import pauseIcon from '../../icon/pause.svg?url';
+
 import playIcon from '../../icon/play.svg?url';
 import squareIcon from '../../icon/square.svg?url';
-import type AgentRepairPlanCard from './AgentRepairPlanCard.vue';
+
 import { useAgentPlanRevisions } from '../lib/agentPlanRevisions';
 import { isRepairPlanCommentary } from '../lib/repairPlan';
 /**
@@ -23,10 +23,9 @@ import { isRepairPlanCommentary } from '../lib/repairPlan';
  *   + 自动上下文快照（图像名 / 原图 W×H / 显示尺寸 / 拉伸 + 选中 ROI 的确定性统计）。
  *   Agent 只解读/建议，数字一律来自 buildStats，不得编造（见 agentContext.ts 纪律）。
  * - 渲染形状与 /chat 一致（SSE 归并出的 ChatMsg）；工具回合折成单行摘要。用户气泡只显示
- *   原话：CTX_DIVIDER 之后的自动附文默认不进渲染，只有开发者模式在气泡下给一块浅米色
- *   折叠面板（`<details>`，默认收起）—— 排查「Agent 到底看到了什么」时才展开。
+ *   原话：CTX_DIVIDER 之后的自动附文暂时在所有模式下隐藏。
  */
-import { shallowReactive, computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useViewerStore } from '../stores/viewer';
 import { useChatStore } from '../stores/chat.js';
 import type { ChatMsg } from '../stores/chat.js';
@@ -62,6 +61,7 @@ import { ACTIVITY_LINE_LIMIT } from '../lib/activityDisplay';
 import { requestAgentRepair, type BatchAgentHandoff } from '../lib/batchHandoff';
 import { agentRepairSettings } from '../lib/agentRepairSettings';
 
+const trajectoryTarget = ref<HTMLElement | null>(null);
 const viewer = useViewerStore();
 const chat = useChatStore();
 onMounted(() => { void chat.restoreSession(); });
@@ -69,31 +69,15 @@ const toolPresentation = computed(() => projectAgentActivity(chat.messages, chat
 const { hasClosingAnchor, setClosingAnchor, closingTarget } = useRepairClosingTargets(
   () => chat.messages, toolPresentation, () => chat.sending || !!chat.recovery?.running || !!chat.recovery?.checking);
 const { resolvePlan, revisePlan } = useAgentPlanRevisions(() => chat.sessionId);
-const inlinePlanCards = shallowReactive(new Map<string, {
-  index: number; card: InstanceType<typeof AgentRepairPlanCard>;
-}>());
-function registerInlinePlanCard(key: string, index: number, card: InstanceType<typeof AgentRepairPlanCard> | null) {
-  if (!card) {
-    inlinePlanCards.delete(key);
-    return;
-  }
-  const previous = inlinePlanCards.get(key);
-  if (previous?.card !== card || previous.index !== index) inlinePlanCards.set(key, { index, card });
-}
-const controlledTaskCard = computed(() => {
-  if (draft.value.trim() || chat.pendingImages.length) return null;
-  return [...inlinePlanCards.values()].sort((a, b) => b.index - a.index)
-    .find(entry => entry.card.taskControl)?.card ?? null;
-});
 const resumeConversation = computed(() => chat.recovery?.waiting === true);
 const taskControl = computed(() => {
   if (resumeConversation.value) return { icon: 'play' as const, label: '继续查看本轮回复', busy: false };
   if (chat.recovery?.checking || chat.recovery?.running) {
     return { icon: 'square' as const, label: '正在同步本轮回复', busy: true };
   }
-  return controlledTaskCard.value?.taskControl ?? null;
+  return null;
 });
-const taskControlIcons = { pause: pauseIcon, play: playIcon, square: squareIcon };
+const taskControlIcons = { play: playIcon, square: squareIcon };
 
 function onPrimaryAction() {
   if (resumeConversation.value) {
@@ -101,7 +85,6 @@ function onPrimaryAction() {
     return;
   }
   if (taskControl.value) {
-    if (!taskControl.value.busy) void controlledTaskCard.value?.togglePause();
     return;
   }
   void onSend();
@@ -110,22 +93,14 @@ function onPrimaryAction() {
 const scenes = useScenesStore();
 const draft = ref('');
 const draftInput = ref<HTMLTextAreaElement | null>(null);
-/** 交接后的输入区解锁：清单场景通常没有已加载的活动影像，只靠 `enabled` 会让底部
- *  一直罩着「未打开影像」的锁定遮罩。解锁跟着交接走，直到显式新建/切换/删除会话
- *  —— 已发出的消息本身就是上下文，追问不该因为没图又被锁回去。 */
-const batchContext = ref(false);
-/** 「已携带批次上下文」提示行只在交接尚未发出时显示；发送后提示收掉，解锁保留。 */
 const batchHint = ref(false);
-const composerEnabled = computed(() => enabled.value || batchContext.value);
 function clearBatchContext(): void {
-  batchContext.value = false;
   batchHint.value = false;
 }
 function receiveBatch(event: Event) {
   const detail = (event as CustomEvent<BatchAgentHandoff>).detail;
   const text = detail?.text;
   if (!text) return;
-  batchContext.value = true;
   if (detail.autoSend && detail.repairSettings) {
     void sendAgentRepair(detail);
     return;
@@ -177,14 +152,8 @@ function onDraftEnter(event: KeyboardEvent) {
 /** 无会话时首问会自动建会话 —— 输入框始终可输入；placeholder 提示差异。 */
 const placeholder = computed(() =>
   chat.sessionId
-    ? '询问当前区域…'
-    : '输入问题即自动新建会话并附上下文…');
-const reason = computed(() => {
-  const r = rec.value;
-  if (!r) return '当前未打开影像。请打开本地文件、上传影像或服务器影像，也可从修复清单携带批次上下文。';
-  return '当前影像尚未加载完成，准备就绪后即可使用 Agent。';
-});
-
+    ? '输入问题…'
+    : '输入问题即自动新建会话…');
 /** 当前查看器确定性上下文快照（禁用时 null；每次发送重新取，保证数字最新）。 */
 const snap = computed<ViewerContextSnap | null>(() => {
   const r = rec.value;
@@ -298,6 +267,7 @@ watch(() => chat.sessionId, () => {
 function userText(content: string): string {
   return splitAgentPayload(content).question;
 }
+const showViewerContext = false;
 /** 自动附文（CTX_DIVIDER 之后）；历史 /chat 消息没有分隔线 → 空串，不给开发者面板。 */
 function ctxNote(content: string): string {
   return splitAgentPayload(content).note;
@@ -343,15 +313,14 @@ async function sendAgentRepair(handoff: BatchAgentHandoff): Promise<void> {
 
 /** 有截图时可以不写字：上下文快照照样附上（Agent 仍能引用 W×H / 拉伸）。 */
 function canSend(): boolean {
-  return composerEnabled.value && (snap.value !== null || batchContext.value) && !chat.sending && !creating.value
+  return !chat.sending && !creating.value
     && !chat.recovery?.waiting && !chat.recovery?.checking && !chat.recovery?.running
     && (Boolean(draft.value.trim()) || chat.pendingImages.length > 0);
 }
 
 async function onSend(): Promise<void> {
-  let text = draft.value.trim();
-  const s = snap.value;
-  if (!canSend() || (!s && !batchContext.value)) return;
+  const text = draft.value.trim();
+  if (!canSend()) return;
   if (!chat.sessionId) {
     // 首问自动建会话（与 /chat 同一 store；newSession 失败会在 error 区显示）
     creating.value = true;
@@ -364,20 +333,22 @@ async function onSend(): Promise<void> {
   }
   // Opening a session may await the network; recheck access after image changes.
   if (!canSend()) return;
+  let regionNote = '';
   const region=viewer.questionRegion;
   if(region) {
     const source=viewer.recs.find(r=>r.id===region.recId);
     if(!source || imageRef(source)?.image_key!==region.key || source.id!==viewer.activeRec?.id) { chat.error='区域来源影像已变化，请返回原影像后重试。'; return; }
     const shot=await viewer.captureForChat(region.recId,region.bounds);
     if(!shot || !chat.addPendingImage(shot)) { chat.error='无法添加区域截图，请重试。'; return; }
-    text += '\nUser source ROI (not AI detection): '+JSON.stringify(region)+'; attachment is a display preview crop, not raw DN.';
+    regionNote = 'User source ROI (not AI detection): '+JSON.stringify(region)+'; attachment is a display preview crop, not raw DN.';
     viewer.questionRegion=null;
   }
   draft.value = '';
   const latest = snap.value;
   // 提示行收起，但输入区保持解锁：本会话已经有交接上下文，追问不再依赖当前影像。
   batchHint.value = false;
-  void chat.send(latest ? agentPayload(text, buildContextNote(latest)) : text);
+  const note = [latest && enabled.value ? buildContextNote(latest) : '', regionNote].filter(Boolean).join('\n');
+  void chat.send(note ? agentPayload(text, note) : text);
 }
 
 async function analyzeCurrent() {
@@ -489,8 +460,7 @@ watch(scrollEl, (el, _, cleanup) => {
                    模式下方折叠块里给；历史 /chat 消息没有分隔线，整条都是原话。 -->
               <UserMessageText v-if="userText(m.content)" class="uq" :text="userText(m.content)" />
             </div>
-            <!-- 开发者模式才渲染自动附文：浅米色块，默认收起；普通模式完全不上屏。 -->
-            <details v-if="developerMode && ctxNote(m.content)" class="ctx-dev">
+            <details v-if="showViewerContext && developerMode && ctxNote(m.content)" class="ctx-dev">
               <summary>开发者模式 · 查看器附文</summary>
               <pre class="ctx-body">{{ ctxNote(m.content) }}</pre>
             </details>
@@ -520,12 +490,13 @@ watch(scrollEl, (el, _, cleanup) => {
           </template>
 
           <AgentToolPresentation :projection="toolPresentation" :index="i" :session-key="chat.sessionId"
-            :closing-target="closingTarget(i)"
-            :developer-mode="developerMode" :resolve-plan="resolvePlan" :plan-card-ref="registerInlinePlanCard"
+            :trajectory-target="trajectoryTarget" :closing-target="closingTarget(i)"
+            :developer-mode="developerMode" :resolve-plan="resolvePlan"
             @open-scene="openSearchScene" @plan-revised="revisePlan" @tool-calls-updated="followActivity" />
           <div v-if="hasClosingAnchor(i)" :ref="el => setClosingAnchor(i, el)" class="repair-closing-anchor" />
         </div>
 
+        <div ref="trajectoryTarget" />
         <GoalClarifications :session-id="chat.sessionId" @updated="!chat.sending && chat.sessionId && chat.loadHistory(chat.sessionId)" />
         <div v-if="chat.sending && !liveMsg && !chat.recovery && !chat.activity.pending?.length" class="at-thinking">
           <ThinkingIndicator :label="chat.activity.label" show-elapsed />
@@ -533,14 +504,14 @@ watch(scrollEl, (el, _, cleanup) => {
       </div>
 
       <button v-if="hasNewActivity" type="button" class="chat-new-activity" @click="scrollBottom">有新活动 ↓</button>
-      <div class="at-foot" :class="{ locked: !taskControl && !composerEnabled && !hasRepairList }">
-        <div :inert="!composerEnabled">
+      <div class="at-foot">
+        <div>
         <p v-if="batchHint" class="at-desc">已携带批次上下文，可补充问题后发送。</p>
 
         <div v-if="viewer.questionRegion" class="roi-reference"><button @click="viewer.activeRec?.id===viewer.questionRegion.recId && viewer.focusSourceBounds(viewer.activeSide,viewer.questionRegion.bounds)">{{ viewer.questionRegion.name }} · 源影像区域 {{ viewer.questionRegion.bounds.join(', ') }}</button><button @click="viewer.questionRegion=null">移除</button><small>手动发送消息时附上区域预览截图。</small></div>
         <ChatAttachTray :items="chat.pendingImages" @remove="chat.removePendingImage" />
         </div>
-        <div class="at-composer" :class="{ 'with-prompts': hasRecommendations }" :inert="!taskControl && !composerEnabled && !hasRepairList">
+        <div class="at-composer" :class="{ 'with-prompts': hasRecommendations }">
           <Transition name="at-prompts">
             <div v-if="hasRecommendations" class="at-prompts" :class="{ editing: draft.trim() }" role="group" aria-label="推荐处理">
               <span class="at-prompts-label" aria-hidden="true">推荐处理</span>
@@ -554,7 +525,7 @@ watch(scrollEl, (el, _, cleanup) => {
             </div>
           </Transition>
           <div class="at-inputbar">
-            <ThinkingSlider v-model="chat.thinkingProfile" :status="chat.thinkingStatus" :disabled="!enabled" />
+            <ThinkingSlider v-model="chat.thinkingProfile" :status="chat.thinkingStatus" :disabled="chat.sending" />
             <button type="button" class="at-shot" data-e2e="chat-shot-open"
                     aria-label="添加截图" title="添加截图（截取当前视野）"
                     :disabled="!enabled || chat.sending || creating"
@@ -565,7 +536,7 @@ watch(scrollEl, (el, _, cleanup) => {
               <div v-if="draft" class="at-draft-preview" aria-hidden="true"><span>{{ draft + '\u200b' }}</span></div>
               <textarea ref="draftInput" v-model="draft" class="at-input" rows="1" aria-label="聊天输入"
                         :placeholder="imagePrompts.length ? '询问影像或当前区域…' : placeholder"
-                        :disabled="!composerEnabled || chat.sending || creating"
+                        :disabled="chat.sending || creating"
                         @keydown.enter="onDraftEnter" />
             </div>
             <button type="button" class="cbtn" :class="{ 'task-primary': !!taskControl }"
@@ -577,10 +548,6 @@ watch(scrollEl, (el, _, cleanup) => {
               <template v-else>{{ chat.sending || creating ? '…' : '发送' }}</template>
             </button>
           </div>
-        </div>
-        <div v-if="!taskControl && !composerEnabled && !hasRepairList" class="at-input-lock" role="status" aria-live="polite">
-          <p class="at-desc">Agent 支持本地、上传及服务器影像</p>
-          <p class="at-reason">{{ reason }}</p>
         </div>
       </div>
     <ChatImagePicker v-if="pickerOpen" @close="pickerOpen = false" />

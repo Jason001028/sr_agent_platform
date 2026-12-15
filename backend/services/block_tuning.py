@@ -1,6 +1,7 @@
 """PAN-only radiometric matching across a rectangular selection."""
 import time
 import warnings
+from functools import partial
 
 import numpy as np
 
@@ -77,13 +78,15 @@ def profile(out, inside):
                 noise=noise, offset=pos, strength=strength, rows=near)
 
 
-def strips(data, meta):
+def strips(data, meta, *, main_count=None):
     x, y, w, h = meta['region']
     x -= meta['box'][0]
     y -= meta['box'][1]
     for vertical in (w < h, w >= h):
         a, i, j, length, depth = (data.T, y, x, h, w) if vertical else (data, x, y, w, h)
         count = max(2, round(length / 72))
+        if main_count and vertical == (w < h):
+            count = main_count
         # The short ends of a strip are auxiliary checks, not extra training data.
         bounds = np.linspace(i+2, i+length-2, count+1, dtype=int)
         for index, (l, r) in enumerate(zip(bounds, bounds[1:])):
@@ -91,9 +94,9 @@ def strips(data, meta):
             yield vertical, index, band[j:j+depth], (band[:j][::-1][:96], band[j+depth:][:96])
 
 
-def analyze(data, meta, checkpoint):
+def analyze(data, meta, checkpoint, split=strips):
     segments = []
-    for vertical, index, core, sides in strips(data, meta):
+    for vertical, index, core, sides in split(data, meta):
         checkpoint()
         if min(core.shape) < 5:
             continue
@@ -138,18 +141,31 @@ def _suggest(sample, current, smart=False, neighbors=(), checkpoint=lambda: None
                     sample_pixels=int(selected.sum()), windows=len(segments), quality=stats,
                     optimize_ms=round((time.perf_counter()-start)*1000, 2))
 
-    if not meta.get('rectangle') or min(meta['region'][2:]) < 12:
-        return finish(INSUFFICIENT)
+    if not meta.get('rectangle'):
+        return finish('一键调参需要完整矩形，请用矩形工具重新框选。')
+    w, h = meta['region'][2:]
+    if min(w, h) < 12:
+        return finish('一键调参要求矩形宽和高均至少为 12 像素。')
     valid = exclude_neighbors(flags, meta, neighbors)
     data = np.where(valid, pixels, np.nan)
     edge_flags = flags.copy()
     edge_flags[~valid] = 0
+    split = strips
+    original_checks = []
+    n = max(2, round(max(w, h)/72))
     with warnings.catch_warnings():
         warnings.filterwarnings('ignore', message='All-NaN slice encountered')
         segments = analyze(data, meta, checkpoint)
-    w, h = meta['region'][2:]
-    main = [s for s in segments if s['vertical'] == (w < h)]
-    n = max(2, round(max(w, h)/72))
+        main = [s for s in segments if s['vertical'] == (w < h)]
+        # Pool nearby samples once for localized gaps. Still require both
+        # faces on every strip and use the same partition through validation.
+        if n >= 3 and 0 < n - len(main) <= max(1, n // 4):
+            stats['initial_coverage'] = len(main)/n
+            original_checks = main
+            n = (n + 1) // 2
+            split = partial(strips, main_count=n)
+            segments = analyze(data, meta, checkpoint, split)
+            main = [s for s in segments if s['vertical'] == (w < h)]
     stats['coverage'] = len(main)/n
     if len(main) != n:
         return finish(INSUFFICIENT)
@@ -161,7 +177,7 @@ def _suggest(sample, current, smart=False, neighbors=(), checkpoint=lambda: None
     rough = np.median([f['fit'] for s in train for f in s['faces']])
     noise = max(1., rough, np.median(virtual) if virtual else 0.)
     tol = max(2., 2.4*noise)
-    for s in segments:
+    for s in segments + original_checks:
         # A periodic step on only one face biases the intercept. Prefer a stable
         # surround when the two faces disagree, never a scale-dependent hump.
         gap = abs(s['faces'][0]['jump']-s['faces'][1]['jump'])
@@ -183,7 +199,7 @@ def _suggest(sample, current, smart=False, neighbors=(), checkpoint=lambda: None
     if not active:
         b = 0.
     # Check both faces, including short ends and segments excluded from fitting.
-    for s in segments:
+    for s in segments + original_checks:
         if s['vertical'] == (w < h) and abs(s['faces'][0]['jump']-s['faces'][1]['jump']) > max(7*tol, .6*abs(b)):
             return finish(MIXED)
         if abs(s['target']-b) > max(3*tol, .45*abs(b)):
@@ -220,7 +236,7 @@ def _suggest(sample, current, smart=False, neighbors=(), checkpoint=lambda: None
     if not sequential:
         gain, high = np.median((outside[train_ids]+.1)/(original[train_ids]+.1),axis=0)[:2]
         seed = tuple(map(int,np.clip(np.rint([100*(gain-1),75*(high/gain-1)]),-100,100)))
-        pairs,validate = optimize(data,meta,strips,seed,checkpoint,stats,fine,legacy)
+        pairs,validate = optimize(data,meta,split,seed,checkpoint,stats,fine,legacy)
         stats['search_ms'] = round((time.perf_counter()-start)*1000-stats['sample_ms'],2)
     del data
 
@@ -240,7 +256,7 @@ def _suggest(sample, current, smart=False, neighbors=(), checkpoint=lambda: None
         # Ends are safety checks only. Their samples overlap the long-axis
         # segments, so they must not contribute to the validation score.
         indexed = {(s['vertical'], s['index']): s for s in segments}
-        for vertical, idx, core, _ in strips(y, meta):
+        for vertical, idx, core, _ in split(y, meta):
             checkpoint()
             s = indexed.get((vertical, idx))
             if s is None:

@@ -123,11 +123,28 @@ def decode_gray_png(data: str) -> tuple[np.ndarray, np.ndarray]:
     return gray, valid
 
 
-def load_gray_image(path: Union[str, Path]) -> tuple[np.ndarray, np.ndarray]:
+def load_gray_image(path: Union[str, Path], *, shape=None) -> tuple[np.ndarray, np.ndarray]:
     """服务端文件（预览 JPG / 普通图片）→ 灰度与有效掩码。"""
     try:
         with Image.open(path) as im:
             im.load()
+            if im.format == "JPEG" and shape and im.size != shape[::-1]:
+                # JPEG has no invalid pixels. Sample the same pixel centers as
+                # _resize_pair, keeping only a band of normalized floats live.
+                h, w = shape
+                xs = (np.arange(w) + 0.5) * (im.width / w) - 0.5
+                ys = (np.arange(h) + 0.5) * (im.height / h) - 0.5
+                gray = np.empty(shape, dtype=np.float32)
+                for start in range(0, h, 64):
+                    band_y = ys[start:start + 64]
+                    top = max(0, int(np.floor(band_y[0])))
+                    bottom = min(im.height, int(np.floor(band_y[-1])) + 2)
+                    band = im.crop((0, top, im.width, bottom)).convert("L")
+                    pixels = np.asarray(band, dtype=np.float32) / 255.0
+                    coords = np.meshgrid(band_y - top, xs, indexing="ij")
+                    gray[start:start + 64] = map_coordinates(
+                        pixels, coords, order=1, mode="nearest")
+                return gray, np.ones(shape, dtype=bool)
             if im.mode in ("RGBA", "LA"):
                 arr = np.asarray(im.convert("RGBA"))
                 gray = arr[..., 0].astype(np.float32) / 255.0
@@ -137,7 +154,7 @@ def load_gray_image(path: Union[str, Path]) -> tuple[np.ndarray, np.ndarray]:
                 valid = np.ones(gray.shape, dtype=bool)
     except Exception as e:  # noqa: BLE001
         raise DiffError(f"无法读取影像：{Path(path).name}（{e}）") from e
-    return gray, valid
+    return _resize_pair(shape, gray, valid) if shape else (gray, valid)
 
 
 def resolve_max_edge(raw) -> int:
@@ -574,6 +591,7 @@ def analyze_arrays(
     tone_grid: Optional[tuple[np.ndarray, np.ndarray]] = None,
     cancel_check=None,
     geometry_budget=None,
+    geometry_selector=None,
     auto_mask_evidence_sink=None,
     smart_options: Optional[dict] = None,
     reference_side: Optional[str] = None,
@@ -954,16 +972,39 @@ def analyze_arrays(
                         best = min(ranks[region.label], tone_ranks[region.label])
                         priority[region.label] = (best > 5, best if best <= 5 else rank, rank)
                 geometry_regions = sorted(geometry_regions, key=lambda r: ranks[r.label])
-            auto = build_auto_mask(labels, geometry_regions, margin=auto_mask_margin, limit=limit,
-                                   policy=auto_mask_geometry_policy, cancel_check=cancel_check,
-                                   budget=geometry_budget if priority else None, priority=priority)
-            if tone_inputs is not None:
-                omitted = len(kept) - auto['processed_regions']
-                auto.update(total_regions=len(kept), unprocessed_regions=omitted, truncated=omitted > 0)
-                for polygon in auto['polygons']:
-                    seeds = polygon.get('analysis_member_seeds') or polygon.get('analysis_seeds') or [polygon['analysis_seed']]
-                    members = [int(labels[y, x]) for x, y in seeds]
-                    polygon['region_ranks'] = [{'raw': ranks[label], 'weighted': tone_ranks[label]} for label in members]
+
+            # Pair regions only once per analysis, even when a rejected leader
+            # is replaced in a later round.
+            group_cache = [] if geometry_selector is not None else None
+
+            def fit(selected=None):
+                auto = build_auto_mask(labels, geometry_regions, margin=auto_mask_margin, limit=limit,
+                                       policy=auto_mask_geometry_policy, cancel_check=cancel_check,
+                                       budget=geometry_budget if priority else None, priority=priority,
+                                       selected_labels=selected, group_cache=group_cache)
+                if tone_inputs is not None:
+                    required = len(kept) if selected is None else len(selected)
+                    omitted = required - auto['processed_regions']
+                    auto.update(total_regions=required, unprocessed_regions=omitted, truncated=omitted > 0)
+                    if selected is not None:
+                        auto["selected_raw_ranks"] = sorted(ranks[label] for label in selected)
+                        auto["strategy_skipped"] = len(kept) - required
+                    for polygon in auto['polygons']:
+                        seeds = polygon.get('analysis_member_seeds') or polygon.get('analysis_seeds') or [polygon['analysis_seed']]
+                        members = [int(labels[y, x]) for x, y in seeds]
+                        polygon['region_ranks'] = [{'raw': ranks[label], 'weighted': tone_ranks[label]} for label in members]
+                return auto
+
+            if geometry_selector is not None:
+                # Reuse this SSIM pass, label grid and both global rankings.
+                window = {r.label for r in geometry_regions}
+                order = [ranks[r.label] for r in primary if r.label in window]
+                by_rank = {ranks[r.label]: r.label for r in geometry_regions}
+                def fit_ranks(requested):
+                    return fit({by_rank[rank] for rank in requested})
+                auto = geometry_selector(result, order, fit_ranks, labels)
+            else:
+                auto = fit()
             result['autoMask'] = auto
             if auto_mask_evidence_sink is not None:
                 auto_mask_evidence_sink((labels, diff, kept))

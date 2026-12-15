@@ -32,11 +32,28 @@ DESC = "模糊 问题类型:模糊 影像类型:pan 行列号:12,34"
 
 
 class BatchWorkerTest(unittest.TestCase):
+    def test_preview_preparation_and_detection_have_separate_limits(self):
+        timing = dict(started_at=10, finished_at=180, preview=(100, None))
+        record = {"timing": timing}
+        cfg = {"detection_timeout_sec": 120}
+        self.assertIsNone(batch_worker._io_timeout(record, cfg))
+        timing["finished_at"] = 231
+        self.assertEqual(batch_worker._io_timeout(record, cfg), "running")
+        timing.update(finished_at=None, preview=(60, 90))
+        with mock.patch.object(batch_worker.time, "monotonic", return_value=151):
+            self.assertEqual(batch_worker._io_timeout(record, cfg), "preview")
+        timing.update(finished_at=160, preview=(130, None))
+        self.assertEqual(batch_worker._io_timeout(record, cfg), "preview")
+
     def test_production_detection_default_and_explicit_timeout_keep_distinct_budgets(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             cfg = batch_worker.batch_config({"mode": "production"})
             self.assertEqual(cfg["detection_timeout_sec"], 120.0)
             self.assertEqual(cfg["submit_prepare_timeout_sec"], 30.0)
+        with mock.patch.dict(os.environ, {"SR_BATCH_IO_TIMEOUT_SEC": "10"}, clear=True):
+            cfg = batch_worker.batch_config({"mode": "production"})
+            self.assertEqual(cfg["detection_timeout_sec"], 120.0)
+            self.assertEqual(cfg["submit_prepare_timeout_sec"], 10.0)
         with mock.patch.dict(os.environ, {"SR_BATCH_IO_TIMEOUT_SEC": "45",
                                           "SR_BATCH_DETECTION_TIMEOUT_SEC": "90"}, clear=True):
             cfg = batch_worker.batch_config({"mode": "production"})
@@ -326,6 +343,22 @@ class BatchWorkerTest(unittest.TestCase):
         checkpoint = self.items(gid)[0]["checkpoint"]
         self.assertTrue(checkpoint["detection"]["requires_geometry_review"])
         self.assertFalse(checkpoint["review_required"])
+
+    def test_waiting_mask_does_not_hold_preparation_slot(self):
+        goal, _ = self.make_goal(count=2)
+        gid = goal["goal_id"]
+        first = self.items(gid)[0]
+        db = self.store._db()
+        db.execute("UPDATE agent_goal_steps SET checkpoint=? WHERE step_id=?",
+                   (json.dumps({**first["checkpoint"], "review_required": True}), first["step_id"]))
+        db.commit()
+        self.run_until(lambda: [i["status"] for i in self.items(gid)] == ["MASK_READY", "SUCCEEDED"])
+        self.assertEqual(self._submitted_count(), 1)
+        self.assertEqual(self.store.get_goal(gid)["phase"], "waiting_review")
+        self.assertFalse(self.store.list_goals(kinds=("batch",), runnable_at=time.time()))
+        ready = self.items(gid)[0]
+        self.store.review_batch_item(gid, ready["item_id"], ready["version"], "exclude")
+        self.run_until(lambda: self.store.get_goal(gid)["status"] == "COMPLETED")
 
     def test_manual_mask_review_gates_submission_and_survives_reload(self):
         goal, _ = self.make_goal(count=1)

@@ -91,6 +91,15 @@ it('associates repeated names and concurrent outcomes by ID, not name or order',
   expect(projectAgentActivity(rows,false).steps[2].state).toBe('interrupted');
 });
 
+it('shows each observed quality stage before the job completes', () => {
+  const stages = ['qc1_started', 'auto_repair_started', 'qc2_started'];
+  const events = stages.map((stage, seq) => ({ seq, goal_id: 'g', created_at: 0,
+    event_type: 'repair_quality_stage', payload: { stage, item_id: 'i', job_id: 42 } }));
+  expect(projectRepairToolCalls(events, false, new Map()).map(step => step.label)).toEqual([
+    '开始首检 · Job 42', '开始微调超分结果 · Job 42', '开始微调后复检 · Job 42',
+  ]);
+});
+
 it('shows a verified SR result and a separate unresolved automatic recheck', () => {
   const event = { goal_id: 'g', created_at: 0 };
   const steps = projectRepairToolCalls([

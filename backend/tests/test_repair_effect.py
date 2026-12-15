@@ -122,6 +122,20 @@ def test_blur_and_ringing_are_separate_risks(tmp_path):
         assert region['conclusion'] == 'regressed'
 
 
+@pytest.mark.parametrize('delta,flagged', [(.35, False), (.5, True)])
+def test_blur_threshold_requires_visible_widening(delta, flagged):
+    from SR_code.variants.repair_effect_metrics import _interpret
+
+    result = _interpret({
+        'valid_pixels': 1024, 'matched_edges': 12,
+        'metrics': {
+            'edge_width_px': {'before': 1., 'after': 1. + delta, 'delta': delta},
+            'edge_halo_fraction': {'before': 0., 'after': 0., 'delta': 0.},
+        },
+    })
+    assert ('blur_regression' in result['findings']) is flagged
+
+
 def test_irregular_mask_seam_remains_diagnostic_only(tmp_path):
     scene = np.tile(np.r_[np.full(32, 1000), np.full(32, 1400)], (64, 1))
     mask = np.zeros(scene.shape, dtype=np.uint8)

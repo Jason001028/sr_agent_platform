@@ -46,6 +46,7 @@ const { hasClosingAnchor, setClosingAnchor, closingTarget } = useRepairClosingTa
   () => chat.messages, toolPresentation, () => chat.sending || !!chat.recovery?.running || !!chat.recovery?.checking);
 const { resolvePlan, revisePlan } = useAgentPlanRevisions(() => chat.sessionId);
 const viewer = useViewerStore();
+const trajectoryTarget = ref<HTMLElement | null>(null);
 const developerMode = ref(false);
 onMounted(() => { developerMode.value = isDeveloperMode(); });
 watch(() => viewer.settingsOpen, (open) => {
@@ -329,12 +330,13 @@ onMounted(() => {
           </template>
 
           <AgentToolPresentation :projection="toolPresentation" :index="i" :session-key="chat.sessionId"
-            :closing-target="closingTarget(i)"
+            :trajectory-target="trajectoryTarget" :closing-target="closingTarget(i)"
             :developer-mode="developerMode" :resolve-plan="resolvePlan"
             @open-scene="openSearchScene" @plan-revised="revisePlan" @tool-calls-updated="followActivity" />
           <div v-if="hasClosingAnchor(i)" :ref="el => setClosingAnchor(i, el)" class="repair-closing-anchor" />
         </div>
 
+        <div ref="trajectoryTarget" />
         <GoalClarifications :session-id="chat.sessionId" @updated="!chat.sending && chat.sessionId && chat.loadHistory(chat.sessionId)" />
         <div v-if="chat.sending && !liveMsg && !chat.recovery && !chat.activity.pending?.length" class="cp-thinking">
           <ThinkingIndicator :label="chat.activity.label" show-elapsed />

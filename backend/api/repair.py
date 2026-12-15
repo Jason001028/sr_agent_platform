@@ -146,6 +146,54 @@ def _map_error(exc: Exception):
     raise exc
 
 
+@router.post("/scene-blockers")
+async def scene_blockers(request: Request):
+    """Resolve live owners for the chat UI within its listed conversations."""
+    from backend.api import paths
+    from backend.pathguard import PathDeniedError
+    from backend.services.gf_repair_context import _ITEM_ACTIVE, _TERMINAL
+    from backend.services.goal_runtime import TERMINAL
+    from backend.services.spatial_identity import resource_identity
+
+    body = await _body(request)
+    scene_id = body.get("scene_id")
+    if not isinstance(scene_id, str) or not scene_id:
+        raise HTTPException(400, "scene_id is required")
+    store = _store(request)
+
+    def resolve():
+        pan = paths.scene_id_to_abs(scene_id, paths.scenes_root())
+        owners = []
+        owner = store.batch_resource_owner(resource_identity(pan)['image_key'])
+        if not owner and body.get('goal_id') and isinstance(body['goal_id'], str):
+            goal = store.get_goal(body['goal_id'])
+            if goal and goal['status'] not in TERMINAL and any(
+                    item['goal_id'] == goal['goal_id'] and item['status'] in (_ITEM_ACTIVE | {'AWAITING_REVIEW', 'BLOCKED'})
+                    for item in store.list_scene_repair_items(pan.parent, session_id=goal['session_id'])):
+                owner = {key: goal[key] for key in ('goal_id', 'session_id', 'status', 'title')}
+                owner['plan_id'] = goal['checkpoint'].get('repair_plan_id')
+        if owner and owner['session_id']:
+            owners.append(owner)
+        for task in store.list_sr_tasks_for_scene(pan.parent):
+            if (str(task['status']).upper() not in _TERMINAL and
+                    task['session_id'] and not task['params'].get('_batch_demo_executor')
+                    and all(row['session_id'] != task['session_id'] for row in owners)):
+                owners.append({'session_id': task['session_id'], 'status': task['status'],
+                               'title': 'SR 作业', 'goal_id': None})
+        visible = []
+        for row in owners:
+            session = store.get_session(row['session_id'])
+            if session:
+                row['session_title'] = (session['metadata'] or {}).get('title')
+                visible.append(row)
+        return visible
+
+    try:
+        return await run_in_threadpool(resolve)
+    except (OSError, ValueError, PathDeniedError) as exc:
+        raise HTTPException(404, "场景不可用") from exc
+
+
 @router.post("/prepare")
 async def prepare(request: Request):
     body = await _body(request)

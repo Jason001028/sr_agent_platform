@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { points, type LiveScore } from '../lib/liveScore';
-const props = defineProps<{ score?: LiveScore; pending: boolean; located: boolean; unavailable?: string }>();
+const props = defineProps<{ score?: LiveScore; pending: boolean; located: boolean; smooth?: boolean; unavailable?: string }>();
 const expanded = defineModel<boolean>('expanded', { required: true });
-defineEmits<{ locate: [] }>();
+defineEmits<{ locate: []; smooth: [] }>();
 const current = computed(() => props.pending || props.unavailable ? undefined : props.score);
 const weakest = computed(() => current.value?.items.filter(i => i.after).sort((a, b) => a.after!.score - b.after!.score)[0]);
 const tips = ['检查整体亮度', '检查接缝与过冲', '检查局部反差', '检查波纹和轮廓', '检查细线和锐化', '检查颗粒与平滑程度'];
@@ -11,7 +11,7 @@ const feedback = computed(() => {
   const s = current.value;
   if (!s) return props.unavailable || (props.pending ? '正在复算最终候选' : '暂未计算');
   const item = weakest.value;
-  if (s.warnings.length) return '待复核 · ' + [s.risk?.text, ...s.warnings.slice(s.risk ? 1 : 0)].filter(Boolean).join(' · ');
+  if (s.warnings.length) return '待复核 · ' + [s.reason, s.risk?.text, ...s.warnings.slice(s.risk ? 1 : 0)].filter(Boolean).join(' · ');
   if (s.reason) return '参考不足 · ' + s.reason;
   if (!item?.after) return '';
   if (item.after.error <= item.tau) return '亮度偏差 ' + s.items[0].after!.error.toFixed(1) + ' DN · 边界偏差 ' + s.items[1].after!.error.toFixed(1) + ' DN';
@@ -48,6 +48,7 @@ onBeforeUnmount(() => cancelAnimationFrame(frame));
       <div class="headline">
         <strong title="试验评分 · 仅比较同源 PAN 局部统计，现场阈值待校准，不能替代人工复核">局部一致性评分</strong>
         <template v-if="current?.before!=null && current.after!=null">
+          <span v-if="current.partial">部分评分 · {{current.sides.join('')}} · 有效权重 {{current.support}}%</span>
           <span>修复前 {{current.before}} 分</span>
           <b :class="{loss:visible!=null&&visible<current.before}">{{points(current.before,visible??current.after)}}</b>
         </template>
@@ -59,11 +60,12 @@ onBeforeUnmount(() => cancelAnimationFrame(frame));
     <div class="message" :class="{loss:current?.warnings.length}">
       <span>{{feedback}}</span>
       <button v-if="current?.risk" class="locate" :title="current.risk.location" @click="$emit('locate')">{{located?'取消定位':'定位'}}</button>
+      <button v-if="smooth && current?.risk" class="locate" @click="$emit('smooth')">平滑修复</button>
     </div>
     <div v-if="expanded" class="score-details">
       <div v-for="i in score?.items" :key="i.name" class="item" :title="current?hint(i):''">
         <div>{{i.name}}<span class="track"><i v-if="current&&i.after" :style="{width:i.after.score+'%'}"/></span><strong>{{current&&i.after?Math.round(i.after.score):'—'}}</strong></div>
-        <div><span>权重 {{i.weight}}%</span>
+        <div><span>权重 {{+i.weight.toFixed(1)}}%</span>
           <span v-if="current&&i.before&&i.after" :class="{loss:Math.round(i.after.score)<Math.round(i.before.score)}">
             {{Math.round(i.after.score)<Math.round(i.before.score)?'变差 ':''}}{{points(i.before.score,i.after.score)}}
           </span>

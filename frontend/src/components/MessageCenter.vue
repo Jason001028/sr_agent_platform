@@ -124,6 +124,23 @@ function clear(id: string) {
       >收起</button>
     </div>
 
+    <div v-if="viewer.activeBlocks?.length" class="staged">
+      <button class="stage-apply" :disabled="viewer.fineTunePublication.busy || viewer.drawMode"
+        @click="viewer.applyStagedBlocks()">{{ viewer.fineTunePublication.busy ? '处理中…' : '应用全部暂存（' + viewer.activeBlocks.length + '）' }}</button>
+      <small>仅当前版本 · 刷新页面后清空</small>
+      <div v-if="viewer.fineTunePublication.error" role="alert">{{ viewer.fineTunePublication.error }}</div>
+      <div class="stage-list">
+        <div v-for="item in viewer.activeBlocks" :key="item.region.join()" class="stage-card">
+          <button :disabled="viewer.fineTunePublication.busy || viewer.drawMode" title="定位并继续微调"
+            @click="viewer.requestedBlock = item">
+            <strong>压缩块 · {{ item.region.slice(0,2).join(', ') }}</strong>
+            <small>亮度 {{ item.params.brightness }} · 锐度 {{ item.params.sharpness }} · 对比度 {{ item.params.contrast }}</small>
+          </button>
+          <button :disabled="viewer.fineTunePublication.busy" aria-label="移除暂存"
+            @click="viewer.stagedBlocks = viewer.stagedBlocks.filter(row => row !== item)">×</button>
+        </div>
+      </div>
+    </div>
     <div
       v-if="store.messages.length"
       class="mc-stack"
@@ -203,6 +220,15 @@ function clear(id: string) {
 </template>
 
 <style scoped>
+.staged { margin: 8px 0; font-size: 12px; }
+.staged small { display: block; margin: 4px 0; font-size: 11px; opacity: .8; }
+.stage-list { max-height: 220px; overflow: auto; }
+.stage-card { display: flex; margin-top: 5px; border: 1px solid var(--tb-border); border-radius: 8px; }
+.staged button { padding: 7px; border: 0; border-radius: 7px; cursor: pointer; color: inherit; background: transparent; font: inherit; }
+.stage-card button:first-child { flex: 1; text-align: left; }
+.stage-card button:hover { background: var(--tb-hover); }
+.staged button:disabled { opacity: .5; cursor: default; }
+.staged .stage-apply { width: 100%; background: var(--tb-primary); color: var(--tb-primary-fg); }
 .mc { min-inline-size: 0; outline: none; }
 .mc-head { display: flex; align-items: center; gap: 8px; min-height: 26px; }
 .mc-icon {

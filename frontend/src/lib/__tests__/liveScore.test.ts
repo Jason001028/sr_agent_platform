@@ -28,7 +28,23 @@ function sample(mode = '', shift = 0) {
   const corrected = raw.map((v, i) => v - (flags[i] === 7 ? 95 : 0));
   return { evaluate, corrected, raw, flags, clean, meta };
 }
-describe('LC-1.0', () => {
+describe('LC-1.2', () => {
+  it.each([[1, 95], [2, 95], [2, -95], [3, 95]])('checks a %i px missed band with %i DN offset', (width, delta) => {
+    const { raw, flags, meta, corrected } = sample();
+    for (let y = 32 - width; y < 128 + width; y++) for (let x = 32 - width; x < 608 + width; x++) {
+      const i = y * W + x;
+      if (flags[i] === 1) corrected[i] = raw[i] += delta;
+      else raw[i] = corrected[i] + delta;
+    }
+    const s = evaluator(raw, flags, meta, [])(corrected, p).rating;
+    if (width > 2) {
+      expect(s.after).toBeNull();
+      return;
+    }
+    expect(s.after).toBeGreaterThan(s.before!);
+    expect(s.warnings.join()).toContain('外侧窄带');
+    expect(s.risk?.text).toContain(width + ' px');
+  });
   it('freezes reference, independent of candidate order, display and uniform shifts', () => {
     const { evaluate, raw, corrected, meta } = sample();
     const a = evaluate(corrected, p);
@@ -59,7 +75,23 @@ describe('LC-1.0', () => {
     const { evaluate, corrected } = sample('partial');
     expect(evaluate(corrected, p).rating.risk?.text).toContain('恶化');
   });
-  it.each(['flat', 'shore', 'edge', 'nodata', 'neighbor'])('withholds unsupported totals for %s', mode => {
+  it.each(['edge', 'neighbor'])('marks three well-supported sides as partial for %s', mode => {
+    const { evaluate, corrected } = sample(mode);
+    const s = evaluate(corrected, p).rating;
+    expect(s.after).toBeGreaterThan(s.before!);
+    expect(compactScore(s)).toContain('部分评分');
+  });
+  it('uses the same available weights before and after when noise is unmeasurable', () => {
+    const { raw, flags, meta } = sample();
+    const clean = raw.map((_, i) => 1000 + Math.round(12*Math.sin(.6*(i%W))) + Math.round(10*Math.cos(.5*Math.floor(i/W))));
+    const dn = clean.map((v,i) => v + (flags[i] === 7 ? 95 : 0));
+    const s = evaluator(dn,flags,meta,[])(clean,p).rating;
+    expect(s.items[5].before).toBeNull();
+    expect(s.after).toBeGreaterThan(s.before!);
+    expect(compactScore(s)).toContain('部分评分');
+    expect(s.items.reduce((n,i)=>n+i.weight,0)).toBeCloseTo(100);
+  });
+  it.each(['flat', 'shore', 'nodata'])('withholds unsupported totals for %s', mode => {
     const { evaluate, corrected } = sample(mode);
     const s = evaluate(corrected, p).rating;
     expect(s.before).toBeNull();

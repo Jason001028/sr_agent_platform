@@ -1,3 +1,4 @@
+import { qualityStageLabel } from './batchUi';
 import type { BatchEvent } from './api';
 import { effectConclusionLabel, type ActivityStep, type ActivityState } from './agentActivity';
 import { toolActionLabel, toolRunningLabel } from './chatActivity';
@@ -99,7 +100,15 @@ export function projectRepairToolCalls(events: BatchEvent[], settled: boolean, o
     const { event_type: type, payload } = event;
     const id = typeof payload.item_id === 'string' ? payload.item_id : event.step_id ?? '';
     const action = typeof payload.action === 'string' ? payload.action : '';
-    if ((type === 'repair_quality_unresolved' || type === 'repair_quality_rechecked') && id) {
+    if (type === 'repair_quality_stage' && id) {
+      const label = qualityStageLabel(payload.stage);
+      if (label) steps.push({
+        key: `${event.goal_id}:${event.seq}`, name: type, itemId: id,
+        label: [label, jobLabel(payload.job_id)].filter(Boolean).join(' · '),
+        args: { item_id: id }, callIndex: event.seq, state: 'success',
+        summary: '', business: null,
+      });
+    } else if ((type === 'repair_quality_unresolved' || type === 'repair_quality_rechecked') && id) {
       const ordinal = event.step_ordinal ?? ordinals.get(id);
       const reason = itemReason(event);
       const passed = type === 'repair_quality_rechecked';

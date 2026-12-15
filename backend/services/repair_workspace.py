@@ -200,6 +200,14 @@ def batch_summary(snapshot, *, quality_limit=QUALITY_SUMMARY_LIMIT,
     }
 
 
+def unavailable_batch_message(store, session_id):
+    if store is not None and session_id:
+        plans = store.list_repair_plans(session_id=session_id, limit=1)
+        if plans and plans[0]["status"] in {"READY", "CONFIRMED"} and not plans[0].get("goal_id"):
+            return "当前对话最近的修复计划尚未启动，请打开计划卡查看启动状态。若要查询其他任务，请从原对话的修复任务卡查看进度。"
+    return "当前对话无法读取这个批次。请从发起修复的原对话打开任务卡查看进度。"
+
+
 def bound_tools(snapshot, store, session_id):
     frozen = snapshot or {}
     from backend.services.viewer_context import repair_context_summary
@@ -246,7 +254,7 @@ def bound_tools(snapshot, store, session_id):
 
     def items(goal_id, status=None, limit=10, cursor=0):
         if not authorized(goal_id):
-            return err('当前会话没有可读取的关联批次')
+            return err(unavailable_batch_message(store, session_id))
         try:
             return ok(items_page(store, goal_id, status=status, limit=limit, cursor=cursor))
         except (ValueError, OSError, KeyError) as exc:
@@ -254,7 +262,7 @@ def bound_tools(snapshot, store, session_id):
 
     def item(goal_id, item_id, verify=True):
         if not authorized(goal_id):
-            return err('当前会话没有可读取的关联批次')
+            return err(unavailable_batch_message(store, session_id))
         try:
             row = store.get_goal_item(goal_id, item_id)
             return ok(item_detail(store, row, verify=verify)) if row else err('repair item not found')

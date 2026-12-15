@@ -5,8 +5,16 @@ import { useWheelZoomMotion } from '../lib/wheelZoomMotion';
 import type { Line } from '../lib/blockQuality';
 const line=defineModel<Line>('line');
 const drawing=defineModel<boolean>('drawing');
+const emit = defineEmits<{ inspect: [index:number] }>();
+function inspect(e: PointerEvent, side: number) {
+  const rect = canvases.value[side]?.getBoundingClientRect();
+  if (!rect) return;
+  const x = Math.floor((e.clientX-rect.left)*props.width/rect.width);
+  const y = Math.floor((e.clientY-rect.top)*props.height/rect.height);
+  if (x>=0 && x<props.width && y>=0 && y<props.height) emit('inspect', y*props.width+x);
+}
 const props = defineProps<{
-  block?:boolean; focusBox?:Line; analysis?:boolean; showLine?:boolean; point?:{x:number;y:number}; border?:boolean;
+  labels?:string[]; block?:boolean; focusBox?:Line; analysis?:boolean; showLine?:boolean; point?:{x:number;y:number}; border?:boolean;
   width: number; height: number; before: Uint8ClampedArray | null; after: Uint8ClampedArray | null; contour: string;
 }>();
 const layout = ref<'pair' | 'split'>('pair');
@@ -66,6 +74,11 @@ watch(layout, async () => { wheelMotion.cancel(); await nextTick(); measure(); }
 watch(linked, enabled => { wheelMotion.cancel(); if (!enabled) views.value[1] = { ...views.value[0] }; });
 onMounted(() => {
   measure();
+  if (props.focusBox) {
+    const [x,y,w,h] = props.focusBox;
+    const zoom = Math.min(4, sizes.value[0].width/(w+120), sizes.value[0].height/(h+64));
+    views.value[0] = { zoom, x:(props.width/2-x-w/2)*zoom, y:(props.height/2-y-h/2)*zoom };
+  }
   if (typeof ResizeObserver !== 'undefined') {
     observer = new ResizeObserver(measure);
     for (const frame of frames.value) observer.observe(frame);
@@ -148,13 +161,14 @@ function zoomTo(zoom: number) { wheelMotion.cancel(); views.value = [{ zoom, x: 
     <div v-for="(label, index) in sides" :key="label" :ref="el => rememberFrame(el, index)"
       class="fine-frame" :style="layout === 'split' && index === 1 ? { clipPath: `inset(0 0 0 ${divider}%)` } : undefined"
       @wheel.prevent="wheel($event, index)" @pointerdown="pan($event, index)"
-      @pointermove="move" @lostpointercapture="drag = undefined">
+      @pointermove="move($event); inspect($event,index)" @lostpointercapture="drag = undefined">
       <div class="fine-plane" :style="plane(index)">
         <canvas :ref="el => rememberCanvas(el, index)" :width="width" :height="height" :aria-label="label" />
         <svg v-if="(analysis||block?border:outline) && contour" :viewBox="`0 0 ${width} ${height}`" aria-hidden="true">
           <path :d="contour" fill="none" stroke="var(--repair-outline,var(--accent-1))" :stroke-width="1.3 / scale(index)"
             :stroke-dasharray="`${5 / scale(index)} ${4 / scale(index)}`" />
         </svg>
+        <slot :scale="scale(index)"/>
         <svg v-if="focusBox" class="risk-mark" :viewBox="`0 0 ${width} ${height}`" aria-hidden="true">
           <rect :x="focusBox[0]-4/scale(index)" :y="focusBox[1]-4/scale(index)"
             :width="focusBox[2]+8/scale(index)" :height="focusBox[3]+8/scale(index)"
@@ -173,7 +187,7 @@ function zoomTo(zoom: number) { wheelMotion.cancel(); views.value = [{ zoom, x: 
           <circle v-if="point" :cx="point.x+.5" :cy="point.y+.5" :r="5/scale(index)" stroke="white" fill="#ed8433" :stroke-width="2/scale(index)"/>
         </svg>
       </div>
-      <span class="fine-image-label">{{ analysis || block ? (index?'修复预览':'修复前') : label }}</span>
+      <span class="fine-image-label">{{ labels?.[index] ?? (analysis || block ? (index?'修复预览':'修复前') : label) }}</span>
     </div>
     <button v-if="layout === 'split'" type="button" class="fine-divider" :style="{ left: divider + '%' }"
       aria-label="拖动对比分割线" @pointerdown.stop="splitDown" @pointermove.stop="splitAt"

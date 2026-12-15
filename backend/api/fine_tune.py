@@ -1,10 +1,12 @@
 """Viewer fine-tuning API. Job and mask identities are server resolved."""
 from __future__ import annotations
 
+import numpy as np
 import json
 import re
 import secrets
 import struct
+from typing import Literal
 import threading
 import time
 
@@ -14,8 +16,9 @@ from pydantic import Field, StrictFloat, field_validator, BaseModel, ConfigDict,
 from SR_code.variants import repair_sr
 from backend.api.paths import scene_id_abs
 from backend.pathguard import PathDeniedError
-from backend.services import fine_tune as tune, repair_auto_tune, block_tuning
+from backend.services import local_restore, residual_band, fine_tune as tune, repair_auto_tune, block_tuning
 from backend.services.heavy_work import WorkCapacityError, until_disconnect
+from backend.services import block_alignment
 from backend.services.preview_jpg import source_revision
 from backend.services.raster_window import RasterUnavailable
 
@@ -60,12 +63,30 @@ class Advanced(BaseModel):
         return round(value, 2)
 
 
+class Region(BaseModel):
+    x: StrictInt = Field(ge=0)
+    y: StrictInt = Field(ge=0)
+    width: StrictInt = Field(gt=0)
+    height: StrictInt = Field(gt=0)
+    strength: StrictInt = Field(ge=0, le=100)
+    padding: StrictInt = Field(ge=0, le=16)
+
+
 class ApplyRequest(SessionRequest, Advanced):
+    regions: list[Region] = Field(default_factory=list, max_length=128)
     edge_compensation: StrictBool = True
     brightness: StrictInt
     sharpness: StrictInt
     contrast: StrictInt
     candidate: str | None = None
+
+
+class ResidualRequest(ApplyRequest):
+    direction: Literal['auto', 'horizontal', 'vertical']
+    sensitivity: StrictInt = Field(ge=0, le=100)
+    width: StrictInt = Field(ge=1, le=16)
+    strength: StrictInt = Field(ge=0, le=100)
+    search: tuple[StrictInt, StrictInt, StrictInt, StrictInt] | None = None
 
 
 class BlockSelection(BaseModel):
@@ -79,6 +100,7 @@ class ApplyBlocksRequest(ApplyRequest):
 
 
 class BlockAdjustment(BlockSelection, Advanced):
+    regions: list[Region] = Field(default_factory=list, max_length=128)
     block_id: str
     brightness: StrictInt
     sharpness: StrictInt
@@ -92,6 +114,7 @@ class IndependentRequest(SessionRequest):
 
 
 class AutoRequest(ApplyRequest):
+    adaptive: StrictBool = False
     block: BlockSelection | None = None
     smart: StrictBool = False
     neighbors: list[BlockSelection] = []
@@ -104,10 +127,16 @@ class EdgeRequest(ApplyRequest):
     confirm: StrictBool = False
 
 
+class RestoreRequest(EdgeRequest):
+    history: StrictBool = False
+
+
 def fine_tune_router(resolve):
     router = APIRouter(prefix='/api/fine-tune')
     sessions = {}
     candidates = {}
+    residuals = {}
+    restores = {}
     active_cache = {}
     windows = {}
     latest = {}
@@ -261,6 +290,9 @@ def fine_tune_router(resolve):
         if not isinstance(req, AutoRequest) and (req.gamma != 1 or req.midTexture or req.denoise):
             params.update(gamma=req.gamma, midTexture=req.midTexture, denoise=req.denoise,
                           edge_compensation=req.edge_compensation)
+        if req.regions and not isinstance(req, AutoRequest):
+            params.update(regions=[r.model_dump() for r in req.regions],
+                          algorithm=local_restore.VERSION, edge_compensation=req.edge_compensation)
         return params
 
     def block_session(req):
@@ -350,6 +382,111 @@ def fine_tune_router(resolve):
     async def quality_check(req: QualityCheck, request: Request):
         return await request.app.state.heavy_work.read(handle, check_quality, req)
 
+    def restore(req):
+        binding, center, polygon, upper = block_session(req)
+        if not binding.polygon_only:
+            raise ValueError('仅支持压缩块')
+        pixels, flags, meta = snapshot_window(req.token, binding, center, polygon)
+        if not meta['rectangle'] or pixels.size > 4194304:
+            raise ValueError('请框选较小的矩形块（含上下文最多 4194304 像元）')
+        params = parameters(req, upper)
+        base = {k:v for k,v in params.items() if k not in ('regions','algorithm')}
+        base['edge_compensation'] = req.edge_compensation
+        signature = (polygon, base, req.history, req.confirm, req.neighbors)
+        with guard:
+            prior = restores.get(req.token)
+        if prior and prior[0] == signature:
+            original, current = prior[1:3]
+        elif req.history:
+            original = tune.previous_window(binding, meta['box'], compression=True)
+            if original is None:
+                raise tune.FineTuneConflict('当前版本缺少可核验的压缩块修复前备份，原始数据不可用')
+            current = pixels
+        else:
+            original = pixels
+            def snapshot(point, shape):
+                masked = flags.copy()
+                others = [b.polygon for b in req.neighbors if b.polygon != shape]
+                if others:
+                    masked[~block_tuning.exclude_neighbors(flags, meta, others)] = 0
+                return pixels, masked, meta
+            patches, _, _ = tune.edge_preview(binding, [(center,polygon)], base, req.confirm, snapshot)
+            (x,y,w,h), patch = patches[0]
+            ox, oy = meta['box'][:2]
+            current = pixels.copy()
+            current[y-oy:y-oy+h,x-ox:x-ox+w] = patch
+        out, stats = local_restore.blend(original, current, (flags & tune.VALID) != 0,
+                                         meta['box'], params.get('regions', []), meta['nodata'])
+        key = 'restore.' + secrets.token_urlsafe(18)
+        tune.assert_binding(binding)
+        with guard:
+            restores.pop(req.token, None)
+            while restores and (len(restores)>=16 or sum(v[1].size for v in restores.values())+pixels.size>8388608):
+                del restores[next(iter(restores))]
+            restores[req.token] = signature, original, current, key, params, out, meta['box']
+        info = json.dumps(dict(stats,candidate=key)).encode()
+        info += b' ' * (-len(info)%4)
+        return Response(struct.pack('<I',len(info))+info+np.nan_to_num(original).astype('<u2').tobytes()
+                        +current.tobytes()+out.tobytes()+flags.tobytes(),media_type='application/octet-stream')
+
+    @router.post('/restore')
+    async def preview_restore(req: RestoreRequest, request: Request):
+        return await request.app.state.heavy_work.read(handle, restore, req)
+
+    def residual(req):
+        _, binding, center, polygon, upper = get_session(req.token)
+        if not binding.polygon_only:
+            raise ValueError('请先框选 PAN')
+        pixels, flags, meta = snapshot_window(req.token, binding, center, polygon)
+        if not meta['rectangle'] or pixels.size > 4_194_304:
+            raise ValueError('请选择较小的矩形区域（含上下文最多 4194304 像元）')
+        ox, oy, w, h = meta['box']
+        x, y, rw, rh = meta['region']
+        core = np.s_[y-oy:y-oy+rh, x-ox:x-ox+rw]
+        search = req.search or (x-ox, y-oy, rw, rh)
+        a, b, sw, sh = search
+        if min(a,b) < 0 or min(sw,sh) < 1 or a+sw > w or b+sh > h:
+            raise ValueError('搜索范围超出预览窗口')
+        params = parameters(req, upper)
+        slot = req.token, tuple(polygon)
+        signature = (req.candidate, params, search, req.direction, req.sensitivity, req.width)
+        with guard:
+            parent = candidates.get(slot)
+            prior = residuals.get(req.token)
+        if req.candidate and (not parent or parent[1:4] != (req.candidate, params, [(center, polygon)])):
+            raise tune.FineTuneConflict('压缩块候选已变化')
+        if prior and prior[0] == signature:
+            current, detection = prior[1:3]
+        else:
+            current = pixels.copy()
+            if req.candidate:
+                current[core] = parent[4][0][1]
+            elif 'gamma' in params:
+                raise ValueError('高级调整需要准确预览')
+            elif any(params.values()):
+                current = tune.adjust(pixels, flags, meta, params)
+            original = pixels if req.search else tune.previous_window(binding, meta['box'])
+            detection = residual_band.detect(current, (flags & tune.VALID) != 0, search,
+                                             req.direction, req.sensitivity, req.width, upper, original)
+        result, stats = residual_band.blend(current, detection, req.strength, meta['nodata'])
+        changed = int(np.count_nonzero(result != pixels))
+        outside = int(np.count_nonzero((result != current) & ((flags & tune.SELECTED) == 0)))
+        key = 'band.' + secrets.token_urlsafe(18)
+        tune.assert_binding(binding)
+        with guard:
+            residuals.pop(req.token, None)
+            while residuals and (len(residuals) >= 16 or sum(v[1].size for v in residuals.values()) + pixels.size > 8388608):
+                del residuals[next(iter(residuals))]
+            residuals[req.token] = signature, current, detection, key, result, changed, meta['box'], req.strength
+        info = json.dumps(dict(stats, candidate=key, outside=outside, total=changed)).encode()
+        info += b' ' * (-len(info) % 4)
+        return Response(struct.pack('<I', len(info))+info+current.astype('<u2', copy=False).tobytes()
+                        +result.astype('<u2', copy=False).tobytes()+flags.tobytes(), media_type='application/octet-stream')
+
+    @router.post('/residual')
+    async def preview_residual(req: ResidualRequest, request: Request):
+        return await request.app.state.heavy_work.read(handle, residual, req)
+
     @router.post('/edge-preview')
     async def preview_edges(req: EdgeRequest, request: Request):
         return await request.app.state.heavy_work.read(handle, edge, req)
@@ -365,7 +502,7 @@ def fine_tune_router(resolve):
         for block in req.blocks:
             params = parameters(block, upper)
             patch = None
-            if block.edge_compensation or 'gamma' in params:
+            if block.edge_compensation or 'gamma' in params or block.regions:
                 slot = req.token, tuple(block.polygon)
                 with guard:
                     cached = candidates.get(slot)
@@ -383,7 +520,7 @@ def fine_tune_router(resolve):
     def submit(store, req, undo):
         _, binding, center, polygon, upper = get_session(req.token)
         params = parameters(req, upper) if isinstance(req, ApplyRequest) else None
-        if params and 'gamma' in params and (not binding.polygon_only or not req.candidate):
+        if params and ('gamma' in params or req.regions) and (not binding.polygon_only or not req.candidate):
             raise ValueError('高级调整需要当前压缩块的准确预览')
         blocks = None
         if isinstance(req, ApplyBlocksRequest):
@@ -402,6 +539,25 @@ def fine_tune_router(resolve):
         slot = req.token, tuple(polygon or ())
         if isinstance(req, IndependentRequest):
             result = independent(binding, req, upper)
+        elif not undo and req.candidate and req.candidate.startswith('restore.'):
+            with guard:
+                item = restores.get(req.token)
+            if (blocks is not None or not item or not item[0][2] or item[0][0] != polygon
+                    or item[3] != req.candidate or item[4] != params):
+                raise tune.FineTuneConflict('还原候选已变化，请重新预览')
+            changed = int(np.count_nonzero(item[5] != item[2]))
+            result = tune.transact(binding, center, polygon, dict(params, history=True),
+                                   blocks=[(center, polygon)], prepared=([(item[6], item[5])], changed))
+        elif not undo and req.candidate and req.candidate.startswith('band.'):
+            with guard:
+                preview = residuals.get(req.token)
+                parent = latest.get(slot)
+            if (blocks is not None or not preview or preview[3] != req.candidate
+                    or preview[0][1] != params or (preview[0][0] and preview[0][0] != parent)):
+                raise tune.FineTuneConflict('平滑预览已变化，请重新预览')
+            signature, _, _, _, patch, changed, box, strength = preview
+            result = tune.transact(binding, center, polygon, dict(params, residual=signature[2:], strength=strength),
+                                   blocks=[(center, polygon)], prepared=([(box, patch)], changed))
         elif not undo and req.candidate is not None:
             with guard:
                 cached = candidates.get(slot) if latest.get(slot) == req.candidate else None
@@ -490,10 +646,25 @@ def fine_tune_router(resolve):
                 started = time.monotonic()
                 sample = await work.run(handle, snapshot_window, req.token, binding, center, polygon,
                                         background=True, cancel_unobserved=True)
+                neighbors = [b.polygon for b in req.neighbors if b.polygon != polygon]
+                aligned = await work.score(handle, block_alignment.locate, sample, neighbors) if req.adaptive else None
+                if aligned:
+                    sample = await work.run(handle, snapshot_window, req.token, binding, aligned['center'],
+                                            aligned['polygon'], background=True, cancel_unobserved=True)
                 read_ms = round((time.monotonic() - started) * 1000)
-                result = await work.score(handle, block_tuning.suggest, sample, parameters(req, upper),
-                                          req.smart, [b.polygon for b in req.neighbors if b.polygon != polygon],
-                                          checkpoint)
+                suggest = block_alignment.suggest if req.adaptive else block_tuning.suggest
+                result = await work.score(handle, suggest, sample, parameters(req, upper),
+                                          req.smart, neighbors, checkpoint)
+                if 'directions' in result:
+                    values = result['directions']
+                    result['message'] += ' 参考 ' + '、'.join(
+                        f'{side}{values[side]:+.0f}' if side in values else side+'不可用'
+                        for side in '上下左右') + ' DN。'
+                if aligned and result['improved']:
+                    offsets = aligned.pop('shifts')
+                    result['message'] += ' 范围已校准 ' + '、'.join(
+                        f'{side}向{"外" if d > 0 else "内"}{abs(d)} px' for side, d in offsets.items()) + '。'
+                    result['aligned'] = aligned
                 await work.resolve(handle, tune.assert_binding, binding)
                 return dict(result, read_ms=read_ms)
             samples = await work.run(handle, repair_auto_tune.load_samples, binding, center, polygon,

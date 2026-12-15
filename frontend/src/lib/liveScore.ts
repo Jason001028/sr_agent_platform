@@ -1,7 +1,7 @@
 import type { FineTuneMeta } from './fineTune';
 import type { Line } from './blockQuality';
 
-export const scoreVersion = 'LC-1.0';
+export const scoreVersion = 'LC-1.2';
 const names = ['亮度', '边界', '对比度', '中频纹理', '高频细节', '噪声'];
 const weights = [25, 25, 15, 15, 10, 10];
 const floors = [1, 1.5, 5, 6, 8, 7];
@@ -71,7 +71,7 @@ function bands(raw: Uint16Array, rows: Rows, step: number, stride: number) {
 }
 
 export function scoreStrip(raw: Uint16Array, inside: Rows, outside: Rows, virtual: Rows | undefined,
-  step: number, inward: number, name: string, spread: number, center: number, meta: FineTuneMeta, rawWidth: number) {
+  step: number, inward: number, name: string, spread: number, center: number, meta: FineTuneMeta, rawWidth: number, skip = 0) {
   const [ox, oy, W, H] = meta.box;
   const bg = bands(raw, outside, step, inward)(raw);
   const sample = bands(raw, inside, step, inward);
@@ -100,6 +100,9 @@ export function scoreStrip(raw: Uint16Array, inside: Rows, outside: Rows, virtua
       section: step === 1 ? [cx, 0, cx, H - 1] : [0, cy, W - 1, cy]
     };
   }
+  const row = inside[0];
+  const margin = skip ? locate(row[0] - inward, row[row.length - 1] - skip * inward,
+    name + '边外侧窄带 ' + skip + ' px 未计入参考，请核对选区') : undefined;
   function inspect(d: Uint16Array, threshold: number) {
     let risk: Risk | undefined, severity = 0;
     // Compare contiguous short runs with both exterior and deeper interior.
@@ -111,7 +114,7 @@ export function scoreStrip(raw: Uint16Array, inside: Rows, outside: Rows, virtua
         for (let j = from; j < to; j++) for (let x = 0; x < 8; x++) sum += data[start + j * inward + x * step];
         return sum / (8 * (to - from));
       }
-      const ref = mean(raw, -4, 0), deep = mean(d, 3, Math.min(inside.length, 8));
+      const ref = mean(raw, -4 - skip, -skip), deep = mean(d, 3, Math.min(inside.length, 8));
       const delta = mean(d, 0, 1) - ref;
       const limit = Math.max(threshold, spread * 1.25);
       if (Math.abs(delta) <= limit) continue;
@@ -131,15 +134,18 @@ export function scoreStrip(raw: Uint16Array, inside: Rows, outside: Rows, virtua
     }
     return { risk, severity };
   }
-  return { name, center, spread, natural, before, inspect, measure: (d: Uint16Array, width: number) => errors(sample(d), width) };
+  return { name, length: inside[0].length, center, spread, natural, before, margin, inspect, measure: (d: Uint16Array, width: number) => errors(sample(d), width) };
 }
 type Strip = ReturnType<typeof scoreStrip>;
 export function makeScore(strips: Strip[], coverage: number, raw: Uint16Array, flags: Uint8Array, meta: FineTuneMeta) {
   const [ox, oy, W, H] = meta.box;
   const valid = strips.filter(s => s.natural.length);
+  const margin = strips.find(s => s.margin)?.margin;
   const centers = strips.map(s => s.center);
   const mismatch = percentile(centers, .9) - percentile(centers, .1) > Math.max(32, 3 * percentile(strips.map(s => s.spread)));
-  const reason = coverage < 65 ? '有效边界覆盖不足 65%' : strips.length < 3 || new Set(strips.map(s => s.name)).size < 3 ? '可比边不足三侧' :
+  const sides = ['上','下','左','右'].filter((name,i) =>
+    strips.filter(s => s.name === name).reduce((n,s) => n+s.length,0) >= .65*meta.region[i<2 ? 2 : 3]);
+  const reason = coverage < 65 && sides.length < 3 ? '有效边界覆盖不足 65%' : new Set(strips.map(s => s.name)).size < 3 ? '可比边不足三侧' :
     mismatch ? '外带亮度分层，地物可能不匹配' : valid.length < 2 ? '虚拟参考带不足' : '';
   const calibration = names.map((name, k) => {
     const natural = valid.map(s => s.natural[k]).filter(Number.isFinite);
@@ -207,13 +213,22 @@ export function makeScore(strips: Strip[], coverage: number, raw: Uint16Array, f
       const before = read(0), after = read(1);
       return { ...cal, n, before, after, reason: why || (!after ? '候选支持不足' : '') };
     });
-    const missing = reason || items.find(i => i.reason)?.reason || '';
-    const total = (key: 'before' | 'after') => missing ? null : Math.round(items.reduce((v, r) => v + r[key]!.score * r.weight, 0) / 100);
+    // Freeze eligibility on the original pixels. A candidate cannot improve
+    // its score by destroying a previously measurable feature.
+    const support = items.reduce((n,i) => n + (i.before ? i.weight : 0), 0);
+    const missing = reason || items[0].reason || items[1].reason ||
+      (support < 75 ? '有效指标权重不足 75%' : items.find(i => i.before && !i.after)?.reason || '');
+    const partial = !missing && (support < 100 || sides.length < 4);
+    if (!missing && support < 100) for (const item of items)
+      item.weight = item.before ? 100 * item.weight / support : 0;
+    const total = (key: 'before' | 'after') => missing ? null : Math.round(items.reduce((v, r) => v + (r[key]?.score ?? 0) * r.weight, 0) / 100);
     const bias = (key: 'before' | 'after') => details.length ? percentile(details.map(d => d[key].bias)) : null;
-    const warnings = [risk ? risk.text + ' ' + risk.location : '', clipped ? '新增截断 ' + clipped + ' px' : '',
+    risk ??= margin;
+    const warnings = [risk ? risk.text + ' ' + risk.location : '', margin && risk !== margin ? margin.text : '',
+    clipped ? '新增截断 ' + clipped + ' px' : '',
     invalid ? '无效变化 ' + invalid + ' px' : '', outside ? '选区外改动 ' + outside + ' px' : ''].filter(Boolean);
     return {
-      version: scoreVersion, coverage, signedBefore: bias('before'), signedAfter: bias('after'), items, before: total('before'), after: total('after'), reason: missing, risk, warnings,
+      version: scoreVersion, coverage, partial, sides, support, signedBefore: bias('before'), signedAfter: bias('after'), items, before: total('before'), after: total('after'), reason: missing, risk, warnings,
       ms: performance.now() - start
     };
   };
@@ -224,6 +239,14 @@ export function points(a: number, b: number) {
   return (d > 0 ? '+' : '') + d + ' 分';
 }
 export function compactScore(s?: LiveScore) {
-  return !s ? '未计算' : s.after === null ? '参考不足' : s.after + ' 分 · ' + points(s.before!, s.after);
+  return !s ? '未计算' : s.after === null ? '参考不足' : (s.partial ? '部分评分 ' : '') + s.after + ' 分 · ' + points(s.before!, s.after);
+}
+
+export function scoreSummary(scores: LiveScore[]) {
+  const full = scores.filter(s => s.after !== null && !s.partial);
+  const partial = scores.filter(s => s.partial);
+  const mean = (list: LiveScore[]) => list.length ? (list.reduce((n,s) => n+s.after!,0)/list.length).toFixed(1) : '—';
+  return '完整评分 ' + full.length + ' 块 · 均分 ' + mean(full) + ' · 部分评分 ' + partial.length +
+    ' 块 · 均分 ' + mean(partial) + ' · 参考不足 ' + (scores.length-full.length-partial.length) + ' 块';
 }
 

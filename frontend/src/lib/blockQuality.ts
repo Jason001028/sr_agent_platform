@@ -102,19 +102,32 @@ export function evaluator(raw: Uint16Array, flags: Uint8Array, meta: FineTuneMet
         }
       }
       if (inside[0].length < Math.max(4, (end - s) * 0.65)) continue;
-      const bg = stats(raw, outside, step, inward);
-      const c = bg.centers;
-      const slope = median(c.slice(1).map((v, i) => v - c[i]));
-      const intercept = median(c.map((v, i) => v - slope * (i + 0.5)));
-      const noise = median(c.map((v, i) => Math.abs(v - intercept - slope * (i + 0.5))));
-      if (
-        noise > Math.max(6, bg.spread * 0.5) ||
-        Math.abs(slope) > 8 ||
-        c.some((v, i) => Math.abs(v - intercept - slope * (i + 0.5)) > Math.max(12, bg.spread))
-      )
-        continue;
+      // A slightly undersized rectangle can leave a coherent line in the
+      // exterior. Keep the intercept anchored at the actual mask boundary.
+      function fit(skip: number) {
+        const rows = outside.slice(skip);
+        const bg = stats(raw, rows, step, inward);
+        const c = bg.centers;
+        const slope = median(c.slice(1).map((v, i) => v - c[i]));
+        const intercept = median(c.map((v, i) => v - slope * (skip + i + 0.5)));
+        const residual = c.map((v, i) => Math.abs(v - intercept - slope * (skip + i + 0.5)));
+        const noise = median(residual);
+        const limit = Math.max(12, bg.spread);
+        if (noise > Math.max(6, bg.spread * 0.5) || Math.abs(slope) > 8 || residual.some(v => v > limit)) return;
+        if (skip) {
+          const direction = Math.sign(median(inside[0].map(i => raw[i])) - intercept);
+          for (let r = 0; r < skip; r++) {
+            const delta = median(outside[r].map(i => raw[i])) - intercept - slope * (r + 0.5);
+            if (delta * direction <= limit) return;
+          }
+        }
+        return { rows, bg, slope, intercept, noise, skip };
+      }
+      const reference = fit(0) ?? (size === 12 ? fit(1) ?? fit(2) : undefined);
+      if (!reference) continue;
+      const { rows, bg, slope, intercept, noise, skip } = reference;
       used += inside[0].length;
-      for (const row of outside) for (const i of row) ref.add(i);
+      for (const row of rows) for (const i of row) ref.add(i);
       function measure(d: Uint16Array) {
         const t = stats(d, inside, step, inward);
         const diff = t.centers.map((v, i) => v - intercept + slope * (i + 0.5));
@@ -133,9 +146,9 @@ export function evaluator(raw: Uint16Array, flags: Uint8Array, meta: FineTuneMet
       }
       const before=measure(raw);
       const started=performance.now();
-      const virtual=room>=size*2?outside.map(r=>r.map(i=>i-size*inward)):undefined;
+      const virtual=room>=size*2?rows.map(r=>r.map(i=>i-size*inward)):undefined;
       const complete=virtual?.every(r=>r.every(i=>flags[i]===1 && !excluded[i] && raw[i]>0 && raw[i]<meta.upper));
-      strips.push(scoreStrip(raw,inside,outside,complete?virtual:undefined,step,inward,name,bg.spread,intercept,meta,before.width));
+      strips.push(scoreStrip(raw,inside,rows,complete?virtual:undefined,step,inward,name,bg.spread,intercept,meta,before.width,skip));
       setupMs+=performance.now()-started;
       const at = inside[0][inside[0].length >> 1];
       const col = at % W, row = Math.floor(at / W);

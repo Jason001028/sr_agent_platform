@@ -244,6 +244,15 @@ def _write_strips(path, *, width, height, candidates, rows_per_strip,
     pure_water = water_pixels is not None
     foreground = water_pixels if pure_water else 0
     empty_strips = {}
+    candidate_rows = []
+    for candidate in candidates:
+        kind, geometry = contracts.candidate_geometry(candidate)
+        if kind == "bbox":
+            first, last = geometry[1], geometry[3]
+        else:
+            ys = [y for _, y in geometry]
+            first, last = min(ys), max(ys)
+        candidate_rows.append((first, last, candidate))
     offsets = []
     counts = []
     started = time.perf_counter()
@@ -254,18 +263,22 @@ def _write_strips(path, *, width, height, candidates, rows_per_strip,
         for start in range(0, height, rows_per_strip):
             strip_height = min(rows_per_strip, height - start)
             rows = None if water_rows is None else water_rows[start:start + strip_height]
-            empty = pure_water and not any(rows)
+            strip_candidates = [candidate for first, last, candidate in candidate_rows
+                                if first < start + strip_height and last >= start]
+            empty = not strip_candidates and (rows is None or not any(rows))
             compressed = empty_strips.get(strip_height) if empty else None
             if compressed is None:
                 raster_started = time.perf_counter()
-                if pure_water:
+                if empty:
+                    raw = bytes(strip_height * width)
+                elif pure_water:
                     pixels = np.zeros((strip_height, width), dtype=np.uint8)
                     for local, row in enumerate(rows):
                         for x0, x1 in zip(row[::2], row[1::2]):
                             pixels[local, x0:x1 + 1] = contracts.FOREGROUND_VALUE
                     raw = pixels.reshape(-1)
                 else:
-                    image = _strip_image(width, strip_height, candidates, start)
+                    image = _strip_image(width, strip_height, strip_candidates, start)
                     if rows is not None:
                         draw = ImageDraw.Draw(image)
                         for local, row in enumerate(rows):
@@ -462,6 +475,8 @@ def _verify_stream_tiff(path, width, height):
                 f"条带数量 {len(offsets)}/{len(counts)} 与预期 {expected} 不一致")
 
         foreground = 0
+        previous_strip = None
+        previous_expected = previous_foreground = 0
         for index, (offset, count) in enumerate(zip(offsets, counts)):
             rows = min(rows_per_strip, actual_height - index * rows_per_strip)
             expected_bytes = rows * actual_width
@@ -478,12 +493,19 @@ def _verify_stream_tiff(path, width, height):
             if len(data) != count:
                 raise MaskError("条带截断")
             if compression == _COMPRESSION_DEFLATE:
+                if expected_bytes == previous_expected and data == previous_strip:
+                    foreground += previous_foreground
+                    continue
+                # Identical compressed bytes and dimensions have identical pixels.
+                previous_strip = data
+                previous_expected = expected_bytes
                 data = _decompress_strip(data, expected_bytes, index)
             if len(data) != expected_bytes:
                 raise MaskError("条带长度与尺寸不一致")
             if data.translate(None, b"\x00\xff"):
                 raise MaskError("掩码只允许 0/255")
-            foreground += data.count(b"\xff")
+            previous_foreground = data.count(b"\xff")
+            foreground += previous_foreground
         if foreground <= 0:
             raise MaskError("掩码没有前景像素")
         return {

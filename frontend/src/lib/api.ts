@@ -248,6 +248,20 @@ export async function apiGoalClarifications(cfg: SrConfig, goal: string, signal?
 
 export const batchSnapshotUrl = (cfg: SrConfig, goalId: string): string =>
   apiUrl(cfg, `/api/goals/${encodeURIComponent(goalId)}/batch-snapshot`);
+export interface RepairBlockerOwner {
+  plan_id?: string | null;
+  session_title?: string | null;
+  goal_id: string | null;
+  session_id: string;
+  title: string;
+  status: string;
+}
+export function apiRepairBlockers(sceneId: string, goalId?: string) {
+  return timedJson<RepairBlockerOwner[]>(apiUrl(loadSrConfig(), '/api/repairs/scene-blockers'), {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ scene_id: sceneId, goal_id: goalId }),
+  });
+}
 export const batchEventsUrl = (cfg: SrConfig, goalId: string): string =>
   apiUrl(cfg, `/api/goals/${encodeURIComponent(goalId)}/events`);
 export const batchReportUrl = (cfg: SrConfig, goalId: string): string =>
@@ -527,6 +541,7 @@ export interface PreviewUpdateEvent {
 }
 
 export type PlatformSseEvent =
+  | { type: 'sr_elapsed'; task_id: number; job_id: number; seconds: number }
   | ChatSseEvent | JobUpdateEvent | PreviewUpdateEvent | { type: 'ping' };
 
 /** 队列任务（GET /api/queue 行；params 已按契约投影子集）。 */
@@ -2004,6 +2019,7 @@ export async function apiStartRepair(planId: string, body: { session_id: string 
   return r.json();
 }
 export interface RepairStatusItem {
+  blocker_scene_id?: string | null;
   item_id: string; ordinal: number; name: string; status: string;
   attempt: number; error?: string | null;
   review?: { decision?: string; mask_sha256?: string; reviewed_at?: number } | null;

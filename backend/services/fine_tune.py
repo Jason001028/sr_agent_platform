@@ -374,6 +374,32 @@ def frozen_window(binding, center, polygon):
     }
 
 
+def previous_window(binding, box, *, compression=False):
+    state = read_state(binding.body)
+    if not state['current'] or state['current']['identity'] != binding.identity:
+        return None
+    for event in reversed(state['events']):
+        if event['id'] != state['active'] or event['action'] != 'apply':
+            continue
+        if compression and (event.get('task_id') is not None or not event.get('polygon')
+                            or event.get('source_path') != str(binding.body)
+                            or isinstance(event.get('parameters'), dict) and
+                            ('residual' in event['parameters'] or 'history' in event['parameters'])):
+            return None
+        path = repository(binding.body) / event['backup']
+        if (not re.fullmatch(r'[a-f0-9]{32}\.before\.tif', event['backup'])
+                or path.is_symlink() or not path.is_file()
+                or repair_sr.pan_identity(path) != event['backup_identity']):
+            return None
+        with raster(path) as ds:
+            band = ds.GetRasterBand(1)
+            prior = array(band, box).astype(float)
+            prior[~valid_pixels(band, box, _gdal(), prior)] = np.nan
+        if repair_sr.pan_identity(path) == event['backup_identity']:
+            return prior
+    return None
+
+
 def adjust(pixels, flags, meta, params, *, check_nodata=True, preclip=None, cache=None):
     target = (flags & SELECTED) != 0
     if block_advanced.active(params):
@@ -618,6 +644,13 @@ def edge_preview(binding, blocks, params, confirm, snapshot, cache=None):
             report['clipped'] = int(np.count_nonzero(clipped & (final[core] != pixels[core])))
             report['disabled'] = not smart
         del preclip
+        if params.get('regions'):
+            from backend.services.local_restore import blend
+            if not meta['rectangle'] or len(blocks) != 1:
+                raise ValueError('请对每个矩形块独立设置局部还原')
+            final, report['local'] = blend(pixels, final, (flags & VALID) != 0,
+                                            meta['box'], params['regions'], meta['nodata'])
+            report['disabled'] = not smart
         report['invalid'] = bool(meta['nodata'] is not None and
                                  np.any(final[flags & SELECTED != 0] == meta['nodata']))
         changed += int(np.count_nonzero(final != pixels))

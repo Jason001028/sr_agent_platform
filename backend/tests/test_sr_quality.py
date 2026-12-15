@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from threading import Event
 import xml.etree.ElementTree as ET
 from types import SimpleNamespace
 
@@ -92,9 +93,7 @@ def test_real_dn_quality_and_optimizer_publish_only_the_verified_candidate(repai
     np.testing.assert_array_equal(tifffile.imread(receipt["backup"]), before)
 
 
-def test_failed_recheck_publishes_base_sr_and_replay_does_not_infer(repair_case, monkeypatch):
-    from backend.api.platform import _quality_sr_elapsed
-    from backend.services.slurm import terminal_from_exit_file
+def test_failed_recheck_preserves_original_and_replay_does_not_infer(repair_case, monkeypatch):
 
     config, body, before, selected = repair_case
     calls, attempts = [], []
@@ -104,25 +103,109 @@ def test_failed_recheck_publishes_base_sr_and_replay_does_not_infer(repair_case,
         return {"params": (-1, 0, 0)}
 
     monkeypatch.setattr(sr_quality, "_recommend", incomplete_adjustment)
-    receipt = execute_repair(config, before, 20, calls)
+    with pytest.raises(ValueError, match="quality check failed"):
+        execute_repair(config, before, 20, calls)
     record = json.loads(sr_quality.journal_path(config).read_text(encoding="utf-8"))
     assert record["state"] == "quality_rejected"
     assert record["qc2"]["verdict"] == "FAILED"
-    assert receipt["publication_version"] == "base_sr"
-    assert receipt["quality_verdict"] == "NOT_PASSED"
-    assert receipt["repair_brightness_dn"] == 0
-    np.testing.assert_array_equal(tifffile.imread(body), before + np.where(selected, 20, 0))
-    np.testing.assert_array_equal(tifffile.imread(receipt["backup"]), before)
-    assert verify_sr_run.check_contract(str(config), 0).ok
-    spec = json.loads(ET.parse(config).getroot().findtext("RepairQuality"))
-    assert _quality_sr_elapsed({"config_xml": str(config), "params": {"repair_quality": spec}}) == record["sr_elapsed_seconds"]
-    assert record["sr_elapsed_seconds"] >= 0
-    verdict = verify_sr_run.check_contract(str(config), 0, job_id=42)
-    exit_file = verify_sr_run.write_exit_code_file(verdict, 42, 0)
-    assert terminal_from_exit_file(42, exit_file)["state"] == "COMPLETED"
-    with pytest.raises(ValueError, match="Backup exists"):
+    assert "publication_version" not in record
+    assert not repair_sr.receipt_path(config).exists()
+    np.testing.assert_array_equal(tifffile.imread(body), before)
+    with pytest.raises(ValueError, match="already started"):
         execute_repair(config, before, 20, calls)
     assert len(calls) == len(attempts) == 1
+
+
+@pytest.mark.parametrize("offset", [0, 18])
+def test_automatic_quality_completion_rechecks_binding(repair_case, monkeypatch, offset):
+    from backend.services import batch_quality
+    from unittest.mock import Mock
+
+    config, body, before, _ = repair_case
+    execute_repair(config, before, offset, [])
+    spec = json.loads(ET.parse(config).getroot().findtext("RepairQuality"))
+    binding = {"receipt": {"path": str(repair_sr.receipt_path(config))}}
+    bind = Mock(return_value=binding)
+    monkeypatch.setattr(batch_quality, "make_binding", bind)
+    cp = {"target_image": {"path": str(body)}, "sr_fingerprint": "job1"}
+    item = {"item_id": "i1", "step_id": "s", "version": 1, "checkpoint": cp}
+    goal = {"goal_id": "g", "checkpoint": {"automatic_quality_acceptance": True}}
+    task = {"config_xml": str(config), "params": {"repair_quality": spec}}
+    verification = {"layers": {k: {"status": "passed"} for k in ("submit", "terminal", "contract", "artifacts")}}
+    progress = batch_worker._quality_progress(task, item, 42, cp)
+    assert [data["stage"] for _, data in progress] == (
+        ["qc1_started", "auto_repair_started", "qc2_started"] if offset else ["qc1_started"])
+    assert batch_worker._quality_progress(task, item, 42, cp) == []
+    store = Mock()
+    batch_worker._verify_quality_job(SimpleNamespace(store=store), goal, item, SimpleNamespace(token="t"),
+                                     task, 42, cp, verification)
+    result = store.transition_goal_item.call_args.kwargs
+    assert result["status"] == "SUCCEEDED" and result["verification"]["ok"]
+    assert [kind for kind, _ in result["extra_events"]] == (
+        ["repair_quality_rechecked", "item_verified"] if offset else ["item_verified"])
+    store.list_goal_items.return_value = [{**item, **result}]
+    store.get_sr_task.return_value = task
+    assert batch_quality.verify_goal(store, goal)["ok"]
+    bind.return_value = {"receipt": {"path": "other"}}
+    assert not batch_quality.verify_goal(store, goal)["ok"]
+
+
+def test_agent_verifies_finished_quality_job_in_same_monitor_pass(monkeypatch):
+    from unittest.mock import Mock
+
+    store = Mock()
+    store.get_sr_task.return_value = {"params": {"repair_quality": {"item_id": "i1"}}}
+    store.transition_goal_item.return_value = {"status": "VERIFYING", "checkpoint": {}}
+    goal = {"goal_id": "g", "execution_owner": "local_agent"}
+    item = {"item_id": "i1", "step_id": "s", "version": 1, "status": "WAITING_SR",
+            "checkpoint": {"sr_fingerprint": "job1", "job_id": 42}}
+    state = SimpleNamespace(store=store)
+    lease = SimpleNamespace(token="t")
+    monkeypatch.setattr(batch_worker, "_query_status_or_park",
+                        lambda *_: {"active": False, "state": "COMPLETED", "exit_code": 0})
+    verify = Mock(return_value={"status": "SUCCEEDED"})
+    monkeypatch.setattr(batch_worker, "_verify_item", verify)
+    batch_worker._monitor_item(state, goal, item, lease, {}, "production")
+    verify.assert_called_once_with(state, goal, store.transition_goal_item.return_value, lease, {}, "production")
+
+
+def test_first_qc_overlaps_full_verification_but_failure_prevents_publication(repair_case, monkeypatch):
+    config, body, before, _ = repair_case
+    started = Event()
+    assess = sr_quality._assess
+
+    def observe(*args):
+        started.set()
+        return assess(*args)
+
+    def reject(*args):
+        assert started.wait(5), "full verification delayed first QC"
+        raise ValueError("outside-mask change")
+
+    monkeypatch.setattr(sr_quality, "_assess", observe)
+    monkeypatch.setattr(repair_sr, "_verify_candidate", reject)
+    with pytest.raises(ValueError, match="quality check failed"):
+        execute_repair(config, before, 18, [])
+    record = json.loads(sr_quality.journal_path(config).read_text(encoding="utf-8"))
+    assert record["assessment_error"] == "outside-mask change"
+    assert "auto_repair" not in record
+    assert not repair_sr.receipt_path(config).exists()
+    np.testing.assert_array_equal(tifffile.imread(body), before)
+
+
+def test_secondary_findings_do_not_trigger_tuning_or_hide_dn_and_detail_failures():
+    secondary = ["contrast_mismatch", "oversharpening", "flat_noise", "residual_banding"]
+    row = {"region_id": "r", "window": [0, 0, 32, 32], "findings": secondary}
+    result = sr_quality.classify([row], [])
+    assert result["verdict"] == "PASSED" and result["repairability"] == "NONE"
+    assert [entry["type"] for entry in result["advisories"]] == secondary
+    for issue in ("radiometric_bias", "radiometric_error", "structure_loss", "blur_regression",
+                  "invalid_dn", "clipping", "structure_misalignment", "edge_duplication"):
+        result = sr_quality.classify([{**row, "findings": secondary + [issue]}], [])
+        assert result["verdict"] == "FAILED"
+        assert [entry["type"] for entry in result["findings"]] == [issue]
+        if issue == "radiometric_bias":
+            assert result["repairability"] == "POSTPROCESS_CANDIDATE"
 
 
 def test_mask_gap_is_not_tunable():
@@ -163,7 +246,7 @@ def test_report_waits_for_processing_and_does_not_count_review_twice():
     assert not batch_snapshot.repair_report_ready(goal, rows + [item("WAITING_SR", "")])
     assert batch_snapshot.repair_report_ready(goal, rows)
     report = batch_snapshot.repair_report(rows)
-    assert report["totals"] == {"total": 5, "qualified": 1, "no_repair": 1, "processing": 1, "manual": 2}
+    assert report["totals"] == {"total": 5, "qualified": 1, "no_repair": 1, "processing": 1, "manual": 1, "failed": 1}
     assert [row["status"] for row in report["items"]] == [
         "已验收通过", "无需修复", "质检通过·待验收", "尝试修复且失败", "需要人工处理",
     ]
@@ -187,7 +270,7 @@ def test_report_waits_for_processing_and_does_not_count_review_twice():
 
 @pytest.mark.parametrize("scene_state,expected", [
     ("unchanged", "unchanged"), ("published", "restored"), ("resumed", "restored"),
-    ("conflict", "blocked"), ("retained", None),
+    ("conflict", "blocked"), ("rejected", "unchanged"),
 ])
 def test_worker_archives_quality_failure_without_manufacturing_acceptance(repair_case, monkeypatch, scene_state, expected):
     from fastapi import FastAPI
@@ -208,11 +291,11 @@ def test_worker_archives_quality_failure_without_manufacturing_acceptance(repair
 
     cp = {"phase": "VERIFYING", "target_image": {"path": str(body)},
           "sr_fingerprint": "job1", "job_status": {"state": "FAILED", "active": False, "exit_code": 90}}
-    if scene_state == "retained":
+    if scene_state == "rejected":
         monkeypatch.setattr(sr_quality, "_recommend", lambda *args: {"params": (-1, 0, 0)})
         journal.unlink()
-        execute_repair(config, before, 20, [])
-        cp["job_status"] = {"state": "COMPLETED", "active": False, "exit_code": "0:0"}
+        with pytest.raises(ValueError, match="quality check failed"):
+            execute_repair(config, before, 20, [])
     elif scene_state != "unchanged":
         backup = body.with_name("PAN_old_latest.tif")
         os.link(body, backup)
@@ -258,13 +341,8 @@ def test_worker_archives_quality_failure_without_manufacturing_acceptance(repair
             assert backup.is_file()
             assert not store.claim_batch_resource(gid, "independent", "pan")
             assert store.claim_batch_resource(gid, "independent", "other-pan")
-        elif scene_state == "retained":
-            assert archived["verification"]["failed_layers"] == ["quality"]
-            assert archived["verification"]["layers"]["artifacts"]["status"] == "passed"
-            events = store.list_goal_events(gid)
-            assert any(e["event_type"] == "repair_quality_unresolved" for e in events)
-            assert not list(body.parent.glob("PAN_rejected_*.tif"))
         else:
+            assert not store.batch_resource_active("pan")
             np.testing.assert_array_equal(tifffile.imread(body), before)
         if expected == "restored":
             assert len(list(body.parent.glob("PAN_rejected_*.tif"))) == 1
@@ -273,10 +351,12 @@ def test_worker_archives_quality_failure_without_manufacturing_acceptance(repair
         app.include_router(goal_runtime.router)
         with TestClient(app) as client:
             report = client.get(f"/api/goals/{gid}/batch-report").json()
-            assert report["totals"] == {"total": 1, "qualified": 0, "no_repair": 0, "manual": 1, "processing": 0}
-            if scene_state == "retained":
+            expected_totals = {"total": 1, "qualified": 0, "no_repair": 0, "manual": 0, "processing": 0}
+            expected_totals["manual" if expected == "blocked" else "failed"] = 1
+            assert report["totals"] == expected_totals
+            if scene_state == "rejected":
                 assert report["items"][0]["status"] == "尝试修复且失败"
-                assert report["items"][0]["candidate_label"] == "未采用的微调候选"
+
             image = client.get(report["items"][0]["images"]["nosr"])
             assert image.headers["content-type"] == "image/png"
             assert image.content.startswith(b"\x89PNG")

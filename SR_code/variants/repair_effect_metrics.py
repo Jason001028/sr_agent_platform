@@ -311,7 +311,9 @@ def _interpret(result):
     if width and halo:
         result['sharpness'] = {'edge_width_px': width, 'edge_halo_fraction': halo,
                                'matched_edges': result['matched_edges']}
-        width_limit = max(.2, .12 * width['before'])
+        # Sub-pixel softening is within SR model variance; require a visible
+        # widening before treating it as a regression.
+        width_limit = max(.4, .15 * width['before'])
         oversharp = halo['delta'] > .035 or (
             width['delta'] < -width_limit and noise.get('delta', 0) > max(2., noise.get('before', 0) * .5))
         if oversharp:

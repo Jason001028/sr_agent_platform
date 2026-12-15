@@ -1,5 +1,6 @@
 """Run a disposable Viewer + real 8192² UInt16 BigTIFF on loopback."""
 import json
+import mimetypes
 import os
 from pathlib import Path
 import sys
@@ -64,6 +65,12 @@ def fixture(root):
                 core = pixels[96:192, 96:672]
                 core[:] = np.rint(core.mean() + 1.2*(core-core.mean()))
             pan_band.WriteArray(pixels, 2560 + 768*(i % 4), 3520 + 288*(i // 4))
+    if '--band' in sys.argv:
+        y, x = np.indices((480, 960))
+        water = np.rint(1024+15*np.sin(.14*x+.09*y)+rng.normal(0, 3, x.shape)).astype('uint16')
+        water[222:225, 260:700] -= 120
+        water[262:264, 300:680] += 120
+        pan_band.WriteArray(water, 3616, 3856)
     if '--score' in sys.argv:
         y, x = np.indices((288, 768))
         for i in range(3):
@@ -74,6 +81,10 @@ def fixture(root):
             pixels[96:192,96:672] += 55
             if i == 1:
                 pixels[190:192,160:240] -= 55
+                if '--restore' in sys.argv:
+                    pixels[130:157,330:374] -= 55
+                    pixels[112:162,640:672] -= 55
+                    pixels[140:145,350:353] += 120
             pan_band.WriteArray(pixels, 2560+768*i, 3520)
     if '--block' in sys.argv:
         from scripts.bench_block_tuning import scene as stripe
@@ -109,5 +120,6 @@ with TemporaryDirectory(prefix='sr-fine-tune-') as folder:
     def viewer():
         return FileResponse(dist / 'index.html')
 
+    mimetypes.add_type('text/css', '.css')
     app.mount('/', StaticFiles(directory=dist))
     uvicorn.run(app, host='127.0.0.1', port=8796)

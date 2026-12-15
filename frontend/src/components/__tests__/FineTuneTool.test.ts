@@ -10,7 +10,7 @@ vi.mock('../FineTuneComparison.vue', () => ({ default: { render: () => null } })
 vi.mock('../RestoreRepairButton.vue', () => ({ default: { render: () => null } }));
 import FineTuneTool from '../FineTuneTool.vue';
 
-it.each(['polygon', 'enabled', 'disabled'])('batches explicitly checked blocks with %s preview', async mode => {
+it.each(['polygon', 'enabled', 'disabled', 'aligned', 'stage'])('batches explicitly checked blocks with %s preview', async mode => {
   const target = { id: 1, scene_id: 'pan', revision: 'v1', center: [5, 5], polygon: [[2, 2], [8, 2], [8, 8]], compression_block: true };
   if (mode !== 'polygon') target.polygon.push([2, 8]);
   state.edge.mockReset().mockImplementation(async (_token, _params, _blocks, confirm) => ({
@@ -35,7 +35,7 @@ it.each(['polygon', 'enabled', 'disabled'])('batches explicitly checked blocks w
   const methods = { showModal: dialogPrototype.showModal, close: dialogPrototype.close };
   Object.assign(dialogPrototype, { showModal: vi.fn(), close: vi.fn() });
   state.reference.mockResolvedValue(undefined);
-  state.open.mockResolvedValueOnce({ meta: { token: 'batch', rectangle: mode !== 'polygon', revision: 'v1', box: [0, 0, 16, 16], region: [2, 2, 7, 7], upper: 4095 },
+  state.open.mockResolvedValueOnce({ meta: { scene_id: mode === 'stage' ? '~absolute' : 'pan', token: 'batch', rectangle: mode !== 'polygon', revision: 'v1', box: [0, 0, 16, 16], region: [2, 2, 7, 7], upper: 4095 },
     pixels: new Uint16Array(256) });
   const messages = vi.fn();
   class PreviewWorker {
@@ -62,6 +62,24 @@ it.each(['polygon', 'enabled', 'disabled'])('batches explicitly checked blocks w
       .find(item => item.textContent === '应用到所有选中块')!;
     await vi.waitFor(() => expect(batch()?.disabled).toBe(true));
     expect(document.querySelector('.fine-scope')?.textContent).toContain('7 × 7 原图像素');
+    if (mode === 'aligned') {
+      vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+      const aligned = { center: [5,5], polygon: [[1,1],[9,1],[9,9],[1,9]] };
+      state.suggest.mockResolvedValueOnce({ improved: true, aligned, message: '范围已校准',
+        recommended: { brightness: -120, sharpness: 0, contrast: 0 } });
+      state.open.mockResolvedValueOnce({ meta: { scene_id: 'pan', token: 'aligned', rectangle: true,
+        revision: 'v1', box: [0,0,16,16], region: [1,1,9,9], upper: 4095 }, pixels: new Uint16Array(256) });
+      document.querySelector<HTMLButtonElement>('[data-e2e="fine-auto-tune"]')!.click();
+      await vi.waitFor(() => expect(state.edge.mock.calls.at(-1)?.[2]).toEqual([aligned]));
+      expect(document.querySelector('.fine-scope')?.textContent).toContain('9 × 9 原图像素');
+      expect(document.querySelector('.fine-auto-status')?.textContent).toContain('范围已校准');
+      const apply = document.querySelector<HTMLButtonElement>('.fine-apply')!;
+      await vi.waitFor(() => expect(apply.disabled).toBe(false));
+      apply.click();
+      await vi.waitFor(() => expect(publishFineTune).toHaveBeenCalledWith(1,'aligned',
+        expect.objectContaining({ brightness: -120, candidate: 'auto' })));
+      return;
+    }
     const input = document.querySelector<HTMLInputElement>('input[aria-label="亮度精确 DN"]')!;
     if (mode === 'disabled') {
       document.querySelector<HTMLInputElement>('.fine-edge input')!.click();
@@ -84,6 +102,25 @@ it.each(['polygon', 'enabled', 'disabled'])('batches explicitly checked blocks w
     }
     input.value = '42';
     input.dispatchEvent(new Event('change'));
+    if (mode === 'stage') {
+      const stage = document.querySelector<HTMLButtonElement>('[data-e2e="stage-block"]')!;
+      expect(stage.textContent).toBe('暂存本次修改');
+      state.viewer.stageBlock = vi.fn();
+      state.viewer.locatePixel = vi.fn();
+      await vi.waitFor(() => expect(stage.disabled).toBe(false));
+      stage.click();
+      expect(publishFineTune).not.toHaveBeenCalled();
+      const entry = state.viewer.stageBlock.mock.calls[0][0];
+      expect(entry.params.brightness).toBe(42);
+      state.viewer.activeBlocks = [entry];
+      state.open.mockResolvedValueOnce({ meta: { scene_id: 'pan', token: 'new', rectangle: true,
+        revision: 'v1', box: [0,0,16,16], region: [2,2,7,7], upper: 4095 }, pixels: new Uint16Array(256) });
+      state.viewer.requestedBlock = entry;
+      await vi.waitFor(() => expect(state.viewer.locatePixel).toHaveBeenCalledWith(5.5,5.5));
+      await vi.waitFor(() => expect(document.querySelector<HTMLInputElement>('input[aria-label="亮度精确 DN"]')?.value).toBe('42'));
+      expect(state.open).toHaveBeenLastCalledWith(target);
+      return;
+    }
     const fade = document.querySelector<HTMLButtonElement>('.fine-fade');
     if (mode === 'enabled') {
       const apply = document.querySelector<HTMLButtonElement>('.fine-apply')!;

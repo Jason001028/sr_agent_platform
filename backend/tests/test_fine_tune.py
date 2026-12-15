@@ -699,6 +699,67 @@ def test_pan_only_automatic_large_dn_matches_write(pan_scene, smart, batch):
         np.testing.assert_array_equal(final[y:y+h,x:x+w],patch_dn)
 
 
+@pytest.mark.parametrize('batch', [False, True])
+@pytest.mark.parametrize('oversized', [False, True])
+def test_adaptive_preview_write_and_undo(pan_scene, batch, oversized):
+    pan, _, original, _, _, store = pan_scene
+    original[90:420, 80:900] = 1050
+    original[200:296, 200:776] = 1290
+    expected = original.copy()
+    expected[200:296, 200:776] = 1050
+    if oversized:
+        original[245, 395] = expected[245, 395] = 0
+    with tune.raster(pan, update=True) as ds:
+        ds.GetRasterBand(1).WriteArray(original)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.heavy_work = HeavyWork()
+        app.state.store = store
+        try:
+            yield
+        finally:
+            await app.state.heavy_work.close()
+
+    app = FastAPI(lifespan=lifespan)
+    app.include_router(fine_tune.fine_tune_router(lambda _: pan))
+    source = dict(scene_id='pan', revision=source_revision(pan), compression_block=True)
+    drawn = dict(center=[480,250], polygon=[[210,190],[768,190],[768,305],[210,305]])
+    if oversized:
+        drawn['polygon'] = [[190,190],[785,190],[785,305],[190,305]]
+    with TestClient(app) as client:
+        def post(action, **body):
+            response = client.post('/api/fine-tune/'+action, json=body)
+            assert response.status_code == 200, response.content[:200]
+            if action in ('open', 'edge-preview'):
+                end = 4 + int.from_bytes(response.content[:4], 'little')
+                return json.loads(response.content[4:end]), response.content[end:]
+            return response.json()
+
+        meta, _ = post('open', **source, **drawn)
+        token = meta['token']
+        result = post('auto-tune', token=token, adaptive=True, smart=True,
+                      brightness=0, contrast=0, sharpness=0, block=drawn if batch else None)
+        aligned = result['aligned']
+        assert aligned['polygon'] == [[200,200],[775,200],[775,295],[200,295]]
+        params = result['recommended']
+        meta, _ = post('open', **source, **aligned, token=token if batch else None)
+        assert meta['region'] == [200,200,576,96]
+        token = meta['token']
+        info, patch_dn = post('edge-preview', token=token, **params, block=aligned if batch else None)
+        np.testing.assert_array_equal(np.frombuffer(patch_dn, '<u2').reshape(96,576), expected[200:296,200:776])
+        payload = dict(**params, candidate=info['candidate'], edge_compensation=True)
+        if batch:
+            receipt = post('apply-blocks', token=token, blocks=[dict(**aligned, **payload, block_id='01')])
+        else:
+            receipt = post('apply', token=token, **payload)
+        with tune.raster(pan) as ds:
+            np.testing.assert_array_equal(ds.ReadAsArray(), expected)
+        post('undo', token=receipt['token'])
+        with tune.raster(pan) as ds:
+            np.testing.assert_array_equal(ds.ReadAsArray(), original)
+
+
 def test_independent_block_suggestions_candidates_transaction_and_undo(pan_scene):
     from backend.services import block_tuning
     from scripts.bench_block_tuning import scene

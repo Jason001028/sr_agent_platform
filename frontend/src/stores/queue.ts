@@ -130,9 +130,10 @@ export interface TaskElapsed {
 }
 
 export function taskElapsed(t: QueueTask, nowSec: number): TaskElapsed | null {
-  if (t.sr_elapsed_seconds !== undefined) {
-    return t.sr_elapsed_seconds === null ? null : { seconds: Math.round(t.sr_elapsed_seconds), running: false };
+  if (t.sr_elapsed_seconds != null) {
+    return { seconds: Math.round(t.sr_elapsed_seconds), running: false };
   }
+  if (t.sr_elapsed_seconds === null && t.state !== 'RUNNING') return null;
   const start = Number(t.started_at);
   if (!Number.isFinite(start) || start <= 0) return null;
   const running = isActiveState(String(t.state));
@@ -379,6 +380,11 @@ export const useQueueStore = defineStore('queue', () => {
   }
   /** SSE 帧分发（订阅回调，闭包内直接用 store 状态）。 */
   function _onEvent(ev: PlatformSseEvent): void {
+    if (ev.type === 'sr_elapsed') {
+      const task = tasks.value.find(t => t.task_id === ev.task_id && t.job_id === ev.job_id);
+      if (task && Number.isFinite(ev.seconds) && ev.seconds >= 0) task.sr_elapsed_seconds = ev.seconds;
+      return;
+    }
     if (ev.type === 'preview_update') {
       tasks.value = mergePreviewUpdate(tasks.value, ev);
       scheduleList();

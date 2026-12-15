@@ -10,11 +10,11 @@ import {
 } from '../../lib/messageCenter';
 
 const mocks = vi.hoisted(() => ({
-  openPanel: vi.fn(), enterDraw: vi.fn(), showModal: vi.fn(),
+  viewer: {} as any, openPanel: vi.fn(), enterDraw: vi.fn(), showModal: vi.fn(),
 }));
 vi.mock('../../stores/diff', () => ({ useDiffStore: () => ({ openPanel: mocks.openPanel }) }));
 vi.mock('../../stores/viewer', () => ({
-  useViewerStore: () => ({ enterDraw: mocks.enterDraw, showModal: mocks.showModal }),
+  useViewerStore: () => mocks.viewer,
 }));
 
 let app: App | undefined;
@@ -53,11 +53,29 @@ async function openFirstDetail() {
   await nextTick();
 }
 
-beforeEach(() => { vi.clearAllMocks(); mount(); });
+beforeEach(() => {
+  vi.clearAllMocks();
+  mocks.viewer = { enterDraw: mocks.enterDraw, showModal: mocks.showModal };
+  mount();
+});
 afterEach(() => {
   app?.unmount();
   root.remove();
   app = undefined;
+});
+
+it('opens a staged block in one click and removes it independently of alerts', async () => {
+  const entry = { region: [10,20,5,5], params: { brightness: 3, sharpness: 4, contrast: 5 } };
+  Object.assign(mocks.viewer, { activeBlocks: [entry], stagedBlocks: [entry], fineTunePublication: { busy: false } });
+  seed();
+  await nextTick();
+  const buttons = root.querySelectorAll<HTMLButtonElement>('.stage-card button');
+  expect(buttons[0].textContent).toContain('亮度 3');
+  buttons[0].click();
+  expect(mocks.viewer.requestedBlock).toBe(entry);
+  buttons[1].click();
+  expect(mocks.viewer.stagedBlocks).toEqual([]);
+  expect(store.messages).toHaveLength(2);
 });
 
 it('collapses to the priority card with paper edges for the rest', async () => {

@@ -165,7 +165,8 @@ it('keeps the PAN tier while smaller NOSR opens at half size and follows fine PA
   expect(store.previewDiv).toBe(8);
 });
 
-it('merges metadata only, then loads a companion once on repeated clicks', async () => {
+it('during detection keeps companions queued but still loads a clicked companion once', async () => {
+  useViewerStore().setSidebarDetectionBusy(true);
   const verified = await apiResolveScene({ apiBase: '', staticBase: '' }, { name: 'selected.tif' });
   vi.mocked(apiResolveScene).mockResolvedValue({ ...verified, discovery: 'grant' });
   vi.mocked(apiSceneTiffFiles).mockResolvedValue([
@@ -321,7 +322,8 @@ it.each([
   await vi.waitFor(() => expect(store.recs).toHaveLength(!isGf07 && product === 'PAN' ? 3 : 2));
   expect(store.recs.find(rec => rec.sceneId === ids[bodyIndex])).toMatchObject({ lqPath: scene, stageKind: 'input' });
   expect(store.recs.find(rec => rec.sceneId === 'nosr')).toMatchObject({ lqPath: null, stageKind: 'nosr', stageLabel: 'NOSR' });
-  expect(store.recs.every(rec => !!rec.card && !rec.thumb)).toBe(true);
+  expect(store.recs.every(rec => !!rec.card)).toBe(true);
+  await vi.waitFor(() => expect(store.recs.every(rec => !!rec.thumb)).toBe(true));
   expect(store.activeRec).toBeNull();
   expect(JSON.parse(localStorage.getItem(IMPORT_TYPES_KEY)!)).toEqual(isGf07
     ? { types: ['input', 'product', 'nosr', 'ori', 'cloud'], serials: ['nonProduction'] }

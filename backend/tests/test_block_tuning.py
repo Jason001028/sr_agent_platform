@@ -3,6 +3,101 @@ import pytest
 
 from scripts.bench_block_tuning import scene
 from backend.services import block_tuning as bt, fine_tune as ft
+from backend.services import block_alignment as alignment
+
+
+@pytest.mark.parametrize('d', [-10, -6, -3, -2, -1, 1, 2, 3, 6, 10])
+@pytest.mark.parametrize('delta', [-120, 120])
+def test_align_all_sides(d, delta):
+    sample, _ = scene(delta, offset=(d, -d))
+    assert alignment.locate(sample, [])['polygon'] == [(96,96),(671,96),(671,191),(96,191)]
+
+
+def oversized_block(extra, delta, kind):
+    (p, f, m), _ = scene(delta, kind=kind)
+    x, y = 96-extra, 96-extra
+    f[y:192+extra,x:672+extra] |= 6
+    f[p == 0] = 0
+    return p, f, dict(m, region=(x,y,576+2*extra,96+2*extra))
+
+
+@pytest.mark.parametrize('extra', [1, 3, 6, 10])
+@pytest.mark.parametrize('delta,kind', [(60,'noise'), (-60,'noise'), (120,'nodata'), (30,'')])
+def test_oversized_block(extra, delta, kind):
+    sample = oversized_block(extra, delta, kind)
+    found = alignment.locate(sample, [])
+    assert found and found['shifts'] == dict.fromkeys('上下左右', -extra)
+
+
+@pytest.mark.parametrize('extra', [1, 6, 10])
+def test_oversized_half_contrast_edge(extra):
+    p, f, m = oversized_block(extra, 120, 'flat')
+    p[96,96:672] = p[191,96:672] = p[96:192,96] = p[96:192,671] = 1060
+    assert alignment.locate((p,f,m), [])['shifts'] == dict.fromkeys('上下左右', -extra)
+
+
+def test_oversized_no_false_edge_on_texture_or_separate_steps():
+    assert alignment.locate(oversized_block(8, 0, 'noise'), []) is None
+    p, f, m = oversized_block(8, 120, 'flat')
+    p[92:196,92:676] += 120
+    assert alignment.locate((p,f,m), []) is None
+
+
+def test_align_no_drift_or_neighbor_overlap():
+    assert alignment.locate(scene(120, offset=(11, 0))[0], []) is None
+    assert alignment.locate(scene(0, kind='flat')[0], []) is None
+    other = [(96,96),(103,96),(103,191),(96,191)]
+    aligned = alignment.locate(scene(120, offset=(10, 0))[0], [other])
+    assert aligned['shifts'] == {'右': -10}
+    assert min(x for x, _ in aligned['polygon']) == 106
+
+
+@pytest.mark.parametrize('side', ['上','下','左','右'])
+def test_three_sides_and_two_sides(side):
+    sample, _ = scene(120, kind='flat')
+    p, f, m = sample
+    regions = {'上':np.s_[:96,:], '下':np.s_[192:,:], '左':np.s_[:,:96], '右':np.s_[:,672:]}
+    f[regions[side]] = 0
+    result = alignment.suggest(sample, bt.ZERO, True, [], lambda: None)
+    assert result['improved'] and result['recommended']['brightness'] == -120
+    assert side not in result['directions']
+    f[regions['上' if side != '上' else '左']] = 0
+    assert not alignment.suggest(sample, bt.ZERO, False, [], lambda: None)['improved']
+
+
+def test_three_sides_reject_conflicting_reference():
+    sample, _ = scene(120, kind='flat')
+    p, f, m = sample
+    f[:96] = 0
+    p[:, :96] += 180
+    assert not alignment.suggest(sample, bt.ZERO, False, [], lambda: None)['improved']
+
+
+def test_brightness_only_when_a_local_gap_prevents_full_texture_fit():
+    sample, _ = scene(-120, kind='flat')
+    sample[1][:96, 100:210] = 0
+    result = alignment.suggest(sample, bt.ZERO, False, [], lambda: None)
+    assert len(result['directions']) == 4
+    assert result['recommended'] == dict(bt.ZERO, brightness=120)
+
+
+@pytest.mark.parametrize('width', [8, 24, 64])
+@pytest.mark.parametrize('inside', [False, True])
+def test_three_sides_fading_edge(width, inside):
+    sample, _ = scene(120, kind='flat')
+    p, f, m = sample
+    end = 672 if inside else 672+width//2
+    p[96:192, end-width:end] = np.linspace(1120, 1000, width)
+    result = alignment.suggest(sample, bt.ZERO, True, [], lambda: None)
+    assert result['recommended']['brightness'] == -120
+    assert '右' not in result['directions']
+
+
+@pytest.mark.parametrize('kind', ['partial', 'mixed', 'ramp', 'land', 'saturated'])
+def test_three_sides_protect_normal(kind):
+    sample, _ = scene(kind=kind)
+    sample[1][:,672:] = 0
+    assert not alignment.suggest(sample, bt.ZERO, False, [], lambda: None)['improved']
 
 
 @pytest.mark.parametrize('d', [0]+[sign*k for k in (10,30,60,61,120,240,300) for sign in (-1,1)])
@@ -69,6 +164,20 @@ def test_texture_benefit(kind):
         assert err < abs(ft.adjust(*sample,dict(params,contrast=0))-clean).mean()
     else:
         assert err < abs(ft.adjust(*sample,dict(params,sharpness=0))-clean).mean()
+
+
+def test_local_reference_gap_keeps_double_sided_validation():
+    (p, f, m), _ = scene(120, kind='flat')
+    f[:96, 100:140] = 0
+    result = bt.suggest((p, f, m), bt.ZERO)
+    assert result['recommended'] == dict(bt.ZERO, brightness=-120)
+    assert result['quality']['coverage'] == 1
+    assert result['quality']['initial_coverage'] == 7/8
+    mixed = p.copy()
+    mixed[96:192, 250:300] -= 120
+    assert bt.suggest((mixed, f, m), bt.ZERO)['message'] == bt.MIXED
+    f[:96] = 0
+    assert not bt.suggest((p, f, m), bt.ZERO)['improved']
 
 
 def test_known_neighbor_and_batch_protection():

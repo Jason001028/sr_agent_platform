@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { agentRepairSettings } from '../lib/agentRepairSettings';
 /**
  * DiffCandidatesPanel.vue — 侧舱「差异候选」清单
  * ------------------------------------------------------------------
@@ -93,7 +94,7 @@ function maskRefusal(reg: DiffRegion) {
         <button class="dc-act" data-diff-refine :disabled="diff.busy || diff.stale || !!diff.nativeRefineReason" :title="diff.nativeRefineReason" @click="diff.refineVisible()">视野 ROI 原图精检</button>
         <button class="dc-act" :disabled="diff.busy || diff.stale || !!diff.nativeRefineReason" :title="diff.nativeRefineReason" @click="diff.refineDrawnRoi()">框选 ROI 精检</button>
       </div>
-      <button v-if="diff.result.method === 'smart' && diff.selectedRegionIds.length" class="dc-act" :disabled="diff.busy || !!diff.autoDrawReason" :title="diff.autoDrawReason" @click="diff.autoDraw()">将勾选候选加入修复掩码</button>
+      <button v-if="!agentRepairSettings.water_only && diff.result.method === 'smart' && diff.selectedRegionIds.length" class="dc-act" :disabled="diff.busy || !!diff.autoDrawReason" :title="diff.autoDrawReason" @click="diff.autoDraw()">将勾选候选加入修复掩码</button>
       <p v-if="diff.toneWeight" class="dc-note">
         {{ diff.result.weightedDifferenceMap ? '按加权 P90 与面积的综合分排序，自动绘制沿用该顺序。' : '按亮度归因权重调整复核顺序。' }}
       </p>
@@ -158,6 +159,7 @@ function maskRefusal(reg: DiffRegion) {
             <button
               type="button"
               class="dc-act dc-act-primary"
+              v-if="!agentRepairSettings.water_only"
               :disabled="!!maskRefusal(reg)"
               :title="maskRefusal(reg) || (diff.result.method === 'smart' && diff.autoDrawApproval
                 ? '预览并审批此区域' : '把该区域轮廓加入结果对应影像的人工掩码')"

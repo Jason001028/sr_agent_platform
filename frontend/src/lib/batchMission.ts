@@ -61,13 +61,17 @@ export function missionSummary(s: BatchSnapshot) {
   if (status === 'CANCELLED') { state = '已取消'; tone = 'quiet'; }
   if (issueFocus) {
     tone = status === 'PAUSED' ? 'quiet' : 'error';
-    if (failed) state = '执行中止';
+    if (failed) state = status === 'BLOCKED' ? '任务受阻' : '任务已结束，有未通过项';
     else if (!['PAUSED', 'WAITING_USER', 'RETRY_WAIT'].includes(status) && !s.goal.phase?.startsWith('waiting_')) state = '需要处理';
     label = '异常景数'; value = errors > 0 ? String(errors) : '—'; unit = '景异常';
   }
   if (status === 'COMPLETED') {
     tone = 'done'; state = '任务完成';
-    label = c.verified > 0 ? '已验收' : '无需修复'; value = String(c.verified > 0 ? c.verified : c.no_issue); unit = '景';
+    const outcomes = [['已验收', c.verified], ['无需修复', c.no_issue], ['已跳过', c.skipped_runtime], ['已排除', c.excluded]] as const;
+    const present = outcomes.filter(([, count]) => count > 0);
+    label = present.map(([name]) => name).join(' / ') || '已结束';
+    value = present.map(([, count]) => count).join(' / ') || String(c.total);
+    unit = '景';
   }
   return { stage, label, value, unit, state, tone, errors, issueFocus,
     caption: `${label} · 共 ${c.total} 景`,

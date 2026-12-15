@@ -41,6 +41,10 @@ describe('Quiet Mission authoritative projection', () => {
     expect(missionSummary(s)).toMatchObject({ value: '8', label: '已验收' });
     s.counts.verified = 0; s.counts.no_issue = 27;
     expect(missionSummary(s)).toMatchObject({ value: '27', label: '无需修复' });
+    Object.assign(s.counts, { no_issue: 0, skipped_runtime: 27 });
+    expect(missionSummary(s)).toMatchObject({ value: '27', label: '已跳过' });
+    Object.assign(s.counts, { no_issue: 20, skipped_runtime: 7 });
+    expect(missionSummary(s)).toMatchObject({ value: '20 / 7', label: '无需修复 / 已跳过' });
   });
   it('does not render unknown backend enums, and reads real job identity from records', () => {
     expect(missionItemLabel({ item_id: 'x', ordinal: 1, name: '', status: 'BRAND_NEW', attempt: 0 })).toBe('状态待确认');

@@ -218,6 +218,34 @@ def test_unbound_unknown_stage_non_gf_and_execution_gate(setup, monkeypatch):
     assert data['status'] == 'blocked' and data['execution']['reason'] == '生产准入关闭'
 
 
+def test_ui_finds_other_conversation_holding_pan_until_release(setup):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.api.repair import router
+    from backend.services.spatial_identity import resource_identity
+
+    store, _, _, pan, _ = setup
+    owner = store.create_session()
+    key = resource_identity(pan)['image_key']
+    goal = store.create_batch_goal(title="占用计划", request_key="holder", content_sha256="x",
+                                  checkpoint={}, session_id=owner, items=[{
+                                      'item_id': 'item', 'ordinal': 1, 'name': 'PAN',
+                                      'status': 'PENDING', 'checkpoint': {}, 'resource_key': key}])
+    assert store.claim_batch_resource(goal['goal_id'], 'item', key)
+    app = FastAPI()
+    app.state.store = store
+    app.include_router(router)
+    with TestClient(app) as client:
+        def lookup():
+            response = client.post('/api/repairs/scene-blockers', json={'scene_id': scene_id_abs(pan)})
+            assert response.status_code == 200
+            return response.json()
+        row, = lookup()
+        assert (row['goal_id'], row['session_id']) == (goal['goal_id'], owner)
+        store.release_batch_resource(goal['goal_id'], 'item', key)
+        assert lookup() == []
+
+
 def test_task_ownership_active_and_unknown_and_backup(setup):
     store, sid, scene, _, _ = setup
     params = {'lq_path': scene.as_posix(), 'repair': True}
@@ -271,7 +299,17 @@ def test_a_matching_receipt_is_verified_and_a_changed_output_invalidates_it(setu
     assert data['status'] == 'needs_reconciliation' and not data['repair_history']['receipt_verified']
 
 
-@pytest.mark.parametrize('state,decision', [('AWAITING_REVIEW', 'pending'), ('REVIEW_REJECTED', 'rejected')])
+def test_read_only_inspection_does_not_reserve_scene(setup):
+    store, sid, scene, _, _ = setup
+    store.create_batch_goal(title='QC', request_key='qc', content_sha256='hash',
+        checkpoint={'pipeline': 'inspection', 'mode': 'production'}, session_id=sid,
+        items=[{'item_id': 'qc', 'ordinal': 1, 'name': scene.name, 'status': 'PENDING',
+                'checkpoint': {'scene_ref': scene.as_posix()}}])
+    assert inspect(bind(setup))['status'] == 'ready_for_plan'
+
+
+@pytest.mark.parametrize('state,decision', [('AWAITING_REVIEW', 'pending'), ('REVIEW_REJECTED', 'rejected'),
+                                             ('BLOCKED', 'pending')])
 def test_scene_item_review_is_scoped_to_its_session(setup, state, decision):
     store, sid, scene, _, _ = setup
     goal = store.create_batch_goal(title='isolated', request_key='test', content_sha256='hash',
@@ -285,7 +323,8 @@ def test_scene_item_review_is_scoped_to_its_session(setup, state, decision):
                ('review1', goal['goal_id'], 'i1', '112', '{}', '[]', decision, 1, 1, 1))
     db.commit()
     data = inspect(bind(setup))
-    assert data['status'] == 'blocked' and data['repair_history']['review_status'] == decision
+    assert data['status'] == 'ready_for_plan'
+    assert data['repair_history']['review_status'] == decision
     other = inspect(bind(setup, session_id=store.create_session()))
     assert other['repair_history']['review_status'] is None
     assert 'goal_id' not in other['repair_history']

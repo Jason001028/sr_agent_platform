@@ -2,9 +2,23 @@
 import { createPinia, setActivePinia } from 'pinia';
 import { expect, it, vi } from 'vitest';
 vi.mock('../../lib/api.js', () => ({ apiListQueue: vi.fn(), apiSubmitQueue: vi.fn(), apiCancelQueue: vi.fn(), subscribeQueueEvents: vi.fn() }));
-import { apiListQueue } from '../../lib/api';
+import { apiListQueue, subscribeQueueEvents } from '../../lib/api';
 import type { QueueTask } from '../../lib/api';
 import { mergeJobUpdate, taskElapsed, useQueueStore } from '../queue';
+it('stops timing at composition while the same job continues QC', () => {
+  setActivePinia(createPinia());
+  vi.mocked(subscribeQueueEvents).mockReturnValueOnce(() => {});
+  const queue = useQueueStore();
+  queue.tasks = [{ task_id: 1, job_id: 42, state: 'RUNNING', started_at: 1000, sr_elapsed_seconds: null } as QueueTask];
+  queue.connect();
+  const receive = vi.mocked(subscribeQueueEvents).mock.calls[0][1];
+  receive({ type: 'sr_elapsed', task_id: 1, job_id: 41, seconds: 99 });
+  expect(taskElapsed(queue.tasks[0], 1012)).toEqual({ seconds: 12, running: true });
+  receive({ type: 'sr_elapsed', task_id: 1, job_id: 42, seconds: 12.5 });
+  expect(queue.tasks[0].state).toBe('RUNNING');
+  expect(taskElapsed(queue.tasks[0], 1100)).toEqual({ seconds: 13, running: false });
+  queue.disconnect();
+});
 it('serializes concurrent list requests and publishes only the trailing refresh', async () => {
   setActivePinia(createPinia());
   type Snapshot = Awaited<ReturnType<typeof apiListQueue>>;

@@ -7,11 +7,11 @@ export const MASK_DRAW_STRATEGIES: readonly MaskDrawStrategy[] = ['fine', 'balan
 export const MASK_DRAW_LABELS: Record<MaskDrawStrategy, string> = {
   fine: '精细', balanced: '均衡', efficient: '效率',
 };
-export const MASK_DRAW_LIMITS = { balanced: 5, efficient: 3 } as const;
+export const MASK_DRAW_LIMITS = { balanced: 5, efficient: 5 } as const;
 export const MASK_DRAW_NOTES: Record<MaskDrawStrategy, string> = {
   fine: '绘制全部通过几何校验的候选，并提示未处理区域。',
   balanced: `通过几何校验后，按当前排序取前 ${MASK_DRAW_LIMITS.balanced} 个区域。`,
-  efficient: `通过几何校验后，按当前排序取前 ${MASK_DRAW_LIMITS.efficient} 个区域。`,
+  efficient: `使用 1/8 预览，分析长边上限 1024 像素，最小区域面积 32 像素。通过几何校验后，按当前排序取前 ${MASK_DRAW_LIMITS.efficient} 个区域。`,
 };
 
 export interface AgentRepairSettings {

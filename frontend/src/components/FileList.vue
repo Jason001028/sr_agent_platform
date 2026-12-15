@@ -15,6 +15,7 @@
 import { computed, ref, watch, nextTick, onMounted, onUnmounted } from 'vue';
 import type { ComponentPublicInstance } from 'vue';
 import { useViewerStore } from '../stores/viewer';
+import { useBatchGoalStore } from '../stores/batchGoal';
 import type { ViewerRec } from '../stores/viewer';
 import { useChatStore } from '../stores/chat.js';
 import { useChatShot } from '../composables/useChatShot.js';
@@ -37,6 +38,15 @@ import { readTabState, writeTabState } from '../lib/tabState';
 import '../styles/sr-holo-card.css';
 
 const store = useViewerStore();
+const batch = useBatchGoalStore();
+watch(() => !batch.isTerminal && !batch.paused && (batch.snapshot?.producer.detecting_count ?? 0) > 0,
+  detecting => store.setSidebarDetectionBusy(detecting), { immediate: true });
+onUnmounted(() => store.setSidebarDetectionBusy(false));
+watch(() => store.recs.filter(r => (r.card || r.previewAsset) && !r.pending && !r.resolvingSource).map(r => r.id),
+  (ids, previous) => {
+    const known = new Set(previous);
+    for (const id of ids) if (!known.has(id)) void store.preloadSidebarCard(id);
+  }, { immediate: true });
 const refresh = useImageRefreshStore();
 const refreshIconBase = `${import.meta.env.BASE_URL}icon/`;
 const pageVisible = ref(!document.hidden);
@@ -359,15 +369,16 @@ function previewStatus(rec: ViewerRec): string | undefined {
 }
 
 function imageCardTitle(rec: ViewerRec): string {
-  return [rec.name, !rec.pending && imageMetaText(rec), previewStatus(rec)].filter(Boolean).join('\n');
+  return [rec.name, !rec.pending && imageMetaText(rec), previewStatus(rec), linkTitle(rec)].filter(Boolean).join('\n');
 }
 
 /** 关联失败的短标签。后端那句以「没找到合法场景目录 —— 」开头、后面还跟着整条候选
  *  路径与原因，卡片上放不下，整句仍进 title。字节数不符是「目录在、文件对不上」，
  *  与「目录不存在」不是一回事，分开说。 */
 function linkTag(rec: ViewerRec): string {
+  if (!rec.linkNote && !rec.previewAsset) return '';
   if (rec.serverSourceVerified) return '已核对';
-  return /字节数|内容采样不符/.test(rec.linkNote ?? '') ? '源不符' : '未关联';
+  return /字节数|内容采样不符/.test(rec.linkNote ?? '') ? '源不符' : '';
 }
 function thumbnailPhase(rec: ViewerRec) {
   if (rec.statusCls === 'err' || rec.pendingError) return 'failed';
@@ -570,10 +581,7 @@ function linkTitle(rec: ViewerRec): string {
               class="link-tag ro-tag"
               :title="RO_TITLE"
             >仅对比</span>
-            <span v-if="rec.linkNote || rec.previewAsset || rec.localPreviewJpeg" class="source-tags">
-              <span v-if="rec.linkNote || rec.previewAsset" class="link-tag" :title="linkTitle(rec)">{{ linkTag(rec) }}</span>
-              <button v-if="rec.localPreviewJpeg" type="button" class="link-source preview-download" aria-label="下载预览 JPG" :title="rec.previewAsset ? '下载缓存预览 JPG（当前缩放档位；长边受真分辨率上限限制）' : '下载本地预览 JPG（导出长边最多 4096）'" @click.stop="store.downloadLocalPreview(rec.id)">预览↓</button>
-            </span>
+            <span v-if="linkTag(rec)" class="link-tag" :title="linkTitle(rec)">{{ linkTag(rec) }}</span>
             <span v-if="rec.previewOnly && !isIntermediateStage(rec.stageKind)" class="link-tag" title="仅可查看，不能提交 SR 或写入掩码">只读</span>
             <button v-if="!rec.sceneId && /\.tiff?$/i.test(rec.file.name)" type="button" class="link-source" @click.stop="startLink(rec.id)">关联场景</button>
           </div>
@@ -968,8 +976,6 @@ function linkTitle(rec: ViewerRec): string {
 }
 /* 状态与关联结果同排一行，都是短标签（见模板注释）。 */
 .file-item .tags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
-.file-item .source-tags{display:inline-flex;align-items:center;gap:4px;flex-shrink:0;white-space:nowrap}
-.file-item .preview-download{padding:0 5px;font:inherit;font-size:10px;line-height:1.7;white-space:nowrap}
 .file-item .status, .file-item .link-tag {
   white-space: nowrap;
   font-size: 10px;

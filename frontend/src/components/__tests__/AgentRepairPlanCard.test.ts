@@ -279,7 +279,7 @@ it('restores an already-started server plan without presenting a start button', 
   await mount(plan());
   expect(root.textContent).toContain('已启动');
   expect(root.textContent).not.toContain('查看进度');
-  expect(root.querySelector('section.execution-details')).not.toBeNull();
+  expect(root.querySelector('section.execution-details')).toBeNull();
   expect(root.querySelector('[data-e2e=repair-plan-start]')).toBeNull();
   expect(apiConfirmRepair).not.toHaveBeenCalled();
 });
@@ -295,7 +295,7 @@ it('shows real repair calls next to the task card using the regular tool record 
   const trace = root.querySelector('[data-e2e=repair-tool-record]')!;
   expect(trace.nextElementSibling).toBe(root.querySelector('.test-plan-reply'));
   expect(trace.querySelector('.activity-timeline')).toBeNull();
-  expect(card.querySelector('section.execution-details')).not.toBeNull();
+  expect(card.querySelector('section.execution-details')).toBeNull();
   state.batch.events = [
     { goal_id: 'other', seq: 1, event_type: 'agent_action_selected', payload: { item_id: 'wrong', action: 'build_repair_mask' } },
     { goal_id: goal.goal_id, seq: 2, event_type: 'agent_action_selected', step_ordinal: 4,
@@ -347,7 +347,7 @@ it('follows the displayed scene and phase even when backend tool events lead or 
   const call = (seq: number, item_id: string, step_ordinal: number, action: string) => ({
     goal_id: goal.goal_id, seq, step_ordinal, event_type: 'agent_action_selected', payload: { item_id, action },
   });
-  expect(root.querySelector('.current')?.textContent).toContain('场景一 · 识别区域');
+  expect(root.querySelector('.current')).toBeNull();
   expect(visibleTool()).toBeNull();
 
   state.batch.events = [
@@ -362,12 +362,12 @@ it('follows the displayed scene and phase even when backend tool events lead or 
 
   state.playback.presentation = { ...shown, phase: 'drawing', label: '绘制掩码' };
   await nextTick();
-  expect(root.querySelector('.current')?.textContent).toContain('场景一 · 绘制掩码');
+  expect(root.querySelector('.current')).toBeNull();
   expect(visibleTool()?.textContent).toContain('生成掩码 · 第 1 景');
 
   state.playback.presentation = { ...shown, itemId: 'b', name: '场景二', ordinal: 2, phase: 'loading', label: '加载影像' };
   await nextTick();
-  expect(root.querySelector('.current')?.textContent).toContain('场景二 · 加载影像');
+  expect(root.querySelector('.current')).toBeNull();
   expect(visibleTool()?.textContent).toContain('检测差异 · 第 1 景');
   state.playback.presentation.phase = 'detecting';
   state.playback.presentation.label = '识别区域';
@@ -376,8 +376,7 @@ it('follows the displayed scene and phase even when backend tool events lead or 
 
   state.playback.presentation = { ...shown, goalId: 'other' };
   await nextTick();
-  expect(root.querySelector('.current')?.textContent).toContain('后台处理');
-  expect(root.querySelector('.current')?.textContent).toContain('检测中');
+  expect(root.querySelector('.current')).toBeNull();
   expect(trace.querySelector('details.tool-record-history')).toBeNull();
 });
 
@@ -528,7 +527,7 @@ it('shows progress and pause icons during execution and clears the status from r
   expect(ring().classList.contains('running')).toBe(true);
   expect(ring().querySelector('.loading-arc')?.getAttribute('stroke-dasharray')).toBe('75 25');
   expect(ring().querySelector('.ring')).toBeNull();
-  expect(root.querySelector('section.execution-details')).not.toBeNull();
+  expect(root.querySelector('[data-e2e=batch-tracks]')).toBeNull();
 
   for (const [status, phase] of [['WAITING_USER', 'waiting_review'], ['WAITING_EXTERNAL', 'monitoring'], ['VERIFYING', 'verifying']]) {
     state.batch.snapshot = { ...snapshot, goal: { ...snapshot.goal, status, phase } } as never;
@@ -672,8 +671,9 @@ it('transitions the same card into the running stage after start', async () => {
   await flush();
   expect(apiStartRepair).toHaveBeenCalledTimes(1);
   expect(root.textContent).toContain('自动修复');
-  expect(root.textContent).toContain('SCENE_A');
-  expect(root.querySelector('[data-stage=verification]')?.textContent).toContain('1 / 2');
+  expect(root.querySelector('.current')).toBeNull();
+  expect(root.querySelector('[data-todo-id="i1"]')).not.toBeNull();
+  expect(root.querySelector('[data-e2e=batch-tracks]')).toBeNull();
   expect(root.querySelector('[data-e2e=repair-task-actions]')).not.toBeNull();
 });
 
@@ -811,7 +811,7 @@ it('embeds single-scene evidence in the completed card and retains the separate 
   expect(report.querySelector('.repair-state')?.textContent).toBe('无需修复');
   const table = report.querySelector('table')!;
   const summary = resultCard.querySelector('.inline-repair-summary')!;
-  expect(summary.textContent).toContain('通过 1 景');
+  expect(summary.textContent).toContain('修复完成');
   const button = summary.querySelector<HTMLButtonElement>('.result-table-button')!;
   expect(summary.lastElementChild).toBe(button);
   expect(resultCard.querySelector('.task-head .result-table-button')).toBeNull();
@@ -850,6 +850,7 @@ it('updates local Todos in place and links the reported region to a before-after
   }) as never);
   await mount(current);
   const section = root.querySelector('[aria-label=执行待办]')!;
+  expect(root.querySelector('[data-e2e=batch-tracks]')).toBeNull();
   expect(section.querySelector('[data-todo-id="a"] .todo-status')?.textContent).toBe('修复中');
   expect(section.querySelector('[data-todo-id="b"] .todo-status')?.textContent).toBe('正在检查');
   const original = section.querySelector('[data-todo-id="a"]');

@@ -7,7 +7,7 @@ import { isRepairTraceTurn, repairPlanData, repairPlanId } from './repairPlan';
 import { fineTuneDraftData } from './fineTune';
 
 export type ActivityState = 'running' | 'success' | 'failed' | 'interrupted' | 'deferred';
-export type BusinessKind = 'inspection' | 'plan' | 'scenes' | 'receipt' | 'annotation' | 'confirmation' | 'fine-tune';
+export type BusinessKind = 'inspection' | 'plan' | 'scenes' | 'receipt' | 'annotation' | 'confirmation' | 'fine-tune' | 'blocker';
 export interface ActivityStep {
   key: string; name: string; label: string; args: unknown; callId?: string;
   callIndex: number; resultIndex?: number; result?: ChatMsg;
@@ -171,6 +171,11 @@ function querySummary(data: Record<string, unknown> | null): string {
   ] as const;
   const active = values.flatMap(([count, label]) => typeof count === 'number' && count > 0 ? [`${count} ${label}`] : []);
   if (active.length) return active.join(' · ');
+  if (Number(counts?.no_issue) || Number(counts?.skipped_runtime) || Number(counts?.excluded)) {
+    return [[counts?.verified, '景已验证'], [counts?.no_issue, '景无需修复'],
+      [counts?.skipped_runtime, '景已跳过'], [counts?.excluded, '景已排除']]
+      .filter(([count]) => Number(count) > 0).map(([count, label]) => `${count} ${label}`).join(' · ');
+  }
   if (typeof counts?.total === 'number') return typeof counts.verified === 'number'
     ? `${counts.total} 景 · ${counts.verified} 景已验证` : `共 ${counts.total} 景`;
   return '已读取批次状态';
@@ -241,7 +246,7 @@ export function toolDetails(step: ActivityStep): { label: string; value: string 
     const item = record(value);
     const scene = item && sceneLabel(item);
     if (item && scene) add(scene, item.status === 'failed' ? item.reason ?? '检测失败'
-      : typeof item.candidate_count === 'number' ? `${item.candidate_count} 处候选` : sceneStatus(item.status));
+      : typeof item.candidate_count === 'number' ? [`${item.candidate_count} 处候选`, item.reason].filter(Boolean).join(' · ') : sceneStatus(item.status));
   }
   if (data?.has_more === true && step.name === 'list_repair_items') add('分页', '还有更多修复项');
   return rows;
@@ -250,6 +255,8 @@ function businessKind(step: ActivityStep): BusinessKind | null {
   if (step.state !== 'success') return null;
   const data = toolPayload(step.result);
   if (data?.kind === 'repair_inspection.v1') return 'inspection';
+  if (step.name === 'inspect_gf_repair_context' && record(data?.repair_target)?.scene_id &&
+      ['active_work', 'needs_reconciliation', 'blocked'].includes(String(data?.status))) return 'blocker';
   if (repairPlanId(step.result?.data)) return 'plan';
   if ((step.name === 'prepare_sr_fine_tune' || step.name === 'auto_tune_sr_result')
       && fineTuneDraftData(data)) return 'fine-tune';

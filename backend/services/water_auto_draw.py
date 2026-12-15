@@ -136,10 +136,16 @@ def _outlines(mask, x, y, depth=0, cancel_check=None):
                 yield from _outlines(region[h // 2:], left, top + h // 2, depth + 1, cancel_check)
 
 
-def _clipped_outlines(read_safe, width, height, candidates, adaptive, cancel_check=None):
+def _clipped_outlines(read_safe, width, height, candidates, adaptive, cancel_check=None, selection=None):
+    best = set()
     for index, points in enumerate(candidates if candidates is not None else (None,)):
+        if selection is not None:
+            ranks = selection['ranks'][index]
+            if not ranks or (len(best) == selection['limit'] and min(ranks) > max(best)):
+                continue
         x0, y0 = map(min, zip(*points)) if points is not None else (0, 0)
         x1, y1 = map(max, zip(*points)) if points is not None else (width - 1, height - 1)
+        eligible = False
         for y in range(y0, y1 + 1, WINDOW):
             for x in range(x0, x1 + 1, WINDOW):
                 if cancel_check:
@@ -151,14 +157,18 @@ def _clipped_outlines(read_safe, width, height, candidates, adaptive, cancel_che
                 if points is not None:
                     safe = safe & _viewer_pixels(points, x, y, w, h, adaptive)
                 if w * h >= MIN_AREA and min(w, h) >= 3 and safe.all():
-                    yield {'candidate': index, 'points': [[x, y], [x+w-1, y], [x+w-1, y+h-1], [x, y+h-1]]}
-                    continue
-                for polygon in _outlines(safe, x, y, cancel_check=cancel_check):
+                    outlines = ([[x, y], [x+w-1, y], [x+w-1, y+h-1], [x, y+h-1]],)
+                else:
+                    outlines = _outlines(safe, x, y, cancel_check=cancel_check)
+                for polygon in outlines:
+                    if selection is not None and not eligible:
+                        best = set(sorted(best.union(ranks))[:selection['limit']])
+                        eligible = True
                     yield {'candidate': index, 'points': polygon}
 
 
-def clip_surface(read_safe, width, height, candidates, adaptive, surface, cancel_check=None):
-    outlines = _clipped_outlines(read_safe, width, height, candidates, adaptive, cancel_check)
+def clip_surface(read_safe, width, height, candidates, adaptive, surface, cancel_check=None, *, selection=None):
+    outlines = _clipped_outlines(read_safe, width, height, candidates, adaptive, cancel_check, selection)
     if candidates is None:
         def area(item):
             points = item['points']

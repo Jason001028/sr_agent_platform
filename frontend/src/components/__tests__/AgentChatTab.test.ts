@@ -132,9 +132,9 @@ function handoff(autoSend: boolean): void {
   } }));
 }
 
-it('locks the composer while no image is loaded', () => {
-  expect(root.querySelector('.at-input-lock')).not.toBeNull();
-  expect(root.querySelector('.at-foot')!.classList.contains('locked')).toBe(true);
+it('allows text without an image', () => {
+  expect(root.querySelector<HTMLTextAreaElement>('.at-input')!.disabled).toBe(false);
+  expect(root.querySelector('.at-foot')!.classList.contains('locked')).toBe(false);
   expect(root.querySelector('.at-prompts')).toBeNull();
 });
 
@@ -311,7 +311,7 @@ it('still folds ready plan commentary instead of duplicating it beside the card'
     .some(node => node.textContent?.includes('修复计划已就绪'))).toBe(false);
 });
 
-it('uses the composer button to pause and resume the default Agent assist card', async () => {
+it('keeps send independent of the active repair task', async () => {
   handoff(true);
   state.chat.messages = [
     { seq: 1, role: 'assistant', content: '', toolCalls: [{ id: 'p', name: 'prepare_repair', args: {} }] },
@@ -324,17 +324,8 @@ it('uses the composer button to pause and resume the default Agent assist card',
   state.control.p = { icon: 'pause', label: '暂停执行', busy: false };
   await nextTick();
   expect(root.querySelector('.agent-task-pane')).toBeNull();
-  expect(button().getAttribute('aria-label')).toBe('暂停执行');
-  button().click();
-  expect(state.togglePause).toHaveBeenCalledTimes(1);
-  state.control.p = { icon: 'square', label: '正在暂停…', busy: true };
-  await nextTick();
-  expect(button().disabled).toBe(true);
-  state.control.p = { icon: 'play', label: '继续执行', busy: false };
-  await nextTick();
-  expect(button().getAttribute('aria-label')).toBe('继续执行');
-  button().click();
-  expect(state.togglePause).toHaveBeenCalledTimes(2);
+  expect(button().getAttribute('aria-label')).toBe('发送');
+  expect(state.togglePause).not.toHaveBeenCalled();
   state.chat.messages = [];
   await nextTick();
   expect(button().getAttribute('aria-label')).toBe('发送');
