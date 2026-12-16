@@ -6,10 +6,14 @@ import { APP_NAME } from './lib/brand';
 import JobNoticeStack from './components/JobNoticeStack.vue';
 import { useImageRefreshStore } from './stores/imageRefresh';
 import { useQueueStore } from './stores/queue.js';
+import { useExperiments } from './stores/srExperiments';
 import { enabledExtensionNavigation } from './extensions/registry.js';
 
 const route = useRoute();
 const queue = useQueueStore();
+const experiments = useExperiments();
+onMounted(experiments.start);
+onUnmounted(experiments.stop);
 const extensionNavigation = enabledExtensionNavigation();
 
 // 队列 SSE 的**常驻**订阅（2026-09-22）：持外壳这一份，切到任何页面都能收到「任务跑完了」

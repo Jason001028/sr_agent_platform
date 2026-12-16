@@ -1,5 +1,5 @@
 /** Pure presentation projection. No execution, timers, persistence or reasoning inference. */
-import type { ChatMsg } from '../stores/chat';
+import type { ChatMsg, ToolUse } from '../stores/chat';
 import type { InspectionProgress } from './api';
 import { itemStatusLabel } from './batchUi';
 import { toolActionLabel, toolReceiptLabel, toolRunningLabel } from './chatActivity';
@@ -14,12 +14,13 @@ export interface ActivityStep {
   state: ActivityState; summary: string; summaryTitle?: string; business: BusinessKind | null;
   inspection?: Record<string, unknown>;
   inspectionProgress?: string;
+  collection?: ToolUse['collection'];
   liveInspection?: InspectionProgress;
   startedAt?: number;
   attention?: string;
   target?: string;
 }
-export interface ActivityGroup { key: string; steps: ActivityStep[]; expandedByDefault?: boolean; hasIssue?: boolean }
+export interface ActivityGroup { collection?: ToolUse['collection']; key: string; steps: ActivityStep[]; expandedByDefault?: boolean; hasIssue?: boolean }
 export interface AgentActivityProjection {
   steps: ActivityStep[];
   groups: Map<number, ActivityGroup[]>;
@@ -126,7 +127,7 @@ function callTarget(step: ActivityStep): string | undefined {
     return args.input_path.split(/[\\/]/).filter(Boolean).at(-1);
   }
   if (step.name === 'search_scenes') {
-    const criteria = [args?.query ?? args?.q, args?.satellite, args?.sensor].filter(value => typeof value === 'string' && value);
+    const criteria = [args?.query ?? args?.q, args?.satellite, args?.sensor, args?.production_date, args?.product, args?.visual_criterion].filter(value => typeof value === 'string' && value);
     return criteria.length ? criteria.join(' · ') : undefined;
   }
 }
@@ -260,6 +261,7 @@ function businessKind(step: ActivityStep): BusinessKind | null {
   if (repairPlanId(step.result?.data)) return 'plan';
   if ((step.name === 'prepare_sr_fine_tune' || step.name === 'auto_tune_sr_result')
       && fineTuneDraftData(data)) return 'fine-tune';
+  if (step.name === 'search_scenes' && data?.source === 'production') return null;
   if (step.name === 'search_scenes' && data && (Array.isArray(data.results) || data.count === 0)) return 'scenes';
   if (data?.kind === 'batch_repair_draft.v1' && Array.isArray(data.candidates) && data.candidates.length) return 'receipt';
   if (step.name === 'present_spatial_annotations') return 'annotation';
@@ -421,6 +423,74 @@ function collectInspectionReports(segment: ActivityStep[], active: boolean) {
   }
 }
 
+function collectionGroup(step: ActivityStep): ActivityGroup | undefined {
+  if (step.name !== 'search_scenes') return;
+  const data = toolPayload(step.result);
+  const trace = step.collection ?? data?.collection_trace as ToolUse['collection'];
+  const receipt = step.result?.collectionReceipt;
+  if (!trace && !receipt) return;
+  const steps: ActivityStep[] = [];
+  const add = (id: string, label: string, summary: string, state: ActivityState = 'success') => {
+    steps.push({ ...step, key: step.key + ':' + id, label, summary, state, target: undefined,
+      attention: undefined, business: null, result: undefined, collection: undefined,
+      startedAt: state === 'running' ? step.startedAt : undefined });
+  };
+  if (trace) {
+    const args = record(step.args);
+    const busy = step.state === 'running' && !trace.done;
+    const status = trace.state;
+    const invalid = step.state === 'failed' || status === 'failed';
+    const active = busy ? 'running' : invalid ? 'failed' : step.state;
+    const filters = [args?.satellite, args?.product ?? (args?.scope === 'repair' ? '' : 'PAN'),
+      args?.query, args?.visual_criterion, '目标 ' + trace.target + ' 景'].filter(Boolean);
+    add('criteria', '检索条件', filters.join(' · '));
+    if (trace.workspace) add('workspace', '核对已有影像', trace.workspace + ' 张关联卡片',
+      status === 'deduplicating' ? active : 'success');
+    const located = !['searching','deduplicating','locating'].includes(status);
+    const feedback = args?.scope === 'repair';
+    if (status !== 'deduplicating') add('location', feedback ? '定位修复清单' : '定位生产目录',
+      [trace.day, feedback && trace.feedback != null ? trace.feedback + ' 条需求' : ''].filter(Boolean).join(' · '),
+      located ? 'success' : active);
+    if (located) {
+      const scanning = status === 'scanning' || (!trace.visual && busy) || (busy && status === 'missing');
+      const scan = [trace.satellites && trace.satellites + ' 个卫星目录', trace.segments && trace.segments + ' 段',
+        '已查 ' + trace.checked + ' 景', busy && trace.satellite].filter(Boolean).join(' · ');
+      add('scan', feedback ? '关联需求影像' : '扫描分景目录', scan, scanning ? active : 'success');
+      if (trace.excluded) add('exclude', '排除重复或隐藏影像', trace.excluded + ' 景');
+      if (trace.visual && trace.checked) {
+        const missing = trace.rows.filter(r => r.state === 'missing').length;
+        add('thumb', '读取缩略图', '已读 ' + (trace.loaded ?? 0) + ' 景' + (missing ? ' · 缺图 ' + missing + ' 景' : ''),
+          status === 'loading_thumbnail' ? active : 'success');
+        if (trace.fallback) add('fallback', '切换单图分析', '多图请求未取得有效结果');
+        if (trace.batches || trace.loaded || status === 'waiting_model') {
+          const pending = trace.rows.filter(r => r.state === 'analyzing').length;
+          const uncertain = trace.rows.filter(r => r.state === 'uncertain').length;
+          const summary = ['命中 ' + trace.matched + '/' + trace.target, pending && busy && pending + ' 景待判',
+            uncertain && uncertain + ' 景待确认', trace.batches && trace.batches + ' 次请求'].filter(Boolean);
+          add('vision', status === 'waiting_model' ? '等待视觉模型' : '视觉筛选', summary.join(' · '),
+            busy && !scanning && status !== 'loading_thumbnail' ? 'running' : invalid ? 'failed' : 'success');
+        }
+      }
+    }
+    if (!busy) {
+      const reasons: Record<string,string> = { target_reached:'达到目标', exhausted:'候选已查完',
+        cancelled:'已停止', budget_reached:'达到候选上限', failed:'筛选失败' };
+      const label = invalid ? (status === 'failed' ? '筛选失败' : '检索失败') : reasons[status] ?? (step.state === 'interrupted' ? '检索中断' : '筛选结束');
+      const elapsed = trace.elapsed_ms != null ? (trace.elapsed_ms / 1000).toFixed(1) + ' 秒' : '';
+      add('result', label, ['命中 ' + trace.matched + ' 景', elapsed, trace.note].filter(Boolean).join(' · '),
+        invalid ? 'failed' : step.state);
+      if (trace.note || status === 'cancelled' || status === 'budget_reached') steps[steps.length - 1].attention = trace.note || label;
+    }
+  }
+  if (receipt) {
+    add('cards', !trace ? '更新工作区' : step.result?.collectionUpdating ? '添加至左侧' : '卡片回执', receipt,
+      step.result?.collectionUpdating ? 'running' : 'success');
+    if (step.result?.collectionFailed) steps[steps.length - 1].attention = receipt;
+    if (step.result?.collectionUpdating) steps[steps.length - 1].startedAt = undefined;
+  }
+  return { key: step.key, steps, collection: trace };
+}
+
 export function projectAgentActivity(messages: ChatMsg[], sending: boolean): AgentActivityProjection {
   const steps: ActivityStep[] = [];
   const segments: ActivityStep[][] = [];
@@ -443,7 +513,7 @@ export function projectAgentActivity(messages: ChatMsg[], sending: boolean): Age
         if (existing) { existing.args = call.args; existing.name = call.name; existing.label = toolActionLabel(call.name); return; }
         const stableIdentity = call.id ? identity : `legacy:${legacyOrdinal++}`;
         const step: ActivityStep = {key:`turn:${turn}:${stableIdentity}`,name:call.name,label:toolActionLabel(call.name),
-          startedAt:call.startedAt,liveInspection:call.inspectionProgress,
+          startedAt:call.startedAt,collection:call.collection,liveInspection:call.inspectionProgress,
           args:call.args,callId:call.id,callIndex:index,state:'interrupted',summary:'',business:null};
         current.push(step); steps.push(step);
         if (call.id) byId.set(call.id,step);
@@ -498,6 +568,13 @@ export function projectAgentActivity(messages: ChatMsg[], sending: boolean): Age
     let previousIndex = -1;
     const repairTurn = isRepairTraceTurn(messages, segment[0].callIndex);
     for (const step of segment) {
+      const collection = collectionGroup(step);
+      if (collection) {
+        flush();
+        groups.set(step.callIndex, [...(groups.get(step.callIndex) ?? []), collection]);
+        previousIndex = step.callIndex;
+        continue;
+      }
       const proseBoundary = messages.slice(previousIndex + 1,step.callIndex).some(m => m.role === 'assistant' && !!m.content)
         || previousIndex >= 0 && previousIndex !== step.callIndex && messages[step.callIndex].role === 'assistant' && !!messages[step.callIndex].content;
       const thinkingBoundary = repairTurn && step.callIndex > previousIndex

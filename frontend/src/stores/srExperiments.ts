@@ -1,0 +1,95 @@
+import { defineStore } from 'pinia';
+import { ref } from 'vue';
+import { experimentRequest, HttpError, loadSrConfig, queueUrl } from '../lib/api';
+import { useMessageCenterStore } from './messageCenter';
+
+type Mode = 'recursive' | 'iterative';
+export const armNames = { recursive: '递归超分', iterative: '迭代超分' };
+export interface DN {
+  width: number; height: number; minimum: number; maximum: number; mean: number; std: number;
+}
+interface Experiment {
+  job: string; source: string; directory: string; counts: Record<Mode, number>;
+  finished: boolean; error?: string; baseline?: DN;
+  rows: { mode: Mode; index: number; state: 'RUNNING' | 'COMPLETED' | 'FAILED';
+          output: string; stats?: DN; error?: string }[];
+}
+
+export const useExperiments = defineStore('srExperiments', () => {
+  const jobs = ref<Experiment[]>([]);
+  const busy = ref(false);
+  const error = ref('');
+  const messages = useMessageCenterStore();
+  const key = 'sr-experiments:' + queueUrl(loadSrConfig());
+  const reported = new Set<string>();
+  let timer: number | undefined;
+
+  function warn(id: string, groupLabel: string, reason: string) {
+    if (reported.has(id + reason)) return;
+    reported.add(id + reason);
+    messages.report({ id: 'experiment:' + id, kind: 'sr-experiment', groupLabel,
+      title: '全局超分测试异常', reason, nextStep: '在任务管理查看各轮结果和日志路径',
+      prompt: false, promptText: '', actions: [] });
+  }
+
+  function accept(job: Experiment) {
+    const index = jobs.value.findIndex(j => j.job === job.job);
+    if (index < 0) jobs.value.unshift(job);
+    else jobs.value[index] = job;
+    if (job.error) warn(job.job, '#' + job.job, job.error);
+    for (const row of job.rows) {
+      if (row.error) warn(job.job + row.mode + row.index,
+        '#' + job.job + ' ' + armNames[row.mode] + ' 第 ' + row.index + ' 轮', row.error);
+    }
+  }
+
+  const pending = new Set<string>();
+  let polling = false;
+  async function poll() {
+    if (polling) return;
+    polling = true;
+    for (const id of [...pending]) {
+      try {
+        const job = await experimentRequest<Experiment>(id);
+        accept(job);
+        if (job.finished) pending.delete(id);
+      } catch (e) {
+        if (e instanceof HttpError && e.status === 404) {
+          pending.delete(id);
+          warn('poll-' + id, '#' + id, '本地实验记录不存在，请检查服务端工作目录。');
+        } else {
+          warn('poll-' + id, '#' + id, '读取实验进度失败，正在重试。' + String(e));
+        }
+      }
+    }
+    polling = false;
+  }
+  function start() {
+    try {
+      const ids: string[] = JSON.parse(localStorage.getItem(key) || '[]');
+      ids.forEach(id => pending.add(id));
+    } catch { /* Storage may be unavailable. */ }
+    void poll();
+    timer = window.setInterval(() => { if (pending.size) void poll(); }, 4000);
+  }
+  function stop() { window.clearInterval(timer); }
+
+  async function submit(lq_path: string, recursive: number, iterative: number) {
+    if (busy.value) return;
+    busy.value = true;
+    error.value = '';
+    try {
+      const job = await experimentRequest<Experiment>('', { lq_path, recursive, iterative });
+      accept(job);
+      pending.add(job.job);
+      try {
+        const ids = jobs.value.filter((j, i) => !j.finished || i < 10).map(j => j.job);
+        localStorage.setItem(key, JSON.stringify([...new Set([...ids, ...pending])]));
+      } catch { warn('storage', '#' + job.job, '浏览器无法保存实验记录，刷新后可能无法恢复进度'); }
+    } catch (e) {
+      error.value = String(e);
+      warn('submit', lq_path || '未选择目录', error.value);
+    } finally { busy.value = false; }
+  }
+  return { jobs, busy, error, start, stop, submit, poll };
+});

@@ -199,6 +199,8 @@ class ToolResults:
                     value = json.loads(message['content'])
                 except (TypeError, ValueError):
                     value = ok(message['content'])
+                if name == "search_scenes" and isinstance(value, dict):
+                    value.pop("collection_trace", None)
                 message['content'] = encode(self.model_view(name, value,
                     f'{self.session_id}:{ordinal}:{call_id}', arguments=args, tool=registry.get(name)))
             projected.append(message)

@@ -292,7 +292,7 @@ watch(
             : '等清单解析完成后，由 Agent 准备修复计划'"
           @click="onAgentRepair">{{ agentPreparing ? '等待解析…' : 'Agent 协助' }}</button>
         <button type="button" @click="qc.close()">关闭清单</button>
-        <button type="button" class="qc-sync" :disabled="syncing || !qc.targetPath.trim()"
+        <button type="button" v-if="!qc.daily" class="qc-sync" :disabled="syncing || !qc.targetPath.trim()"
           :title="qc.targetPath.trim() ? '同步整份清单' : '未配置同步目标'" @click="sync">
           {{ syncing ? '同步中…' : '同步到 TXT' }}
         </button>

@@ -22,7 +22,7 @@ workspace 是发送时的左侧工作区候选集，只用于限定 search_scene
 查询本图信息使用 get_current_image_info，不用 search_scenes；后者零匹配不代表当前影像不存在。
 当前局部超分成果微调整理用 prepare_sr_fine_tune，智能调参用 auto_tune_sr_result。两工具只生成供用户预览和确认的本次草稿，不代表参数已应用，不得宣称已写入影像。
 元数据可在没有截图时查询；地物、质量等视觉判断必须依据真实附件像素。pixels_loaded 不表示模型看到了像素。
-没有附件时请说明视觉证据不足；历史附件也不能自动归属于本轮影像。缺失属性如实报告未知，不猜测。
+生产影像收集可用 search_scenes 的 visual_criterion 读取实际缩略图，判断仅限可见地物。当前影像没有附件时请说明视觉证据不足；历史附件也不能自动归属于本轮影像。缺失属性如实报告未知，不猜测。
 空间坐标必须区分：经纬度/投影坐标需要地理参考；源图像素坐标与附件像素坐标不需要地理参考。
 visual_inputs 是本条消息附件的已校验映射。用户要求标注/指出位置/在影像上显示区域时，若有实际视觉定位依据，
 调用 present_spatial_annotations，使用该附件 input_ref 和附件像素坐标；由工具映射为源图像素并标为待核实。
@@ -184,7 +184,7 @@ def validate_snapshot(value, attachment_count=0):
 
 
 def bind_registry(registry, snapshot, *, store=None, session_id=None, raster_runner=None,
-                  score_runner=None, on_inspection_progress=None):
+                  score_runner=None, on_inspection_progress=None, vision_chat=None):
     """冻结本条消息的观察数据，并把工作区/隐藏集合绑进检索工具。
 
     `store` 用来读服务端持久化的隐藏集合（场景库「清除/隐藏」）。不传时工具会退到
@@ -289,7 +289,8 @@ def bind_registry(registry, snapshot, *, store=None, session_id=None, raster_run
             # 换成内置那份会让它们静默失效（调用记账、假数据全落空）。
             if getattr(item.run, '__module__', None) == search_tool.__name__:
                 result.register(search_tool.bound_tool(
-                    workspace=workspace, hidden_provider=hidden_provider))
+                    workspace=workspace, hidden_provider=hidden_provider,
+                    progress=on_inspection_progress, vision_chat=vision_chat))
             else:
                 result.register(item)
             continue

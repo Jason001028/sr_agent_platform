@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 import type { ActivityGroup, ActivityStep } from '../lib/agentActivity';
 import { activityDisclosure, setActivityDisclosure } from '../lib/activityDisclosure';
+import CollectionTrace from './CollectionTrace.vue';
 import AgentActivityStep from './AgentActivityStep.vue';
 const props = defineProps<{ group: ActivityGroup; sessionKey?: string | null; developerMode?: boolean; keepLatest?: boolean; expandedByDefault?: boolean }>();
 const identity = computed(() => `${props.sessionKey ?? 'unbound'}:${props.group.key}`);
@@ -15,7 +16,10 @@ const deferred = computed(() => props.group.steps.filter(s => s.state === 'defer
 const single = computed(() => props.group.steps.length === 1);
 const preference = computed(() => activityDisclosure.get(identity.value));
 const expanded = computed(() => preference.value ?? (props.expandedByDefault || props.group.expandedByDefault || !inspection.value && running.value.length > 0));
-const heading = computed(() => [
+const heading = computed(() => props.group.collection
+  ? ['影像收集', running.value.at(-1)?.label ?? props.group.steps.find(s => s.key.endsWith(':result'))?.label,
+     '已查 ' + props.group.collection.checked + ' 景', '命中 ' + props.group.collection.matched + ' 景'].filter(Boolean).join(' · ')
+  : [
   inspection.value && `质检 · ${inspection.value.inspectionProgress}`,
   completed.value && `已完成 ${completed.value} 项操作`,
   failed.value && `${failed.value} 项失败`,
@@ -46,6 +50,8 @@ function isVisible(step: ActivityStep) {
       <AgentActivityStep v-for="step in group.steps" :key="step.key" :step="step" :developer-mode="developerMode"
         :visible="isVisible(step)" />
     </ol>
+    <CollectionTrace v-if="group.collection" :trace="group.collection" :running="!!running.length"
+      :compact="!expanded" />
   </section>
 </template>
 <style scoped>

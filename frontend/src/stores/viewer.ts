@@ -118,6 +118,8 @@ export type DrawTool = 'rect' | 'polygon' | 'wand' | 'rectBlock' | 'del';
 
 /** 一条解码记录（HTML rec 直译；thumb/src/stats 为 markRaw 重字段） */
 export interface ViewerRec {
+  collectionLabel?: string;
+  collectionReason?: string;
   mtfcAdded?: boolean;
   displayStretch?:DisplayStretch;
   stretchDefaultMode?:StretchMode;

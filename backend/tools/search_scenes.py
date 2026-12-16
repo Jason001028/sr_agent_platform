@@ -5,7 +5,7 @@ switches between the real disk-array backend (SR_SCENES_ROOT set) and a fake
 backend for local development. Fake rows carry `fake: True` — the agent should
 never hand placeholder paths to run_sr.
 
-Two scopes (2026-10-28):
+Archive scopes (repair separately reads daily QC documents):
 
   * workspace — the images in the message's Viewer workspace snapshot. This is
     the default. Items are opaque scene ids; every id is re-resolved through
@@ -39,10 +39,16 @@ from backend.services import store as store_mod
 from .contract import Tool, err, ok, tool
 
 _DESC = (
-    "本工具仅用于场景库发现与检索。禁止用于查询当前打开的影像、当前待修复清单、已知 Batch Item 或 SR Job。工作区查询为空，不代表需要搜索全库。"
+    "收集生产影像用 scope=library、production_date=today/yesterday/YYYY-MM-DD、satellite=GF07、product=PAN、limit=目标景数。"
+    "收集/添加到左侧传 import_cards=true，纯查询不要传。地物筛选用 visual_criterion（如农田），不要放进 query。"
+    "明确移除左侧第N张已关联影像时用 scope=workspace,remove_positions=[N]，从1开始。"
+    "仅元数据查询不填 visual_criterion，禁止视觉时 vision=off，不能推断地物。普通生产检索默认20景，视觉默认5景。"
+    "按反馈再挑地物可组合 repair 和 visual_criterion，追加匹配卡片并保留当前清单。"
+    "查今日/指定日修复需求、质检反馈用 scope=repair，query 可筛选问题或景名，日期用 repair_date。仅用户明确要求导入或添加卡片才传 import_cards=true。"
+    "workspace 和 library 用于场景库发现与检索。禁止用于查询当前打开的影像、已导入的当前待修复清单、已知 Batch Item 或 SR Job。工作区查询为空，不代表需要搜索全库。"
     "只读检索遥感场景库，返回可用影像的元数据。默认检索当前 Viewer 工作区"
     "（workspace）：用户从场景库打开或手工解析过的那些影像。只有用户明确要求"
-    "“检索整个场景库/盘阵”时才传 scope=library 检索 SR_SCENES_ROOT 全库。"
+    "“检索整个场景库/盘阵”时才做无 production_date 的全库检索。指定生产日按日定位。"
     "两种范围都排除用户已从场景库隐藏的场景。工作区为空时返回真实空状态，不扩大范围。"
     "无消息快照的 CLI/REST 兼容入口保留全库检索，并在 scope_reason 里说明原因。"
     "当前 Viewer 本地或离线影像的信息"
@@ -83,11 +89,18 @@ _PARAMS = {
         },
         "limit": {
             "type": "integer", "minimum": 1, "maximum": 500, "default": 20,
-            "description": "results 的条数上限，1..500，省略为 20；count 仍是匹配总数，模型收到的结果还可能受结果预算截断。",
+            "description": "results 的条数上限，1..500，省略为 20（导入卡片时为 500）；count 仍是匹配总数，模型收到的结果还可能受结果预算截断。",
         },
+        "production_date": {"type": "string", "description": "按生产日定向检索，独立于成像日"},
+        "product": {"type": "string", "enum": ["PAN", "MSS"]},
+        "visual_criterion": {"type": "string", "maxLength": 200, "description": "仅需观察生产缩略图时填入地物条件"},
+        "vision": {"type": "string", "enum": ["auto", "off"]},
+        "remove_positions": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1, "maxItems": 50},
+        "repair_date": {"type": "string", "description": "北京时间 today（默认）、yesterday 或 YYYY-MM-DD"},
+        "import_cards": {"type": "boolean", "description": "显式要求时追加生产影像，repair 同时导入只读清单"},
         "scope": {
-            "type": "string", "enum": ["workspace", "library"], "default": "workspace",
-            "description": "检索范围：workspace=当前 Viewer 工作区（默认）；library=整个场景库。仅当用户明确要求检索全库时才用 library。",
+            "type": "string", "enum": ["workspace", "library", "repair"], "default": "workspace",
+            "description": "检索范围：repair=每日修复需求；workspace=当前 Viewer 工作区（默认）；library=整个场景库。按日收集生产影像也用 library 并指定 production_date。",
         },
     },
     "required": [],
@@ -171,7 +184,7 @@ def _workspace_rows(workspace: dict, root,
 
 
 def _run(params: dict, *, workspace=None, hidden_dirs=None,
-         hidden_provider=None) -> dict:
+         hidden_provider=None, progress=None, vision_chat=None) -> dict:
     try:
         if not isinstance(params, dict):
             raise TypeError("arguments must be an object")
@@ -185,10 +198,18 @@ def _run(params: dict, *, workspace=None, hidden_dirs=None,
     except (KeyError, TypeError, ValueError) as e:
         return err(f"bad params: {e}")
 
-    if scope not in ("workspace", "library"):
-        return err("scope must be 'workspace' or 'library'")
+    if scope not in ("workspace", "library", "repair"):
+        return err("scope must be 'workspace' or 'library' or 'repair'")
     if not (1 <= limit <= 500):
         return err("limit must be in 1..500")
+    if scope == "repair" and not params.get("visual_criterion"):
+        from backend.services.daily_repair import search_daily
+        try:
+            load = params.get("import_cards") is True
+            return ok(search_daily(params.get("repair_date", "today"), query or "",
+                                   500 if load and "limit" not in params else limit, load))
+        except (ValueError, TypeError, OSError) as exc:
+            return err(f"修复需求检索失败：{exc}")
     for name, value in (("date_from", date_from), ("date_to", date_to)):
         if value:
             try:
@@ -215,6 +236,31 @@ def _run(params: dict, *, workspace=None, hidden_dirs=None,
     root_env = os.environ.get("SR_SCENES_ROOT")
     root = Path(root_env) if root_env else None
     workspace = workspace or None
+
+    if params.get("remove_positions"):
+        items = (workspace or {}).get("items") or []
+        positions = params["remove_positions"]
+        if scope != "workspace" or not items or any(not 1 <= i <= len(items) for i in positions):
+            return err("请指定当前工作区内有效的影像序号")
+        return ok(dict(scope="workspace", source="remove_cards", count=len(set(positions)),
+                       scene_ids=[items[i - 1]["scene_id"] for i in sorted(set(positions))],
+                       note="移除请求已发送，实际结果以 Viewer 回执为准，文件不变"))
+    if scope == "repair" and params.get("visual_criterion"):
+        from backend.services.daily_repair import search_daily
+        from backend.services.production_search import collect
+        try:
+            feedback = search_daily(params.get("repair_date", "today"), query or "", 500, True)
+            return ok(collect(params, hidden, workspace, root, progress, vision_chat, feedback))
+        except (PathDeniedError, OSError, ValueError, TypeError) as exc:
+            return err(f"需求筛选失败：{exc}")
+    if params.get("production_date") or params.get("visual_criterion") or params.get("import_cards"):
+        if scope != "library" or not params.get("production_date"):
+            return err("生产检索请设置 scope=library 和 production_date")
+        from backend.services.production_search import collect
+        try:
+            return ok(collect(params, hidden, workspace, root, progress, vision_chat))
+        except (PathDeniedError, OSError, ValueError, TypeError) as exc:
+            return err(f"生产检索失败：{exc}")
 
     # Empty message workspace must never silently expand to the archive.
     if scope == 'workspace' and workspace is not None and not workspace.get('items'):
@@ -270,7 +316,7 @@ def run_search_scenes(**params) -> dict:
     return _run(params)
 
 
-def bound_tool(*, workspace=None, hidden_dirs=None, hidden_provider=None) -> Tool:
+def bound_tool(*, workspace=None, hidden_dirs=None, hidden_provider=None, progress=None, vision_chat=None) -> Tool:
     """把工作区快照与隐藏集合绑进工具，供 `services.viewer_context.bind_registry`。
 
     `workspace` 随消息冻结；`hidden_provider` 是**每次调用时**执行的可调用对象，
@@ -285,7 +331,7 @@ def bound_tool(*, workspace=None, hidden_dirs=None, hidden_provider=None) -> Too
 
     def run_search_scenes(**params):
         return _run(params, workspace=frozen_workspace, hidden_dirs=frozen_hidden,
-                    hidden_provider=hidden_provider)
+                    hidden_provider=hidden_provider, progress=progress, vision_chat=vision_chat)
 
     run_search_scenes.__module__ = __name__
     return Tool(name="search_scenes", description=_DESC, params_schema=_PARAMS,

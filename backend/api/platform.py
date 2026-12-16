@@ -626,6 +626,10 @@ def _project_message(seq: int, wire: dict, name_of_call: dict) -> dict:
                     facts["blocking"] = [{"message": row["message"][:250]} for row in data["blocking"][:5]
                                          if isinstance(row, dict) and isinstance(row.get("message"), str)]
             data = facts
+        if tool_name == "search_scenes" and isinstance(payload.get("collection_trace"), dict):
+            trace = payload["collection_trace"]
+            structured = True
+            data = {"source": "production", "count": trace["matched"], "collection_trace": trace}
         if (tool_name == "prepare_batch_repair" and not payload.get("_tool_result_budget")
                 and isinstance(data, dict) and isinstance(data.get("candidates"), list)):
             structured = True
@@ -1333,6 +1337,25 @@ def image_refresh_preview(task_id: int, version: str, request: Request):
         return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
     except (OSError, ValueError, PathDeniedError) as exc:
         raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/api/sr-experiments", status_code=201)
+async def submit_experiment(request: Request):
+    from backend.services import sr_experiment
+    body = await _json_body(request)
+    try:
+        return await run_in_threadpool(sr_experiment.submit, body)
+    except (PathDeniedError, ValueError, RuntimeError, OSError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.get("/api/sr-experiments/{job}")
+def experiment_progress(job: int):
+    from backend.services import sr_experiment
+    try:
+        return sr_experiment.snapshot(job)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "本地实验记录不存在") from exc
 
 
 @router.post("/api/queue", status_code=201)

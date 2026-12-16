@@ -110,3 +110,71 @@ it('keeps a successful query that found blocked scenes visible in a folded group
     expect(el.querySelector('li:not([inert])')?.textContent).toContain('2 景受阻');
   });
 });
+
+it('updates production stages in place, then folds after the Viewer receipt', async () => {
+  const state = mount(['running'], true);
+  let messages = reduceChatSse([], { type:'tool_call', id:'find', name:'search_scenes',
+    args:{ production_date:'today', satellite:'GF07', visual_criterion:'农田' } });
+  const row = { scene_id:'s', name:'GF07_0001', thumbnail_url:'/api/scenes/s/collection-thumb' };
+  const event = {type:'tool_progress' as const,id:'find',phase:'collection' as const,token:'token',
+    day:'2026-12-07',checked:1,matched:0,target:1,visual:true,satellites:2,segments:3,excluded:1};
+  const update = async () => {
+    state.group = projectAgentActivity(messages, true).groups.get(0)![0];
+    await nextTick();
+  };
+  messages = reduceChatSse(messages, {...event,state:'loading_thumbnail',row:{...row,state:'loading'}});
+  await update();
+  const first = el.querySelector('li');
+  const box = el.querySelector('.collection .todo-checkbox');
+  expect(box).not.toBeNull();
+  expect(box?.classList.contains('checked')).toBe(false);
+  expect(el.querySelector('.collection b')?.textContent).toBe('读取中');
+  expect(el.textContent).toContain('读取缩略图');
+  expect(el.textContent).toContain('排除重复或隐藏影像');
+  messages = reduceChatSse(messages,{...event,state:'classifying',loaded:1,batches:1,row:{...row,state:'analyzing'}});
+  messages = reduceChatSse(messages,{type:'model_wait',phase:'queued'});
+  await update();
+  expect(el.textContent).toContain('等待视觉模型');
+  expect(el.querySelector('.collection b')?.textContent).toBe('等待模型');
+  messages = reduceChatSse(messages,{type:'model_wait',phase:'response'});
+  await update();
+  expect(el.querySelector('.collection b')?.textContent).toBe('分析中');
+  expect(el.querySelector('li')).toBe(first);
+  expect(el.querySelectorAll('img')).toHaveLength(1);
+  messages = reduceChatSse(messages,{...event,state:'target_reached',loaded:1,batches:1,matched:1,
+    row:{...row,state:'matched',landcover:'农田'}});
+  messages = reduceChatSse(messages,{type:'tool_result',id:'find',name:'search_scenes',ok:true,error:null,
+    data:{source:'production', count:1}});
+  const tool = messages.at(-1)!;
+  tool.collectionUpdating = true;
+  tool.collectionReceipt = '正在关联 1/1';
+  await update();
+  expect(el.querySelector('.collection .todo-checkbox.checked')).toBe(box);
+  expect(el.querySelector('.collection b')?.textContent).toBe('符合');
+  expect(el.textContent).toContain('正在关联 1/1');
+  expect(el.querySelector('.group-toggle')?.getAttribute('aria-expanded')).toBe('true');
+  tool.collectionUpdating = false;
+  tool.collectionReceipt = '已追加 1 景';
+  await update();
+  expect(el.querySelector('.group-toggle')?.getAttribute('aria-expanded')).toBe('false');
+  expect(el.textContent).toContain('达到目标');
+  expect(el.textContent).toContain('已追加 1 景');
+  expect(el.querySelectorAll('img')).toHaveLength(1);
+  expect(el.querySelector('em')?.textContent).toBe('农田');
+  expect(el.querySelector('.collection .todo-checkbox')).toBeNull();
+});
+
+it('restores a nonvisual search without a live stop button or visual stages', async () => {
+  const state = mount(['success']);
+  const messages: ChatMsg[] = [{ seq:2,role:'assistant',content:'',toolCalls:[
+    { id:'find',name:'search_scenes',args:{satellite:'GF07'} }] },
+    {seq:3,role:'tool',toolCallId:'find',toolName:'search_scenes',ok:true,content:'',
+      data:{source:'production',collection_trace:{phase:'collection',checked:0,target:5,
+        state:'exhausted',day:'2026-12-07',matched:0,done:true,visual:false,rows:[]}}}];
+  const projection = projectAgentActivity(messages, false);
+  state.group = projection.groups.get(0)![0];
+  await nextTick();
+  expect(el.textContent).toContain('候选已查完');
+  expect(el.textContent).not.toMatch(/停止|读取缩略图|视觉筛选|添加至左侧/);
+  expect(projection.business.size).toBe(0);
+});

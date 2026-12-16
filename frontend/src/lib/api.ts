@@ -495,6 +495,23 @@ export type InspectionProgress =
   | { phase: 'resolving_inspection'; method?: string }
   | { phase: 'detecting_scene'; position: number; total: number; scene: string; method?: string };
 
+export type CollectionRow = {
+  scene_id: string; name: string; thumbnail_url?: string; reason?: string;
+  landcover?: string;
+  state: 'loading' | 'analyzing' | 'matched' | 'rejected' | 'missing' | 'uncertain';
+};
+export type CollectionProgress = {
+  phase: 'collection'; state: string; token: string; row?: CollectionRow;
+  checked: number; matched: number; target: number;
+  day?: string; workspace?: number; satellites?: number; satellite?: string; segments?: number; feedback?: number;
+  excluded?: number; visual?: boolean; loaded?: number; batches?: number; fallback?: boolean;
+  elapsed_ms?: number;
+};
+export type CollectionResult =
+  | { source: 'production'; results: CollectionRow[]; import_cards: boolean; criterion: string;
+      warning?: string; stopped?: boolean; budget_reached?: boolean }
+  | { source: 'remove_cards'; scene_ids: string[] };
+
 export type ChatSseEvent =
   | { type: 'session_update'; session: ChatSession }
   | { type: 'turn_start'; run_id: string; session_id: string }
@@ -504,7 +521,7 @@ export type ChatSseEvent =
   | { type: 'reasoning'; delta: string }
   | { type: 'token'; delta: string }
   | { type: 'tool_call'; id?: string; name: string; args: Record<string, unknown> }
-  | ({ type: 'tool_progress'; id: string } & InspectionProgress)
+  | ({ type: 'tool_progress'; id: string } & (InspectionProgress | CollectionProgress))
   | { type: 'tool_result'; id?: string; name: string; ok: boolean; data: unknown; error: string | null; error_class?: string; duration_ms?: number | null }
   | { type: 'assistant'; content: string }
   | { type: 'usage'; usage: TokenUsageEvent; aggregate: ChatUsage }
@@ -885,6 +902,14 @@ export function isSceneGone(e: unknown): boolean {
  *  （文件真不在），归 isSceneGone 管。 */
 export function isProxyMiss(e: unknown): boolean {
   return e instanceof HttpError && !e.jsonBody && !isDiskArrayUrl(e.url);
+}
+
+export async function experimentRequest<T>(job: string, body?: object): Promise<T> {
+  const url = apiUrl(loadSrConfig(), '/api/sr-experiments' + (job ? '/' + encodeURIComponent(job) : ''));
+  const response = await http(url, body ? {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  } : undefined);
+  return response.json();
 }
 
 async function http(url: string, init?: RequestInit): Promise<Response> {

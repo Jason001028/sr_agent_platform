@@ -10,6 +10,8 @@ import { startActivity, advanceActivity } from '../lib/chatActivity';
  * reasoning 只在本回合展示、不落库，token/reasoning 按 50ms 批量 flush。
  * 并发回合由服务端 409 兜底；UI 发送中禁按钮。
  */
+import type { CollectionProgress, CollectionRow, CollectionResult } from '../lib/api';
+import type { useQcListStore } from './qclist.js';
 import { captureViewerContext } from '../lib/viewerContext.js';
 import { agentRepairSettings, agentRepairSettingsForAgent, type AgentRepairSettings } from '../lib/agentRepairSettings';
 import { defineStore } from 'pinia';
@@ -31,6 +33,7 @@ import { isStreamingEnabled } from '../lib/streaming.js';
 
 /** 单条工具声明（wire tool_calls[].function → {name, arguments}）。 */
 export interface ToolUse {
+  collection?: CollectionProgress & { rows: CollectionRow[]; done?: boolean; note?: string };
   id?: string;
   name: string;
   args: Record<string, unknown>;
@@ -40,6 +43,9 @@ export interface ToolUse {
 
 /** 展示消息：SSE 与历史投影的统一形状。seq=null 表示仍在流（未落库）。 */
 export interface ChatMsg {
+  collectionReceipt?: string;
+  collectionUpdating?: boolean;
+  collectionFailed?: boolean;
   /** Live Viewer handoff requesting full repair, available before the first tool call. */
   repairTrace?: boolean;
   /** Local launch intent attached only to a fresh prepare_repair response. */
@@ -122,8 +128,13 @@ export function reduceChatSse(
   msgs: ChatMsg[], ev: PlatformSseEvent,
 ): ChatMsg[] {
   switch (ev.type) {
-    case 'turn_start':
     case 'model_wait':
+      return msgs.map(m => !m.toolCalls?.some(c => c.collection && !c.collection.done) ? m : {
+        ...m, toolCalls: m.toolCalls.map(c => !c.collection || c.collection.done ? c : {
+          ...c, collection: { ...c.collection, state: ev.phase === 'queued' ? 'waiting_model' : 'classifying' },
+        }),
+      });
+    case 'turn_start':
     case 'job_update':
     case 'ping':
       return msgs;                       // 无渲染载体：sending 灯已是状态
@@ -196,6 +207,20 @@ export function reduceChatSse(
     }
 
     case 'tool_progress':
+      if (ev.phase === 'collection') {
+        return msgs.map(m => !m.toolCalls?.some(c => c.id === ev.id) ? m : {
+          ...m, toolCalls: m.toolCalls.map(c => {
+            if (c.id !== ev.id) return c;
+            const rows = [...(c.collection?.rows ?? [])];
+            if (ev.row) {
+              const index = rows.findIndex(r => r.scene_id === ev.row?.scene_id);
+              if (index < 0) rows.push(ev.row);
+              else rows[index] = ev.row;
+            }
+            return { ...c, collection: { ...ev, rows } };
+          }),
+        });
+      }
       return msgs.map(message => message.toolCalls?.some(call => call.id === ev.id)
         ? { ...message, toolCalls: message.toolCalls.map(call =>
             call.id === ev.id ? { ...call, inspectionProgress: ev } : call) }
@@ -203,6 +228,16 @@ export function reduceChatSse(
 
     case 'tool_result': {
       if (ev.id && msgs.some(m => m.role === 'tool' && m.toolCallId === ev.id)) return msgs;
+      if (ev.name === 'search_scenes') {
+        const result = ev.data as CollectionResult | null;
+        const note = !ev.ok ? ev.error : result?.source === 'production'
+          ? result.warning || (result.stopped ? '已停止，保留已匹配结果' : result.budget_reached ? '达到候选上限' : '') : '';
+        msgs = msgs.map(m => !m.toolCalls?.some(c => c.id === ev.id && c.collection) ? m : {
+          ...m, toolCalls: m.toolCalls.map(c => c.id !== ev.id || !c.collection ? c : {
+            ...c, collection: { ...c.collection, done: true, note: note || undefined },
+          }),
+        });
+      }
       const ok = Boolean(ev.ok);
       const detail = ok
         ? summarizeData(ev.name, ev.data)
@@ -388,9 +423,15 @@ export const useChatStore = defineStore('chat', () => {
     if (epoch === sessionEpoch && serial === refreshSerial) sessions.value = sortSessions(rows);
   }
 
+  const collectionKey = (sid: string, id: string) => 'sr.collection.' + sid + '.' + id;
   function historyMessages(body: HistoryResponse, cfg: ReturnType<typeof loadSrConfig>): ChatMsg[] {
     return body.messages.map((h) => {
       const msg = msgFromHistory(h);
+      if (msg.toolName === 'search_scenes' && msg.toolCallId) {
+        const saved = readTabState<{value: string; failed: boolean}>(collectionKey(body.session_id, msg.toolCallId));
+        msg.collectionReceipt = saved?.value;
+        msg.collectionFailed = saved?.failed;
+      }
       if (msg.images) {
         msg.images = msg.images.map((im) => ({ ...im, url: chatImageUrl(cfg, im.url) }));
       }
@@ -580,6 +621,7 @@ export const useChatStore = defineStore('chat', () => {
       const cfg = loadSrConfig();
       // token/reasoning 每帧都可能到：先攒 50ms 再合并，避免每个 token 都
       // 触发一次 Markdown 全量解析。其它事件到达前先 flush，timeline 顺序不变。
+      let work = Promise.resolve();
       let buf: PlatformSseEvent[] = [];
       let timer: ReturnType<typeof setTimeout> | null = null;
       const apply = (ev: PlatformSseEvent): void => {
@@ -597,6 +639,43 @@ export const useChatStore = defineStore('chat', () => {
         }
         const previous = messages.value;
         const next = reduceChatSse(previous, ev);
+        if (ev.type === 'tool_result' && ev.name === 'search_scenes' && ev.ok
+            && next.length > previous.length && !viewerContext.agent_repair_settings.inspection_only) {
+          const result = ev.data as CollectionResult | null;
+          if (result?.source === 'production' || result?.source === 'remove_cards') {
+            const current = () => sessionId.value === sid;
+            const receipt = (value: string, updating = false, failed = false) => {
+              if (!current()) return;
+              const tool = messages.value.find(m => m.role === 'tool' && m.toolCallId === ev.id);
+              if (tool) {
+                tool.collectionReceipt = value;
+                tool.collectionUpdating = updating;
+                tool.collectionFailed = failed;
+              }
+              if (!updating && ev.id) writeTabState(collectionKey(sid, ev.id), {value, failed});
+            };
+            if (result.source === 'remove_cards' && viewerContext.workspace?.local_only) {
+              next[next.length - 1].collectionFailed = true;
+              next[next.length - 1].collectionReceipt = '工作区包含本地卡片，序号可能不一致，未移除';
+            } else if ((result.source === 'production' && result.import_cards && result.results.length)
+                || (result.source === 'remove_cards' && /移除|删除|删掉|去掉|remove/i.test(text)
+                    && !/(不要|别|禁止|无需|不必|不能|不用|不想|勿|do not|don't).{0,12}(移除|删|去掉|remove)/i.test(text))) {
+              next[next.length - 1].collectionUpdating = true;
+              next[next.length - 1].collectionReceipt = '正在更新左侧影像…';
+              work = work.then(async () => {
+                const { applyCollection } = await import('./sceneCollection');
+                await applyCollection(result, current, receipt);
+              })
+                .catch(() => receipt('工作区更新失败', false, true));
+            }
+          }
+          const data = ev.data as { scope?: string; import_cards?: boolean; date: string;
+            results: Parameters<ReturnType<typeof useQcListStore>['importDaily']>[1] } | null;
+          if (data?.scope === 'repair' && data.import_cards && Array.isArray(data.results)) {
+            void import('./qclist.js').then(({ useQcListStore }) =>
+              useQcListStore().importDaily(data.date, data.results));
+          }
+        }
         if (ev.type === 'tool_result' && ev.name === 'prepare_repair' && ev.ok
             && next.length > previous.length && !viewerContext.agent_repair_settings.confirm_before_start
             && !viewerContext.agent_repair_settings.inspection_only) {
@@ -634,6 +713,7 @@ export const useChatStore = defineStore('chat', () => {
         await apiChatSend(cfg, sid, text, onEvent,
                           upload.length ? upload : undefined,
                            isStreamingEnabled() ? undefined : false, viewerContext, requestThinkingProfile, requestId);
+        await work;
         clearStoredTurn(sid, requestId);
       } finally {
         flush();                          // 失败时也别丢掉已到的半截文本

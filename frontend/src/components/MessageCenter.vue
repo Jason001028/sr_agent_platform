@@ -39,6 +39,7 @@ const stackTail = computed(() => paperCount.value
   ? `${(paperCount.value - 1) * 9 + 12}px` : '0px');
 
 const MESSAGE_ICONS: Record<MessageKind, string> = {
+  'sr-experiment': 'layers',
   'water-profile': 'waves-horizontal',
   'auto-draw-blocked': 'scan-search',
   'unlinked-image': 'image',

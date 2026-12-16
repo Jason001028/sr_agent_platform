@@ -243,3 +243,19 @@ describe('timeline 形状（与后端 history 一致）', () => {
     expect(msgs[3].content).toContain('mock 模型');
   });
 });
+
+it('merges collection progress by scene and finishes with a cancellation receipt', () => {
+  let msgs = reduceChatSse([], { type:'tool_call', name:'search_scenes', id:'find', args:{} });
+  for (const state of ['analyzing', 'matched'] as const) {
+    msgs = reduceChatSse(msgs, { type:'tool_progress', id:'find', phase:'collection', state,
+      token:'token', target:2, checked:1, matched:state === 'matched' ? 1 : 0,
+      row:{scene_id:'id', name:'test', state} });
+  }
+  msgs = reduceChatSse(msgs, {type:'tool_result', id:'find', name:'search_scenes', ok:true,
+    error:null, data:{source:'production', stopped:true}});
+  const trace = msgs[0].toolCalls?.[0].collection;
+  expect(trace?.rows).toHaveLength(1);
+  expect(trace?.rows[0].state).toBe('matched');
+  expect(trace?.note).toContain('已停止');
+  expect(trace?.done).toBe(true);
+});

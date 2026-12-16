@@ -257,6 +257,33 @@ it('opens a verified new PAN without JPEG and keeps the matching native tile sou
   expect(pan.tileSource?.info.sourceVersion).toBe('new');
 });
 
+it('appends daily cards once, keeps the list after removal and prevents TXT writes', async () => {
+  const viewer = useViewerStore();
+  const qc = useQcListStore();
+  qc.setTarget('old.txt');
+  const name = 'JL1KF02B02_PMS03_20261128124514_200556275_101_0025_001_L1';
+  const dir = '/scenes/' + name + '_PAN';
+  const resolve = vi.spyOn(useScenesStore(), 'resolveByName').mockResolvedValue({
+    row: { id: 'scene', name, W: 4, H: 2, lq_path: dir },
+    resolved: { dir, kind: 'input', suffix: '' },
+  } as SceneResolveResult);
+  const rows = [{name, desc:'产品存在伪影 (问题类型:产品存在水面伪影 行列号:20930,6300 影像类型:PAN)', owner:'QC', document_status:'修复通过'}];
+  const clear = vi.spyOn(viewer, 'clearRecs');
+  await qc.importDaily('2026-12-16', rows);
+  expect(qc.rowForScene(dir)?.row).toBe(20930);
+  expect(qc.targetPath).toBe('');
+  qc.setTarget('another.txt');
+  expect(await qc.syncToTarget()).toBe(false);
+  expect(viewer.recs.length).toBeGreaterThan(0);
+  await qc.importDaily('2026-12-16', rows);
+  expect(resolve).toHaveBeenCalledTimes(1);
+  expect(clear).not.toHaveBeenCalled();
+  viewer.removeRec(viewer.recs[0].id);
+  expect(qc.loaded).toBe(true);
+  setActivePinia(createPinia());
+  expect(useQcListStore().daily).toBe(true);
+});
+
 it.each([false, true])('opens a newer binary mask after a source conflict (discovered: %s)', async discovered => {
   const source = { ...asset(), name: 'PAN_mask.tif', W: 4, H: 2 };
   const name = 'JXGF07D03_PMS_20260622052600_200516571_101_0020_001_L1';
@@ -634,4 +661,22 @@ it.each(['ori','old'])('uses bounded cache for %s even below the old whole-JPG t
   finish({blob:new Blob(['jpeg']),width:1000,height:1000});expect(await loading).toBe(true);
   expect(fetchSceneJpg).not.toHaveBeenCalled();expect(apiResolveScene).not.toHaveBeenCalled();
   expect(store.recs[0].stageLabel?.toLowerCase()).toContain(name);expect(store.recs[0].lqPath).toBeNull();
+});
+
+it('adds production cards without loading pixels and removes only the requested card', async () => {
+  const { applyCollection } = await import('../sceneCollection');
+  const viewer = useViewerStore();
+  const fetcher = vi.fn(async () => Response.json({
+    row:{id:'s',name:'PAN',W:4,H:2,lq_path:'/s',size_bytes:32},
+    resolved:{dir:'/s',kind:'input',suffix:''},
+  }));
+  vi.stubGlobal('fetch',fetcher);
+  const item = {scene_id:'s',name:'JXGF07B03_L1_PAN',state:'matched' as const};
+  const data = {source:'production' as const,criterion:'大面积农田',results:[item,item],import_cards:true};
+  expect(await applyCollection(data,()=>true)).toContain('已追加 1');
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(viewer.recs[0]).toMatchObject({sceneId:'s',collectionLabel:'农田',thumb:null});
+  await applyCollection({source:'remove_cards',scene_ids:['s']},()=>true);
+  expect(viewer.recs).toHaveLength(0);
+  expect(viewer.canUndo).toBe(true);
 });

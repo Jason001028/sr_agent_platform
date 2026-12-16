@@ -31,6 +31,7 @@ import { throwIfAborted } from '../lib/signals';
 const LS_KEY = 'sr.viewer.qcList';
 
 interface Persisted {
+  daily?: boolean;
   v: 1;
   name: string;
   enc: QcEncoding;
@@ -55,6 +56,7 @@ export const useQcListStore = defineStore('qclist', () => {
   const statuses = ref<Record<string, QcStatus>>({});
   const syncedStatuses = ref<Record<string, QcStatus>>({});
   /** 导入的文件名 / 原文 / 原编码（写回时要按原编码、原换行符还原）。 */
+  const daily = ref(false);
   const sourceName = ref('');
   // Live successful imports only: restoring history and selecting scenes do not increment it.
   const coordinateImportRevision = ref(0);
@@ -118,6 +120,7 @@ export const useQcListStore = defineStore('qclist', () => {
         text: sourceText.value,
         statuses: statuses.value,
         syncedStatuses: syncedStatuses.value,
+        daily: daily.value,
         path: targetPath.value,
         mtime: sourceMtime.value,
       };
@@ -144,7 +147,8 @@ export const useQcListStore = defineStore('qclist', () => {
       sourceName.value = typeof p.name === 'string' ? p.name : '';
       sourceText.value = p.text;
       sourceEncoding.value = p.enc === 'gbk' ? 'gbk' : 'utf-8';
-      targetPath.value = typeof p.path === 'string' ? p.path : '';
+      daily.value = p.daily === true;
+      targetPath.value = !daily.value && typeof p.path === 'string' ? p.path : '';
       sourceMtime.value = typeof p.mtime === 'number' ? p.mtime : null;
       // 状态以缓存为准（它含还没同步出去的改动），文件下半部分只作首次导入的起点。
       statuses.value = { ...(p.statuses ?? {}) };
@@ -165,10 +169,12 @@ export const useQcListStore = defineStore('qclist', () => {
    *  用户完全可能顺手把「掩膜中心点坐标.txt」之类的文件丢进来 —— 若照单全收，
    *  已经标了一下午的清单就被一个不相关的 txt 冲没了，而且悄无声息。
    *  宁可什么都不做并出个声，也不要这种数据丢失。 */
-  function importText(name: string, text: string, enc: QcEncoding): boolean {
+  function importText(name: string, text: string, enc: QcEncoding, fromDaily = false): boolean {
     const parsed = parseQcList(text);
     if (!parsed.issues.length) return false;
     bakeAbort?.abort();
+    daily.value = fromDaily;
+    if (fromDaily) targetPath.value = '';
     list.value = parsed;
     // 换一份清单 = 以下半部分为准重建状态，不继承上一份的标记（名字多半对不上）。
     statuses.value = { ...parsed.statuses };
@@ -207,6 +213,7 @@ export const useQcListStore = defineStore('qclist', () => {
     statuses.value = {};
     syncedStatuses.value = {};
     clearBakeLedger();
+    daily.value = false;
     sourceName.value = '';
     sourceText.value = '';
     sourceMtime.value = null;
@@ -361,21 +368,46 @@ export const useQcListStore = defineStore('qclist', () => {
   let bakePromise: Promise<void> | null = null;
 
   // 所有入口等待同一批任务，避免运行中调用被提前返回。
-  function bakeAll(): Promise<void> {
+  async function importDaily(day: string, rows: Array<{name: string; desc: string; owner: string; document_status: string}>) {
+    const viewer = useViewerStore();
+    if (!rows.length) return;
+    const name = day + ' 修复需求.txt';
+    const same = daily.value && sourceName.value === name;
+    if (bakePromise || (!same && unsyncedCount.value)) {
+      viewer.showErr('当前清单正在解析或有未保存标记，已保留原清单');
+      return;
+    }
+    const previous = same ? statuses.value : {};
+    const lines = rows.map(r => [r.name, r.desc, r.owner].join('\t'));
+    if (same) lines.push(...(list.value?.topRaw.split(/\r?\n/).filter(Boolean) ?? []));
+    const states = rows.filter(r => r.document_status).map(r => r.name + '\t' + r.document_status);
+    if (!importText(name, [...new Set(lines), '', ...states].join('\n'), 'utf-8', true)) return;
+    statuses.value = { ...statuses.value, ...previous };
+    persist();
+    await bakeAll(new Set(rows.map(r => r.name)));
+  }
+
+  function bakeAll(requested?: Set<string>): Promise<void> {
     if (bakePromise) return bakePromise;
-    bakePromise = runBakeAll().finally(() => { bakePromise = null; });
+    bakePromise = runBakeAll(requested).finally(() => { bakePromise = null; });
     return bakePromise;
   }
 
-  async function runBakeAll(): Promise<void> {
+  async function runBakeAll(requested?: Set<string>): Promise<void> {
     if (!list.value || bakeState.value === 'running' || bakeState.value === 'stopping') return;
     const currentList = list.value;
-    const rows = issues.value;
-    if (!rows.length) return;
     const viewer = useViewerStore();
+    const rows = daily.value ? issues.value.filter(it => {
+      if (requested && !requested.has(it.name)) return false;
+      return !viewer.recs.some(rec => matchesScene(it.name, it.imgType, pathLeafOf(rec.sceneDir || rec.lqPath || '')));
+    }) : issues.value;
+    if (!rows.length) {
+      bakeState.value = 'done';
+      return;
+    }
     const scenes = useScenesStore();
-    // ① 先清空，再按清单行序排满占位卡：一眼看到整批的全貌，之后只有状态在原地动。
-    viewer.clearRecs();
+    // 每日需求仅追加缺失卡片，手动清单沿用原来的替换行为。
+    if (!daily.value) viewer.clearRecs();
     viewer.clearLights();
     clearBakeLedger();
     viewer.insertPendingCards(rows.map((r) => r.name));
@@ -531,6 +563,7 @@ export const useQcListStore = defineStore('qclist', () => {
    *  「哪一份清单」本来也该由人确认：错一个字符就是盖掉另一个场景的记录。
    *  代价是「路径与文件对不对得上」只能靠后端 stat 与导入时记下的 mtime（见 sourceMtime）。 */
   async function syncToTarget(): Promise<boolean> {
+    if (daily.value) return false;
     const viewer = useViewerStore();
     if (!list.value) {
       viewer.showErr('还没有导入清单');
@@ -571,6 +604,7 @@ export const useQcListStore = defineStore('qclist', () => {
 
   /** 设置写回目标路径（输入框用）。空串 = 清除。 */
   function setTarget(path: string): void {
+    if (daily.value) return;
     targetPath.value = path;
   }
 
@@ -586,7 +620,7 @@ export const useQcListStore = defineStore('qclist', () => {
     list, issues, statuses, loaded, counts, unsyncedCount,
     sourceName, sourceText, coordinateImportRevision, sourceEncoding, selName, selIssue, targetPath,
     // 动作
-    importText, importFile, close,
+    daily, importDaily, importText, importFile, close,
     setStatus, statusOf, labelOf,
     noteSubmitted, noteSubmittedDirs, select, selectForScene,
     output, syncToTarget, setTarget,

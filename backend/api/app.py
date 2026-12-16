@@ -2716,6 +2716,40 @@ def create_app() -> FastAPI:
                 "read_admitted": work.read_admitted, "resolve_admitted": work.resolve_admitted,
                 "tiles": app.state.image_open.tiles.snapshot()}
 
+    from backend.services import production_search
+
+    def collection_source(scene_id):
+        try:
+            src = paths.scene_id_to_abs(scene_id, root)
+            if src.is_symlink() or scene_search.input_scene_path(src.parent) != src:
+                raise HTTPException(404, "场景本体已变化")
+            ensure_allowed(src.resolve(), kind="file")
+            return src
+        except (PathDeniedError, OSError) as exc:
+            raise HTTPException(404, "场景暂不可用") from exc
+
+    @app.get("/api/scenes/{scene_id}/collection-thumb")
+    def collection_thumb(scene_id: str):
+        try:
+            return Response(production_search.jpeg(collection_source(scene_id)), media_type="image/jpeg",
+                            headers={"Cache-Control": "private, max-age=60"})
+        except (ValueError, OSError) as exc:
+            raise HTTPException(404, "缩略图不可用") from exc
+
+    @app.get("/api/scenes/{scene_id}/collection-card")
+    def collection_card(scene_id: str, request: Request):
+        src = collection_source(scene_id)
+        result = _resolve_scene_sync(request, {"path": src.parent.as_posix()})
+        if result["row"]["id"] != paths.scene_id_abs(src):
+            raise HTTPException(409, "场景本体已变化")
+        if production_search.thumbnail(src):
+            result["row"]["thumbnail_url"] = f"/api/scenes/{scene_id}/collection-thumb"
+        return result
+
+    @app.post("/api/scene-collection/{token}/stop")
+    def stop_collection(token: str):
+        return {"stopped": production_search.stop(token)}
+
     @app.get("/api/scenes/{scene_id}/card-status")
     async def scene_card_status(scene_id: str, response: Response):
         def read():

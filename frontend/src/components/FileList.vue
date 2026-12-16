@@ -37,7 +37,19 @@ import { useImageRefreshStore } from '../stores/imageRefresh';
 import { readTabState, writeTabState } from '../lib/tabState';
 import '../styles/sr-holo-card.css';
 
+import { useQcListStore } from '../stores/qclist';
+const qc = useQcListStore();
 const store = useViewerStore();
+
+function issueLabel(rec: ViewerRec) {
+  const issue = qc.rowForScene(rec.sceneDir || rec.lqPath);
+  if (!issue) return rec.collectionLabel || '';
+  const text = issue.kind || issue.desc;
+  if (text.includes('模糊')) return '模糊';
+  if (/水面|水域|水体/.test(text) && text.includes('伪影')) return '水面伪影';
+  if (/地面|地物|陆地/.test(text) && text.includes('伪影')) return '地面伪影';
+  return text.match(/伪影|条带|噪声|重影|坏线|错位/)?.[0] || '待修复';
+}
 const batch = useBatchGoalStore();
 watch(() => !batch.isTerminal && !batch.paused && (batch.snapshot?.producer.detecting_count ?? 0) > 0,
   detecting => store.setSidebarDetectionBusy(detecting), { immediate: true });
@@ -389,7 +401,7 @@ function thumbnailPhase(rec: ViewerRec) {
 }
 
 function thumbnailStatus(rec: ViewerRec) {
-  if (rec.card && rec.thumb && rec.statusCls !== 'err') return '已打开';
+  if (rec.card && rec.thumb && rec.statusCls !== 'err') return '';
   switch (thumbnailPhase(rec)) {
     case 'resolving': return rec.pending ? rec.status : '解析中';
     case 'loading': return store.imageLoad.state === 'running' ? '加载中' : '已暂停';
@@ -568,10 +580,11 @@ function linkTitle(rec: ViewerRec): string {
             </template>
             <span v-else-if="refresh.preparing[normDir(rec.sceneDir || rec.lqPath || '')]" class="status muted">成果准备中</span>
             <Transition v-else-if="rec.pending || rec.resolvingSource || rec.card" name="standby-status">
-              <span :key="thumbnailStatus(rec)" class="status standby-status" :data-phase="thumbnailPhase(rec)"
+              <span v-if="thumbnailStatus(rec)" :key="thumbnailStatus(rec)" class="status standby-status" :data-phase="thumbnailPhase(rec)"
                 :title="rec.pendingError || rec.linkNote || rec.status">{{ thumbnailStatus(rec) }}</span>
             </Transition>
-            <span v-else class="status" :class="rec.statusCls" :title="rec.pendingError || rec.linkNote || rec.status">{{ rec.status }}</span>
+            <span v-else-if="rec.status !== '已打开'" class="status" :class="rec.statusCls" :title="rec.pendingError || rec.linkNote || rec.status">{{ rec.status }}</span>
+            <span v-if="issueLabel(rec)" class="issue-tag" :title="rec.collectionReason">{{ issueLabel(rec) }}</span>
             <span v-if="previewStatus(rec)" class="status" data-e2e="file-preview-status">{{ previewStatus(rec) }}</span>
             <span v-if="refresh.errors[rec.id]" class="refresh-error" role="status">{{ refresh.errors[rec.id] }}</span>
             <!-- 中间产物：说清它与本体的关系。卡片上那三颗小标只说「哪一景、哪个环节」，
@@ -617,6 +630,10 @@ function linkTitle(rec: ViewerRec): string {
 </template>
 
 <style scoped>
+.issue-tag {
+  display:inline-block; white-space:nowrap; padding:0 4px; border-radius:4px;
+  background:#dcefff; color:#205985; font-size:11px; line-height:16px;
+}
 .link-source{border:1px solid var(--line);border-radius:4px;background:var(--surface);color:var(--accent-2);cursor:pointer;font-size:12px}
 .source-link-backdrop{position:fixed;inset:0;z-index:1000;background:#0006;display:grid;place-items:center}
 .source-link-dialog{width:min(520px,90vw);padding:20px;border-radius:10px;background:var(--surface);color:var(--text);box-shadow:0 8px 32px #0004}

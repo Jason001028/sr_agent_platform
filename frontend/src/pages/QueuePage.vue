@@ -21,6 +21,19 @@ import type { QueueSubmitResult } from '../lib/api.js';
 import type { QueueTask } from '../lib/api.js';
 import { apiQueueTimingReport, loadSrConfig } from '../lib/api.js';
 import { downloadBlob } from '../lib/saver.js';
+import { useViewerStore } from '../stores/viewer';
+import { armNames, useExperiments, type DN } from '../stores/srExperiments';
+
+const viewer = useViewerStore();
+const experiments = useExperiments();
+const testing = ref(false);
+const recursive = ref(2);
+const iterative = ref(5);
+const localTest = computed(() => !viewer.autoSubmission && testing.value);
+const roundState = { RUNNING: '运行中', FAILED: '失败', COMPLETED: '已完成' };
+function dnText(s: DN) {
+  return `${s.width} × ${s.height} · DN ${s.minimum}–${s.maximum} · 均值 ${s.mean.toFixed(3)} · 标准差 ${s.std.toFixed(3)}`;
+}
 
 const queue = useQueueStore();
 const route = useRoute();
@@ -161,6 +174,7 @@ const lqCandidates = computed(() => {
 });
 
 function syncFormFromDraft(d: QueueDraft): void {
+  testing.value = false;
   Object.assign(f, draftToForm(d));
   lastSyncDraft = d;
   formErr.value = '';
@@ -229,7 +243,7 @@ onUnmounted(() => {
       <div class="qp-actions">
         <span class="qp-dot" :class="{ on: queue.connected }"></span>
         <span class="qp-conn">{{ queue.connected ? 'SSE 已连接' : 'SSE 断开' }}</span>
-        <button type="button" class="btn ghost" :disabled="queue.loading" @click="queue.list()">
+        <button type="button" class="btn ghost" :disabled="queue.loading" @click="queue.list(); experiments.poll()">
           {{ queue.loading ? '刷新中…' : '刷新' }}
         </button>
         <button type="button" class="btn" @click="showForm = !showForm">
@@ -247,8 +261,12 @@ onUnmounted(() => {
 
     <!-- 提交表单（目录由场景带入或从历史目录选；确认才提交） -->
     <section v-if="showForm" class="qp-form">
-      <p class="qp-draft-tip">使用同景 NOSR 修复：掩码内模型超分，其余区域插值；结果保持当前 PAN 尺寸。旧 PAN 保存为 PAN_old_latest.tif，新结果命名为 PAN.tif。</p>
-      <div v-if="queue.draft" class="qp-draft-tip">
+      <label v-if="!viewer.autoSubmission" class="qp-cell check">
+        <input v-model="testing" type="checkbox" />本地测试 · GF 全局超分对照实验
+      </label>
+      <p v-if="localTest" class="qp-draft-tip">两组均从当前 PAN 开始，不使用掩码，不覆盖原图。递归每轮宽高翻倍，像素量最高为原图的 {{ 4 ** recursive }} 倍。迭代每轮超分后用双三次插值还原尺寸。</p>
+      <p v-else class="qp-draft-tip">使用同景 NOSR 修复：掩码内模型超分，其余区域插值；结果保持当前 PAN 尺寸。旧 PAN 保存为 PAN_old_latest.tif，新结果命名为 PAN.tif。</p>
+      <div v-if="queue.draft && !localTest" class="qp-draft-tip">
         <template v-if="queue.draft.from === 'task'">
           已带入任务 #{{ queue.draft.taskId }} 的参数 —— 同目录同参数会命中幂等、复用旧作业，
           <b>改一个参数</b>才是新建任务。
@@ -266,6 +284,15 @@ onUnmounted(() => {
             <option v-for="p in lqCandidates" :key="p" :value="p" />
           </datalist>
         </label>
+        <template v-if="localTest">
+          <label class="qp-cell">递归超分轮数 · 细节（1–3）
+            <input v-model.number="recursive" type="number" min="1" max="3" />
+          </label>
+          <label class="qp-cell">迭代超分轮数 · DN（1–20）
+            <input v-model.number="iterative" type="number" min="1" max="20" />
+          </label>
+        </template>
+        <template v-else>
         <label class="qp-cell wide">
           <span>mask_path（掩码 · 以服务端推导为准）</span>
           <input :value="maskHint" type="text" spellcheck="false" readonly
@@ -292,12 +319,29 @@ onUnmounted(() => {
           <input v-model="f.grid_align" type="checkbox" />
           <span>网格对齐（grid_align）</span>
         </label>
+        </template>
       </div>
       <div class="qp-submit-row">
-        <SRSubmitFeedback :submit="openSubmit" @accepted="onAccepted" @query="queue.list()" />
+        <template v-if="localTest">
+          <button class="btn" :disabled="experiments.busy" @click="experiments.submit(f.lq_path, recursive, iterative)">提交两组本地测试</button>
+          <span v-if="experiments.error" class="qp-err" role="alert">{{ experiments.error }}</span>
+        </template>
+        <SRSubmitFeedback v-else :submit="openSubmit" @accepted="onAccepted" @query="queue.list()" />
       </div>
     </section>
 
+    <section v-for="job in experiments.jobs" :key="job.job" class="qp-form experiment">
+      <b>本地测试 #{{ job.job }} · {{ job.finished ? (job.error || job.rows.some(r => r.error) ? '异常结束' : '已完成') : job.rows.length ? '执行中' : '等待首轮' }}</b>
+      <p>原图 {{ job.source }} <span v-if="job.baseline">{{ dnText(job.baseline) }}</span></p>
+      <p>结果目录 {{ job.directory }}</p>
+      <p v-if="job.error" class="qp-err">{{ job.error }}</p>
+      <div v-for="row in job.rows" :key="row.mode + row.index" class="round">
+        <b>{{ armNames[row.mode] }} {{ row.index }}/{{ job.counts[row.mode] }} · {{ roundState[row.state] }}</b>
+        <span v-if="row.stats">{{ dnText(row.stats) }} · 均值变化 {{ (row.stats.mean - job.baseline!.mean).toFixed(3) }} DN</span>
+        <span v-if="row.error" class="qp-err">{{ row.error }}</span>
+        <code v-if="row.stats">{{ row.output }}</code>
+      </div>
+    </section>
     <!-- 任务表 -->
     <p v-if="timingError" class="qp-err" role="alert">{{ timingError }}</p>
     <div class="qp-tbl-wrap">
@@ -353,7 +397,7 @@ onUnmounted(() => {
             </td>
           </tr>
           </template>
-          <tr v-if="!queue.loading && !queue.tasks.length">
+          <tr v-if="!queue.loading && !queue.tasks.length && !experiments.jobs.length">
             <td colspan="8" class="empty">暂无 SR 任务。在查看器画完掩码「提交 SR」，或在上方选目录提交。</td>
           </tr>
         </tbody>
@@ -394,6 +438,9 @@ onUnmounted(() => {
 .btn.mini { height: 24px; padding: 0 10px; font-size: 12px; }
 
 /* 提交表单：白色卡片 */
+.experiment { font-size: 13px; overflow-wrap: anywhere; }
+.round { display: flex; flex-wrap: wrap; gap: 6px 16px; padding: 9px 0; border-top: 1px solid var(--ink-faint); }
+.round code { width: 100%; color: var(--ink-sub); }
 .qp-form {
   background: var(--surface);
   border: 1px solid var(--line);

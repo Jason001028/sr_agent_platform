@@ -801,10 +801,48 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
     def inspection_progress(progress):
         on_step({"type": "tool_progress", "id": inspection_call_id, **progress})
 
+    def record_usage(out, llm_event=None):
+        nonlocal call_index
+        call_usage = _normalize_usage(out.get("usage"))
+        if call_usage is not None:
+            call_index += 1
+            event = {**call_usage, "turn": turn, "call_index": call_index}
+            usage["prompt_tokens"] += call_usage["prompt_tokens"]
+            usage["completion_tokens"] += call_usage["completion_tokens"]
+            usage["total_tokens"] += call_usage["total_tokens"]
+            usage["calls"] += 1
+            usage["source"] = call_usage["source"]
+            usage["events"].append(event)
+            if store is not None and session_id is not None:
+                try:
+                    store.append_llm_usage(session_id, **event)
+                except Exception:  # noqa: BLE001 — metrics must not break chat
+                    pass
+            if on_step is not None:
+                on_step({"type": "usage", "usage": event,
+                         "aggregate": _usage_public(usage)})
+            if trajectory is not None:
+                trajectory.event("usage", turn=turn,
+                                 parent_event_id=llm_event["event_id"] if llm_event else None,
+                                 status="recorded", payload=event)
+        return call_usage
+
+    def vision_chat(blocks):
+        # The parent chat request already released its model slot. Use the same transport.
+        nonlocal model_calls
+        if before_model is not None:
+            before_model()
+        model_calls += 1
+        response = chat(blocks, [])
+        if record_usage(response) is None:
+            usage["unknown_calls"] = usage.get("unknown_calls", 0) + 1
+        return response.get("content") or ""
+
     active_registry = result_manager.registry(bind_registry(
         registry or default_registry(), latest_user.get("viewer_snapshot"),
         store=store, session_id=session_id, raster_runner=getattr(context,'raster_runner',None),
         score_runner=getattr(context, 'score_runner', None),
+        vision_chat=None if durable else vision_chat,
         on_inspection_progress=inspection_progress if on_step is not None else None))
     active_registry = ToolRegistry(t for t in active_registry.list() if t.name != CLARIFY)
     if durable:
@@ -974,28 +1012,7 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
                 "thinking_applied", "stream_timings", "model_timeout_seconds",
                 "model_first_output_timeout_seconds", "model_idle_timeout_seconds",
                 "timeout_phase", "timeout_limit_seconds") if k in out})
-            call_usage = _normalize_usage(out.get("usage"))
-            if call_usage is not None:
-                call_index += 1
-                event = {**call_usage, "turn": turn, "call_index": call_index}
-                usage["prompt_tokens"] += call_usage["prompt_tokens"]
-                usage["completion_tokens"] += call_usage["completion_tokens"]
-                usage["total_tokens"] += call_usage["total_tokens"]
-                usage["calls"] += 1
-                usage["source"] = call_usage["source"]
-                usage["events"].append(event)
-                if store is not None and session_id is not None:
-                    try:
-                        store.append_llm_usage(session_id, **event)
-                    except Exception:  # noqa: BLE001 — metrics must not break chat
-                        pass
-                if on_step is not None:
-                    on_step({"type": "usage", "usage": event,
-                             "aggregate": _usage_public(usage)})
-                if trajectory is not None:
-                    trajectory.event("usage", turn=turn,
-                                     parent_event_id=llm_event["event_id"] if llm_event else None,
-                                     status="recorded", payload=event)
+            call_usage = record_usage(out, llm_event)
             unknown = max(0, diagnostics.get("request_attempts", 0) - int(call_usage is not None))
             if unknown:
                 usage["unknown_calls"] = usage.get("unknown_calls", 0) + unknown
@@ -1178,6 +1195,10 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
                 result = active_registry.invoke(CLARIFY, tc["arguments"], source="goal")
             elif tool_executor is not None:
                 result = tool_executor(tc, lambda: call_tool(tc["name"], tc["arguments"], registry=active_registry, allowed_names=allowed_names))
+            elif tc["name"] == "search_scenes" and (
+                    latest_user.get("viewer_snapshot") or
+                    set(_parse_args(tc["arguments"])) & {"production_date", "visual_criterion", "remove_positions"}):
+                result = call_tool(tc["name"], tc["arguments"], registry=active_registry, allowed_names=allowed_names)
             elif registry is None and tc["name"] not in {
                     "read_tool_result", "get_current_image_info",
                     "present_spatial_annotations", "prepare_batch_repair",
@@ -1197,6 +1218,10 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
                                    allowed_names=allowed_names)
             recent_tools.append((tc["name"], "success" if result.get("ok") else "error"))
             assistant_ordinal = sum(m["role"] == "assistant" for m in messages)
+            # Keep UI-only thumbnail history out of model context and its result budget.
+            collection_trace = None
+            if tc["name"] == "search_scenes" and isinstance(result.get("data"), dict):
+                collection_trace = result["data"].pop("collection_trace", None)
             model_view = result_manager.model_view(
                 tc["name"], result, f'{session_id}:{assistant_ordinal}:{tc["id"]}',
                 arguments=_parse_args(tc["arguments"]), tool=active_registry.get(tc["name"]))
@@ -1226,7 +1251,9 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
             if tc["name"] != "present_spatial_annotations":
                 commit({"role": "tool", "tool_call_id": tc["id"],
                         "content": encode_tool_result(model_view)},
-                       stored_content=encode_tool_result(result) if tc["name"] in STRUCTURED_HISTORY_TOOLS else None)
+                       stored_content=(encode_tool_result({**model_view, "collection_trace": collection_trace})
+                                       if collection_trace else encode_tool_result(result)
+                                       if tc["name"] in STRUCTURED_HISTORY_TOOLS else None))
             transcript.append({"role": "tool", "name": tc["name"],
                                "tool_call_id": tc["id"], "content": result})
             if durable and tc["name"] == CLARIFY and result.get("ok"):

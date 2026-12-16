@@ -18,6 +18,7 @@
 import type { MorphologyStages } from './diffLocate';
 
 export type MessageKind =
+  | 'sr-experiment'
   | 'water-profile'
   | 'auto-draw-blocked'
   | 'unlinked-image'
@@ -29,6 +30,7 @@ export type MessageKind =
 
 /** 卡堆顺序：越小越优先（默认露出的那张）。同类型内按最近更新排序。 */
 export const MESSAGE_PRIORITY: Record<MessageKind, number> = {
+  'sr-experiment': 1,
   'water-profile': 0,
   'auto-draw-blocked': 1,
   'unlinked-image': 2,

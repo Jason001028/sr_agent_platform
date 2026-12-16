@@ -395,7 +395,7 @@ function onPick(e: Event) {
         <!-- 提交 SR：工具栏里**唯一**的实心主按钮，且只在真正可提交时才呈现这个权重
              （`srReady` 是业务判据，不是 class 判出来的）；不可提交时落到禁用样式。 -->
         <SRSubmitFeedback compact :submit="store.submitSr" :navigate-only="!store.autoSubmission"
-          :disabled="store.srBusy || !srReady" :title="intermediate ? roTitle : store.autoSubmission ? '使用默认参数提交 SR，任务回执将在此显示' : '带出该场景的目录，跳转队列页确认后提交 SR'"
+          :disabled="store.srBusy || !srReady" :title="intermediate ? roTitle : store.autoSubmission ? '使用默认参数提交 SR，任务回执将在此显示' : '带入当前场景，在任务管理选择修复或 GF 全局超分本地测试'"
           @accepted="submissionAccepted" @query="queue.list()" />
 
         <!-- 设置（右上角浮层）：对比模式后台预取开关 + 本地预览缓存的行与清空。

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 /** Show the disk thumbnail until the sidebar overview is available. */
 import { onBeforeUnmount, computed, ref, watch } from 'vue';
+import { apiUrl } from '../lib/api';
 import { loadSrConfig, sceneImageUrl } from '../lib/scene';
 import type { ViewerRec } from '../stores/viewer';
 
@@ -13,7 +14,10 @@ const props = defineProps<{
   scanActive?: boolean;
 }>();
 
-const diskSrc = computed(() => sceneImageUrl(loadSrConfig(), props.rec?.card?.row.thumbnail_url ?? null));
+const diskSrc = computed(() => {
+  const src = props.rec?.card?.row.thumbnail_url;
+  return src?.startsWith('/api/') ? apiUrl(loadSrConfig(), src) : sceneImageUrl(loadSrConfig(), src ?? null);
+});
 const failed = ref(false);
 watch(diskSrc, () => { failed.value = false; });
 const showDisk = computed(() => !!diskSrc.value && !failed.value

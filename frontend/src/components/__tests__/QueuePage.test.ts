@@ -1,10 +1,15 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from 'vitest';
 import { createApp, nextTick, reactive } from 'vue';
+import { createPinia } from 'pinia';
+import { useExperiments } from '../../stores/srExperiments';
+import { useMessageCenterStore } from '../../stores/messageCenter';
 import type { QueueTask } from '../../lib/api';
 
 const state = vi.hoisted(() => ({ queue: undefined as unknown, timing: vi.fn(), download: vi.fn() }));
 vi.mock('vue-router', () => ({ useRoute: () => ({ hash: '' }) }));
+const viewer = vi.hoisted(() => ({ autoSubmission: true }));
+vi.mock('../../stores/viewer', () => ({ useViewerStore: () => viewer }));
 vi.mock('../../lib/api.js', async (original) => ({
   ...await original<typeof import('../../lib/api')>(),
   apiQueueTimingReport: state.timing,
@@ -16,6 +21,37 @@ vi.mock('../../stores/queue.js', async (original) => ({
 }));
 import QueuePage from '../../pages/QueuePage.vue';
 
+it('offers paired tests only in manual mode and keeps a failed round in the message center', async () => {
+  state.queue = reactive({ tasks: [], list: vi.fn(), connect: vi.fn(), disconnect: vi.fn(),
+    draft: { from: 'viewer', lq_path: '/DiskArray/GF' } });
+  const root = document.createElement('div');
+  const pinia = createPinia();
+  const app = createApp(QueuePage).use(pinia);
+  viewer.autoSubmission = false;
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
+    job: '31', rows: [{ mode: 'recursive', index: 2, state: 'FAILED', error: '空间不足' }],
+    counts: { recursive: 2, iterative: 5 }, finished: true,
+  }))));
+  try {
+    app.mount(root);
+    await nextTick();
+    const toggle = root.querySelector<HTMLInputElement>('.qp-form input[type=checkbox]')!;
+    toggle.checked = true;
+    toggle.dispatchEvent(new Event('change', { bubbles: true }));
+    await nextTick();
+    expect(root.textContent).toContain('迭代超分轮数');
+    expect(root.textContent).not.toContain('mask_path');
+    root.querySelector<HTMLButtonElement>('.qp-submit-row button')!.click();
+    await vi.waitFor(() => expect(useExperiments(pinia).jobs.length).toBe(1));
+    expect(root.textContent).toContain('递归超分 2/2');
+    expect(useMessageCenterStore(pinia).messages[0].reason).toBe('空间不足');
+  } finally {
+    vi.unstubAllGlobals();
+    viewer.autoSubmission = true;
+    app.unmount();
+  }
+});
+
 it('toggles the failure details below the status without showing details from a prior attempt', async () => {
   const reason = 'Mask dimensions match neither body nor NOSR';
   const task = { task_id: 1, job_id: 42, state: 'FAILED', fingerprint: 'fp', failure_reason: reason,
@@ -23,10 +59,11 @@ it('toggles the failure details below the status without showing details from a 
   const queue = reactive({ tasks: [task], list: vi.fn(), connect: vi.fn(), disconnect: vi.fn(), serverNowSeconds: () => 0 });
   state.queue = queue;
   const root = document.createElement('div');
-  const app = createApp(QueuePage);
+  const app = createApp(QueuePage).use(createPinia());
   app.mount(root);
   try {
     const label = root.querySelector<HTMLButtonElement>('.failure-tag')!;
+    expect(root.textContent).not.toContain('GF 全局超分对照实验');
     expect(label.getAttribute('aria-expanded')).toBe('false');
     label.click(); await nextTick();
     expect(root.querySelector('.failure-panel')?.textContent).toContain(reason);
@@ -50,7 +87,7 @@ it('downloads this job attempt from the actions cell and exposes the full parame
   const report = new Blob(['timing report'], { type: 'text/plain' });
   state.timing.mockResolvedValueOnce(report);
   const root = document.createElement('div');
-  const app = createApp(QueuePage);
+  const app = createApp(QueuePage).use(createPinia());
   app.mount(root);
   try {
     const button = root.querySelector<HTMLButtonElement>('.qp-ops button[title="下载 SR 耗时报告（TXT）"]')!;
