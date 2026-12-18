@@ -578,6 +578,8 @@ export interface QueueTask {
     gpu: number;
     cloud_limit: number;
     delete_ori: boolean;
+    normalize_uint16?: boolean;
+    model?: string;
     grid_align: boolean;
   };
   config_xml: string | null;
@@ -618,6 +620,8 @@ export interface QueueSubmitBody {
   cloud_limit?: number;
   delete_ori?: boolean;
   grid_align?: boolean;
+  normalize_uint16?: boolean;
+  model?: string;
   options_yml?: string | null;
 }
 
@@ -905,11 +909,20 @@ export function isProxyMiss(e: unknown): boolean {
 }
 
 export async function experimentRequest<T>(job: string, body?: object): Promise<T> {
-  const url = apiUrl(loadSrConfig(), '/api/sr-experiments' + (job ? '/' + encodeURIComponent(job) : ''));
-  const response = await http(url, body ? {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-  } : undefined);
-  return response.json();
+  const path = job ? '/' + encodeURIComponent(job) + (body ? '/cancel' : '') : '';
+  const url = apiUrl(loadSrConfig(), '/api/sr-experiments' + path);
+  const control = new AbortController();
+  const timer = window.setTimeout(() => control.abort(), body ? 30000 : 12000);
+  try {
+    const response = await http(url, body ? {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      signal: control.signal,
+    } : { signal: control.signal });
+    return await response.json();
+  } catch (e) {
+    if (control.signal.aborted) throw new Error(body ? '请求超时，执行结果未确认，请核实后再操作' : '进度查询超时');
+    throw e;
+  } finally { window.clearTimeout(timer); }
 }
 
 async function http(url: string, init?: RequestInit): Promise<Response> {

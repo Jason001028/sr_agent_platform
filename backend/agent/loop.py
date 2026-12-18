@@ -26,6 +26,9 @@ from typing import Optional
 from backend.agent.request_budget import DeadlineExceeded, timeout_for, request_policy, error_class, timeout_message
 
 import inspect
+import os
+from backend.services import training_capture
+from backend.agent import turn_stop
 import json
 import time
 from collections import deque
@@ -594,16 +597,18 @@ def _default_chat(cfg: Config, *, round_seconds=None, store=None, on_step=None):
         return _mock_chat(cfg)
     image_cache: dict[str, str] = {}
 
-    def chat(messages, tools, on_delta=None, request_config=None, deadline=None, fallback_reserve=None, diagnostics=None):
+    def chat(messages, tools, on_delta=None, request_config=None, deadline=None, fallback_reserve=None, diagnostics=None, capture_wire=None):
         # 截图在库里只有相对 URL，到这一步才现读盘换成 data URL（§3.2.1）。
         # mock 路在上面的 return 就走掉了 —— 它不读图，也不该碰盘。
         wire = chat_images.hydrate_images(messages, cache=image_cache)
+        if capture_wire is not None:
+            capture_wire(wire)
         import asyncio
         from backend.agent.async_transport import request
-        return asyncio.run(request(cfg, wire, tools, on_delta=on_delta,
+        return asyncio.run(turn_stop.interruptible(request(cfg, wire, tools, on_delta=on_delta,
             request_config=request_config, deadline=deadline,
             fallback_reserve=fallback_reserve, consume=_consume_stream_async,
-            parse=parse_response, diagnostics=diagnostics, store=store, on_step=on_step))
+            parse=parse_response, diagnostics=diagnostics, store=store, on_step=on_step)))
 
     return chat
 
@@ -667,7 +672,7 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
              context=None, machine_id=None, stream=None, durable=False,
              max_model_calls=None, max_tool_calls=32, max_seconds=60,
              tool_executor=None, result_hook=None, before_model=None, viewer_snapshot=None,
-             goal_status_provider=None, goal_id=None, run_id=None):
+             goal_status_provider=None, goal_id=None, run_id=None, capture_root=None):
     """Run the loop; returns {"ok", "turns", "messages", "answer", "error",
     "session_id"}.
 
@@ -833,7 +838,7 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
         if before_model is not None:
             before_model()
         model_calls += 1
-        response = chat(blocks, [])
+        response = invoke_model(blocks, [], "vision")
         if record_usage(response) is None:
             usage["unknown_calls"] = usage.get("unknown_calls", 0) + 1
         return response.get("content") or ""
@@ -845,6 +850,16 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
         vision_chat=None if durable else vision_chat,
         on_inspection_progress=inspection_progress if on_step is not None else None))
     active_registry = ToolRegistry(t for t in active_registry.list() if t.name != CLARIFY)
+    from backend.tools import viewer_actions
+    snapshot = latest_user.get("viewer_snapshot") or {}
+    if (not durable and store is not None and snapshot.get("workspace") is not None
+            and not (snapshot.get("agent_repair_settings") or {}).get("inspection_only")
+            and active_registry.get("search_scenes")
+            and (allowed_names is None or "search_scenes" in allowed_names)):
+        for action in viewer_actions.tools(store, vision_chat):
+            active_registry.register(action)
+        if allowed_names is not None:
+            allowed_names = set(allowed_names) | viewer_actions.NAMES
     if durable:
         active_registry.register(control_tool())
     if allowed_names is not None:
@@ -869,6 +884,21 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
             machine_id=machine_id, model=getattr(cfg, "llm_model", None),
             system_prompt=system_prompt, tools=tools, run_id=run_id)
 
+    root = capture_root if capture_root is not None else os.getenv("SR_TRAINING_DIR")
+    episode = (training_capture.Episode(root, trajectory.run_id, session_id, cfg.llm_model)
+               if root and trajectory is not None else None)
+
+    def invoke_model(inputs, definitions, kind, **kwargs):
+        if episode is None:
+            return chat(inputs, definitions, **kwargs)
+        wire = []
+        if "capture_wire" in inspect.signature(chat).parameters:
+            kwargs["capture_wire"] = wire.append
+        response = chat(inputs, definitions, **kwargs)
+        episode.record(turn, kind, wire[0] if wire else inputs, definitions, response,
+                       kwargs.get("request_config"), _integrity_error(response))
+        return response
+
     def finish_run(result: dict) -> dict:
         result.setdefault("outcome", RoundOutcome.COMPLETED_CANDIDATE if result.get("ok") else RoundOutcome.FAILED)
         result["checkpoint"] = {"session_id": session_id}
@@ -880,6 +910,8 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
             trajectory.finish(status=status, answer=result.get("answer"),
                               error=result.get("error"))
             result["run_id"] = trajectory.run_id
+            if episode is not None:
+                episode.finish(status)
         return result
 
     def commit(msg: dict, *, stored_content=None):
@@ -907,6 +939,19 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
 
     last_integrity_error = None
     consecutive_integrity_errors = 0
+    def conclude(answer):
+        commit({"role": "assistant", "content": answer})
+        transcript.append({"role": "assistant", "content": answer})
+        if on_step:
+            on_step({"type": "assistant", "content": answer})
+        if store is not None:
+            store.set_session_status(session_id, "done")
+        if trajectory is not None:
+            trajectory.event("assistant", turn=turn, status="completed", payload={"content": answer})
+            trajectory.event("turn_end", turn=turn, status="completed", payload={"has_tool_calls": False})
+        return finish_run({"ok": True, "turns": turn, "messages": transcript, "answer": answer,
+                           "error": None, "session_id": session_id, "usage": usage})
+
     def budget_summary_fallback(turn):
         answer = '本次处理已达到轮数预算，已停止继续调用工具。已有操作结果和任务卡仍然有效；未完成步骤、待确认事项及后台任务，请以对应结果和任务卡状态为准。本条不表示任务已完成，可继续发送消息处理剩余事项。'
         commit({"role": "assistant", "content": answer})
@@ -922,6 +967,8 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
                            "answer": answer, "error": None, "budget_limited": True,
                            "session_id": session_id, "usage": usage})
     for turn in range(1, max_turns + 1):
+        if turn_stop.stopped():
+            return conclude("已停止当前回合。")
         summarizing = not durable and turn == max_turns
         check_owner()
         if durable and ((max_model_calls is not None and model_calls >= max_model_calls)
@@ -1001,7 +1048,7 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
                 kwargs["diagnostics"] = diagnostics
             failure = None
             try:
-                out = chat(request_messages, request_tools, **kwargs)
+                out = invoke_model(request_messages, request_tools, "agent", **kwargs)
             except Exception as exc:
                 failure = exc
                 out = {}
@@ -1031,6 +1078,8 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
                     raise DeadlineExceeded("stream deadline exceeded")
                 raise TimeoutError(timeout_message(diagnostics, cfg))
         except Exception as e:  # noqa: BLE001 — surface cleanly, no retry loop
+            if turn_stop.stopped():
+                return conclude("已停止当前回合。")
             if isinstance(e, DeadlineExceeded) and durable:
                 if trajectory is not None:
                     trajectory.event("llm_request_end", turn=turn,
@@ -1121,6 +1170,8 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
             print(f"[turn {turn}] assistant: {content!r} "
                   f"tool_calls={len(tool_calls)}")
 
+        if turn_stop.stopped():
+            return conclude("已停止当前回合。")
         if not tool_calls:
             commit({"role": "assistant", "content": content})
             transcript.append({"role": "assistant", "content": content})
@@ -1162,7 +1213,13 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
         if on_step is not None and content:
             on_step({"type": "assistant", "content": content})
 
+        collection_answer = None
         for tc in tool_calls:
+            if turn_stop.stopped() or (collection_answer and tc["name"] == "search_scenes"):
+                deferred = {"ok": False, "data": None, "error_class": "not_executed",
+                            "error": "当前检索已结束，不重复检索或放宽筛选条件"}
+                commit({"role":"tool", "tool_call_id":tc["id"], "content":encode_tool_result(deferred)})
+                continue
             check_owner()
             if durable and (tool_count >= max_tool_calls or time.monotonic() - round_started >= max_seconds):
                 # Defer the remaining declarations explicitly. They have never
@@ -1188,43 +1245,85 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
                          "args": _parse_args(tc["arguments"])})
             inspection_call_id = tc["id"]
             tool_count += 1
-            validation_failure = active_registry.validate(tc["name"], tc["arguments"])
-            if validation_failure is not None:
-                result = validation_failure
-            elif durable and tc["name"] == CLARIFY:
-                result = active_registry.invoke(CLARIFY, tc["arguments"], source="goal")
-            elif tool_executor is not None:
-                result = tool_executor(tc, lambda: call_tool(tc["name"], tc["arguments"], registry=active_registry, allowed_names=allowed_names))
-            elif tc["name"] == "search_scenes" and (
-                    latest_user.get("viewer_snapshot") or
-                    set(_parse_args(tc["arguments"])) & {"production_date", "visual_criterion", "remove_positions"}):
-                result = call_tool(tc["name"], tc["arguments"], registry=active_registry, allowed_names=allowed_names)
-            elif registry is None and tc["name"] not in {
-                    "read_tool_result", "get_current_image_info",
-                    "present_spatial_annotations", "prepare_batch_repair",
-                    "query_batch_repair", "prepare_repair", "start_repair",
-                    "get_repair_workspace", "list_repair_items",
-                    "get_repair_item", "sr_job_status", "inspect_repair_workspace", "inspect_gf_repair_context",
-                    "prepare_sr_fine_tune", "auto_tune_sr_result", "restore_repair"}:
-                # Preserve the two-argument seam used by existing callers/tests.
-                if allowed_names is None:
-                    result = call_tool(tc["name"], tc["arguments"])
+            link = training_capture.current_call.set(
+                dict(run_id=trajectory.run_id, turn=turn, tool_call_id=tc["id"]) if episode else None)
+            try:
+                validation_failure = active_registry.validate(tc["name"], tc["arguments"])
+                if validation_failure is not None:
+                    result = validation_failure
+                elif durable and tc["name"] == CLARIFY:
+                    result = active_registry.invoke(CLARIFY, tc["arguments"], source="goal")
+                elif tool_executor is not None:
+                    result = tool_executor(tc, lambda: call_tool(tc["name"], tc["arguments"], registry=active_registry, allowed_names=allowed_names))
+                elif tc["name"] in viewer_actions.NAMES:
+                    result = active_registry.invoke(tc["name"], tc["arguments"])
+                elif tc["name"] == "search_scenes" and (
+                        latest_user.get("viewer_snapshot") or
+                        set(_parse_args(tc["arguments"])) & {"production_date", "visual_criterion", "remove_positions"}):
+                    result = call_tool(tc["name"], tc["arguments"], registry=active_registry, allowed_names=allowed_names)
+                elif registry is None and tc["name"] not in {
+                        "read_tool_result", "get_current_image_info",
+                        "present_spatial_annotations", "prepare_batch_repair",
+                        "query_batch_repair", "prepare_repair", "start_repair",
+                        "get_repair_workspace", "list_repair_items",
+                        "get_repair_item", "sr_job_status", "inspect_repair_workspace", "inspect_gf_repair_context",
+                        "prepare_sr_fine_tune", "auto_tune_sr_result", "restore_repair"}:
+                    # Preserve the two-argument seam used by existing callers/tests.
+                    if allowed_names is None:
+                        result = call_tool(tc["name"], tc["arguments"])
+                    else:
+                        result = call_tool(tc["name"], tc["arguments"],
+                                           allowed_names=allowed_names)
                 else:
                     result = call_tool(tc["name"], tc["arguments"],
+                                       registry=active_registry,
                                        allowed_names=allowed_names)
-            else:
-                result = call_tool(tc["name"], tc["arguments"],
-                                   registry=active_registry,
-                                   allowed_names=allowed_names)
+            finally:
+                training_capture.current_call.reset(link)
             recent_tools.append((tc["name"], "success" if result.get("ok") else "error"))
             assistant_ordinal = sum(m["role"] == "assistant" for m in messages)
             # Keep UI-only thumbnail history out of model context and its result budget.
             collection_trace = None
+            if tc["name"] == "search_scenes" and not durable and not result.get("ok"):
+                args = _parse_args(tc["arguments"])
+                if args.get("production_date") or args.get("visual_criterion"):
+                    collection_answer = "检索未完成，已停止本轮筛选。" + str(result.get("error") or "")
             if tc["name"] == "search_scenes" and isinstance(result.get("data"), dict):
                 collection_trace = result["data"].pop("collection_trace", None)
+                if collection_trace and not durable:
+                    data = result["data"]
+                    reason = data.get("warning") or {
+                        "cancelled": "已停止收集", "target_reached": "已达到目标",
+                        "exhausted": "候选已查完", "budget_reached": "达到候选上限"
+                    }.get(collection_trace["state"], "筛选结束")
+                    collection_answer = f"{reason}。已查 {data['scanned']} 景，命中 {data['count']} 景。"
+                    if data["missing"] or data["uncertain"]:
+                        collection_answer += f"其中缺图或灰度不足 {data['missing']} 景，无法确认 {data['uncertain']} 景。"
+                    if not data["count"]:
+                        collection_answer += "未添加影像。"
+                    elif data["import_cards"]:
+                        collection_answer += "实际追加数量见左侧卡片回执。"
+                    else:
+                        collection_answer += "匹配影像：" + "、".join(r["name"] for r in data["results"][:5])
+            model_result = result
+            if tc["name"] == "production_report" and result.get("ok"):
+                data = result["data"]
+                model_result = {**result, "data": {k:v for k,v in data.items() if k != "serials"}}
+                collection_answer = (f'{data["start"]} 至 {data["end"]} 可见生产影像共 {data["total"]} 景。'
+                                     + " ".join(f"{k} {v} 景" for k,v in data["counts"].items()))
+                if data["missing_days"]:
+                    collection_answer += " 缺少生产目录：" + "、".join(data["missing_days"])
+                if data["action"] == "export":
+                    collection_answer += f' 清单 {data["exported"]} 条，无法判断 {data["unknown"]} 景。下载以浏览器提示为准。'
+                    if data["unchecked"]:
+                        collection_answer += f' 仅筛选前 100 景，另有 {data["unchecked"]} 景未筛选。请缩短日期范围或指定型号。'
+            elif tc["name"] in viewer_actions.NAMES and result.get("ok"):
+                collection_answer = "已向当前 Viewer 发送操作请求，请查看界面回执。"
             model_view = result_manager.model_view(
-                tc["name"], result, f'{session_id}:{assistant_ordinal}:{tc["id"]}',
+                tc["name"], model_result, f'{session_id}:{assistant_ordinal}:{tc["id"]}',
                 arguments=_parse_args(tc["arguments"]), tool=active_registry.get(tc["name"]))
+            if episode is not None:
+                episode.tool_result(turn, tc["id"], tc["name"], model_view)
             if trajectory is not None:
                 tool_finished = time.time()
                 trajectory.event(
@@ -1271,6 +1370,11 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
             trajectory.event("turn_end", turn=turn, status="completed",
                              payload={"has_tool_calls": True,
                                       "tool_call_count": len(tool_calls)})
+
+        if turn_stop.stopped():
+            return conclude("已停止当前回合，保留已完成的操作。")
+        if collection_answer:
+            return conclude(collection_answer)
 
     if last_integrity_error is not None:
         if store is not None:

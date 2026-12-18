@@ -27,6 +27,7 @@ import { isRepairPlanCommentary } from '../lib/repairPlan';
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useViewerStore } from '../stores/viewer';
+import CollectionAssociation from '../components/CollectionAssociation.vue';
 import { useChatStore } from '../stores/chat.js';
 import type { ChatMsg } from '../stores/chat.js';
 import AnnotationManager from './AnnotationManager.vue';
@@ -70,6 +71,7 @@ const { hasClosingAnchor, setClosingAnchor, closingTarget } = useRepairClosingTa
 const { resolvePlan, revisePlan } = useAgentPlanRevisions(() => chat.sessionId);
 const resumeConversation = computed(() => chat.recovery?.waiting === true);
 const taskControl = computed(() => {
+  if (chat.sending) return { icon: 'square' as const, label: chat.stopping ? '正在停止' : '停止当前回合', busy: chat.stopping };
   if (resumeConversation.value) return { icon: 'play' as const, label: '继续查看本轮回复', busy: false };
   if (chat.recovery?.checking || chat.recovery?.running) {
     return { icon: 'square' as const, label: '正在同步本轮回复', busy: true };
@@ -79,6 +81,7 @@ const taskControl = computed(() => {
 const taskControlIcons = { play: playIcon, square: squareIcon };
 
 function onPrimaryAction() {
+  if (chat.sending) { void chat.stopTurn(); return; }
   if (resumeConversation.value) {
     void chat.reconcileTurn(undefined, 3);
     return;
@@ -499,6 +502,7 @@ watch(scrollEl, (el, _, cleanup) => {
 
       <button v-if="hasNewActivity" type="button" class="chat-new-activity" @click="scrollBottom">有新活动 ↓</button>
       <div class="at-foot">
+        <CollectionAssociation v-if="chat.associationHits?.length" />
         <div>
         <p v-if="batchHint" class="at-desc">已携带批次上下文，可补充问题后发送。</p>
 

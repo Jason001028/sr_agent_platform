@@ -31,6 +31,7 @@ const heading = computed(() => props.group.collection
 function toggle() { setActivityDisclosure(identity.value,!expanded.value); }
 function isVisible(step: ActivityStep) {
   if (single.value || expanded.value) return true;
+  if (props.group.collection && step.key.endsWith(':result') && !step.attention) return false;
   if (step.state === 'failed') return false;
   return step.state !== 'success' || !!step.attention
     || !!(props.keepLatest && !failed.value && !step.inspectionProgress

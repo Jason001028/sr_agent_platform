@@ -1,4 +1,6 @@
 """Run each round in a fresh model process, using the same local GPU lease as repair."""
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -6,10 +8,43 @@ import runpy
 import shutil
 import subprocess
 import sys
+import threading
 import traceback
+
+GPUS = {"recursive": 1, "iterative": 2}
+MIN_FREE_MIB = 4096  # One model replica plus the production script's safety margin.
+
+
+def check_gpu(mode):
+    gpu = GPUS[mode]
+    query = subprocess.run(["nvidia-smi", "-i", str(gpu), "--query-gpu=index,pci.bus_id,memory.free",
+                            "--format=csv,noheader,nounits"], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=10)
+    output = query.stdout.decode(errors="replace").strip()
+    if query.returncode:
+        raise RuntimeError(f"无法查询 GPU {gpu}：{output[:300]}")
+    index, bus, free = [part.strip() for part in output.split(",")]
+    if int(index) != gpu or int(free) < MIN_FREE_MIB:
+        raise RuntimeError(f"GPU {gpu} 不可用或显存不足（剩余 {free} MiB，至少需要 {MIN_FREE_MIB} MiB）")
+    return bus
+
+
+def verify_device(mode):
+    # CUDA renumbers the one visible card to logical device 0. Verify its PCI address
+    # before importing the bundle, since CUDA and nvidia-smi numbering can differ.
+    bus = check_gpu(mode)
+    driver = ctypes.CDLL("libcuda.so.1")
+    count = ctypes.c_int()
+    actual = ctypes.create_string_buffer(32)
+    if (driver.cuInit(0) or driver.cuDeviceGetCount(ctypes.byref(count)) or count.value != 1
+            or driver.cuDeviceGetPCIBusId(actual, len(actual), 0)
+            or actual.value.decode().lower().lstrip("0") != bus.lower().lstrip("0")):
+        raise RuntimeError(f"CUDA 设备与物理 GPU {GPUS[mode]} ({bus}) 不一致，停止推理")
+    print(f"{mode}: GPU {GPUS[mode]} PCI {bus}", flush=True)
 
 
 def infer(folder, source, target, mode):
+    verify_device(mode)
     import cv2
     from osgeo import gdal
     from repair_sr import gpu_execution_lease, inference_errors
@@ -60,9 +95,10 @@ def measure(path):
 
 def execute(folder, source, target, mode):
     log = folder / target.with_suffix(".log").name
+    env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=str(GPUS[mode]))
     with log.open("wb") as stream:
         result = subprocess.run([sys.executable, __file__, str(folder), str(source),
-                                 str(target), mode], stdout=stream, stderr=subprocess.STDOUT)
+                                 str(target), mode], env=env, stdout=stream, stderr=subprocess.STDOUT)
     if result.returncode or not target.is_file():
         raise RuntimeError(f"推理退出码 {result.returncode}，未通过产物检查，详见 {log}")
 
@@ -87,8 +123,8 @@ def stage_source(base, data):
     return target
 
 
-def check_capacity(folder, previous, w, h):
-    if shutil.disk_usage(folder).free < w * h * 2 + 1048576:
+def check_capacity(folder, previous, w, h, reserved):
+    if shutil.disk_usage(folder).free < w * h * 2 + sum(disk for disk, ram in reserved.values()) + 1048576:
         raise ValueError("剩余磁盘空间不足")
     # Both arms materialize the full 2x UInt16 raster before any resizing.
     info = Path("/proc/meminfo")
@@ -96,7 +132,7 @@ def check_capacity(folder, previous, w, h):
         for line in info.read_text().splitlines():
             if line.startswith("MemAvailable:"):
                 available = int(line.split()[1]) * 1024
-                if previous["width"] * previous["height"] * 8 > available:
+                if previous["width"] * previous["height"] * 8 + sum(ram for disk, ram in reserved.values()) > available:
                     raise ValueError("可用内存不足以容纳本轮 2× 全图，已停止本组")
                 break
 
@@ -118,36 +154,58 @@ def run(base, process=execute, stats=measure):
                 raise ValueError("实验输出目录不在原始场景内")
             products.parent.mkdir(exist_ok=True)
             products.mkdir()
+        if process is execute and "counts" in data:
+            for mode in data["counts"]:
+                check_gpu(mode)
+        data["phase"] = "复制原图快照"
+        save()
         original = stage_source(products, data)
+        data["phase"] = "统计原图 DN"
+        save()
         data["baseline"] = stats(original)
-        for mode, count in data["counts"].items():
+        data.pop("phase")
+        lock = threading.Lock()
+        reserved = {}
+
+        def arm(mode, count):
             folder = products / mode
             if products != base:
                 folder.mkdir()
             source, previous = original, data["baseline"]
             for index in range(1, count + 1):
                 target = folder / f"{original.stem}_sr_round{index}.tif"
-                row = dict(mode=mode, index=index, state="RUNNING", output=str(target))
-                data["rows"].append(row)
-                save()
+                row = dict(mode=mode, gpu=GPUS[mode], index=index, state="RUNNING", output=str(target))
+                factor = 2 if mode == "recursive" else 1
+                w, h = previous["width"] * factor, previous["height"] * factor
                 try:
-                    factor = 2 if mode == "recursive" else 1
-                    w, h = previous["width"] * factor, previous["height"] * factor
-                    check_capacity(folder, previous, w, h)
+                    with lock:
+                        data["rows"].append(row)
+                        check_capacity(folder, previous, w, h, reserved)
+                        reserved[mode] = (w * h * 2, previous["width"] * previous["height"] * 8)
+                        save()
                     partial = target.with_suffix(".partial.tif")
                     process(base / mode, source, partial, mode)
                     current = stats(partial)
                     if (current["width"], current["height"]) != (w, h):
                         raise ValueError(f"产物尺寸异常，应为 {w} × {h}")
                     partial.replace(target)
-                    row.update(state="COMPLETED", stats=current)
+                    with lock:
+                        row.update(state="COMPLETED", stats=current)
                     source, previous = target, current
                 except Exception as exc:
-                    row.update(state="FAILED", error=str(exc))
+                    with lock:
+                        row.update(state="FAILED", error=str(exc))
                     traceback.print_exc()
                     break
                 finally:
-                    save()
+                    with lock:
+                        reserved.pop(mode, None)
+                        save()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(arm, mode, count) for mode, count in data["counts"].items()]
+            for future in futures:
+                future.result()
     except Exception as exc:
         data["error"] = str(exc)
         traceback.print_exc()
@@ -158,6 +216,7 @@ def run(base, process=execute, stats=measure):
 
 if __name__ == "__main__":
     if len(sys.argv) == 2:
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""  # Only the per-arm children run inference.
         result = run(Path(sys.argv[1]))
         sys.exit(int("error" in result or any(r["state"] == "FAILED" for r in result["rows"])))
     else:

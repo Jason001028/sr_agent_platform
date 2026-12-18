@@ -328,7 +328,7 @@ class _Region:
     max_diff: float
 
 
-def _regions(mask: np.ndarray, diff: np.ndarray) -> tuple[np.ndarray, list[_Region]]:
+def _regions(mask: np.ndarray, diff: np.ndarray, *, min_area=1, check=None) -> tuple[np.ndarray, list[_Region]]:
     """8 邻域连通域。质心用像素索引均值（不加 0.5），与区域坐标同一口径。"""
     labels, n = ndlabel(mask, structure=np.ones((3, 3), bool))
     if n == 0:
@@ -336,7 +336,9 @@ def _regions(mask: np.ndarray, diff: np.ndarray) -> tuple[np.ndarray, list[_Regi
     counts = np.bincount(labels.ravel())
     out: list[_Region] = []
     for i, sl in enumerate(find_objects(labels), start=1):
-        if sl is None:
+        if check and i % 128 == 0:
+            check()
+        if sl is None or counts[i] < min_area:
             continue
         ys, xs = sl
         sub_labels = labels[ys, xs]
@@ -1007,7 +1009,7 @@ def analyze_arrays(
                 auto = fit()
             result['autoMask'] = auto
             if auto_mask_evidence_sink is not None:
-                auto_mask_evidence_sink((labels, diff, kept))
+                auto_mask_evidence_sink((diff, valid, labels, ranks))
         except ValueError as e:
             raise DiffError(str(e)) from e
     return result

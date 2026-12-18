@@ -11,6 +11,7 @@ import { useAgentPlanRevisions } from '../lib/agentPlanRevisions';
  * mock LLM（SR_LLM_MOCK=1）每回合固定 search_scenes → 总结，可离线走通。
  */
 import { computed, onMounted, reactive, ref, watch } from 'vue';
+import CollectionAssociation from '../components/CollectionAssociation.vue';
 import { useChatStore } from '../stores/chat.js';
 import { useViewerStore } from '../stores/viewer.js';
 import { isDeveloperMode } from '../lib/developerMode.js';
@@ -356,6 +357,7 @@ onMounted(() => {
 
       <button v-if="hasNewActivity" type="button" class="chat-new-activity" @click="scrollBottom">有新活动 ↓</button>
       <div class="cp-foot">
+        <CollectionAssociation v-if="chat.associationHits?.length" />
 
         <ChatAttachTray :items="chat.pendingImages" @remove="chat.removePendingImage" />
         <div class="cp-inputbar">
@@ -370,10 +372,10 @@ onMounted(() => {
                  placeholder="给 Agent 下指令，查询工作区或准备修复计划…"
                  :disabled="chat.sending || !chat.hasSession()"
                  @keyup.enter="onSend()" />
-          <button type="button" class="btn" :disabled="!canSend()"
-                  @click="onSend()">
-            {{ chat.sending ? '处理中…' : '发送' }}
+          <button v-if="chat.sending" type="button" class="btn" :disabled="chat.stopping" @click="chat.stopTurn()">
+            {{ chat.stopping ? '正在停止…' : '停止当前回合' }}
           </button>
+          <button v-else type="button" class="btn" :disabled="!canSend()" @click="onSend()">发送</button>
         </div>
       </div>
     </section>

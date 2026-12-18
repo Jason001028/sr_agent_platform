@@ -17,6 +17,7 @@ import { agentRepairSettings, agentRepairSettingsForAgent, type AgentRepairSetti
 import { defineStore } from 'pinia';
 import { computed, ref, onScopeDispose, watch } from 'vue';
 import { readTabState, writeTabState } from '../lib/tabState';
+import { sessionMessagesUrl } from '../lib/api';
 import { loadSrConfig } from '../lib/scene.js';
 import {
   apiCreateSession, apiListSessions, apiSessionMessages, apiSessionUsage,
@@ -44,6 +45,7 @@ export interface ToolUse {
 /** 展示消息：SSE 与历史投影的统一形状。seq=null 表示仍在流（未落库）。 */
 export interface ChatMsg {
   collectionReceipt?: string;
+  viewerReceipt?: {value: string; state: 'running' | 'success' | 'failed' | 'cancelled'};
   collectionUpdating?: boolean;
   collectionFailed?: boolean;
   /** Live Viewer handoff requesting full repair, available before the first tool call. */
@@ -338,6 +340,30 @@ export const useChatStore = defineStore('chat', () => {
   const sessionId = ref<string | null>(null);
   const messages = ref<ChatMsg[]>([]);
   const sending = ref(false);
+  const stopping = ref(false);
+  const associationHits = ref<CollectionRow[]>([]);
+  watch(sessionId, () => { associationHits.value = []; }, { flush: 'sync' });
+  let activeTurn: { sid: string; id: string; controller: AbortController; finished: boolean } | null = null;
+  async function stopTurn() {
+    const turn = activeTurn;
+    if (!turn || stopping.value) return;
+    stopping.value = true;
+    turn.controller.abort();
+    try {
+      const url = sessionMessagesUrl(loadSrConfig(), turn.sid) + '/' + turn.id + '/stop';
+      for (let i = 0; i < 4 && activeTurn === turn && !turn.finished; i++) {
+        const response = await fetch(url, { method: 'POST', signal: AbortSignal.timeout(4000) });
+        if (response.ok && (await response.json()).stopped) return;
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+      if (!turn.finished) throw new Error();
+    } catch {
+      if (activeTurn === turn && !turn.finished) {
+        stopping.value = false;
+        error.value = '未收到服务端停止回执，请重试';
+      }
+    }
+  }
   const recoveries = ref(new Map<string, { requestId: string; checking: boolean; message: string;
     resolved: boolean; waiting?: boolean; running?: boolean }>());
   const recovery = computed(() => sessionId.value ? recoveries.value.get(sessionId.value) : undefined);
@@ -427,6 +453,9 @@ export const useChatStore = defineStore('chat', () => {
   function historyMessages(body: HistoryResponse, cfg: ReturnType<typeof loadSrConfig>): ChatMsg[] {
     return body.messages.map((h) => {
       const msg = msgFromHistory(h);
+      if (msg.role === 'tool' && msg.toolCallId && ['manage_collection','control_viewer','production_report'].includes(msg.toolName ?? '')) {
+        msg.viewerReceipt = readTabState<ChatMsg['viewerReceipt']>('sr.viewer.' + body.session_id + '.' + msg.toolCallId) ?? undefined;
+      }
       if (msg.toolName === 'search_scenes' && msg.toolCallId) {
         const saved = readTabState<{value: string; failed: boolean}>(collectionKey(body.session_id, msg.toolCallId));
         msg.collectionReceipt = saved?.value;
@@ -595,6 +624,11 @@ export const useChatStore = defineStore('chat', () => {
     writeTabState(`${turnKey}:${sid}`, requestId);
     recoveries.value.delete(sid);
     error.value = '';
+    const controller = new AbortController();
+    const turn = { sid, id: requestId, controller, finished: false };
+    activeTurn = turn;
+    associationHits.value = [];
+    const matched = new Map<string, CollectionRow>();
     sending.value = true;
     const requestThinkingProfile = thinkingProfile.value;
     thinkingStatus.value = '';
@@ -637,15 +671,46 @@ export const useChatStore = defineStore('chat', () => {
           lastRunId.value = ev.run_id;
           feedbackRating.value = null;
         }
+        // Preserve confirmed hits even when a stop prevents the final tool result.
+        if (ev.type === 'tool_progress' && ev.phase === 'collection' && ev.row?.state === 'matched') {
+          matched.set(ev.row.scene_id, ev.row);
+        }
+        if (ev.type === 'tool_result' && ev.name === 'search_scenes' && ev.ok) {
+          const result = ev.data as CollectionResult | null;
+          if (result?.source === 'production') {
+            for (const row of result.results) if (row.state === 'matched') matched.set(row.scene_id, row);
+          }
+        }
         const previous = messages.value;
         const next = reduceChatSse(previous, ev);
+        if (ev.type === 'tool_result' && ev.ok && next.length > previous.length
+            && (['manage_collection','control_viewer'].includes(ev.name)
+                || (ev.name === 'production_report' && (ev.data as {action?:string})?.action === 'export'))
+            && !viewerContext.agent_repair_settings.inspection_only) {
+          next[next.length-1].viewerReceipt = {state:'running', value:'等待浏览器执行'};
+          work = work.then(async () => {
+            let receipt: NonNullable<ChatMsg['viewerReceipt']>;
+            try {
+              const { applyViewerAction } = await import('./viewerActions');
+              receipt = controller.signal.aborted || sessionId.value !== sid || !viewerContext.workspace
+                ? {state:'cancelled', value:'操作已停止'}
+                : await applyViewerAction(ev.name, ev.data, viewerContext.workspace);
+            } catch {
+              receipt = {state:'failed', value:'浏览器操作失败'};
+            }
+            if (ev.id) writeTabState('sr.viewer.' + sid + '.' + ev.id, receipt);
+            if (sessionId.value !== sid) return;
+            const tool = messages.value.find(m => m.role === 'tool' && m.toolCallId === ev.id);
+            if (tool) tool.viewerReceipt = receipt;
+          });
+        }
         if (ev.type === 'tool_result' && ev.name === 'search_scenes' && ev.ok
-            && next.length > previous.length && !viewerContext.agent_repair_settings.inspection_only) {
+            && next.length > previous.length && !controller.signal.aborted && !viewerContext.agent_repair_settings.inspection_only) {
           const result = ev.data as CollectionResult | null;
           if (result?.source === 'production' || result?.source === 'remove_cards') {
-            const current = () => sessionId.value === sid;
+            const current = () => sessionId.value === sid && !controller.signal.aborted;
             const receipt = (value: string, updating = false, failed = false) => {
-              if (!current()) return;
+              if (sessionId.value !== sid) return;
               const tool = messages.value.find(m => m.role === 'tool' && m.toolCallId === ev.id);
               if (tool) {
                 tool.collectionReceipt = value;
@@ -664,7 +729,7 @@ export const useChatStore = defineStore('chat', () => {
               next[next.length - 1].collectionReceipt = '正在更新左侧影像…';
               work = work.then(async () => {
                 const { applyCollection } = await import('./sceneCollection');
-                await applyCollection(result, current, receipt);
+                await applyCollection(result, current, receipt, controller.signal);
               })
                 .catch(() => receipt('工作区更新失败', false, true));
             }
@@ -677,7 +742,7 @@ export const useChatStore = defineStore('chat', () => {
           }
         }
         if (ev.type === 'tool_result' && ev.name === 'prepare_repair' && ev.ok
-            && next.length > previous.length && !viewerContext.agent_repair_settings.confirm_before_start
+            && next.length > previous.length && !controller.signal.aborted && !viewerContext.agent_repair_settings.confirm_before_start
             && !viewerContext.agent_repair_settings.inspection_only) {
           next[next.length - 1].autoStartRepair = true;
         }
@@ -713,6 +778,7 @@ export const useChatStore = defineStore('chat', () => {
         await apiChatSend(cfg, sid, text, onEvent,
                           upload.length ? upload : undefined,
                            isStreamingEnabled() ? undefined : false, viewerContext, requestThinkingProfile, requestId);
+        turn.finished = true;
         await work;
         clearStoredTurn(sid, requestId);
       } finally {
@@ -732,6 +798,11 @@ export const useChatStore = defineStore('chat', () => {
     } finally {
       finalizeStreaming();                // 没有 turn_done 的异常路径也要熄灯
       activity.value = { ...activity.value, label: '', pending: [], terminal: true };
+      if (sessionId.value === sid && !viewerContext.agent_repair_settings.inspection_only && matched.size) {
+        associationHits.value = [...matched.values()];
+      }
+      activeTurn = null;
+      stopping.value = false;
       sending.value = false;
       agentStatusTimer = setTimeout(() => {
         agentStatus.value = 'idle';
@@ -850,7 +921,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   return {
-    sessions, sessionId, messages, sending, agentStatus, streamTick, error, loading,
+    sessions, sessionId, messages, sending, stopping, stopTurn, associationHits, agentStatus, streamTick, error, loading,
     activity, usage, lastRunId, feedbackRating, thinkingProfile, thinkingStatus, recovery, reconcileTurn,
     pendingImages, addPendingImage, removePendingImage, clearPendingImages,
     hasSession, init, restoreSession, refreshSessions, loadHistory, newSession, selectSession, send,

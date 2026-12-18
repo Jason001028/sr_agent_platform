@@ -330,3 +330,13 @@ it('keeps send independent of the active repair task', async () => {
   await nextTick();
   expect(button().getAttribute('aria-label')).toBe('发送');
 });
+
+it('keeps stop available while thinking without an active search tool', async () => {
+  state.chat.sending = true;
+  state.chat.stopTurn = vi.fn();
+  await nextTick();
+  const button = root.querySelector<HTMLButtonElement>('button[aria-label="停止当前回合"]')!;
+  expect(button.disabled).toBe(false);
+  button.click();
+  expect(state.chat.stopTurn).toHaveBeenCalledTimes(1);
+});

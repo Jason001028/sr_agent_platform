@@ -299,10 +299,17 @@ EDITS = [
         "        util.setup_logger('gpu', level=logging.INFO, screen=True)",
         1,
     ),
+    (
+        "E17",
+        '    max_DN = (2 << (int(util.get_cfg_value(meta_abs_path, "DataBits")) - 1)) - 1',
+        '    import xml.etree.ElementTree as ET\n    if ET.parse(sfsr_config_file).findtext("NormalizeUInt16") == "1":\n        max_DN = 65535\n    else:\n        max_DN = (2 << (int(util.get_cfg_value(meta_abs_path, "DataBits")) - 1)) - 1',
+        1,
+    ),
 ]
 
 # One-line rationale per edit id, copied into provenance.json for review.
 EDIT_NOTES = {
+    "E17": "opt in to UInt16 normalization for both input and output",
     "E1": "guard module-level load_library() so a missing .so cannot kill import",
     "E2": "drop the hard-coded GPU selection in main() (Slurm --gres decides)",
     "E3": "derive gpuid from the environment with an int() fallback",

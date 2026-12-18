@@ -249,6 +249,8 @@ def _task_view(task: dict) -> dict:
             "gpu": p.get("gpu", 0),
             "cloud_limit": p.get("cloud_limit", 80),
             "delete_ori": p.get("delete_ori", False),
+            **({"normalize_uint16": True} if p.get("normalize_uint16") else {}),
+            **({"model": p["model"]} if p.get("model") else {}),
             "grid_align": p.get("grid_align", True),
         },
         "run_dataroot": _run_dataroot(task),
@@ -563,6 +565,10 @@ def _session_or_404(state, session_id: str) -> dict:
 
 
 _TOOL_FEEDBACK_FIELDS = {
+    "manage_collection": ("action",),
+    "control_viewer": ("action",),
+    "production_report": ("action", "start", "end", "total", "counts", "daily",
+                          "missing_days", "visual_checked", "unknown", "unchecked", "exported"),
     "search_scenes": ("count",),
     "get_current_image_info": (),
     "restore_repair": ("available", "reason", "body", "backup"),
@@ -816,6 +822,15 @@ def _chat_run_id(session_id: str, request_id: str) -> str:
     return uuid.uuid5(uuid.NAMESPACE_URL, f"chat:{session_id}:{request_id}").hex
 
 
+@router.post("/api/chat/sessions/{session_id}/messages/{request_id}/stop")
+def stop_chat_turn(session_id: str, request_id: str):
+    from backend.agent import turn_stop
+    event = turn_stop.active.get(_chat_run_id(session_id, request_id))
+    if event:
+        event.set()
+    return {"stopped": event is not None}
+
+
 @router.post("/api/chat/sessions/{session_id}/messages")
 async def chat_send(session_id: str, request: Request):
     """发一条用户消息，POST 即流：SSE 逐事件返回一个回合的全部产出。
@@ -1051,10 +1066,15 @@ def _start_chat_run(request, session_id, run_id, machine_id, prompt, viewer_snap
                 q.get_nowait()
             q.put_nowait(_SENTINEL)
 
+    from backend.agent import turn_stop
+    stop_event = threading.Event()
+
     def execute():
+        turn_stop.current.set(stop_event)
         try:
             result_box['r'] = thread_main()
         finally:
+            turn_stop.active.pop(run_id, None)
             try:
                 loop.call_soon_threadsafe(completed)
             except RuntimeError:
@@ -1089,8 +1109,10 @@ def _start_chat_run(request, session_id, run_id, machine_id, prompt, viewer_snap
     state.chat_workers.add(worker)
     worker.add_done_callback(state.chat_workers.discard)
     try:
+        turn_stop.active[run_id] = stop_event
         thread.start()
     except BaseException:
+        turn_stop.active.pop(run_id, None)
         state.chat_workers.discard(worker)
         raise
     return response
@@ -1261,7 +1283,18 @@ def _norm_sr_params(body: dict) -> dict:
     # 而不是让它落到 submit 里变成 422 的 "ValueError: ..."。
     if body.get("delete_ori"):
         raise HTTPException(status_code=400, detail=run_sr_svc.DELETE_ORI_MSG)
+    normalize = body.get("normalize_uint16", False)
+    if type(normalize) is not bool:
+        raise HTTPException(status_code=400, detail="normalize_uint16 必须是布尔值")
+    model = body.get("model")
+    if model is not None:
+        if model not in run_sr_svc.WEIGHTS:
+            raise HTTPException(status_code=400, detail="未知的预训练权重")
+        if body.get("options_yml"):
+            raise HTTPException(status_code=400, detail="model 和 options_yml 不能同时指定")
     return run_sr_svc.repair_request({
+        **({"normalize_uint16": True} if normalize else {}),
+        **({"model": model} if model else {}),
         "lq_path": lq_path,
         "mask_path": mask_path,
         "sr_scale": sr_scale, "suffix": suffix, "gpu": gpu,
@@ -1347,6 +1380,15 @@ async def submit_experiment(request: Request):
         return await run_in_threadpool(sr_experiment.submit, body)
     except (PathDeniedError, ValueError, RuntimeError, OSError) as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/api/sr-experiments/{job}/cancel")
+def cancel_experiment(job: int):
+    from backend.services import sr_experiment
+    try:
+        return sr_experiment.cancel(job)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.get("/api/sr-experiments/{job}")

@@ -760,7 +760,9 @@ def test_adaptive_preview_write_and_undo(pan_scene, batch, oversized):
             np.testing.assert_array_equal(ds.ReadAsArray(), original)
 
 
-def test_independent_block_suggestions_candidates_transaction_and_undo(pan_scene):
+def test_independent_block_suggestions_candidates_transaction_and_undo(pan_scene, tmp_path, monkeypatch):
+    archive = tmp_path / 'archive'
+    monkeypatch.setenv('SR_TRAINING_DIR', str(archive))
     from backend.services import block_tuning
     from scripts.bench_block_tuning import scene
 
@@ -862,6 +864,12 @@ def test_independent_block_suggestions_candidates_transaction_and_undo(pan_scene
         assert apply(selected).status_code == 409
         assert post('quality-check', **check).status_code == 409
         assert post('undo', token=response.json()['token']).status_code == 200
+        records = {r['action']: r for r in
+                   (json.loads(p.read_bytes()) for p in (archive / 'repairs').glob('*.json'))}
+        assert len(records['apply']['windows']) == len(records['undo']['windows']) == len(selected)
+        for applied, undone in zip(records['apply']['windows'], records['undo']['windows']):
+            assert applied['before'] == undone['after']
+            assert applied['after'] == undone['before']
         with tune.raster(pan) as ds:
             np.testing.assert_array_equal(ds.ReadAsArray(), original)
 
@@ -920,3 +928,27 @@ def test_advanced_candidates(pan_scene, count):
         assert post('undo', token=response.json()['token']).status_code == 200
         with tune.raster(pan) as ds:
             np.testing.assert_array_equal(ds.ReadAsArray(), original)
+
+
+def test_training_archive_after_apply(pan_scene, tmp_path, monkeypatch):
+    pan, _, _, _, _, store = pan_scene
+    archive = tmp_path / 'training'
+    monkeypatch.setenv('SR_TRAINING_DIR', str(archive))
+    binding = tune.bind(store, pan, tune.read_state(pan))
+    polygon = [(580, 540), (880, 595), (780, 820), (565, 780)]
+    pixels, flags, meta = tune.frozen_window(binding, (650, 650), polygon)
+    params = dict(brightness=28, sharpness=15, contrast=8)
+    expected = tune.adjust(pixels, flags, meta, params)
+    tune.transact(binding, (650, 650), polygon, params)
+    record, = (archive / 'repairs').glob('*.json')
+    window, = json.loads(record.read_bytes())['windows']
+    for key, data in [('before', pixels), ('after', expected), ('flags', flags)]:
+        assert np.array_equal(np.load(archive / 'assets' / window[key], allow_pickle=False), data)
+
+    tune.transact(tune.bind(store, pan, tune.read_state(pan)), (650, 650), polygon, None, undo=True)
+    undo, = [json.loads(p.read_bytes()) for p in (archive / 'repairs').glob('*.json') if p != record]
+    assert undo['windows'][0]['after'] == window['before']
+    assert undo['windows'][0]['before'] == window['after']
+    with patch('backend.services.training_capture.capture_repair', side_effect=RuntimeError):
+        result = tune.transact(tune.bind(store, pan, tune.read_state(pan)), (650, 650), polygon, params)
+        assert result['changed'] > 0

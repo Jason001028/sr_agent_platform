@@ -64,6 +64,32 @@ class ImageOpenTests(unittest.TestCase):
         self.assertEqual(response.status_code,200,response.text)
         return response.json()['files'][0]
 
+    def test_experiment_round_preview_requires_unique_published_fingerprint(self):
+        files = []
+        for job, value in [('104', 1), ('109', 2), ('110', 2)]:
+            folder = self.data / 'sr_experiments' / job / 'iterative'
+            folder.mkdir(parents=True)
+            path = folder / 'JXGF07B03_PAN_sr_round1.tif'
+            Image.new('I;16', (32, 16), value).save(path)
+            files.append(path)
+            record = self.root / 'sr_experiments' / job
+            record.mkdir(parents=True)
+            (record / 'progress.json').write_text(json.dumps(dict(rows=[
+                dict(output=str(path), state='RUNNING' if job == '110' else 'COMPLETED')])))
+        with patch.dict(os.environ, SR_WORK_DIR=str(self.root)):
+            body = dict(experimentOutput=True, fingerprint=fingerprint(files[1]))
+            response = self.client.post('/api/image-open/assets', json=body)
+            self.assertEqual(response.status_code, 200, response.text)
+            asset = response.json()
+            self.assertFalse(asset['uploaded'])
+            self.assertEqual(Path(asset['serverPath']), files[1])
+            preview = self.client.get("/api/image-open/assets/%s/preview?div=2" % asset['id'])
+            self.assertEqual(preview.status_code, 200)
+            files[0].write_bytes(files[1].read_bytes())
+            self.assertEqual(self.client.post('/api/image-open/assets', json=body).status_code, 409)
+            body['fingerprint']['samples'] = ['wrong'] * 3
+            self.assertEqual(self.client.post('/api/image-open/assets', json=body).status_code, 409)
+
     def test_mapped_source_does_not_upload_or_write_production_directory(self):
         token=self.ticket();entry=self.select(token,'X:\\image.tif')
         self.assertEqual(entry['state'],'ready');self.assertEqual(entry['received'],0)

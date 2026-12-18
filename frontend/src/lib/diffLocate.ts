@@ -246,6 +246,7 @@ export interface AutoMaskSource {
   transform: { scale: [number, number]; offset: [number, number] } | null;
 }
 export interface AutoMaskPolygon {
+  highlight_score?: number;
   candidate_ids?: string[];
   region_ranks?: { raw: number; weighted: number }[];
   source_polygons: { image_id: number; points: [number, number][];
@@ -263,6 +264,7 @@ export interface AutoMaskGeometry {
   analysis_size: [number, number]; polygons: AutoMaskPolygon[];
   sources: AutoMaskSource[]; truncated: boolean; elapsed_ms: number;
   unprocessed_regions?: number;
+  highlightProfiles?: Record<'efficient' | 'balanced' | 'fine', NonNullable<AutoMaskGeometry['supplemental']>>;
   supplemental?: {
     polygons: AutoMaskPolygon[];
     attempted: number;

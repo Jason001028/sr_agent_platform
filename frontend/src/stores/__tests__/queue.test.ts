@@ -44,6 +44,13 @@ describe('默认值（镜像后端 run_sr 缺省）', () => {
   });
 });
 
+it('单次 SR 只在显式选择权重时传入模型，复用任务保留权重', () => {
+  expect(formToSubmit(defaultForm())).not.toHaveProperty('model');
+  const model = 'Espan2-50w-newSRv4p2.pth';
+  const form = draftToForm({ from: 'task', lq_path: '/scene', tunables: { model } });
+  expect(formToSubmit(form).model).toBe(model);
+});
+
 describe('场景目录 → 表单', () => {
   it('只带目录，其余取默认值', () => {
     const d: QueueDraft = { lq_path: '/DiskArray/GF07A03_xxx_L1_PAN' };

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
-import { createApp, h } from 'vue';
+import { createApp, h, nextTick } from 'vue';
 import type { App } from 'vue';
 import { createPinia, setActivePinia } from 'pinia';
 vi.mock('../../router/index.js', () => ({ default: {} }));
@@ -458,4 +458,68 @@ it('discards a discovery response after the workspace is cleared', async () => {
     kind: null, suffix: '', mtime_ms: 1, readOnly: true, viewerRole: 'reference' }]);
   await Promise.resolve();
   expect(store.recs).toHaveLength(0);
+});
+
+it('removes a collapsed active group, activates its neighbor and renumbers on undo', async () => {
+  const store = await selectTiff();
+  const first = store.recs[0];
+  store.recs = [first, { ...first, id: 101 }, { ...first, id: 102, sceneDir: '/next' }];
+  await nextTick();
+  expect(store.sceneOrdinalOf(store.recs[2])).toBe(2);
+  root.querySelector<HTMLButtonElement>('.refresh-group')!.click();
+  await nextTick();
+  root.querySelector<HTMLButtonElement>('.group-remove')!.click();
+  await vi.waitFor(() => expect(store.activeId).toBe(102));
+  expect(store.recs).toHaveLength(1);
+  expect(store.sceneOrdinalOf(store.recs[0])).toBe(1);
+  store.undo();
+  expect(store.sceneOrdinalOf(store.recs[2])).toBe(2);
+  expect(store.activeId).toBe(first.id);
+});
+
+it('selects a whole group and protects favorites on quick removal', async () => {
+  const store = await selectTiff();
+  const first = store.recs[0];
+  store.recs = [first, { ...first, id: 101, fav: true }];
+  store.toggleSelectMode();
+  await nextTick();
+  root.querySelector<HTMLInputElement>('.group-heading input')!.click();
+  expect(store.selectedIds).toHaveLength(2);
+  store.toggleSelectMode();
+  await nextTick();
+  root.querySelector<HTMLButtonElement>('.group-remove')!.click();
+  expect(store.recs.map(r => r.id)).toEqual([101]);
+});
+
+
+it('opens a dropped experiment round with a downsampled overview and native tiles only', async () => {
+  const store = useViewerStore();
+  const name = 'JXGF07B03_PMS_20261207235210_200558215_111_0003_001_L1_PAN_sr_round1.tif';
+  const fingerprint = { name, size: 3, samples: ['a','b','c'] };
+  vi.mocked(sourceFingerprint).mockResolvedValue(fingerprint);
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    requests.push(url);
+    if (url.endsWith('/assets')) {
+      expect(JSON.parse(String(init?.body))).toEqual({ experimentOutput: true, fingerprint });
+      return Response.json({ id: 'round', name, size: 3, W: 49475, H: 49454, sourceRev: 'rev',
+        serverPath: '/DiskArray/GF/sr_experiments/109/iterative/' + name, fingerprint });
+    }
+    if (url.includes('/tiles?')) return Response.json({ width: 49475, height: 49454, tileSize: 512,
+      band_count: 1, band: 1, layout: 'strip', dtype: 'uint16', overviews: [], maxLevel: 16,
+      sourceVersion: 'rev', rasterVersion: 'raster', stretchVersion: 'tone', displayProfiles: true, cacheOnlyPreview: true });
+    if (url.includes('/preview?div=32') && !url.includes('cache_only=true')) {
+      return new Response('jpg', { headers: { 'Content-Type': 'image/jpeg',
+        'X-SR-Preview-W': '1546', 'X-SR-Preview-H': '1545' } });
+    }
+    return new Response(null, {status: 404});
+  }));
+  store.addFiles(new File(['raw'], name));
+  await vi.waitFor(() => expect(store.activeRec?.tileSource?.asset.id).toBe('round'));
+  expect(store.activeRec?.previewOnly).toBe(true);
+  expect(store.activeRec?.sceneId).toBeFalsy();
+  expect(apiResolveScene).not.toHaveBeenCalled();
+  expect(decodeLocalFile).not.toHaveBeenCalled();
+  expect(requests.some(u => u.includes('/preview?div=32'))).toBe(true);
+  expect(requests.some(u => u.includes('/tickets'))).toBe(false);
 });

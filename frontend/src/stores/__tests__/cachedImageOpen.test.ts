@@ -663,6 +663,49 @@ it.each(['ori','old'])('uses bounded cache for %s even below the old whole-JPG t
   expect(store.recs[0].stageLabel?.toLowerCase()).toContain(name);expect(store.recs[0].lqPath).toBeNull();
 });
 
+it('confirms collection associations once per scene using the current preference without opening pixels', async () => {
+  const { default: Prompt } = await import('../../components/CollectionAssociation.vue');
+  const { useChatStore } = await import('../chat');
+  const chat = useChatStore(), viewer = useViewerStore();
+  const rows = ['a', 'b'].map((scene_id, i) => ({
+    scene_id, name: 'JXGF07B03_PMS_20261206155306_200558014_103_000' + (i+1) + '_001_L1_PAN',
+    state: 'matched' as const,
+  }));
+  const fetcher = vi.fn(async (url: string) => {
+    const hit = rows.find(r => url.includes('/' + r.scene_id + '/'))!;
+    const id = hit.scene_id, dir = '/' + hit.name;
+    if (url.includes('/collection-card')) return Response.json({
+      row: { id, name: 'PAN.tif', W: 4, H: 2, srcRev: id, lq_path: dir },
+      resolved: { dir, kind: 'input', sr_capable: true }, discovery: 'grant',
+    });
+    if (url.includes('/tiff-files')) return Response.json({ files: [
+      { id: id+'-nosr', name: 'PAN_ori.tif', srcRev: 'n', kind: 'nosr' },
+      { id: id+'-cloud', name: 'PAN_cloud.tif', srcRev: 'c' },
+    ] });
+    return Response.json({ lqPath: dir, items: [] });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  viewer.saveImportPreference({types:['input','nosr'],serials:['nonProduction','production']});
+  chat.associationHits = rows;
+  const root = document.createElement('div');
+  const app = createApp(Prompt).use(getActivePinia()!);
+  app.mount(root);
+  try {
+    expect(root.textContent).toContain('2 景');
+    expect(fetcher).not.toHaveBeenCalled();
+    root.querySelector<HTMLButtonElement>('.confirm')!.click();
+    await vi.waitFor(() => expect(root.textContent).toContain('新增 4 张'));
+    expect(viewer.recs.map(r => r.sceneId)).toEqual(['a','a-nosr','b','b-nosr']);
+    expect(new Set(viewer.recs.map(r => viewer.imageGroupKey(r.sceneDir))).size).toBe(2);
+    expect(fetchSceneJpg).not.toHaveBeenCalled();
+    const { associateHits } = await import('../sceneCollection');
+    await associateHits(rows, new AbortController().signal, () => {});
+    expect(viewer.recs).toHaveLength(4);
+    root.querySelector('button')!.click();
+    expect(chat.associationHits).toEqual([]);
+  } finally { app.unmount(); }
+});
+
 it('adds production cards without loading pixels and removes only the requested card', async () => {
   const { applyCollection } = await import('../sceneCollection');
   const viewer = useViewerStore();

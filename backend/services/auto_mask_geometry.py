@@ -11,7 +11,6 @@ import json
 import base64
 import io
 import time
-from heapq import nlargest
 from math import floor
 
 import numpy as np
@@ -636,8 +635,19 @@ def bind_auto_mask(result, specs, *, preview_grid=None, source_windows=None, can
     auto["elapsed_ms"] = round(auto["elapsed_ms"] + auto["projection_elapsed_ms"], 2)
 
 
-def supplement_auto_mask(result, labels, diff, regions, *, cancel_check=None, budget=None):
-    """Fit independent, high-SSIM-difference blocks after the primary PAN masks."""
+# Threshold, minimum component area, maximum side (analysis pixels), draw quota.
+STRONG_SSIM = {"efficient": (.45, 12, 64, 2), "balanced": (.35, 8, 96, 3), "fine": (.25, 4, 128, 5)}
+
+
+def supplement_auto_mask(result, diff, valid, primary_labels, ranks, *, strategy, viewer=False,
+                         cancel_check=None, budget=None):
+    """Find highlights independently of the primary morphology and area cutoff."""
+    from backend.services.image_diff import _regions
+
+    threshold, minimum, side, limit = STRONG_SSIM[strategy]
+    # Viewer may switch raw/weighted ranking after analysis. Keep spare fits for deduplication.
+    if viewer and strategy != "fine":
+        limit += 5
     started = time.monotonic()
     deadline = min(started + 1, budget.deadline) if budget else started + 1
     work_budget = GeometryBudget(deadline, response_reserve=0)
@@ -665,41 +675,42 @@ def supplement_auto_mask(result, labels, diff, regions, *, cancel_check=None, bu
         x0, y0, x1, y1 = box
         return all(x1+1 < l or r+1 < x0 or y1+1 < t or b+1 < y0 for l, t, r, b in occupied)
 
-    def candidates(excluded, max_area):
-        for index, region in enumerate(regions):
-            if index % 64 == 0:
-                check()
-            if region.label not in excluded and region.area <= max_area and max(region.w, region.h) <= 64:
-                yield region
-
     try:
         check()
-        excluded = set()
+        labels, regions = _regions((diff >= threshold) & valid, diff, min_area=minimum, check=check)
+        failed = {r["raw"] for failure in auto.get("refill_failures", []) for r in failure["region_ranks"]}
+        accounted = set(auto.get("selected_raw_ranks", []))
         for index, polygon in enumerate(auto["polygons"]):
             if index % 64 == 0:
                 check()
+            if viewer and strategy != "fine":
+                members = polygon.get("region_ranks", [])
+                if not (any(r["raw"] <= 5 for r in members) and any(r["weighted"] <= 5 for r in members)):
+                    continue
             projected = next((p for p in polygon["source_polygons"]
                               if p["image_id"] == pan["image_id"] and p["drawable"] and p["coverage_ratio"] == 1), None)
             if not projected:
                 continue
             occupied.append(bounds(projected["points"]))
-            excluded.update(int(labels[y, x]) for x, y in
-                            polygon.get("analysis_member_seeds", polygon["analysis_seeds"]))
-        shortlist = nlargest(32, candidates(excluded, 4 * result["parameters"]["minAreaPx"]),
-                             key=lambda r: (r.mean_diff, -r.label))
         scored = []
-        for region in shortlist:
+        for region in regions:
             check()
+            if max(region.w, region.h) > side:
+                continue
             box = np.s_[region.y:region.y+region.h, region.x:region.x+region.w]
-            p90 = float(np.percentile(diff[box][labels[box] == region.label], 90))
-            if p90 >= .30:
-                scored.append((p90, region))
-        scored.sort(key=lambda item: (-item[0], -item[1].mean_diff, item[1].label))
+            inside = labels[box] == region.label
+            overlaps = {ranks[k] for k in np.unique(primary_labels[box][inside]) if k in ranks}
+            if overlaps & failed:
+                continue
+            p90, p95, p99 = np.percentile(diff[box][inside], [90, 95, 99])
+            score = (.5*p99 + .3*p95 + .2*p90) * region.area**.15
+            scored.append((float(score), region, overlaps))
+        scored.sort(key=lambda item: (-item[0], item[1].label))
 
-        for p90, region in scored:
+        for score, region, overlaps in scored:
             check()
-            if len(kept) == 8 or attempts == 16:
-                status = "draw_limit" if len(kept) == 8 else "attempt_limit"
+            if len(kept) == limit or attempts == 16:
+                status = "draw_limit" if len(kept) == limit else "attempt_limit"
                 break
             # Any valid polygon must cover the component's projected extrema.
             x0, x1 = (max(0, min(width-1, floor(x*sx + ox + .5)))
@@ -726,7 +737,11 @@ def supplement_auto_mask(result, labels, diff, regions, *, cancel_check=None, bu
             box = bounds(projected["points"])
             if not independent(box):
                 continue
-            polygon.update(source_polygons=[projected], ssim_difference_p90=round(p90, 4))
+            reused = overlaps - accounted if auto.get("strategy_skipped") else set()
+            if reused:
+                accounted.add(min(reused))
+            polygon.update(source_polygons=[projected], highlight_score=round(score, 6),
+                           region_id="highlight-" + polygon["region_id"], new_region=not reused)
             occupied.append(box)
             kept.append(polygon)
     except _GeometryBudgetReached:

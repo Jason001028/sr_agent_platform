@@ -105,8 +105,9 @@ def test_top_five_limits_geometry_before_projection(tmp_path, monkeypatch, strat
     assert observed == ([5, 2] if reject else [5])
     assert len(counts.get("refill_failures", [])) == reject
     assert counts["selected_raw_ranks"] == list(range(reject+1, reject+6))
-    assert counts["strategy_skipped"] == eligible - 5
-    assert counts["processed"] == 5 and counts["unprocessed"] == 0
+    assert counts["strategy_skipped"] == eligible - counts["processed"]
+    assert counts["processed"] == (7 if strategy == "efficient" else 8)
+    assert counts["unprocessed"] == 0
 
 
 def test_refill_discards_failed_split_and_reuses_merged_region():
@@ -196,19 +197,25 @@ def test_weighted_ssim_keeps_the_promoted_region_in_viewer_and_agent_masks(tmp_p
                for p in limited['autoMask']['polygons'])
 
     workbench = batch_difference.analyze_workbench(Path(target['path']), Path(reference['path']), specs,
-                                                   {'toneWeight': True})
+                                                   {'toneWeight': True, 'supplementStrongSsim': True})
     raw = batch_difference.analyze_workbench(Path(target['path']), Path(reference['path']), specs,
                                             {'toneWeight': False})
     assert workbench['binaryMask'] == raw['binaryMask']
     assert workbench['autoMask']['unprocessed_regions'] == 0
     viewer_top_five = [p['source_polygons'][0]['points'] for p in workbench['autoMask']['polygons']
                        if min(r['weighted'] for r in p['region_ranks']) <= 5]
-    viewer_mask = rasterize_polygons(*original.shape[::-1], viewer_top_five) > 0
+    strong = workbench['autoMask']['highlightProfiles']['efficient']['polygons'][:2]
+    viewer_mask = rasterize_polygons(*original.shape[::-1], viewer_top_five + [
+        p['source_polygons'][0]['points'] for p in strong]) > 0
     config = {'mode': 'diff', 'method': 'ssim', 'version': batch_difference.WORKBENCH_SSIM}
     raw_fast = batch_detector.detect(target, reference, {**config, 'mask_draw_strategy': 'efficient'})
-    for strategy, expected in [('fine', 25), ('balanced', 5), ('efficient', 5)]:
+    for strategy, expected in [('fine', 25), ('balanced', 8), ('efficient', 7)]:
         selected = batch_detector.detect(target, reference, {**config, 'tone_weight': True, 'mask_draw_strategy': strategy})
         assert selected['candidate_count'] == expected
+        routes = selected['candidate_accounting']['draw_routes']
+        assert routes['primary'] == (25 if strategy == 'fine' else 5)
+        assert routes['strong'] == expected - routes['primary']
+        assert selected['candidate_accounting']['total'] == 25
         assert selected['candidate_accounting']['unprocessed'] == 0
         assert selected['analysis']['weightedDifferenceMap'] == workbench['weightedDifferenceMap']
         actual = batch_mask.build_mask_result(selected, target, {'path': str(tmp_path / strategy / 'mask.tif')})
@@ -217,6 +224,27 @@ def test_weighted_ssim_keeps_the_promoted_region_in_viewer_and_agent_masks(tmp_p
             if strategy == 'efficient':
                 np.testing.assert_array_equal(np.asarray(mask) > 0, viewer_mask)
     assert not rasterize_polygons(*original.shape[::-1], [c['points'] for c in raw_fast['candidates']])[y, x]
+
+
+@pytest.mark.parametrize("strategy,limit", [("efficient", 2), ("balanced", 3), ("fine", 5)])
+def test_small_strong_blocks_survive_area_cutoff(tmp_path, monkeypatch, strategy, limit):
+    target, reference, _ = refs(tmp_path)
+
+    def separated(a, *_):
+        similarity = np.ones_like(a)
+        for y in (15, 65, 115):
+            for x in (15, 65, 115):
+                similarity[y:y+3, x:x+12] = .1  # removed by the primary 5x5 opening
+        return similarity
+
+    monkeypatch.setattr(image_diff, "_ssim_map", separated)
+    result = batch_detector.detect(target, reference, {
+        "mode": "diff", "method": "ssim", "version": batch_difference.WORKBENCH_SSIM,
+        "mask_draw_strategy": strategy, "min_area_px": 64})
+    counts = result["candidate_accounting"]
+    assert counts["draw_routes"]["primary"] == 0
+    assert counts["draw_routes"]["strong"] == limit
+    assert counts["total"] == counts["processed"] == result["analysis"]["detected_regions"] == limit
 
 
 def test_nonlinear_weights_preserve_neutral_and_raise_flat_midtones():

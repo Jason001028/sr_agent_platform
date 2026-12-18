@@ -76,6 +76,7 @@ function executionCode(result?: ChatMsg) {
 }
 
 function failureDetail(result?: ChatMsg) {
+  if (result?.viewerReceipt?.state === 'failed') return result.viewerReceipt.value;
   const error = record(result?.data)?.error;
   const detail = typeof error === 'string' ? error : result?.detail;
   return detail && !/^[\s]*[{[]/.test(detail) ? detail.replace(/\s+/g, ' ').trim() : '';
@@ -103,8 +104,24 @@ export function inspectionCoverage(data?: Record<string, unknown>) {
   return { requested, omitted, notInspected };
 }
 
+const viewerActions: Record<string,string> = {
+  select:'勾选影像', keep:'仅保留匹配影像', remove:'移除影像', sample:'随机抽样', invert:'反选影像',
+  deduplicate:'集合去重', sort:'列表排序', undo:'撤销列表操作', export:'导出生产清单',
+  open:'打开影像', next:'下一张', previous:'上一张', fit:'适配全图', native:'原生分辨率',
+  center:'定位图像中心', pixel:'定位像素', show_mask:'显示 ROI 掩码', hide_mask:'隐藏 ROI 掩码',
+};
+function viewerStep(step: ActivityStep) {
+  return ['manage_collection','control_viewer','production_report'].includes(step.name);
+}
 function callTarget(step: ActivityStep): string | undefined {
   const args = record(step.args);
+  if (viewerStep(step)) {
+    if (step.name === 'production_report') return [args?.satellite, args?.product !== 'ALL' && args?.product,
+      args?.days && `${args.days} 天`].filter(Boolean).join(' · ');
+    if (args?.action === 'pixel') return `(${args.x}, ${args.y})`;
+    if (args?.position) return `第 ${args.position} 张`;
+    return [args?.satellite,args?.product,args?.selected_only && '已选影像',args?.count && `${args.count} 张`].filter(Boolean).join(' · ');
+  }
   if (step.name === 'inspect_repair_workspace') {
     const data = toolPayload(step.result);
     const scope = scopeLabels[String(data?.scope ?? args?.scope ?? 'workspace')];
@@ -135,6 +152,8 @@ function callTarget(step: ActivityStep): string | undefined {
 function resultAttention(step: ActivityStep): string | undefined {
   if (step.state !== 'success') return;
   const data = toolPayload(step.result);
+  if (step.name === 'production_report' && (data?.unchecked || data?.unknown ||
+      Array.isArray(data?.missing_days) && data.missing_days.length)) return '部分日期或影像未覆盖';
   if (step.name === 'restore_repair' && typeof data?.available === 'boolean') {
     return data.available ? '待用户确认恢复' : '恢复条件需关注';
   }
@@ -190,6 +209,27 @@ export function toolDetails(step: ActivityStep): { label: string; value: string 
     if (typeof value === 'number' || typeof value === 'string' && value.trim()) rows.push({ label, value: String(value) });
   };
   const scope = data?.scope ?? args?.scope;
+  if (viewerStep(step)) {
+    add('浏览器回执', step.result?.viewerReceipt?.value);
+    if (Array.isArray(args?.positions)) add('列表位置', args.positions.join('、'));
+    add('筛选条件', args?.query);
+    add('生产日期', args?.production_date);
+    if (args?.balanced) add('抽样方式','按卫星型号均衡抽取');
+    if (args?.action === 'sort') add('排序依据', args.sort_by === 'date' ? '生产日期' : args.sort_by === 'satellite' ? '卫星型号' : '生产序列号');
+    if (step.name === 'production_report') {
+      if (data?.start && data.end) add('生产日期', `${data.start} 至 ${data.end}`);
+      else add('截止日期', args?.end_date);
+      add('可见总数', data?.total);
+      for (const [key,n] of Object.entries(record(data?.counts) ?? {})) add(key, `${n} 景`);
+      for (const [day,n] of Object.entries(record(data?.daily) ?? {})) add(day, `${n} 景`);
+      if (Array.isArray(data?.missing_days)) add('缺少目录', data.missing_days.join('、'));
+      add('地物条件', args?.visual_criterion);
+      if (args?.visual_criterion) add('视觉检查', data?.visual_checked);
+      if (data?.unknown) add('无法判断',data.unknown);
+      if (data?.unchecked) add('未筛选',data.unchecked);
+      if (data?.action === 'export') add('清单条数',data.exported);
+    }
+  }
   if (typeof scope === 'string') add('范围', scopeLabels[scope]);
   const method = data?.detection_method;
   if (typeof method === 'string') add('检测方法', detectionLabels[method]);
@@ -198,7 +238,7 @@ export function toolDetails(step: ActivityStep): { label: string; value: string 
     add('本次返回', `第 ${data.cursor + 1}–${data.cursor + data.items.length} 景`);
   }
   if (step.name === 'list_repair_items') add('状态筛选', args?.status);
-  if (step.state === 'deferred') add('原因', '本轮执行预算已用完');
+  if (step.state === 'deferred' && !step.result?.viewerReceipt) add('原因', '本轮执行预算已用完');
   if (step.state === 'failed' || step.state === 'interrupted' && executionCode(step.result) === 'external_unknown') {
     add('原因', failureDetail(step.result).slice(0, 500));
   }
@@ -270,6 +310,15 @@ function businessKind(step: ActivityStep): BusinessKind | null {
 }
 function stepSummary(step: ActivityStep): string {
   const data = toolPayload(step.result);
+  if (viewerStep(step)) {
+    const receipt = step.result?.viewerReceipt;
+    if (step.name === 'production_report' && typeof data?.total === 'number') {
+      return [`共 ${data.total} 景`, data.action === 'export' && `清单 ${data.exported} 条`,
+        receipt?.value, step.state === 'interrupted' && !receipt && '下载未确认', step.attention].filter(Boolean).join(' · ');
+    }
+    if (receipt) return receipt.value;
+    if (step.state === 'interrupted' && step.result?.ok) return '未收到浏览器回执';
+  }
   if (step.state === 'running') {
     if (step.liveInspection?.phase === 'resolving_inspection') return '正在核对影像与 NOSR 配对';
     if (step.liveInspection?.phase === 'detecting_scene') return '正在读取 PAN / NOSR 并检测';
@@ -548,6 +597,15 @@ export function projectAgentActivity(messages: ChatMsg[], sending: boolean): Age
     step.state = code === 'not_executed' ? 'deferred' : code === 'external_unknown' ? 'interrupted'
       : outcome === false ? 'failed' : outcome === true ? 'success'
       : !step.result && sending && step.callIndex > latestUser && !endedAfterCall ? 'running' : 'interrupted';
+    if (viewerStep(step)) {
+      const action = record(step.args)?.action ?? toolPayload(step.result)?.action;
+      if (step.name !== 'production_report') step.label = viewerActions[String(action)] ?? step.label;
+      else if (action === 'export') step.label = '生产统计与导出';
+      if (outcome === true && (step.name !== 'production_report' || action === 'export')) {
+        const state = step.result?.viewerReceipt?.state;
+        step.state = state === 'cancelled' ? 'deferred' : state ?? 'interrupted';
+      }
+    }
     step.attention = resultAttention(step);
     step.business = businessKind(step); step.summary = stepSummary(step);
     step.target = callTarget(step);

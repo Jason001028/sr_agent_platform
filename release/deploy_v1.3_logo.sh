@@ -27,7 +27,7 @@ fail() { say ERROR "$*" >&2; exit 1; }
 
 STAGE='' BACKUP='' STOPPING=0 CHANGING=0 SR_CHANGING=0
 SR_PATH=SR_code/variants
-SR_NAMES=(repair_sr.py verify_sr_run.py repair_samples.py repair_tuning.py repair_effect_metrics.py repair_quality.py)
+SR_NAMES=(repair_sr.py verify_sr_run.py repair_samples.py repair_tuning.py repair_effect_metrics.py repair_quality.py experiment_sr.py code_0817_prod_slurm.py)
 SR_TARGETS=() SR_TEMPS=() SR_BEFORE=()
 STARTED_AT=$(date '+%Y-%m-%d %H:%M:%S')
 
@@ -281,10 +281,10 @@ if sys.version_info[:2] != (3, 6):
 variants = Path(sys.argv[1])
 for path in variants.glob('*.py'):
     compile(path.read_bytes(), str(path), 'exec')
-# Check the two entry points without starting SR or requiring GDAL/NumPy in isolated mode.
-for name in ('repair_sr.py', 'verify_sr_run.py'):
+# Check the entry points without starting SR or requiring GDAL/NumPy in isolated mode.
+for name in ('repair_sr.py', 'verify_sr_run.py', 'experiment_sr.py'):
     runpy.run_path(str(variants / name), run_name='sr_deploy_preflight')
-print('Production Python 3.6 compiled the SR modules and loaded both entry points.')
+print('Production Python 3.6 compiled the SR modules and loaded all three entry points.')
 PY
 
 for i in "${!SR_TARGETS[@]}"; do
@@ -356,7 +356,7 @@ for proc in proc_root.glob('[0-9]*'):
         if len(args) < 2:
             continue
         script = Path(os.fsdecode(args[1]))
-        if script.name not in ('repair_sr.py', 'verify_sr_run.py'):
+        if script.name not in ('repair_sr.py', 'verify_sr_run.py', 'experiment_sr.py'):
             continue
         if not script.is_absolute():
             script = (proc / 'cwd').resolve(strict=True) / script

@@ -8,11 +8,11 @@
   },
   "variant": {
     "path": "SR_code/variants/code_0817_prod_slurm.py",
-    "sha256": "92536f06cd2483678525af168fde305181edb769292ab9cfb2780ca84d2d0a1d"
+    "sha256": "8e5bbfdeac9bf6d8512b94ec9f9713b36929604ebe37ac8b02b041f3dcd1b41b"
   },
   "diff": {
     "path": "SR_code/variants/code_0817_prod_slurm.diff",
-    "sha256": "30d5bfa38745dcae9c746f31cb4c54c68738f199d114a5fdc733680d15ec26cf"
+    "sha256": "14040849f7c427e611efcce1c94553794c55622764c4101f48f094bb833bdf82"
   },
   "edits": [
     {
@@ -109,6 +109,12 @@
       "id": "E16",
       "note": "reuse the worker GPU logger without adding duplicate handlers",
       "anchor_sha256": "f12022a4d8a883cbc4eaa70494998e9eb11424684707af65373219566990e487",
+      "occurrences": 1
+    },
+    {
+      "id": "E17",
+      "note": "opt in to UInt16 normalization for both input and output",
+      "anchor_sha256": "fe0fbf6663d8f0296783ddf0473c3f7bd74e138e3b9cacdd7d2dc16ca09f7377",
       "occurrences": 1
     }
   ]

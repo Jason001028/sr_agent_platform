@@ -46,17 +46,35 @@ def test_ssim_supplement_keeps_primary_and_adds_only_independent_strong_blocks()
                      "transform": {"scale": [1, 1], "offset": [0, 0]}}],
     }}
 
-    supplement_auto_mask(result, labels, diff, regions, budget=GeometryBudget(0))
+    supplement_auto_mask(result, diff, np.ones_like(diff, bool), labels, {}, strategy="balanced", budget=GeometryBudget(0))
     assert result["autoMask"]["supplemental"]["stop_reason"] == "time_limit"
     assert result["autoMask"]["supplemental"]["attempted"] == 0
-    supplement_auto_mask(result, labels, diff, regions)
+    supplement_auto_mask(result, diff, np.ones_like(diff, bool), labels, {}, strategy="balanced")
     assert result["autoMask"]["polygons"] == [primary]
     supplemental = result["autoMask"]["supplemental"]
     assert supplemental["added"] == 1 and supplemental["attempted"] == 1
     polygon = supplemental["polygons"][0]
     assert polygon["analysis_bounds"] == [75, 70, 84, 79]
-    assert polygon["ssim_difference_p90"] == .85
+    assert polygon["highlight_score"] == pytest.approx(.85 * 81**.15)
     assert polygon["source_polygons"][0]["drawable"]
+
+
+def test_highlight_profiles_score_area_and_upper_tail_before_morphology():
+    diff = np.zeros((128, 128), np.float32)
+    diff[10:15, 10:15] = .95
+    diff[40:48, 40:48] = .85
+    diff[75:81, 75:81] = .30
+    diff[95:102, 95:102] = .99
+    valid = np.ones_like(diff, bool)
+    valid[95:] = False
+    result = {"autoMask": {"margin": "standard", "polygons": [], "sources": [
+        {"image_id": 1, "source_size": [128, 128], "transform": {"scale": [1, 1], "offset": [0, 0]}}]}}
+    for strategy, count in (("efficient", 2), ("balanced", 2), ("fine", 3)):
+        supplement_auto_mask(result, diff, valid, np.zeros_like(diff, int), {}, strategy=strategy)
+        polys = result["autoMask"]["supplemental"]["polygons"]
+        assert len(polys) == count
+        assert polys[0]["analysis_bounds"] == [40, 40, 48, 48]
+        assert polys[0]["highlight_score"] == pytest.approx(.85 * 64**.15)
 
 
 @pytest.mark.parametrize("name", list(shapes()))

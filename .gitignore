@@ -48,4 +48,6 @@ pi-1.3.0
 work/evidence-acceptance*/
 work/evidence-benchmark/
 work/evidence-benchmark.json
+work/dn1218
 .e2e/repair-evidence-preview.png
+work/agent-bench*/

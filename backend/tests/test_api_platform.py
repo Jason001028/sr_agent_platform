@@ -796,6 +796,43 @@ class TestQueue(PlatformBase):
         self.assertEqual(report['native']['launcher_seconds']['contract_verifier'], .301)
         self.assertEqual(report['repair_timing']['compose_read_model']['wall_seconds'], .25)
 
+    def test_single_sr_normalization_is_opt_in(self):
+        _, c = self.app_client()
+        self.assertEqual(self._submit(c, normalize_uint16="false").status_code, 400)
+        default = self._submit(c).json()
+        selected = self._submit(c, normalize_uint16=True).json()
+        self.assertNotEqual(default["task_id"], selected["task_id"])
+        self.assertNotIn("NormalizeUInt16", Path(default["config_xml"]).read_text(encoding="utf8"))
+        self.assertIn("<NormalizeUInt16>1</NormalizeUInt16>", Path(selected["config_xml"]).read_text(encoding="utf8"))
+        self.assertTrue(self._task(c, selected["task_id"])["params"]["normalize_uint16"])
+        self.assertIn("code_0817_prod_slurm.py", Path(self._task(c, selected["task_id"])["batch_script"]).read_text(encoding="utf8"))
+
+    def test_single_sr_weight_isolated_per_task(self):
+        import xml.etree.ElementTree as ET
+        import yaml
+
+        _, c = self.app_client()
+        template = self.scene_dir.parent / "espan.yml"
+        original = "max_dn: 16383\npath:\n  pretrain_model_G: original.pth\n"
+        template.write_text(original, encoding="utf8")
+        self.assertEqual(self._submit(c, model="../bad.pth").status_code, 400)
+        self.assertEqual(self._submit(c, model="Espan3.pth", options_yml="other").status_code, 400)
+        configs = {}
+        with mock.patch("backend.services.run_sr.DEFAULT_OPTIONS_YML", str(template)):
+            for model in ("Espan2-50-newSRv3.pth", "Espan2-50w-newSRv4p2.pth"):
+                weight = template.parent / model
+                weight.write_bytes(b"test")
+                response = self._submit(c, model=model)
+                self.assertEqual(response.status_code, 201, response.text)
+                job = response.json()
+                self.assertEqual(self._task(c, job["task_id"])["params"]["model"], model)
+                configs[Path(ET.parse(job["config_xml"]).findtext("OPT"))] = weight
+        self.assertEqual(len(configs), 2)
+        for path, weight in configs.items():
+            self.assertEqual(yaml.safe_load(path.read_text(encoding="utf8")),
+                             {"max_dn": 16383, "path": {"pretrain_model_G": weight.as_posix()}})
+        self.assertEqual(template.read_text(encoding="utf8"), original)
+
     def test_queue_uses_frozen_compensation_to_find_submitted_task(self):
         app, c = self.app_client()
         first = None

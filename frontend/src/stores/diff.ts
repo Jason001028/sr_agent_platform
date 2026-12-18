@@ -34,7 +34,7 @@ import { analysisPairReason, analysisPairNote, precisePairReason } from '../lib/
 import { registerViewerObservation } from '../lib/viewerContext';
 import { visibleThumbRect, sourceToMaskThumb, thumbToOrig } from '../lib/viewMath';
 import type { OwnedPoly } from '../lib/maskHistory';
-import { agentRepairSettings, MASK_DRAW_LABELS, MASK_DRAW_LIMITS, type MaskDrawStrategy } from '../lib/agentRepairSettings';
+import { agentRepairSettings, MASK_DRAW_LABELS, MASK_DRAW_LIMITS, STRONG_DRAW_LIMITS, type MaskDrawStrategy } from '../lib/agentRepairSettings';
 import { checkPanLand, checkPanWater, clipToPanLand, clipToPanWater } from '../lib/mssWater';
 import { messageGroupLabel, missingProfileDetail, missingWaterProfileMessage, morphologyStagesMessage } from '../lib/messageCenter';
 import { isDeveloperMode } from '../lib/developerMode';
@@ -755,8 +755,14 @@ export const useDiffStore = defineStore('diff', () => {
     return viewer.recs.find(r => [res.imageA.id, res.imageB.id].includes(r.id)
       && r.stageKind === 'input' && (!r.tourIdentity || r.tourIdentity.role === 'pan')) ?? null;
   });
-  function canSupplementStrongSsim(strategy: MaskDrawStrategy): boolean {
-    return strategy === 'fine' && !agentRepairSettings.value.water_only && !agentRepairSettings.value.require_mss_land;
+  function highlightProfile() {
+    const auto = result.value?.autoMask;
+    const strategy = inspectionDrawStrategy.value ?? agentRepairSettings.value.mask_draw_strategy;
+    return auto?.highlightProfiles?.[strategy] ?? auto?.supplemental;
+  }
+
+  function canSupplementStrongSsim(): boolean {
+    return !agentRepairSettings.value.water_only && !agentRepairSettings.value.require_mss_land;
   }
 
   function autoDrawRefusal(regionIds?: string[]) {
@@ -793,9 +799,8 @@ export const useDiffStore = defineStore('diff', () => {
       || auto.analysis_size[1] !== res.analysisGrid.height) return '分析网格不一致，请重新分析';
     if (viewer.pendingPts?.length || viewer.pendingRect) return '请先完成或取消当前手绘草稿';
     const wanted = regionIds ?? selectedRegionIds.value;
-    const includeSupplemental = !regionIds && canSupplementStrongSsim(
-      inspectionDrawStrategy.value ?? agentRepairSettings.value.mask_draw_strategy);
-    if (!auto.polygons.length && !(includeSupplemental && auto.supplemental?.polygons.length)) {
+    const includeSupplemental = !regionIds && canSupplementStrongSsim();
+    if (!auto.polygons.length && !(includeSupplemental && highlightProfile()?.polygons.length)) {
       return auto.unprocessed_regions ? '候选尚未生成绘制轮廓，请缩小分析范围后重试' : '本次分析没有检测到可绘制的候选';
     }
     if (res.method === 'smart' && !wanted.length) return AUTO_DRAW_GUIDANCE.select;
@@ -816,7 +821,7 @@ export const useDiffStore = defineStore('diff', () => {
     if (!res || !auto || !target?.thumb) return [];
     const groupId = `${auto.analysis_id}:${target.id}:${auto.parameter_version}`;
     const polygons: OwnedPoly[] = [];
-    const sourcePolygons = includeSupplemental ? [...auto.polygons, ...(auto.supplemental?.polygons ?? [])] : auto.polygons;
+    const sourcePolygons = includeSupplemental ? [...auto.polygons, ...(highlightProfile()?.polygons ?? [])] : auto.polygons;
     for (const p of sourcePolygons) {
       if (res.method === 'smart') {
         if (!wanted.length || !p.candidate_ids?.length || !p.candidate_ids.every(id=>wanted.includes(id))) continue;
@@ -905,14 +910,40 @@ export const useDiffStore = defineStore('diff', () => {
     const explicit = !!regionIds || (res?.method === 'smart' && selectedRegionIds.value.length > 0);
     const strategy: MaskDrawStrategy = explicit ? 'fine'
       : inspectionDrawStrategy.value ?? agentRepairSettings.value.mask_draw_strategy;
-    const includeSupplemental = !explicit && canSupplementStrongSsim(strategy);
-    const supplementalIds = new Set((includeSupplemental ? auto?.supplemental?.polygons ?? [] : []).map(p => p.region_id));
+    const profile = highlightProfile();
+    const includeSupplemental = !explicit && canSupplementStrongSsim() && !!profile;
+    const supplementalIds = new Set((includeSupplemental ? profile.polygons : []).map(p => p.region_id));
     const candidates = directWater ? [] : autoCandidates(regionIds ?? selectedRegionIds.value, includeSupplemental);
     const ordered = strategy === 'fine' ? candidates : rankedAutoCandidates(candidates, auto?.polygons ?? []);
     const ranked = landOnly || waterOnly ? ordered.slice(0, SURFACE_CLIP_CANDIDATE_LIMIT) : ordered;
     const surfaceOmitted = ordered.length - ranked.length;
     const limit = strategy === 'fine' ? ranked.length : MASK_DRAW_LIMITS[strategy];
-    let polygons = strategy === 'fine' ? ranked : limitAutoCandidates(ranked, auto?.polygons ?? [], limit);
+    let polygons = strategy === 'fine' ? ranked.filter(p => !supplementalIds.has(p.autoDiff!.region_id)) : limitAutoCandidates(ranked, auto?.polygons ?? [], limit);
+    const extraCount = supplementalIds.size;
+    if (includeSupplemental) {
+      // Recheck overlaps against the current raw/weighted primary selection.
+      const byId = new Map([...auto!.polygons, ...profile.polygons]
+        .map(p => [p.region_id, p]));
+      const geometry = (p: OwnedPoly) => byId.get(p.autoDiff!.region_id)!;
+      const bounds = (p: OwnedPoly) => {
+        const points = geometry(p).source_polygons.find(s => s.image_id === target.id)!.points;
+        const xs = points.map(([x]) => x), ys = points.map(([, y]) => y);
+        return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+      };
+      const occupied = polygons.map(bounds);
+      const strong = ranked.filter(p => supplementalIds.has(p.autoDiff!.region_id));
+      supplementalIds.clear();
+      for (const p of strong) {
+        // Match the server's one-pixel separation in PAN source coordinates.
+        const box = bounds(p);
+        const [x, y, right, bottom] = box;
+        if (occupied.some(([l, t, r, b]) => right + 1 >= l && r + 1 >= x && bottom + 1 >= t && b + 1 >= y)) continue;
+        occupied.push(box);
+        supplementalIds.add(p.autoDiff!.region_id);
+        polygons.push(p);
+        if (supplementalIds.size === STRONG_DRAW_LIMITS[strategy]) break;
+      }
+    }
     let strategySkipped = ranked.length - polygons.length;
     let validateSurface: ((signal: AbortSignal) => Promise<void>) | undefined;
     autoPreparing.value = true;
@@ -1086,7 +1117,7 @@ export const useDiffStore = defineStore('diff', () => {
         }
         if (epoch !== autoEpoch) return false;
         const skipped = res?.method === 'smart' ? 0
-          : (auto?.polygons.length ?? 0) + supplementalIds.size - candidates.length;
+          : (auto?.polygons.length ?? 0) + extraCount - candidates.length;
         if (ok) {
           resultVisible.value = false;
           const summary = requireReview
@@ -1095,7 +1126,12 @@ export const useDiffStore = defineStore('diff', () => {
           const strategyNote = strategySkipped
             ? `；其余 ${strategySkipped} 个按${MASK_DRAW_LABELS[strategy]}策略未绘制` : '';
           const supplementalCount = accepted.filter(p => supplementalIds.has(p.autoDiff!.region_id)).length;
-          const supplementalNote = supplementalCount ? `，其中强差异补画 ${supplementalCount} 个` : '';
+          const stop = profile?.stop_reason;
+          const reason = stop === 'time_limit' ? '（达到时间预算）'
+            : stop === 'attempt_limit' ? '（达到拟合次数上限）'
+            : !supplementalIds.size ? '（无独立合格区域）' : '';
+          const supplementalNote = includeSupplemental
+            ? ` · 面积优先 ${accepted.length - supplementalCount} 个 · 高亮补画 ${supplementalCount} 个${reason}` : '';
           const budgetOmitted = auto?.unprocessed_regions ?? 0;
           const budgetNote = (budgetOmitted ? `；${budgetOmitted} 个检测区域超出几何处理预算` : '')
             + (surfaceOmitted ? `；${surfaceOmitted} 个多边形超出水陆裁剪预算` : '');
@@ -1606,8 +1642,7 @@ export const useDiffStore = defineStore('diff', () => {
       };
       const req: DiffRequest = {
         precision: workbench ? 'workbench-ssim' : undefined,
-        supplementStrongSsim: workbench && canSupplementStrongSsim(
-          options?.inspectionDrawStrategy ?? agentRepairSettings.value.mask_draw_strategy) || undefined,
+        supplementStrongSsim: workbench || undefined,
         autoMask: true,
         debugMorphology: isDeveloperMode(),
         autoMaskGeometryPolicy: 'adaptive-4to6-v1',

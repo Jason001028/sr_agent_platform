@@ -638,6 +638,13 @@ def inspection_tool(snapshot,store,session_id,*,raster_runner=None,on_progress=N
                     over_budget = sum(r.get('reason') == 'source_export_budget' for r in rejected)
                     skipped_budget = len(accounting.get('source_budget_skipped') or [])
                     notes = []
+                    routes = accounting.get('draw_routes')
+                    if routes:
+                        notes.append(f"面积优先 {routes['primary']} 处 · 高亮补画 {routes['strong']} 处")
+                        if routes['stop_reason'] == 'time_limit':
+                            notes.append('高亮筛选达到时间预算')
+                        elif not routes['strong']:
+                            notes.append('无独立合格高亮区域')
                     if over_budget or skipped_budget:
                         notes.append(f'{over_budget + skipped_budget} 个候选超出源像素校验预算')
                     if len(rejected) > over_budget:

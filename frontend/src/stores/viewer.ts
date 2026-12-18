@@ -90,7 +90,7 @@ import { withRequestDeadline } from '../lib/signals';
 import type { PreviewAsset } from '../lib/imageOpen';
 import { IMPORT_SERIALS, IMPORT_TYPES, importFamily, readImportTypes, saveImportTypes, SHORT_IMPORT_TIFF } from '../lib/importTypes';
 import type { ImportSelection, ImportSerial, ImportType } from '../lib/importTypes';
-import { importRevisionKey, isImportCandidate, prepareImportBatch, productionGroupName } from '../lib/viewerImport';
+import { EXPERIMENT_TIFF, importRevisionKey, isImportCandidate, prepareImportBatch, productionGroupName } from '../lib/viewerImport';
 import type { ImportCard, ImportSource } from '../lib/viewerImport';
 import type { LocalPixels, LocalSourceInfo } from '../lib/localDecodeWorker';
 import { wholeJpegFits } from '../lib/progressivePreview';
@@ -510,7 +510,6 @@ export const useViewerStore = defineStore('viewer', () => {
     recs: ViewerRec[];
     /** id → favAt（null = 当时没收藏）。收藏是 rec 上的字段，得单独记才撤得回来。 */
     fav: readonly (readonly [number, number | null])[];
-    ordinals: readonly (readonly [string, number])[];
     activeId: number | null;
     paneA: number | null;
     paneB: number | null;
@@ -2013,6 +2012,8 @@ export const useViewerStore = defineStore('viewer', () => {
   /* ---------------- 设置浮层 ---------------- */
 
   const settingsOpen = ref(false);
+  const singleSrUInt16 = ref(false);
+  const singleSrModel = ref('');
   const autoSubmission = ref(isAutoSubmissionEnabled());
   function setAutoSubmission(enabled: boolean) {
     autoSubmission.value = enabled;
@@ -2198,19 +2199,6 @@ export const useViewerStore = defineStore('viewer', () => {
 
   /* ---------------- 同景序号（卡片小标） ---------------- */
 
-  /** 同一景（同一个场景目录）在侧栏共用一个序号；不在场景目录里（无伴随件的 .tif、库外
-   *  单张图）返回 0，卡片那边不渲染这一颗。
-   *
-   *  按 `sceneDir` 分组而**不是** `sceneId`：`sceneId` 是整条路径的编码，同一目录里
-   *  的本体与产物是两个不同的 id，按它分组会把一景拆成三组 —— 而「它们是一景」
-   *  恰恰是这颗小标要表达的唯一一件事。也**不是** `lqPath`：中间产物的 `lqPath`
-   *  被服务端置空（不可提交，见 resolve 的 kind 分岔），按它分组会让产物一个号都
-   *  拿不到，正是最需要「这张和本体是一景」的那一类。`sceneDir` 两者都覆盖。
-   *
-   *  Map 刻意**不做成响应式**（不是 ref）：它在渲染期按需发号，做成响应式等于在
-   *  渲染中改状态，Vue 会警告递归更新；发号结果也不需要触发重渲（rec 列表本身
-   *  变了才会有这次渲染）。只增不减 —— 移除一张再拖回来，还是原来的号。 */
-  const sceneOrdinals = new Map<string, number>();
   const serialOpenedGroup = shallowRef<{ key: string } | null>(null);
   function imageGroupKey(directory?: string | null) {
     const name = directory?.split(/[\\/]/).filter(Boolean).at(-1) ?? '';
@@ -2219,15 +2207,18 @@ export const useViewerStore = defineStore('viewer', () => {
       : (directory ?? '').replace(/[/\\]+$/, '');
   }
 
-  function sceneOrdinalOf(rec: ViewerRec, fallbackGroup = ''): number {
-    const key = imageGroupKey(rec.sceneDir) || fallbackGroup;
-    if (!key) return 0;
-    let n = sceneOrdinals.get(key);
-    if (n === undefined) {
-      n = sceneOrdinals.size + 1;
-      sceneOrdinals.set(key, n);
+  // 按侧栏收藏置顶后的首次出现顺序编号，业务关联仍使用组键。
+  const sceneOrdinals = computed(() => {
+    const numbers = new Map<string, number>();
+    for (const rec of recsOrdered.value) {
+      const key = imageGroupKey(rec.sceneDir || rec.lqPath);
+      if (key && !numbers.has(key)) numbers.set(key, numbers.size + 1);
     }
-    return n;
+    return numbers;
+  });
+  function sceneOrdinalOf(rec: ViewerRec, fallbackGroup = ''): number {
+    const key = imageGroupKey(rec.sceneDir || rec.lqPath) || fallbackGroup;
+    return sceneOrdinals.value.get(key) ?? 0;
   }
 
   /** 消息中心里的影像组身份：同组同缺项只留一条；未关联文件退回文件名。 */
@@ -2817,7 +2808,7 @@ export const useViewerStore = defineStore('viewer', () => {
     const readableTifs = tifs.filter((f) => !isZeroLengthImageFile(f));
     const readableImgs = imgs.filter((f) => !isZeroLengthImageFile(f));
     if (!readableTifs.length && !readableImgs.length) return;
-    const dupOf = (f: File): ViewerRec | undefined =>
+    const dupOf = (f: File): ViewerRec | undefined => EXPERIMENT_TIFF.test(f.name) ? undefined :
       recs.value.find((r) => r.file.name === f.name && (r.previewAsset?r.size:r.file.size) === f.size);
     const queued: {id?:number;file?:File}[]=[];
     if (listOnly) {
@@ -3124,7 +3115,7 @@ export const useViewerStore = defineStore('viewer', () => {
     assetAssociations.get(id)?.controller.abort();assetAssociations.delete(id);
   }
   function associatePreviewAsset(rec:ViewerRec,asset:PreviewAsset) {
-    if(!asset.serverPath||rec.serverSourceVerified||rec.card)return;
+    if(!asset.serverPath||rec.serverSourceVerified||rec.card||EXPERIMENT_TIFF.test(asset.name))return;
     if(assetAssociations.get(rec.id)?.assetId===asset.id)return;
     cancelAssetAssociation(rec.id);
     const job={assetId:asset.id,controller:new AbortController()};
@@ -4464,7 +4455,6 @@ export const useViewerStore = defineStore('viewer', () => {
       label,
       recs: raw.slice(),
       fav: raw.map((r) => [r.id, r.fav ? (r.favAt ?? 0) : null] as const),
-      ordinals: [...sceneOrdinals],
       activeId: activeId.value,
       paneA: paneA.value,
       paneB: paneB.value,
@@ -4499,8 +4489,6 @@ export const useViewerStore = defineStore('viewer', () => {
       else { rec.fav = true; rec.favAt = at; }
     }
     recs.value = s.recs.slice();
-    sceneOrdinals.clear();
-    for (const [k, n] of s.ordinals) sceneOrdinals.set(k, n);
     activeId.value = s.activeId;
     paneA.value = s.paneA;
     paneB.value = s.paneB;
@@ -4560,10 +4548,8 @@ export const useViewerStore = defineStore('viewer', () => {
     } else if (paneCleared) {
       renderTick.value++;
     }
-    // 列表整个空了：序号从头数（与 clearRecs 同一条规矩）；只删一部分不清。
     // 多选也一并退出 —— 没卡可勾时顶栏那颗键是禁用的，留着多选态就退不出去了。
     if (!recs.value.length) {
-      sceneOrdinals.clear();
       selectMode.value = false;
     }
     return n;
@@ -4624,7 +4610,25 @@ export const useViewerStore = defineStore('viewer', () => {
     return dropRecs(ids);
   }
 
+  function removeImageGroup(key: string, neighborId?: number) {
+    if (!key) return;
+    const group = recs.value.filter(r => imageGroupKey(r.sceneDir || r.lqPath) === key);
+    const ids = new Set(group.filter(r => !r.fav && !r.pending).map(r => r.id));
+    if (!ids.size) return;
+    const wasActive = activeId.value !== null && ids.has(activeId.value);
+    const target = group.find(r => r.fav && !r.pending)?.id ?? neighborId;
+    pushUndo(`移除影像组中的 ${ids.size} 张`);
+    dropRecs(ids);
+    if (wasActive && activeId.value === null && target != null) void activate(target);
+    showToast(`已移除 ${ids.size} 张影像${group.some(r => r.fav) ? '，已保留收藏' : ''}，可撤回`);
+  }
+
   /** 移除多选勾中的那些。 */
+  function sortCollection(key: (r: ViewerRec) => string) {
+    pushUndo('影像列表排序');
+    recs.value = [...recs.value].sort((a,b) => key(a).localeCompare(key(b), 'en', {numeric:true}));
+  }
+
   function removeSelected(): number {
     const ids = new Set(
       selectedIds.value.filter((id) => {
@@ -4667,13 +4671,10 @@ export const useViewerStore = defineStore('viewer', () => {
 
   /** 清空左侧暂存区（「一键解析」按键的第一件事：先清空，再看着它长出来）。
    *
-   *  与逐张 removeRec 的差别有三处，都是刻意的：
+   *  与逐张 removeRec 的差别有两处，都是刻意的：
    *  * **只清视图，不动盘上任何文件** —— 所以这颗按钮不弹二次确认：卡片随时能由
    *    那份 .txt 再跑一次长回来，它不是数据丢失；
    *  * 同时 `stopPrefetch()`：在飞的对比预取还指着已经不在列表里的 rec；
-   *  * 同时清 `sceneOrdinals` —— 暂存区整个空了之后，序号该从 1 重新数（序号是
-   *    「本次会话内按出现顺序发号」，一批新卡片从第 7 号起头就说不通了）。只删一张
-   *    不等于清空，`removeRec` 仍然不清序号。
    *
    *  返回清掉几张（调用方报给用户）。 */
   function clearRecs(): number {
@@ -4710,8 +4711,6 @@ export const useViewerStore = defineStore('viewer', () => {
     } else {
       renderTick.value++;
     }
-    // 暂存区整个空了才重排序号（只留收藏时它没空，序号接着数）。
-    if (!keep.length) sceneOrdinals.clear();
     return n;
   }
 
@@ -6364,7 +6363,7 @@ export const useViewerStore = defineStore('viewer', () => {
     if (autoSubmission.value) {
       try {
         // Capture this scene before awaiting; later selection changes cannot change this request.
-        const body = formToSubmit({ ...defaultForm(), lq_path: rec.lqPath });
+        const body = formToSubmit({ ...defaultForm(), model: singleSrModel.value, normalize_uint16: singleSrUInt16.value, lq_path: rec.lqPath });
         if (rec.serverSourceVerified && rec.sceneId) body.scene_id = rec.sceneId;
         return await useQueueStore().submit(body);
       } finally {
@@ -6645,6 +6644,21 @@ export const useViewerStore = defineStore('viewer', () => {
     try {
       const fingerprint = /\.tiff?$/i.test(r.file.name)
         ? await (control ? control.wait(sourceFingerprint(r.file), '核对源文件') : sourceFingerprint(r.file)) : undefined;
+      if (control && fingerprint && EXPERIMENT_TIFF.test(r.file.name)) {
+        // Same name and size can occur across weights. Only use an unambiguous preview asset.
+        try {
+          const asset = await control.request(signal => createPreviewAsset(
+            { experimentOutput: true, fingerprint }, signal), '核对超分试验结果');
+          if (!recs.value.includes(r)) return false;
+          await loadPreviewAsset(r, asset, control);
+          return !!r.previewAsset;
+        } catch (error) {
+          if (control.signal.aborted || isLoadAbort(error)) throw error;
+          r.preferLocalTiff = true;
+          r.linkNote = '试验结果改用本地预览：' + (error instanceof Error ? error.message : String(error));
+          return false;
+        }
+      }
       const request = (signal: AbortSignal) => apiResolveScene(loadSrConfig(),
         { name: r.name, size_bytes: r.file.size, anchor,
           ...(fingerprint ? { source_fingerprint: fingerprint } : {}) },
@@ -7104,8 +7118,8 @@ export const useViewerStore = defineStore('viewer', () => {
     fineTuneCompareWanted, fineTuneCompareAvailable, fineTuneCompareOpening, toggleFineTuneCompare, closeFineTuneCompare, selectFineTuneCompare,
     // 左侧列表工具条：收藏（置顶）/ 多选 / 批量清理 / 撤回
     recsOrdered, favCount, selectMode, selectedIds, isSelected,
-    toggleSelectMode, toggleSelected, clearSelection,
-    toggleFavorite, removeRedundant, removeAll, removeSelected, refreshingCards, refreshCardLabels,
+    toggleSelectMode, toggleSelected, clearSelection, sortCollection,
+    toggleFavorite, removeImageGroup, removeRedundant, removeAll, removeSelected, refreshingCards, refreshCardLabels,
     canUndo, undoLabel, undo,
     // 一键解析：清空暂存区 + 批量入列的「空卡」 + 点亮联动
     clearRecs, insertSceneCard, bakeCardPixels, preloadSidebarCard, setSidebarDetectionBusy, litIds, litTick, lightCards, clearLights,
@@ -7142,11 +7156,12 @@ export const useViewerStore = defineStore('viewer', () => {
     flickerShowingAlt, flickerIndex, displayRec, flickerRefRec, flickerAltRec, flickerView, setTourLayer, setTourCamera, selectTourPair, loadTourImage, ensureSceneImage, ensureCardPixels, openComparePair,
     dragHint, setDragHint,
     // 侧栏卡片拖进画布：载荷类型 + 起手/收尾 + 同景序号（卡片小标）
+    appendAssociatedCards: (cards: readonly ImportCard[]) => commitImportBatch(cards, importSelection.value, false),
     REC_MIME, startRecDrag, endRecDrag, sceneOrdinalOf, imageGroupKey, serialOpenedGroup, serialSelection, openSerialCards,
     ctxRailOpen, ctxRailPrevOpen, setCtxRailOpen,
     activeSceneId, openSceneSibling,
     // 设置浮层（右上角）：对比模式后台预取开关 + 本地预览缓存
-    settingsOpen, setSettingsOpen, autoSubmission, setAutoSubmission,
+    settingsOpen, setSettingsOpen, singleSrUInt16, singleSrModel, autoSubmission, setAutoSubmission,
     cmpPrefetchOn, setCmpPrefetch, prefetchNote,
     previewCacheStats, clearPreviewCache, previewCacheRev,
     // 侧舱 ROI 选择 / 确定性统计

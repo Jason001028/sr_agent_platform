@@ -28,7 +28,7 @@ import type {
 
 /** 队列表单里的可调参数（「以这行参数再提交」整组带回）。 */
 export type QueueTunables = Pick<
-  QueueForm, 'sr_scale' | 'suffix' | 'gpu' | 'cloud_limit' | 'grid_align'
+  QueueForm, 'sr_scale' | 'suffix' | 'gpu' | 'cloud_limit' | 'grid_align' | 'model' | 'normalize_uint16'
 >;
 
 /** 提交预填。两个来源：查看器场景（只带目录）、任务行「再提交」（带整组参数）。
@@ -56,6 +56,8 @@ export interface QueueForm {
   gpu: number;
   cloud_limit: number;
   delete_ori: boolean;
+  normalize_uint16?: boolean;
+  model?: string;
   grid_align: boolean;
 }
 
@@ -106,6 +108,8 @@ export function formToSubmit(f: QueueForm): QueueSubmitBody {
     delete_ori: f.delete_ori,
     grid_align: f.grid_align,
   };
+  if (f.normalize_uint16) body.normalize_uint16 = true;
+  if (f.model) body.model = f.model;
   return body;
 }
 
@@ -502,6 +506,8 @@ export const useQueueStore = defineStore('queue', () => {
         tunables: {
           sr_scale: t.params.sr_scale, suffix: t.params.suffix,
           gpu: t.params.gpu, cloud_limit: t.params.cloud_limit,
+          normalize_uint16: !!t.params.normalize_uint16,
+          ...(t.params.model ? { model: t.params.model } : {}),
           grid_align: t.params.grid_align,
         },
       };

@@ -272,7 +272,15 @@ def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None,
     if supplement_evidence:
         if budget:
             budget.mark("strong_ssim_supplement")
-        supplement_auto_mask(result, *supplement_evidence[0], cancel_check=check, budget=budget)
+        strategy = options.get("_strong_strategy")
+        profiles = {}
+        for name in ([strategy] if strategy else ["fine", "balanced", "efficient"]):
+            supplement_auto_mask(result, *supplement_evidence[0], cancel_check=check, budget=budget,
+                                 strategy=name, viewer=not strategy)
+            profiles[name] = result["autoMask"]["supplemental"]
+        if not strategy:
+            result["autoMask"]["supplemental"] = profiles["fine"]
+            result["autoMask"]["highlightProfiles"] = profiles
     for path, spec in zip((pan, nosr), specs):
         if preview_jpg.source_revision(path) != spec["sourceRevision"]:
             raise contracts.DetectionError("检测期间源影像被替换")
@@ -319,6 +327,8 @@ def detect(target, reference, base, config):
             result = analyze_workbench(
                 pan, nosr, specs, {"_io_timing": timing, "_geometry_budget": budget,
                                    "toneWeight": bool(config.get("tone_weight")),
+                                   "supplementStrongSsim": True,
+                                   "_strong_strategy": strategy,
                                    "minAreaPx": config.get("min_area_px", 64)},
                 preview_div=div, max_edge=edge, check=config.get("cancel_check"),
                 geometry_top_k=None if strategy == "fine" else 5)
@@ -371,7 +381,11 @@ def detect(target, reference, base, config):
             'weightedDifferenceMap':image_diff._b64_png(np.rint(np.clip(difference*weights,0,1)*255).astype(np.uint8)),
             'tone_weight_semantics':'display_and_ranking_only; binaryMask and mask eligibility unchanged'}
     candidates=[]; rejected=list(auto.get("rejected", []))
-    for p in auto["polygons"]:
+    supplement = auto.get("supplemental", {})
+    extra = supplement.get("polygons", [])
+    new_regions = sum(p["new_region"] for p in extra)
+    drawn = auto["polygons"] + extra
+    for p in drawn:
         source, error = _pan_candidate(p, target["image_key"])
         if error:
             rejected.append(error)
@@ -387,7 +401,7 @@ def detect(target, reference, base, config):
             candidates[-1]["score"] = float(weights[y:bottom, x:right][valid].mean()) if valid.any() else 1.
     if weights is not None:
         candidates.sort(key=lambda candidate: candidate["score"], reverse=True)
-    strategy_skipped = auto.get("strategy_skipped", 0)
+    strategy_skipped = max(0, auto.get("strategy_skipped", 0) - (len(extra) - new_regions))
     budget_skipped = []
     if strategy != "fine" and workbench:
         base["diagnostics"].append({"code": "mask_draw_strategy", "strategy": strategy,
@@ -426,6 +440,9 @@ def detect(target, reference, base, config):
             "unprocessed":len(rejected)+budget_omitted,
             "rejected":rejected,
             "region_budget":MAX_BATCH_REGIONS,"budget_exhausted":auto["truncated"]}
+    if supplement:
+        counts["draw_routes"] = {"primary": len(candidates) - len(extra), "strong": len(extra),
+                                 "stop_reason": supplement["stop_reason"]}
     if strategy != "fine" or workbench:
         counts["strategy_skipped"]=strategy_skipped
     if auto.get("projection_unfinished"):
@@ -441,10 +458,10 @@ def detect(target, reference, base, config):
     return contracts.validate_detection_result({**base,"provenance":"real","detector_name":"shared-difference",
         "detector_version":"1.1.1","candidates":candidates,"candidate_accounting":counts,
         "source_revision":target["revision"],
-        "requires_geometry_review":config.get("method") == "smart" or any(p["needs_review"] for p in auto["polygons"]),
-        "geometry_diagnostics":[{k:p[k] for k in ("region_id","vertex_count","coverage_ratio","supersample_coverage_ratio","buffer_px","buffer_space","needs_review","diagnostics","area_ratio","holes","fallback")} for p in auto["polygons"]],
+        "requires_geometry_review":config.get("method") == "smart" or any(p["needs_review"] for p in drawn),
+        "geometry_diagnostics":[{k:p[k] for k in ("region_id","vertex_count","coverage_ratio","supersample_coverage_ratio","buffer_px","buffer_space","needs_review","diagnostics","area_ratio","holes","fallback")} for p in drawn],
         "analysis":{"source":WORKBENCH_SSIM if workbench else "real-dn-grid","size":[gw,gh],"parameters":result["parameters"],**tone,
-                    **({"detected_regions":result["regionAccounting"]["eligible"]} if workbench else {}),
+                    **({"detected_regions":result["regionAccounting"]["eligible"] + new_regions} if workbench else {}),
                     "differenceMap":result["differenceMap"],"validityMap":result["validityMap"],
                     "grid_to_pan":auto["sources"][0]["transform"],"grid_to_nosr":auto["sources"][1]["transform"],
                     "coverage_scope":"projected_analysis_pixel_centres","downsampled":gw<w or gh<h,

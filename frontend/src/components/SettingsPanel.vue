@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { SR_WEIGHTS } from '../lib/srWeights';
 /**
  * SettingsPanel.vue — 右上角设置浮层
  * ------------------------------------------------------------------
@@ -274,11 +275,21 @@ onUnmounted(() => {
               <span>自动化任务提交</span><LayerSwitch :selected="store.autoSubmission" />
             </button>
             <div class="set-note">
-              默认开启：查看器点击「提交 SR」即使用默认参数提交，留在当前影像并显示任务回执；
+              默认开启：查看器点击「提交 SR」即使用下方权重提交，留在当前影像并显示任务回执；
               任务完成或失败时在右下角提醒。关闭后可在任务管理确认参数，或选择 GF 全局超分本地测试。选择在本机保存。
             </div>
           </div>
-
+          <label>
+            <input type="checkbox" v-model="store.singleSrUInt16" :disabled="store.srBusy" />
+            单次 SR 方案 C · 按 16 位归一化（65535）
+          </label>
+          <label class="set-row">单次 SR 预训练权重
+            <select v-model="store.singleSrModel" :disabled="store.srBusy">
+              <option value="">跟随服务端默认配置</option>
+              <option v-for="weight in SR_WEIGHTS" :key="weight">{{ weight }}</option>
+            </select>
+            <span class="set-note">刷新页面后恢复服务端默认配置，不影响批量修复和本地测试。</span>
+          </label>
         </section>
         <section class="set-section" aria-labelledby="set-files-title">
           <h3 id="set-files-title">影像导入</h3>
@@ -485,6 +496,7 @@ onUnmounted(() => {
 .set-section { display: grid; gap: 10px; padding-top: 12px; }
 .set-section + .set-section { margin-top: 14px; border-top: 1px solid var(--tb-divider); }
 .set-section h3 { margin: 0; color: var(--tb-primary); font-size: 12px; font-weight: 650; }
+.set-row select { max-width: 100%; padding: 6px; font: inherit; }
 .set-row { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .set-line { color: var(--tb-fg); font-weight: 600; }
 .set-switch {

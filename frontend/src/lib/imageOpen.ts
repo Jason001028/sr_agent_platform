@@ -47,7 +47,7 @@ export function tileSettings(options?: TileSettings) {
   return withRequestDeadline(TILE_REQUEST_TIMEOUT_MS, signal =>
     json<TileSettings>('/tile-settings', options ? { ...post(options, signal), method: 'PUT' } : { signal }));
 }
-export function createPreviewAsset(value: { path?: string; sceneId?: string; expectedSourceRev?: string;
+export function createPreviewAsset(value: { experimentOutput?: boolean; path?: string; sceneId?: string; expectedSourceRev?: string;
   followMaskRevision?: boolean; fingerprint?: PreviewAsset['fingerprint'] }, signal?: AbortSignal) {
   return withRequestDeadline(TILE_REQUEST_TIMEOUT_MS, requestSignal =>
     json<PreviewAsset>('/assets', post(value, requestSignal)), signal);

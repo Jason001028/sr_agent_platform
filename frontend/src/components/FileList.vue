@@ -353,7 +353,19 @@ watch(() => store.litTick, () => {
 /* 三颗小标各说一件事，用法（尤其「序号」是会话内编号而不是盘阵上的编号）写进
    title —— 不然用户会以为那颗数字是盘阵给景编的号，回头去别处找同一个号。 */
 const SCENE_TITLE = '盘阵场景：服务端生成的预览 JPG（这张图在盘阵上有对应场景目录）';
-const ORD_TITLE = '同一景（同一个场景目录）的图共用这个序号 —— 本次会话内按出现顺序发号，不是盘阵上的编号';
+const ORD_TITLE = '同一影像组共用序号，按当前列表顺序自动更新';
+const groupLocked = computed(() => qc.bakeState === 'running' || qc.bakeState === 'stopping' || store.refreshingCards);
+function removeGroup(index: number) {
+  const groups = imageGroups.value;
+  const neighbors = [...groups.slice(index + 1), ...groups.slice(0, index).reverse()];
+  const next = neighbors.find(g => g.recs.some(r => !r.pending))?.recs.find(r => !r.pending);
+  store.removeImageGroup(groups[index].key, next?.id);
+}
+function toggleGroupSelection(records: ViewerRec[]) {
+  const available = records.filter(r => !r.pending);
+  const all = available.every(r => store.isSelected(r.id));
+  for (const rec of available) if (store.isSelected(rec.id) === all) store.toggleSelected(rec.id);
+}
 /* NOSR 一名两义，取决于盘上那份叫什么（后端按输入影像的 stem 先找，见
    app.py::scene_siblings）。第一义是用户的口径，第二义是 writeTiff 改名留下的
    那份 —— 两种都如实标 NOSR，所以工具提示把两义都说出来，别默认只有一义。 */
@@ -446,20 +458,30 @@ function linkTitle(rec: ViewerRec): string {
         class="fav-divider"
         aria-hidden="true"
       ></div>
-      <button
-        v-if="visibleGroupHeaders.has(group.key)"
-        type="button"
-        class="refresh-group"
-        :data-image-group="group.key"
-        :class="{ 'serial-highlight': serialHighlight === group.key, 'group-active': group.recs.some(rec => rec.id === store.activeId) }"
-        :aria-expanded="!closedGroups.includes(group.key)"
-        @click="toggleGroup(group.key)"
-      >
-        <span>影像组 {{ String(store.sceneOrdinalOf(group.recs.find(rec => rec.sceneDir) ?? group.recs[0], group.key)).padStart(2, '0') }} · {{ group.recs.length }} 张</span>
-        <span v-if="mtfcGroups.has(group.key)" class="mtfc-badge">已补MTFC标签</span>
-        <span v-if="groupRefreshCount(group.recs)" class="refresh-group-count">{{ groupRefreshCount(group.recs) }} 张新图</span>
-        <span class="group-chevron" aria-hidden="true"></span>
-      </button>
+      <div v-if="visibleGroupHeaders.has(group.key)" class="group-heading">
+        <input v-if="store.selectMode" type="checkbox" aria-label="选择整组"
+          :disabled="groupLocked || group.recs.every(r => r.pending)"
+          :checked="group.recs.some(r => !r.pending) && group.recs.every(r => r.pending || store.isSelected(r.id))"
+          :indeterminate="group.recs.some(r => store.isSelected(r.id)) && group.recs.some(r => !r.pending && !store.isSelected(r.id))"
+          @change="toggleGroupSelection(group.recs)" />
+        <button
+          type="button"
+          class="refresh-group"
+          :data-image-group="group.key"
+          :class="{ 'serial-highlight': serialHighlight === group.key, 'group-active': group.recs.some(rec => rec.id === store.activeId) }"
+          :aria-expanded="!closedGroups.includes(group.key)"
+          @click="toggleGroup(group.key)"
+        >
+          <span>影像组 {{ String(store.sceneOrdinalOf(group.recs.find(rec => rec.sceneDir) ?? group.recs[0], group.key)).padStart(2, '0') }} · {{ group.recs.length }} 张</span>
+          <span v-if="mtfcGroups.has(group.key)" class="mtfc-badge">已补MTFC标签</span>
+          <span v-if="groupRefreshCount(group.recs)" class="refresh-group-count">{{ groupRefreshCount(group.recs) }} 张新图</span>
+          <span class="group-chevron" aria-hidden="true"></span>
+        </button>
+        <button v-if="!store.selectMode" type="button" class="group-remove"
+          :disabled="groupLocked || group.recs.every(r => r.pending || r.fav)"
+          :aria-label="`移除影像组 ${store.sceneOrdinalOf(group.recs[0])} 的未收藏影像`"
+          title="从列表移除整组，保留收藏和正在导入的影像" @click="removeGroup(idx)">×</button>
+      </div>
       <div
         class="image-group"
         :class="{
@@ -770,13 +792,24 @@ function linkTitle(rec: ViewerRec): string {
   border-color: var(--accent-3);
   box-shadow: 0 0 0 1px rgba(61, 169, 164, 0.25);
 }
+.group-heading { display: flex; align-items: center; margin-bottom: 6px; }
+.group-remove {
+  width: 26px; height: 26px; flex: none; border: 0; border-radius: 5px;
+  background: transparent; color: var(--ink-sub); font-size: 18px; cursor: pointer;
+}
+.group-remove:hover { background: var(--surface-2); }
+.group-remove:disabled { opacity: .35; cursor: default; }
+@media (hover: hover) {
+  .group-heading:not(:hover):not(:focus-within) .group-remove { opacity: 0; }
+}
 .refresh-group {
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 8px;
   width: 100%;
   min-height: 32px;
-  margin: 0 0 6px;
+  margin: 0;
   padding: 0 10px;
   border: 0;
   border-left: 2px solid transparent;
@@ -826,12 +859,12 @@ function linkTitle(rec: ViewerRec): string {
     visibility 0s var(--motion-history-reveal);
 }
 .image-group-body { min-height: 0; display: flow-root; }
-.refresh-group + .image-group > .image-group-body {
+.group-heading + .image-group > .image-group-body {
   overflow: hidden;
   overflow: clip;
   overflow-clip-margin: 3px;
 }
-.refresh-group + .group-closed > .image-group-body { overflow-clip-margin: 0; }
+.group-heading + .group-closed > .image-group-body { overflow-clip-margin: 0; }
 .image-group-card { display: flow-root; }
 .group-enter-a > .image-group-body > .image-group-card {
   animation: group-card-in-a var(--motion-spotlight) var(--ease-gear-snap) var(--group-card-delay) backwards;

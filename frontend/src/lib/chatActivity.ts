@@ -10,6 +10,9 @@ export interface ChatActivity {
 // Action, running, receipt, and the next model phase share one vocabulary.
 const tools: Record<string, readonly [string, string, string, string?]> = {
   search_scenes: ['检索场景', '正在检索匹配场景', '已返回场景检索结果', '正在结合检索结果分析'],
+  manage_collection: ['管理影像集合', '正在整理左侧影像', '已发送集合操作', '正在核对集合操作'],
+  control_viewer: ['控制视图', '正在调整影像视图', '已发送视图操作', '正在核对视图操作'],
+  production_report: ['生产统计', '正在统计生产影像', '已返回生产统计', '正在汇总生产结果'],
   get_current_image_info: ['读取影像信息', '正在读取当前影像信息', '已读取当前影像信息'],
   run_sr: ['提交超分任务', '正在向执行器提交作业', '已返回提交回执', '正在检查超分提交结果'],
   sr_job_status: ['查询任务状态', '正在查询超分任务状态', '已读取作业状态', '正在结合任务状态分析'],

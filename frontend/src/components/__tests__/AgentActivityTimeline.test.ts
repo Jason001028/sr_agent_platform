@@ -178,3 +178,47 @@ it('restores a nonvisual search without a live stop button or visual stages', as
   expect(el.textContent).not.toMatch(/停止|读取缩略图|视觉筛选|添加至左侧/);
   expect(projection.business.size).toBe(0);
 });
+
+it('shows viewer receipts and never assumes a browser action succeeded from server status', async () => {
+  const state = mount(['running']);
+  const result: ChatMsg = {role:'tool',content:'',seq:2,ok:true,toolCallId:'a',toolName:'control_viewer'};
+  const messages: ChatMsg[] = [
+    {role:'assistant',content:'',seq:1,toolCalls:[{id:'a',name:'control_viewer',args:{action:'open',position:3}}]},
+    result,
+  ];
+  const project = () => projectAgentActivity(messages,false).steps[0];
+  expect(project().state).toBe('interrupted');
+  result.viewerReceipt = {state:'running',value:'等待浏览器执行'};
+  expect(project().state).toBe('running');
+  result.viewerReceipt = {state:'success',value:'已打开 GF07'};
+  state.group.steps = [project()];
+  await nextTick();
+  expect(el.textContent).toContain('打开影像 · 第 3 张');
+  expect(el.textContent).toContain('已打开 GF07');
+  result.viewerReceipt = {state:'failed',value:'该位置没有影像'};
+  expect(project().state).toBe('failed');
+  expect(project().summary).toBe('该位置没有影像');
+  result.toolName = 'manage_collection';
+  messages[0].toolCalls = [{id:'a',name:'manage_collection',args:{action:'remove',positions:[1,3]}}];
+  result.viewerReceipt = {state:'cancelled',value:'已取消移除'};
+  state.group.steps = [project()];
+  await nextTick();
+  expect(el.textContent).toContain('已取消移除');
+  expect(el.textContent).toContain('1、3');
+  expect(el.textContent).not.toContain('预算');
+});
+
+it('shows report breakdown and incomplete coverage without raw export data', async () => {
+  const state = mount(['success']);
+  state.group.steps = projectAgentActivity([
+    {role:'assistant',content:'',seq:1,toolCalls:[{id:'r',name:'production_report',args:{action:'count',satellite:'GF07'}}]},
+    {role:'tool',content:'',seq:2,toolCallId:'r',toolName:'production_report',ok:true,
+      data:{action:'count',total:6,counts:{'GF07A/PAN':6},daily:{'2026-12-07':6},missing_days:['2026-12-06'],serials:['hidden_serial']}},
+  ],false).steps;
+  await nextTick();
+  expect(el.textContent).toContain('生产统计');
+  expect(el.textContent).toContain('GF07A/PAN');
+  expect(el.textContent).toContain('2026-12-06');
+  expect(el.textContent).not.toContain('hidden_serial');
+  expect(state.group.steps[0].attention).toBeTruthy();
+});

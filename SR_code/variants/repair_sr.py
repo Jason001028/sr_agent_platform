@@ -1265,6 +1265,9 @@ def run_inference(script, config, pan_size, cache=None):
     # The production file-size heuristic classifies some valid NOSR
     # inputs as already SRed. Selection is explicit inside this private
     # scene, so bypass that heuristic without editing production util.
+    # The application variant runs from the production bundle working directory.
+    if script == Path(__file__).resolve().with_name('code_0817_prod_slurm.py') and os.getcwd() not in sys.path:
+        sys.path.insert(0, os.getcwd())
     if str(script.parent) not in sys.path:
         sys.path.insert(0, str(script.parent))
     import utils.util as util

@@ -29,7 +29,7 @@ it('offers paired tests only in manual mode and keeps a failed round in the mess
   const app = createApp(QueuePage).use(pinia);
   viewer.autoSubmission = false;
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
-    job: '31', rows: [{ mode: 'recursive', index: 2, state: 'FAILED', error: '空间不足' }],
+    job: '31', model: 'Espan2-50-newSRv3.pth', rows: [{ mode: 'recursive', index: 2, state: 'FAILED', error: '空间不足' }],
     counts: { recursive: 2, iterative: 5 }, finished: true,
   }))));
   try {
@@ -41,9 +41,28 @@ it('offers paired tests only in manual mode and keeps a failed round in the mess
     await nextTick();
     expect(root.textContent).toContain('迭代超分轮数');
     expect(root.textContent).not.toContain('mask_path');
+    const model = root.querySelector<HTMLSelectElement>('[data-e2e="experiment-model"]')!;
+    expect(model.value).toBe('Espan3.pth');
+    model.value = 'Espan2-50-newSRv3.pth';
+    model.dispatchEvent(new Event('change'));
+    const normalize = root.querySelector<HTMLInputElement>('[data-e2e="experiment-uint16"]')!;
+    normalize.checked = true;
+    normalize.dispatchEvent(new Event('change', { bubbles: true }));
+    const rounds = root.querySelector<HTMLInputElement>('.qp-form input[max="3"]')!;
+    rounds.value = '0';
+    rounds.dispatchEvent(new Event('input'));
+    await nextTick();
+    expect(root.textContent).toContain('提交迭代测试');
     root.querySelector<HTMLButtonElement>('.qp-submit-row button')!.click();
     await vi.waitFor(() => expect(useExperiments(pinia).jobs.length).toBe(1));
+    expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body))).toMatchObject({ model: model.value, recursive: 0, normalize_uint16: true });
+    expect(root.querySelector('.experiment')!.textContent).toContain(model.value);
     expect(root.textContent).toContain('递归超分 2/2');
+    root.querySelector<HTMLButtonElement>('.experiment-head button')!.click();
+    await nextTick();
+    expect(root.querySelector('.experiment')).toBeNull();
+    expect(Object.keys(localStorage).filter(k => k.startsWith('sr-experiments:'))
+      .some(k => JSON.parse(localStorage.getItem(k)!).includes('31'))).toBe(false);
     expect(useMessageCenterStore(pinia).messages[0].reason).toBe('空间不足');
   } finally {
     vi.unstubAllGlobals();
@@ -100,4 +119,29 @@ it('downloads this job attempt from the actions cell and exposes the full parame
   } finally {
     app.unmount();
   }
+});
+
+it('polls independently and keeps a stopped experiment dismissed after a late response', async () => {
+  const experiments = useExperiments(createPinia());
+  const job = (job: string, finished = false) => ({ job, finished, rows: [] });
+  const reply = (data: object) => new Response(JSON.stringify(data));
+  let release!: (response: Response) => void;
+  const slow = new Promise<Response>(resolve => { release = resolve; });
+  const fetcher = vi.fn().mockResolvedValueOnce(reply(job('11'))).mockResolvedValueOnce(reply(job('12')))
+    .mockReturnValueOnce(slow).mockResolvedValueOnce(reply(job('12', true)))
+    .mockResolvedValueOnce(reply({ ...job('11', true), cancelled: true }));
+  vi.stubGlobal('fetch', fetcher);
+  vi.stubGlobal('confirm', () => true);
+  try {
+    await experiments.submit('/one', 1, 1);
+    await experiments.submit('/two', 1, 1);
+    const polling = experiments.poll();
+    await vi.waitFor(() => expect(experiments.jobs.find(j => j.job === '12')?.finished).toBe(true));
+    await experiments.cancel('11');
+    expect(fetcher.mock.calls[4][0]).toContain('/11/cancel');
+    experiments.dismiss();
+    release(reply(job('11')));
+    await polling;
+    expect(experiments.jobs).toHaveLength(0);
+  } finally { vi.unstubAllGlobals(); }
 });

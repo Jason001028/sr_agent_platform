@@ -90,7 +90,7 @@ const undoTitle = computed(() => {
 });
 const refreshTitle = computed(() => baking.value ? bakeHint
   : store.refreshingCards ? '正在刷新影像标签'
-  : '刷新影像标签并清除失效卡片');
+  : '刷新影像标签、清除失效卡片并重新编号');
 function toggleFavorite(): void {
   store.toggleFavorite();
   favPulseKey.value++;

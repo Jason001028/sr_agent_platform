@@ -5,6 +5,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -767,4 +768,19 @@ def transact(binding, center, polygon, params, *, undo=False, blocks=None, prepa
                 elif isinstance(exc, OSError):
                     raise FineTuneConflict('正式路径已切换，提交记录待核对。请重新打开微调以恢复事务状态') from exc
             raise
+        if os.getenv('SR_TRAINING_DIR'):
+            try:
+                from backend.services.training_capture import capture_repair
+
+                def windows():
+                    with raster(backup) as src, raster(body) as dst:
+                        for window, _ in patch_checks or [(box, None)]:
+                            yield window, array(src.GetRasterBand(1), window), array(dst.GetRasterBand(1), window)
+
+                single = not undo and blocks is None
+                capture_repair(state['events'][-1], windows, flags if single else None,
+                               meta if single else None)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Training capture failed root=%s error=%s",
+                                                    os.getenv("SR_TRAINING_DIR"), type(exc).__name__)
         return {**describe(body, state), 'changed': pending['changed']}

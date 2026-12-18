@@ -11,17 +11,20 @@ from backend.services import local_exec, run_sr
 
 RUNNER = Path(__file__).resolve().parents[2] / "SR_code/variants/experiment_sr.py"
 
-
 def submit(body):
     rt = sr_runtime()
     if rt.executor != "local" or rt.fake or not local_exec.available():
         raise ValueError("本地测试需要真实 local 执行器")
+    normalize = body.get("normalize_uint16", False)
+    if type(normalize) is not bool:
+        raise ValueError("normalize_uint16 必须是布尔值")
     counts = {}
-    for mode, maximum in (("recursive", 3), ("iterative", 20)):
+    for mode, minimum, maximum in (("recursive", 0, 3), ("iterative", 1, 20)):
         n = body.get(mode)
-        if type(n) is not int or not 1 <= n <= maximum:
-            raise ValueError(f"{mode} 轮数须为 1～{maximum} 的整数")
-        counts[mode] = n
+        if type(n) is not int or not minimum <= n <= maximum:
+            raise ValueError(f"{mode} 轮数须为 {minimum}～{maximum} 的整数")
+        if n:
+            counts[mode] = n
     raw = body.get("lq_path")
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("请选择 GF 场景目录")
@@ -39,6 +42,11 @@ def submit(body):
     source = ensure_allowed(scene / name, kind="file")
     if source.parent != scene or meta.parent != scene:
         raise ValueError("输入与元数据必须位于同一场景")
+    for script in (RUNNER, RUNNER.with_name("repair_sr.py"), RUNNER.with_name("code_0817_prod_slurm.py")):
+        if not script.is_file() or not script.stat().st_size:
+            raise ValueError(f"超分试验部署不完整，缺少或为空：{script}，请更新离线包和部署脚本")
+    model = body.get("model")
+    options = run_sr.options_for_model(model) if model is not None else None
     job = local_exec.reserve_job_id()
     products = scene / "sr_experiments" / str(job)
     if products.parent.resolve() != products.parent or products.exists():
@@ -49,12 +57,19 @@ def submit(body):
     stat = source.stat()
     data = dict(job=str(job), source=str(source), directory=str(products), counts=counts,
                 revision=[stat.st_ino, stat.st_size, stat.st_mtime_ns],
-                rows=[], finished=False)
+                rows=[], finished=False, normalize_uint16=normalize)
+    options_path = None
+    if options is not None:
+        data["model"] = model
+        options_path = base / "espan_experiment.yml"
+        options_path.write_text(options, encoding="utf8")
     (base / "request.json").write_text(json.dumps(data), encoding="utf8")
     for mode in counts:
         folder = base / mode
         folder.mkdir()
-        config = run_sr.build_config_xml(dict(lq_path=str(folder), cloud_limit=100, suffix="sr"))
+        config = run_sr.build_config_xml(dict(lq_path=str(folder), cloud_limit=100, suffix="sr",
+                                             normalize_uint16=normalize,
+                                             options_yml=str(options_path) if options_path else None))
         (folder / "config.xml").write_text(config, encoding="utf8")
     script = base / "experiment.sh"
     command = shlex.join([rt.python, str(RUNNER), str(base)])
@@ -64,18 +79,40 @@ def submit(body):
     return data
 
 
+def cancel(job):
+    script = Path(sr_runtime().work_dir).resolve() / "sr_experiments" / str(job) / "experiment.sh"
+    if local_exec.job_for_script(script) != job:
+        raise ValueError("无法确认本地试验进程，请刷新状态")
+    if local_exec.status(job)["active"] and not local_exec.cancel(job):
+        raise ValueError("停止失败，请刷新状态")
+    return snapshot(job)
+
+
 def snapshot(job):
     base = Path(sr_runtime().work_dir).resolve() / "sr_experiments" / str(job)
     path = base / "progress.json"
     data = json.loads((path if path.exists() else base / "request.json").read_text(encoding="utf8"))
     if not data["finished"]:
         status = local_exec.status(job)
+        data["executor"] = status["state"]
         if not status["active"]:
             if path.exists():
                 data = json.loads(path.read_text(encoding="utf8"))
             if not data["finished"]:
-                data.update(finished=True, error=f"执行器状态 {status['state']}，未收到完整结果，请检查 experiment.{job}.out")
+                log = base.parent.parent / f"experiment.{job}.out"
+                cancelled = status["state"] == "CANCELLED"
+                data.update(finished=True, cancelled=cancelled, executor=status["state"])
+                if not cancelled:
+                    reason = run_sr.task_failure_reason(dict(
+                        job_id=job, batch_script=base / "experiment.sh", log_dir=log.parent,
+                    ), status) if log.is_file() else None
+                    data["error"] = f"执行器状态 {status['state']}，未收到完整结果，请检查 {log}"
+                    if reason:
+                        data["error"] = f"{reason}。{data['error']}"
                 for row in data["rows"]:
                     if row["state"] == "RUNNING":
-                        row.update(state="FAILED", error=data["error"])
+                        if cancelled:
+                            row.update(state="CANCELLED")
+                        else:
+                            row.update(state="FAILED", error=data["error"])
     return data

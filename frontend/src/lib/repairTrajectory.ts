@@ -37,6 +37,11 @@ function itemReason(event: BatchEvent): string {
 
 function actionOutcome(action: string, event: BatchEvent): Outcome | undefined {
   const { event_type: type, payload } = event;
+  const routes = payload.draw_routes as { primary: number; strong: number; stop_reason: string } | undefined;
+  const breakdown = routes ? ` · 面积优先 ${routes.primary} 处 · 高亮补画 ${routes.strong} 处`
+    + (routes.stop_reason === 'time_limit' ? '（达到时间预算）'
+      : routes.stop_reason === 'attempt_limit' ? '（达到拟合上限）'
+      : !routes.strong ? '（无独立合格区域）' : '') : '';
   if (type === 'item_state_changed') {
     if (action === 'verify_repair_output' && payload.sr_output_verified === true) return;
     const reason = itemReason(event) || undefined;
@@ -59,12 +64,12 @@ function actionOutcome(action: string, event: BatchEvent): Outcome | undefined {
   switch (action) {
     case 'detect_repair_item':
       if (type === 'repair_detection_ready') return ['success', typeof payload.candidate_count === 'number'
-        ? `检出 ${payload.candidate_count} 个候选区域` : '候选区域已就绪'];
+        ? `检出 ${payload.candidate_count} 个候选区域${breakdown}` : '候选区域已就绪'];
       if (type === 'quality_review_ready' && payload.kind === 'no-candidate') return ['success', '待人工核对无候选结果'];
       break;
     case 'build_repair_mask':
       if (type === 'mask_ready') return ['success', typeof payload.candidate_count === 'number'
-        ? `掩码已生成 · ${payload.candidate_count} 个候选区域` : '掩码已生成'];
+        ? `掩码已生成 · ${payload.candidate_count} 个候选区域${breakdown}` : '掩码已生成'];
       break;
     case 'submit_repair_item':
       if (type === 'sr_receipt_recorded') {

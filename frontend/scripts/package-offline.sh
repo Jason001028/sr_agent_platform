@@ -38,6 +38,8 @@ SR_FILES=(
   SR_code/variants/repair_tuning.py
   SR_code/variants/repair_effect_metrics.py
   SR_code/variants/repair_quality.py
+  SR_code/variants/experiment_sr.py
+  SR_code/variants/code_0817_prod_slurm.py
 )
 for source in "${SR_FILES[@]}"; do
   [[ -f "../$source" && ! -L "../$source" && -s "../$source" ]] ||
@@ -63,7 +65,7 @@ tar -czf "$DIST_PKG" -C "${REPO_ROOT}/frontend" dist
 # --exclude 匹配成员名，命中目录即整棵子树一起排除；不含 `/` 的模式按**文件名部分**匹配，
 # 所以 `__pycache__` / `.pytest_cache` 各层都排得掉（`backend/tests` 要锚到顶层才写全路径）。
 tar -czf "$BACK_PKG" -C "$REPO_ROOT" \
-  --exclude='__pycache__' --exclude='.pytest_cache' --exclude='backend/tests' \
+  --exclude='__pycache__' --exclude='.pytest_cache' --exclude='backend/tests' --exclude='backend/sr_agent.db*' \
   backend "${SR_FILES[@]}" \
   -C "${REPO_ROOT}/deploy" \
   --transform='s|^requirements-api\.txt$|backend/requirements-api.txt|' requirements-api.txt

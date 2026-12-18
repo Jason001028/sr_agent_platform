@@ -181,7 +181,11 @@ def main():
 
     assert img_abs_path is not None, "L1 PAN.tif file not found."
     img_name = osp.basename(img_abs_path)
-    max_DN = (2 << (int(util.get_cfg_value(meta_abs_path, "DataBits")) - 1)) - 1
+    import xml.etree.ElementTree as ET
+    if ET.parse(sfsr_config_file).findtext("NormalizeUInt16") == "1":
+        max_DN = 65535
+    else:
+        max_DN = (2 << (int(util.get_cfg_value(meta_abs_path, "DataBits")) - 1)) - 1
     cloudpercent_tmp = util.get_cfg_value(meta_abs_path, "CloudPercent")
     cloudpercent = int(cloudpercent_tmp) if cloudpercent_tmp is not None else 0
     if cloudpercent > cloudlimit:

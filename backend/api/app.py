@@ -2732,7 +2732,7 @@ def create_app() -> FastAPI:
     def collection_thumb(scene_id: str):
         try:
             return Response(production_search.jpeg(collection_source(scene_id)), media_type="image/jpeg",
-                            headers={"Cache-Control": "private, max-age=60"})
+                            headers={"Cache-Control": "private, no-cache"})
         except (ValueError, OSError) as exc:
             raise HTTPException(404, "缩略图不可用") from exc
 
@@ -2744,7 +2744,7 @@ def create_app() -> FastAPI:
             raise HTTPException(409, "场景本体已变化")
         if production_search.thumbnail(src):
             result["row"]["thumbnail_url"] = f"/api/scenes/{scene_id}/collection-thumb"
-        return result
+        return discovery_grant(result, src)
 
     @app.post("/api/scene-collection/{token}/stop")
     def stop_collection(token: str):

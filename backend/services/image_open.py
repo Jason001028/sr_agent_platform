@@ -26,7 +26,8 @@ from PIL import Image
 from starlette.concurrency import run_in_threadpool
 
 from backend.api import paths
-from backend.pathguard import ensure_preview_allowed, to_posix_array_path
+from backend.config import sr_runtime
+from backend.pathguard import PathDeniedError, ensure_preview_allowed, to_posix_array_path
 from backend.services import preview_cache, scene_resolve, scene_search
 from backend.services.preview_jpg import (build_preview_pixels, scene_dims, source_revision,
     cache_meta, preview_candidates, PREVIEW_RULE_VERSION, PREVIEW_JPG_QUALITY,
@@ -37,6 +38,43 @@ from backend.services.image_tiles import ImageTiles, add_tile_routes
 CHUNK = 4 * 1024 * 1024
 MARKER = '.sr-image-open-v1'
 SUFFIXES = {'.tif', '.tiff', '.jpg', '.jpeg', '.png'}
+
+
+def _experiment_output(fingerprint):
+    """Resolve browser files only against published rounds, never by scene name alone."""
+    name = fingerprint.get("name") if isinstance(fingerprint, dict) else None
+    if not isinstance(name, str) or not re.fullmatch(r"[^/\\]+_sr_round[1-9][0-9]*\.tiff?", name, re.I):
+        raise ValueError("无效的试验影像名称")
+    records = Path(sr_runtime().work_dir) / "sr_experiments"
+    matches = set()
+    for record in records.glob("*/progress.json"):
+        if not record.parent.name.isdecimal():
+            continue
+        try:
+            data = json.loads(record.read_text(encoding="utf8"))
+            if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
+                continue
+        except (OSError, ValueError):
+            continue
+        for row in data["rows"]:
+            if not isinstance(row, dict) or row.get("state") != "COMPLETED" or not isinstance(row.get("output"), str):
+                continue
+            path = Path(row["output"])
+            if not path.is_absolute() or path.name != name or path.parent.name not in ("recursive", "iterative"):
+                continue
+            if path.parent.parent.name != record.parent.name or path.parent.parent.parent.name != "sr_experiments":
+                continue
+            try:
+                candidate = ensure_preview_allowed(path, kind="file")
+                verify_source(candidate, fingerprint)
+            except (OSError, ValueError, RuntimeError, PathDeniedError):
+                continue
+            matches.add(candidate)
+            if len(matches) > 1:
+                raise ValueError("多个试验结果采样相同，请使用完整盘阵路径打开")
+    if not matches:
+        raise ValueError("未匹配已完成的试验结果")
+    return matches.pop()
 
 
 def _cache_root():
@@ -296,6 +334,15 @@ class ImageOpen:
             'serverPath': None if meta['uploaded'] else meta['path']}
 
     def resolve(self, body):
+        if body.get("experimentOutput") is True:
+            try:
+                path = _experiment_output(body.get("fingerprint"))
+            except (ValueError, OSError) as exc:
+                raise HTTPException(409, str(exc)) from exc
+            asset = self.asset(path)
+            if asset["fingerprint"] != body["fingerprint"]:
+                raise HTTPException(409, "试验结果在读取时发生变化")
+            return asset
         expected_revision = body.get('expectedSourceRev')
         follow_mask = body.get('followMaskRevision') is True
         try:

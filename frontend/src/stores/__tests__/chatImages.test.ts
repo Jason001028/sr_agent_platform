@@ -79,6 +79,25 @@ describe('待发截图托盘', () => {
 });
 
 describe('发送', () => {
+  it.each([true, false])('offers only unique confirmed hits after collection, interrupted=%s', async interrupted => {
+    const chat = useChatStore();
+    chat.sessionId = 's1';
+    const row = { scene_id: 'a', name: 'A', state: 'matched' };
+    const frames = [
+      { type: 'tool_call', id: 'c', name: 'search_scenes', args: {} },
+      { type: 'tool_progress', id: 'c', phase: 'collection', state: 'matched', row },
+      { type: 'tool_progress', id: 'c', phase: 'collection', state: 'analyzing',
+        row: { ...row, scene_id: 'b', state: 'analyzing' } },
+      ...interrupted ? [] : [{ type: 'tool_result', id: 'c', name: 'search_scenes', ok: true,
+        data: { source: 'production', import_cards: false, results: [row, { ...row, scene_id: 'c' }] } }],
+      { type: 'turn_done', content: interrupted ? '已停止' : '完成' },
+    ];
+    vi.stubGlobal('fetch', async () => sseResponse(frames.map(f => JSON.stringify(f))));
+    await chat.send('查找影像');
+    expect(chat.associationHits.map(r => r.scene_id)).toEqual(interrupted ? ['a'] : ['a', 'c']);
+    chat.sessionId = 's2';
+    expect(chat.associationHits).toEqual([]);
+  });
   it('reconciles a lost stream using server history without sending the prompt again', async () => {
     const chat = useChatStore();
     chat.sessionId = 's1';

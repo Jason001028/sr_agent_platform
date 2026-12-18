@@ -586,6 +586,7 @@ sr_agent_platform/
 | [sr-pipeline-restore-plan.md](planning/sr-pipeline-restore-plan.md) | SR 提交链路的分阶段恢复清单；调度器阶段冻结 |
 | [agent-llm-deployment.md](planning/agent-llm-deployment.md) | 本地大模型部署的选型维度、验收法与开放问题 |
 | [agent-trajectory.md](planning/agent-trajectory.md) | trajectory 记录与反馈采集的实现说明 |
+| [agent-phase2ab.md](planning/agent-phase2ab.md) | 统一评测、验证器与轨迹自生成实施计划 |
 | [plugin-management.md](planning/plugin-management.md) | 插件控制面：目录、机器状态、操作队列 |
 | [code_cohesion_decoupling_execution_plan.md](planning/code_cohesion_decoupling_execution_plan.md) | 提高内聚、降低耦合的工作包与实施状态 |
 | [qwen3.8plan.md](planning/qwen3.8plan.md) | Qwen3.8-27B 量化模型汇总与部署选型 |

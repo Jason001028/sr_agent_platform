@@ -38,6 +38,7 @@ from typing import Optional
 from urllib.parse import urlencode
 
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -1387,10 +1388,18 @@ def _create_goal(store, plan: dict, manifest: dict, *, title: str,
             "next_wake_at": time.time() if status in {"PENDING", "MASK_READY"} else None,
         })
     content_sha256 = _goal_content_hash(plan, manifest, title)
-    return store.create_batch_goal(
+    goal = store.create_batch_goal(
         title=title, request_key=request_key, content_sha256=content_sha256,
         checkpoint=checkpoint, items=items, session_id=plan.get("session_id"),
         max_model_calls=0, execution_owner=execution_owner)
+    if manifest.get("mode") == "production" and os.getenv("SR_TRAINING_DIR"):
+        try:
+            from backend.services.training_capture import capture_batch
+            capture_batch(goal["goal_id"], items)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Training capture failed root=%s error=%s",
+                                                os.getenv("SR_TRAINING_DIR"), type(exc).__name__)
+    return goal
 
 
 def _goal_matches_plan(goal: dict, plan: dict) -> bool:

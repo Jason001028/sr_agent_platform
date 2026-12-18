@@ -406,7 +406,7 @@ async function readyAuto() {
 }
 
 describe('automatic polygon staging and identity isolation', () => {
-  it.each(['fine', 'balanced'] as const)('applies the strong SSIM supplement only in %s when eligible', async strategy => {
+  it.each(['fine', 'balanced', 'efficient'] as const)('applies the strong SSIM supplement in %s when eligible', async strategy => {
     const d = await readyAuto();
     vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
     d.setAutoDrawApproval(false);
@@ -423,8 +423,40 @@ describe('automatic polygon staging and identity isolation', () => {
     const commit = mocks.viewer.addMaskPolygonBatch;
     expect(commit).toHaveBeenCalledTimes(1);
     const ids = commit.mock.calls[0][1].map((p: { autoDiff: { region_id: string } }) => p.autoDiff.region_id);
-    expect(ids).toEqual(strategy === 'fine' ? ['region1', 'strong-small'] : ['region1']);
-    if (strategy === 'fine') expect(d.notice).toContain('强差异补画 1 个');
+    expect(ids).toEqual(['region1', 'strong-small']);
+    expect(d.notice).toContain('面积优先 1 个 · 高亮补画 1 个');
+  });
+
+  it('reuses one analysis for all three independent highlight quotas', async () => {
+    const d = await readyAuto();
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
+    d.setAutoDrawApproval(false);
+    const auto = d.result!.autoMask!;
+    const base = auto.polygons[0];
+    const block = (i: number) => {
+      const x = i % 4 * 7, y = Math.floor(i / 4) * 7;
+      const points: typeof base.points = [[x, y], [x+3, y], [x+3, y+3], [x, y+3]];
+      return { ...base, points, source_polygons: [{ ...base.source_polygons[0], points }] };
+    };
+    auto.polygons = Array.from({ length: 7 }, (_, i) => ({
+      ...block(i === 6 ? 0 : i), rank: i + 1, region_id: 'main' + i,
+    }));
+    auto.supplemental = {
+      attempted: 8, added: 8, elapsed_ms: 15, stop_reason: 'draw_limit',
+      polygons: Array.from({ length: 8 }, (_, i) => ({
+        ...block(i === 0 ? 0 : i + 6), region_id: 'extra' + i, highlight_score: .8 - i / 20,
+      })),
+    };
+    for (const [strategy, count] of [['efficient', 7], ['balanced', 8], ['fine', 12]] as const) {
+      agentRepairSettings.value.mask_draw_strategy = strategy;
+      expect(await d.autoDraw()).toBe(true);
+      const ids = mocks.viewer.addMaskPolygonBatch.mock.lastCall![1]
+        .map((p: { autoDiff: { region_id: string } }) => p.autoDiff.region_id);
+      expect(ids).toHaveLength(count);
+      expect(new Set(ids).size).toBe(count);
+      expect(ids).not.toContain('extra0');
+      expect(ids).toContain('extra1');
+    }
   });
 
   it('commits the mask without writing the scene directory automatically', async () => {
@@ -456,12 +488,12 @@ describe('automatic polygon staging and identity isolation', () => {
     expect(d.orderedRegions.map(r => r.id)).toEqual(['r4', 'r1', 'r2', 'r3']);
     expect(await d.autoDraw()).toBe(true);
     expect(mocks.viewer.addMaskPolygonBatch.mock.calls[0][1].map((p: { autoDiff: { region_id: string } }) => p.autoDiff.region_id))
-      .toEqual(['part4', 'part5', 'part1', 'part2']);
+      .toEqual(['part4', 'part5', 'part1', 'part2', 'part3']);
     d.toneWeight = false;
     expect(d.orderedRegions.map(r => r.id)).toEqual(['r1', 'r2', 'r3', 'r4']);
     expect(await d.autoDraw()).toBe(true);
     expect(mocks.viewer.addMaskPolygonBatch.mock.calls[1][1].map((p: { autoDiff: { region_id: string } }) => p.autoDiff.region_id))
-      .toEqual(['part1', 'part2', 'part3']);
+      .toEqual(['part1', 'part2', 'part3', 'part4', 'part5']);
     agentRepairSettings.value.mask_draw_strategy = 'fine';
     d.result!.autoMask!.unprocessed_regions = 2;
     expect(await d.autoDraw()).toBe(true);
@@ -690,7 +722,7 @@ describe('automatic polygon staging and identity isolation', () => {
     agentRepairSettings.value.mask_draw_strategy = 'efficient';
     expect(await d.autoDraw()).toBe(true);
     expect((v.addMaskPolygonBatch.mock.calls[0][1] as any[]).map(p => p.autoDiff.region_id))
-      .toEqual(['region1', 'region2', 'region3']);
+      .toEqual(['region1', 'region2', 'region3', 'region4', 'region5']);
 
     v.addMaskPolygonBatch.mockClear();
     agentRepairSettings.value.mask_draw_strategy = 'fine';

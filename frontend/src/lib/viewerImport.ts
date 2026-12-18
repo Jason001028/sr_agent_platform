@@ -22,7 +22,10 @@ export function familyOfDirectory(path?: string | null) {
   return importFamily(path?.split(/[\\/]/).filter(Boolean).at(-1) ?? '');
 }
 
+export const EXPERIMENT_TIFF = /_sr_round[1-9]\d*\.tiff?$/i;
+
 export function isImportCandidate(source: ImportSource, anchor?: string | null) {
+  if (EXPERIMENT_TIFF.test(source.name)) return false;
   return /\.tiff?$/i.test(source.name) && (importFamily(source.name)
     || (!(source instanceof File) && familyOfDirectory((source.serverPath ?? source.clientPath)?.replace(/[\\/][^\\/]+$/, '')))
     || (familyOfDirectory(anchor) && SHORT_IMPORT_TIFF.test(source.name)));
@@ -111,7 +114,7 @@ export async function prepareImportBatch(sources: readonly ImportSource[], ancho
   return { cards, ordinary, directPan: [...directPan.values()] };
 }
 
-async function collectImportCards(resolvedScenes: readonly SceneResolveResult[], signal: AbortSignal) {
+export async function collectImportCards(resolvedScenes: readonly SceneResolveResult[], signal: AbortSignal) {
   const cfg = loadSrConfig();
   const groups = new Map<string, SceneResolveResult[]>();
   for (const res of resolvedScenes) {

@@ -11,7 +11,6 @@ import { useViewerStore } from '../stores/viewer';
 import { useQcListStore } from '../stores/qclist';
 import CoordinateInput from './CoordinateInput.vue';
 import AutoTourButton from './AutoTourButton.vue';
-import StructuredCorruptionButton from './StructuredCorruptionButton.vue';
 import { useStructuredCorruption } from '../stores/structuredCorruption';
 import { useDiffStore } from '../stores/diff';
 import DiffLocateButton from './DiffLocateButton.vue';
@@ -331,7 +330,6 @@ function onPick(e: Event) {
         @click="store.zoomNative()"><AppIcon name="maximize" :size="15" tint />原生 1:1</button>
     </div>
     <AutoTourButton v-model:open="tourSettingsOpen" />
-    <StructuredCorruptionButton />
     <FineTuneTool compression-block :compression-candidates="compressionCandidates" />
     <button type="button" class="outbtn" data-e2e="residual-band" :class="{ on: store.pickingBand }"
       :disabled="!store.pickingBand && (!store.fineTuneTarget() || store.fineTunePublication.busy)"
@@ -395,7 +393,7 @@ function onPick(e: Event) {
         <!-- 提交 SR：工具栏里**唯一**的实心主按钮，且只在真正可提交时才呈现这个权重
              （`srReady` 是业务判据，不是 class 判出来的）；不可提交时落到禁用样式。 -->
         <SRSubmitFeedback compact :submit="store.submitSr" :navigate-only="!store.autoSubmission"
-          :disabled="store.srBusy || !srReady" :title="intermediate ? roTitle : store.autoSubmission ? '使用默认参数提交 SR，任务回执将在此显示' : '带入当前场景，在任务管理选择修复或 GF 全局超分本地测试'"
+          :disabled="store.srBusy || !srReady" :title="intermediate ? roTitle : store.autoSubmission ? ('使用' + (store.singleSrModel || '默认参数') + (store.singleSrUInt16 ? ' · 方案 C（65535）' : '') + ' 提交 SR，任务回执将在此显示') : '带入当前场景，在任务管理选择修复或 GF 全局超分本地测试'"
           @accepted="submissionAccepted" @query="queue.list()" />
 
         <!-- 设置（右上角浮层）：对比模式后台预取开关 + 本地预览缓存的行与清空。

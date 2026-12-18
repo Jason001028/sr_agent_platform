@@ -242,6 +242,32 @@ def repair_request(params: dict) -> dict:
     return result
 
 
+WEIGHTS = ("Espan3.pth", "Espan2-50-newSRv3.pth", "Espan2-50w-newSRv4p2.pth")
+
+
+def options_for_model(model):
+    import yaml
+
+    if model not in WEIGHTS:
+        raise ValueError("未知的权重")
+    template = Path(DEFAULT_OPTIONS_YML)
+    weight = template.parent / model
+    if weight.is_symlink() or not weight.is_file() or not weight.stat().st_size:
+        raise ValueError(f"权重缺失或为空：{weight}")
+    text = template.read_text(encoding="utf8")
+    # Preserve the original parser's scalar types, comments and option ordering.
+    updated, count = re.subn(r"(?m)^([ \t]*pretrain_model_G:[ \t]*)[^#\n]*",
+                             lambda m: m[1] + weight.as_posix() + " ", text)
+    try:
+        expected = yaml.safe_load(text)
+        expected["path"]["pretrain_model_G"] = weight.as_posix()
+        if count != 1 or yaml.safe_load(updated) != expected:
+            raise ValueError("配置必须包含唯一的 path.pretrain_model_G")
+    except (yaml.YAMLError, TypeError, KeyError) as exc:
+        raise ValueError(f"无法读取配置 {template}") from exc
+    return updated
+
+
 def build_config_xml(params: dict, dataroot=None) -> str:
     """Serialize run_sr params into an <SFSR_Config> XML string.
 
@@ -269,6 +295,8 @@ def build_config_xml(params: dict, dataroot=None) -> str:
     add("DeleteOriTifNeeded", "False")
     add("SRScale", params.get("sr_scale", 2))
     add("Suffix", params.get("suffix") or "")
+    if params.get("normalize_uint16"):
+        add("NormalizeUInt16", "1")
     add("OPT", params.get("options_yml") or DEFAULT_OPTIONS_YML)
     add("MaskPath", params.get("mask_path"))
     if params.get("repair"):
@@ -866,9 +894,20 @@ def submit_run_sr(params: dict, run_cmd=None, store=None) -> dict:
     created = []
     try:
         work.mkdir(parents=True, exist_ok=True)
+        config_params = params
+        if params.get("model"):
+            options = options_for_model(params["model"])
+            options_path = work / f"espan_{attempt}.yml"
+            with options_path.open("x", encoding="utf-8") as file:
+                created.append(options_path)
+                file.write(options)
+            config_params = {**params, "options_yml": str(options_path)}
         job_id = local_exec.reserve_job_id() if local else None
-        config = build_config_xml(params, dataroot=(sandbox or {}).get("scene"))
-        script = build_batch_script(cfg_path, work, sandbox_src=lq_path if sandbox else None,
+        config = build_config_xml(config_params, dataroot=(sandbox or {}).get("scene"))
+        # The legacy bundle script ignores NormalizeUInt16.
+        variant = Path(__file__).resolve().parents[2] / "SR_code/variants/code_0817_prod_slurm.py"
+        script = build_batch_script(cfg_path, work, sr_script=str(variant) if params.get("normalize_uint16") else None,
+                                   sandbox_src=lq_path if sandbox else None,
                                    sandbox_parent=(sandbox or {}).get("parent"),
                                    job_id=job_id, repair=bool(params.get("repair")))
         for path, content in ((cfg_path, config), (script_path, script)):

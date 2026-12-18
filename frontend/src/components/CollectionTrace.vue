@@ -26,7 +26,7 @@ const rows = computed(() => {
   if (expanded.value && !props.compact) return props.trace.rows;
   if (busy.value) return props.trace.rows.slice(-4);
   const matched = props.trace.rows.filter(r => r.state === 'matched');
-  return (matched.length ? matched : props.trace.rows).slice(0, 4);
+  return matched.slice(0, 4);
 });
 async function stop() {
   stopping.value = true;
@@ -44,11 +44,11 @@ function locate(row: CollectionRow) {
 </script>
 
 <template>
-  <section v-if="trace.rows.length || busy" class="collection" :class="{ compact }">
+  <section v-if="busy || (compact ? rows.length : trace.rows.length)" class="collection" :class="{ compact }">
     <header>
       <span v-if="busy">{{ stopping ? '正在停止' : '命中 ' + trace.matched + '/' + trace.target + ' 景' }}</span>
       <button v-if="busy && trace.token" :disabled="stopping" @click="stop">停止</button>
-      <button v-if="!compact && (trace.rows.length > rows.length || expanded)" @click="expanded = !expanded">{{ expanded ? '收起' : '全部' }}</button>
+      <button v-if="!compact && (trace.rows.length > rows.length || expanded)" @click="expanded = !expanded">{{ expanded ? '收起' : '查看候选（' + trace.rows.length + '）' }}</button>
     </header>
     <div class="strip">
       <button v-for="row in rows" :key="row.scene_id" type="button"

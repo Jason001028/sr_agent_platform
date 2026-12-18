@@ -323,7 +323,6 @@ body {
 }
 .repair-closing-anchor:empty{display:none}
 .agent-trace{position:relative;isolation:isolate;font-family:var(--font-sans);font-size:12px;line-height:1.6}
-.agent-trace::before{content:'';position:absolute;z-index:-1;left:6.5px;top:0;bottom:0;width:1px;background:var(--tb-divider)}
 .trace-row{min-height:36px}
 .trace-node{position:relative;display:inline-grid;place-items:center;width:14px;height:14px;flex:0 0 14px}
 .trace-node::after{content:'';width:7px;height:7px;border-radius:50%;background:var(--ink-faint,#999)}

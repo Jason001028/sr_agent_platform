@@ -677,19 +677,22 @@ def _collect_detections(state, goal, lease, cfg, *, allow_write=True):
         if not detection.get("candidates"):
             _finish_no_candidates(state, goal, item, lease, cp)
             continue
+        routes = (detection.get("candidate_accounting") or {}).get("draw_routes")
+        route_event = {"draw_routes": routes} if routes else {}
         if payload.get("mask_pending"):
             cp["phase"] = "MASK_PENDING"
             state.store.transition_goal_item(
                 gid, step_id=item["step_id"], expected_version=item["version"],
                 status="DETECTING", lease_token=lease.token, checkpoint=cp,
                 next_wake_at=time.time(), extra_events=[("repair_detection_ready", {
-                    "item_id": item["item_id"], "candidate_count": len(detection["candidates"]),
+                    "item_id": item["item_id"], "candidate_count": len(detection["candidates"]), **route_event,
                 })])
             continue
         mask = payload["mask"]
         cp["mask"] = mask
         cp["phase"] = "MASK_READY"
         payload_event = {
+            **route_event,
             "item_id": item["item_id"], "path": mask["path"],
             "sha256": mask["sha256"], "width": mask["width"],
             "height": mask["height"], "spp": mask["spp"],

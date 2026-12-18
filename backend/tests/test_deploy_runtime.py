@@ -19,7 +19,7 @@ import pytest
 from backend import check_runtime
 
 SR_FILES = ('repair_sr.py', 'verify_sr_run.py', 'repair_samples.py', 'repair_tuning.py',
-            'repair_effect_metrics.py', 'repair_quality.py')
+            'repair_effect_metrics.py', 'repair_quality.py', 'experiment_sr.py', 'code_0817_prod_slurm.py')
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -79,6 +79,7 @@ def test_update_archive_carries_dependencies_without_machine_templates(tmp_path,
     for name in SR_FILES:
         (fixture / 'SR_code/variants' / name).write_text('# test', encoding='utf-8')
     (fixture / 'SR_code/variants/unrelated.py').write_text('# excluded', encoding='utf-8')
+    (fixture / 'backend/sr_agent.db').write_bytes(b'local only')
     manifest = (REPO / 'deploy/requirements-api.txt').read_bytes()
     if with_manifest:
         (fixture / 'deploy/requirements-api.txt').write_bytes(manifest)
@@ -94,6 +95,7 @@ def test_update_archive_carries_dependencies_without_machine_templates(tmp_path,
     packages = list((fixture / 'release').glob('backend-*.tar.gz'))
     assert len(packages) == 1
     with tarfile.open(packages[0]) as archive:
+        assert 'backend/sr_agent.db' not in archive.getnames()
         assert archive.extractfile('backend/requirements-api.txt').read() == manifest
         assert 'jsonschema>=4.17,<4.18' in manifest.decode('utf-8')
         assert 'PyYAML' in manifest.decode('utf-8')
