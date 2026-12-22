@@ -16,7 +16,7 @@ def test_experiment(tmp_path, monkeypatch, solar, stem):
     scene.mkdir()
     source = scene / (stem + ".tif")
     source.write_bytes(b"original")
-    (scene / "GF_meta.xml").write_text(f"<root><SolarAzimuth>{solar}</SolarAzimuth></root>")
+    (scene / "GF_meta.xml").write_text(f"<root><SolarAzimuth>{solar}</SolarAzimuth><DataBits>{12 if solar else 14}</DataBits></root>")
     runtime = SimpleNamespace(executor="local", fake=False, locked_dir=None, python="python",
                               bundle_dir=str(tmp_path), work_dir=str(tmp_path))
     monkeypatch.setattr(service, "sr_runtime", lambda: runtime)
@@ -48,6 +48,17 @@ def test_experiment(tmp_path, monkeypatch, solar, stem):
     job = service.submit(dict(body, model=model))
     assert job["model"] == model and template.read_text() == original
     assert calls == [12]
+    with monkeypatch.context() as sweep:
+        sweep.setattr(service.local_exec, "reserve_job_id", lambda: 14)
+        (scene / "GF_NOSR.tif").write_bytes(b"nosr")
+        mask = scene / (stem + "_mask.tif")
+        mask.write_bytes(b"mask")
+        plan = service.submit(dict(lq_path=str(scene), dn_sweep=True, output_dir=str(tmp_path)))
+        assert plan["levels"] == ([1023, 2047, 4095, 8191, 16383] if solar else [4095, 8191, 16383, 32767, 65535])
+        assert plan["mask"] == str(mask)
+        assert plan["directory"] == str(tmp_path / "dn_sweep_14")
+        mask.unlink()
+        (scene / "GF_NOSR.tif").unlink()
     with monkeypatch.context() as solo:
         solo.setattr(service.local_exec, "reserve_job_id", lambda: 13)
         only = service.submit(dict(body, recursive=0, normalize_uint16=True))
@@ -95,6 +106,12 @@ def test_experiment(tmp_path, monkeypatch, solar, stem):
     assert [name for mode, name in seen if mode == "iterative"] == [
         source.name, *(stem + "_sr_round%d.tif" % i for i in range(1, 4))]
     assert (products / "iterative" / (stem + "_sr_round4.tif")).read_text() == "10"
+    with monkeypatch.context() as report:
+        report.setattr(service.local_exec, "reserve_job_id", lambda: 15)
+        plan = service.submit({"report_for": "12"})
+        assert plan["rounds"] == [1, 2, 3, 4]
+        assert Path(plan["inputs"][0]).read_bytes() == b"original"
+        assert Path(plan["directory"]).parent == products
     assert source.read_bytes() == b"replacement"
     assert (products / "baseline" / source.name).read_bytes() == b"original"
     assert not list(base.rglob("*.tif"))
@@ -102,6 +119,99 @@ def test_experiment(tmp_path, monkeypatch, solar, stem):
     assert [Path(item["path"]) for item in scan_root(scene)] == [source]
     with pytest.raises(ValueError, match="拒绝覆盖"):
         service.submit(body)
+
+
+def test_mask_regions_join_across_strips_and_scale():
+    import numpy as np
+    mask = np.zeros((280, 50), dtype=np.uint8)
+    mask[252:256, 1:3] = 1
+    mask[256:260, 3:5] = 1
+    mask[10:16, 10:12] = mask[10:16, 18:20] = 1
+    mask[16, 10:20] = 1
+    band = SimpleNamespace(XSize=50, YSize=280,
+        ReadAsArray=lambda x, y, w, h: mask[y:y+h, x:x+w])
+    regions = runner.mask_regions(band, 100, 560)
+    assert [sum(b-a for _, a, b in runs) for runs in regions] == [136, 64]
+    mask[:] = 0
+    with pytest.raises(ValueError, match="16"):
+        runner.mask_regions(band, 100, 560)
+
+
+def test_independent_sweep_and_profile(tmp_path, monkeypatch):
+    import sys
+    import numpy as np
+    pytest.importorskip("matplotlib")
+    scene = tmp_path / "GF"
+    scene.mkdir()
+    files = {"PAN.tif": b"original", "GF_NOSR.tif": b"nosr", "PAN_mask.tif": b"mask",
+             "GF_meta.xml": b"meta"}
+    signatures = {}
+    for name, content in files.items():
+        path = scene / name
+        path.write_bytes(content)
+        st = path.stat()
+        signatures[str(path)] = [st.st_ino, st.st_size, st.st_mtime_ns]
+    levels = [16383, 24575, 32767, 49151, 65535]
+    output = tmp_path / "results"
+    data = dict(source=str(scene / "PAN.tif"), scene="GF", directory=str(output),
+                mask=str(scene / "PAN_mask.tif"), nosr=str(scene / "GF_NOSR.tif"),
+                signatures=signatures, levels=levels, rows=[])
+    (tmp_path / "request.json").write_text(json.dumps(data))
+    (tmp_path / "repair.xml").write_text("<cfg><DatarootLQ/><MaskPath/><RepairNOSR/></cfg>")
+    mask = np.zeros((64, 64), dtype=np.uint8)
+    mask[5:12, 3:15] = 255
+    mask[9:23, 25:40] = 255
+    mask[55, 45] = 255
+
+    def dataset(path):
+        pixels = np.arange(4096, dtype=np.uint16).reshape(64, 64)
+        if path.endswith("_mask.tif"):
+            pixels = mask
+        elif "PAN_dn" in path:
+            pixels[5:12, 3:15] += 12
+            pixels[9:23, 25:40] -= 8
+        band = SimpleNamespace(XSize=64, YSize=64,
+            ReadAsArray=lambda x, y, w, h: pixels[y:y+h, x:x+w])
+        return SimpleNamespace(RasterXSize=64, RasterYSize=64, GetRasterBand=lambda i: band)
+
+    gdal = SimpleNamespace(UseExceptions=lambda: None, Open=dataset)
+    monkeypatch.setitem(sys.modules, "osgeo", SimpleNamespace(gdal=gdal))
+    seen = []
+
+    def repair(cmd, check):
+        tree = service.ET.parse(cmd[cmd.index("-f")+1])
+        private = Path(tree.findtext("DatarootLQ"))
+        assert private != scene
+        for name, content in files.items():
+            assert (private / name).read_bytes() == content
+        seen.append(int(tree.findtext("ExperimentMaxDN")))
+        (private / "GF_meta.xml").write_bytes(b"modified")
+        (private / "PAN.tif").rename(private / "PAN_old_latest.tif")
+        (private / "PAN.tif").write_text(str(seen[-1]))
+
+    with monkeypatch.context() as process:
+        process.setattr(runner, "subprocess", SimpleNamespace(run=repair))
+        result = runner.run(tmp_path)
+    assert "error" not in result and seen == levels
+    assert [int(Path(r["output"]).read_text()) for r in result["rows"]] == levels
+    assert result["roi_count"] == 2
+    assert Path(result["overview"]).is_file()
+    records = json.loads((output / "summary.json").read_text())["regions"]
+    assert [r["pixels"] for r in records] == [84, 210]
+    for index, (r, delta) in enumerate(zip(records, [12, -8]), 1):
+        assert [item["delta"] for item in r["results"]] == [delta]*5
+        assert Path(r["profile"]) == output / "profiles" / ("ROI_%03d.jpg" % index)
+        assert Path(r["profile"]).is_file()
+    request = dict(report_for="12", inputs=[data["source"]] + [r["output"] for r in result["rows"]]*2,
+                   rounds=list(range(1, 11)), rows=[], directory=str(tmp_path / "replot"))
+    (tmp_path / "request.json").write_text(json.dumps(request))
+    report = runner.run(tmp_path, process=lambda *args: pytest.fail("unexpected inference"))
+    assert "error" not in report and report["roi_count"] == 1
+    pages = json.loads((tmp_path / "replot/summary.json").read_text())["regions"]
+    assert [v["round"] for page in pages for v in page["results"]] == request["rounds"]
+    assert all(Path(page["profile"]).is_file() for page in pages)
+    assert Path(result["report"]).read_bytes().startswith(bytes([255, 216]))
+    assert {p.name: p.read_bytes() for p in scene.iterdir()} == files
 
 
 def test_changed_input_fails_before_inference(tmp_path):

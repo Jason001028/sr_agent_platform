@@ -570,6 +570,8 @@ sr_agent_platform/
 
 ### 6.3 需求与规划（`docs/planning/`）
 
+离线训练环境交付见 [Qwen 离线训练与量化 Agent 任务书](planning/qwen-offline-delivery.md)。
+
 | 文档 | 内容 |
 |---|---|
 | [api-contract.md](planning/api-contract.md) | 平台 REST / SSE 契约：端点、参数、错误码、帧类型。截图、trajectory、机器与插件端点以代码和对应 planning 文档为准 |
@@ -587,6 +589,7 @@ sr_agent_platform/
 | [agent-llm-deployment.md](planning/agent-llm-deployment.md) | 本地大模型部署的选型维度、验收法与开放问题 |
 | [agent-trajectory.md](planning/agent-trajectory.md) | trajectory 记录与反馈采集的实现说明 |
 | [agent-phase2ab.md](planning/agent-phase2ab.md) | 统一评测、验证器与轨迹自生成实施计划 |
+| [agent-phase2c.md](status/agent-phase2c.md) | SFT 样本投影、分区、MS-SWIFT 导出及验收 |
 | [plugin-management.md](planning/plugin-management.md) | 插件控制面：目录、机器状态、操作队列 |
 | [code_cohesion_decoupling_execution_plan.md](planning/code_cohesion_decoupling_execution_plan.md) | 提高内聚、降低耦合的工作包与实施状态 |
 | [qwen3.8plan.md](planning/qwen3.8plan.md) | Qwen3.8-27B 量化模型汇总与部署选型 |

@@ -1,7 +1,19 @@
 """Native PAN operations on a frozen, selected crop only."""
 
 import numpy as np
-from scipy.ndimage import convolve, gaussian_filter
+from scipy.ndimage import convolve, gaussian_filter, correlate1d
+
+
+def scaled_detail(a, mask, target, scale):
+    """Separable integer weights shared with fineTuneDn.ts. Normalize only once."""
+    weights = {7: [1, 6, 15, 20, 15, 6, 1],
+               15: [1, 4, 10, 22, 43, 70, 92, 102, 92, 70, 43, 22, 10, 4, 1]}[scale]
+
+    def filtered(values):
+        tmp = correlate1d(values, weights, axis=1, mode='constant', output=np.float64)
+        return correlate1d(tmp, weights, axis=0, mode='constant')[target]
+
+    return a[target].astype(float) - filtered(np.where(mask, a, 0)) / filtered(mask)
 
 
 def active(p):
@@ -96,5 +108,7 @@ def transform(pixels, target, p, cache=None):
         a[mask] = stage('gamma', (noise, g), lambda: curve(a[mask], bounds, g))
     if m:
         a[mask] += m / 100 * stage('band', (noise, g), lambda: dog(a, mask))
-    high = stage('detail', (noise, g, m), lambda: detail(a, mask)) if p['sharpness'] else None
+    scale = p.get('sharpScale', 3)
+    high = stage('detail', (noise, g, m, scale),
+                 lambda: detail(a, mask) if scale == 3 else scaled_detail(a, mask, mask, scale)) if p['sharpness'] else None
     return a[mask], high

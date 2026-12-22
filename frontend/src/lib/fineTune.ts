@@ -3,6 +3,7 @@ import { withRequestDeadline } from './signals';
 import type { AssetTileStats, PreviewAsset } from './imageOpen';
 
 export type FineTuneParams = { brightness: number; sharpness: number; contrast: number;
+  sharpScale?: 3 | 7 | 15;
   gamma?: number; midTexture?: number; denoise?: number };
 export function advancedValues(p: FineTuneParams) {
   return { gamma: p.gamma ?? 1, midTexture: p.midTexture ?? 0, denoise: p.denoise ?? 0 };
@@ -14,10 +15,13 @@ export function advancedCount(p: FineTuneParams) {
 export function advancedLabel(p: FineTuneParams) {
   const a = advancedValues(p);
   const percent = (n: number) => (n > 0 ? '+' : '') + n + '%';
-  return 'Gamma ' + a.gamma.toFixed(2) + '　中频纹理 ' + percent(a.midTexture) + '　噪声抑制 ' + percent(a.denoise);
+  const scale = p.sharpScale ?? 3;
+  return 'Gamma ' + a.gamma.toFixed(2) + '　中频纹理 ' + percent(a.midTexture) + '　噪声抑制 ' + percent(a.denoise)
+    + (scale === 3 ? '' : `　作用尺度 ${scale}×${scale}`);
 }
 export type FineTuneBlock = { center: [number, number]; polygon: [number, number][] };
 interface FineTuneAutoResult {
+  alternatives?: FineTuneParams[];
   aligned?: FineTuneBlock;
   recommended: FineTuneParams;
   improved: boolean;
@@ -79,7 +83,15 @@ export interface FineTuneRevision {
   undo_available: boolean;
   version: string | null;
 }
+export interface ComparisonView {
+  layout: 'pair' | 'split';
+  linked: boolean;
+  divider: number;
+  views: { zoom: number; x: number; y: number }[];
+}
 export interface FineTuneMeta extends FineTuneRevision {
+  multiScale?: boolean;
+  residualBrush?: boolean;
   image_name?: string;
   box: [number, number, number, number];
   rectangle?: boolean;
@@ -127,10 +139,10 @@ export async function send(action: string, body: object, signal?: AbortSignal) {
   return response;
 }
 
-export async function suggestFineTune(token: string, params: FineTuneParams, signal: AbortSignal, options?: { block?: FineTuneBlock; smart: boolean; neighbors: FineTuneBlock[] }): Promise<FineTuneAutoResult> {
+export async function suggestFineTune(token: string, params: FineTuneParams, signal: AbortSignal, options?: { block?: FineTuneBlock; smart: boolean; neighbors: FineTuneBlock[] }, searchScales = false): Promise<FineTuneAutoResult> {
   return withRequestDeadline(30_000, async request => {
     try {
-      return await (await send('auto-tune', { token, ...params, ...options, adaptive: options ? true : undefined }, request)).json();
+      return await (await send('auto-tune', { token, ...params, ...options, searchScales, adaptive: options ? true : undefined }, request)).json();
     } catch (error) {
       if (request.reason?.name === 'TimeoutError') throw new Error('智能调参等待超时，可重试或继续手动微调');
       throw error;

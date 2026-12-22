@@ -407,7 +407,14 @@ def adjust(pixels, flags, meta, params, *, check_nodata=True, preclip=None, cach
         original, detail = block_advanced.transform(pixels, target, params, cache)
     else:
         original = pixels[target]
-        detail = sharpen_detail(pixels, flags, target) if params['sharpness'] else None
+        detail = None
+        if params['sharpness']:
+            scale = params.get('sharpScale', 3)
+            if scale == 3:
+                detail = sharpen_detail(pixels, flags, target)
+            else:
+                valid = (flags & (MASK | VALID)) == (MASK | VALID)
+                detail = block_advanced.scaled_detail(pixels, valid, target, scale)
 
     def capture(values):
         preclip[target] = values

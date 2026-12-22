@@ -3,6 +3,7 @@ import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useWheelZoomMotion } from '../lib/wheelZoomMotion';
 
 import type { Line } from '../lib/blockQuality';
+import type { ComparisonView } from '../lib/fineTune';
 const line=defineModel<Line>('line');
 const drawing=defineModel<boolean>('drawing');
 const emit = defineEmits<{ inspect: [index:number] }>();
@@ -14,17 +15,25 @@ function inspect(e: PointerEvent, side: number) {
   if (x>=0 && x<props.width && y>=0 && y<props.height) emit('inspect', y*props.width+x);
 }
 const props = defineProps<{
+  initialView?: ComparisonView;
+  smoothMinification?: boolean;
+  hideRisk?: boolean;
   labels?:string[]; block?:boolean; focusBox?:Line; analysis?:boolean; showLine?:boolean; point?:{x:number;y:number}; border?:boolean;
   width: number; height: number; before: Uint8ClampedArray | null; after: Uint8ClampedArray | null; contour: string;
 }>();
-const layout = ref<'pair' | 'split'>('pair');
-const linked = ref(true);
+const layout = ref<'pair' | 'split'>(props.initialView?.layout ?? 'pair');
+const linked = ref(props.initialView?.linked ?? true);
 const outline = ref(true);
-const divider = ref(50);
+const divider = ref(props.initialView?.divider ?? 50);
 const frames = ref<HTMLElement[]>([]);
 const canvases = ref<HTMLCanvasElement[]>([]);
 const sizes = ref([{ width: 0, height: 0 }, { width: 0, height: 0 }]);
-const views = ref([{ zoom: 0, x: 0, y: 0 }, { zoom: 0, x: 0, y: 0 }]);
+const views = ref(props.initialView?.views.map(v => ({ ...v })) ?? [{ zoom: 0, x: 0, y: 0 }, { zoom: 0, x: 0, y: 0 }]);
+function snapshotView(): ComparisonView {
+  wheelMotion.cancel();
+  return { layout: layout.value, linked: linked.value, divider: divider.value, views: views.value.map(v => ({ ...v })) };
+}
+defineExpose({ snapshotView });
 const sides = ['当前结果', '微调预览'];
 let observer: ResizeObserver | undefined;
 let drag: { side: number; pointer: number; x: number; y: number } | undefined;
@@ -74,7 +83,7 @@ watch(layout, async () => { wheelMotion.cancel(); await nextTick(); measure(); }
 watch(linked, enabled => { wheelMotion.cancel(); if (!enabled) views.value[1] = { ...views.value[0] }; });
 onMounted(() => {
   measure();
-  if (props.focusBox) {
+  if (props.focusBox && !props.initialView) {
     const [x,y,w,h] = props.focusBox;
     const zoom = Math.min(4, sizes.value[0].width/(w+120), sizes.value[0].height/(h+64));
     views.value[0] = { zoom, x:(props.width/2-x-w/2)*zoom, y:(props.height/2-y-h/2)*zoom };
@@ -163,13 +172,14 @@ function zoomTo(zoom: number) { wheelMotion.cancel(); views.value = [{ zoom, x: 
       @wheel.prevent="wheel($event, index)" @pointerdown="pan($event, index)"
       @pointermove="move($event); inspect($event,index)" @lostpointercapture="drag = undefined">
       <div class="fine-plane" :style="plane(index)">
-        <canvas :ref="el => rememberCanvas(el, index)" :width="width" :height="height" :aria-label="label" />
+        <canvas :ref="el => rememberCanvas(el, index)" :width="width" :height="height" :aria-label="label"
+          :style="smoothMinification && scale(index)<1 ? {imageRendering:'auto'} : undefined" />
         <svg v-if="(analysis||block?border:outline) && contour" :viewBox="`0 0 ${width} ${height}`" aria-hidden="true">
           <path :d="contour" fill="none" stroke="var(--repair-outline,var(--accent-1))" :stroke-width="1.3 / scale(index)"
             :stroke-dasharray="`${5 / scale(index)} ${4 / scale(index)}`" />
         </svg>
         <slot :scale="scale(index)"/>
-        <svg v-if="focusBox" class="risk-mark" :viewBox="`0 0 ${width} ${height}`" aria-hidden="true">
+        <svg v-if="focusBox && !hideRisk" class="risk-mark" :viewBox="`0 0 ${width} ${height}`" aria-hidden="true">
           <rect :x="focusBox[0]-4/scale(index)" :y="focusBox[1]-4/scale(index)"
             :width="focusBox[2]+8/scale(index)" :height="focusBox[3]+8/scale(index)"
             fill="none" stroke="#ffad42" :stroke-width="2/scale(index)"/>

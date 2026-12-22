@@ -279,7 +279,15 @@ onUnmounted(() => {
               任务完成或失败时在右下角提醒。关闭后可在任务管理确认参数，或选择 GF 全局超分本地测试。选择在本机保存。
             </div>
           </div>
-          <label>
+          <label v-if="store.autoSubmission">
+            <input type="checkbox" v-model="store.dnSweep" :disabled="store.srBusy" />
+            提交 SR 时运行五档 DN 回填试验
+          </label>
+          <label v-if="store.autoSubmission && store.dnSweep" class="set-row">已有结果目录（服务器）
+            <input v-model.trim="store.dnOutput" placeholder="/DiskArray/…" />
+            <span class="set-note">使用下方权重独立回填五次，保存 5 张 TIF、总览和逐地块剖面图，原图不变。刷新后关闭。</span>
+          </label>
+          <label v-else>
             <input type="checkbox" v-model="store.singleSrUInt16" :disabled="store.srBusy" />
             单次 SR 方案 C · 按 16 位归一化（65535）
           </label>

@@ -149,6 +149,85 @@ def detect(pixels, valid, box, direction='auto', sensitivity=50, width=8,
     return restored, predicted, bands
 
 
+def texture_fill(pixels, valid, box, detection, stamps, include_detected, upper):
+    """Replace low frequency seams and borrow attenuated texture from clean PAN.
+
+    Coordinates are crop-local. Each preview starts from the frozen input.
+    """
+    from scipy.ndimage import (binary_closing, binary_dilation, distance_transform_edt,
+                               gaussian_filter)
+
+    x, y, w, h = box
+    region = np.s_[y:y+h, x:x+w]
+    selected = np.zeros_like(valid)
+    bands = detection[2] if include_detected else []
+    if include_detected:
+        hits = detection[0] != pixels
+        # Bridge short gaps along either direction, then cover residual edges.
+        hits = hits | binary_closing(hits, np.ones((1, 7))) | binary_closing(hits, np.ones((7, 1)))
+        selected[region] = binary_dilation(hits, iterations=2)[region]
+    for cx, cy, radius in stamps:
+        if not (0 <= cx < pixels.shape[1] and 0 <= cy < pixels.shape[0] and 1 <= radius <= 48):
+            raise ValueError('笔刷坐标或半径超出范围')
+        l, r = max(x, cx-radius), min(x+w, cx+radius+1)
+        t, b = max(y, cy-radius), min(y+h, cy+radius+1)
+        if r <= l or b <= t:
+            continue
+        yy, xx = np.ogrid[t:b, l:r]
+        selected[t:b, l:r] |= (xx-cx)**2 + (yy-cy)**2 <= radius**2
+    selected &= valid
+    restored = pixels.astype(np.float32)
+    if not selected.any():
+        return restored, restored, bands
+    # Keep the distance transform and large-kernel work local to the strokes.
+    # Four sigma of the widest kernel is the full Gaussian filter support.
+    rows = np.flatnonzero(selected.any(axis=1))
+    cols = np.flatnonzero(selected.any(axis=0))
+    crop = np.s_[max(0, rows[0]-96):rows[-1]+97, max(0, cols[0]-96):cols[-1]+97]
+    selected = selected[crop]
+    valid = valid[crop]
+    src = restored[crop]
+    # Never use a painted pixel or NoData as a donor. Normalize the Gaussian
+    # against available pixels so missing samples cannot darken the fill.
+    donor = valid & ~selected
+    if not donor.any():
+        raise ValueError('周围缺少有效参考，请缩小笔刷范围')
+    def background(sigma):
+        weight = gaussian_filter(donor.astype(np.float32), sigma, mode='constant')
+        total = gaussian_filter(np.where(donor, src, 0), sigma, mode='constant')
+        return total / np.maximum(weight, 1e-7), weight
+
+    low, support = background(2)
+    target = low.copy()
+    for sigma in (5, 12, 24):
+        missing = selected & (support < .08)
+        if not missing.any():
+            break
+        broader, weight = background(sigma)
+        target[missing] = broader[missing]
+        support[missing] = weight[missing]
+    if np.any(selected & (support < .01)):
+        raise ValueError('平滑范围过宽，缺少邻域纹理，请缩小笔刷范围')
+    # Reflect across the nearest clean boundary. Fall back to its first
+    # valid pixel where reflection would sample a hole or another stroke.
+    nearest = distance_transform_edt(~donor, return_distances=False, return_indices=True)
+    yy, xx = np.nonzero(selected)
+    ny, nx = nearest[:, yy, xx]
+    ry = np.clip(2*ny-yy, 0, src.shape[0]-1)
+    rx = np.clip(2*nx-xx, 0, src.shape[1]-1)
+    ok = donor[ry, rx]
+    ry, rx = np.where(ok, ry, ny), np.where(ok, rx, nx)
+    texture = src[ry, rx] - low[ry, rx]
+    # Taper on the inside only. Narrow strokes retain enough opacity to
+    # remove a one-pixel stripe, without spilling beyond the user's ROI.
+    opacity = np.minimum(1., .55 + .9*gaussian_filter(selected.astype(np.float32), 1)[selected])
+    fill = target[selected] + .55*texture
+    src[selected] += opacity*(np.clip(fill, 0, upper)-src[selected])
+    predicted = pixels.astype(np.float32)
+    predicted[crop] = target
+    return restored, predicted, bands
+
+
 def blend(pixels, detection, strength, nodata):
     restored, target, bands = detection
     result = np.rint(pixels+(restored-pixels)*(strength/100)).astype(pixels.dtype)

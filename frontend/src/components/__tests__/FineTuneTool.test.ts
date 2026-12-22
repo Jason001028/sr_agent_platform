@@ -269,7 +269,18 @@ it('fills only the open draft, rejects duplicate clicks, and clears the draft on
     resolve({ recommended: { brightness: 78, sharpness: -16, contrast: -4 }, windows: 8, improved: true });
     await waitFrame();
     expect(['brightness', 'sharpness', 'contrast'].map(key => field(key).valueAsNumber)).toEqual([60, -16, -4]);
+    expect(document.querySelector('[aria-label="局部一致性评分"]')).toBeTruthy();
+    const restore = Array.from(document.querySelectorAll('button')).find(b => b.textContent === '恢复推荐')!;
+    field('brightness').value = '0';
+    field('brightness').dispatchEvent(new Event('input'));
+    await waitFrame();
+    restore.click();
+    await waitFrame();
+    expect(field('brightness').valueAsNumber).toBe(60);
     expect(document.querySelector('.fine-auto-status')?.textContent).toContain('已按边界填入');
+    Array.from(document.querySelectorAll('button')).find(b => b.textContent === '恢复调参前')!.click();
+    await waitFrame();
+    expect(['brightness', 'sharpness', 'contrast'].map(key => field(key).valueAsNumber)).toEqual([0, 0, 0]);
     expect(publishFineTune).not.toHaveBeenCalled();
     document.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click();
     await waitFrame();

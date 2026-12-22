@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { evaluator } from '../blockQuality';
 import { compactScore } from '../liveScore';
+import { eligibleScore, shortlist } from '../tuneRanking';
 import type { FineTuneMeta } from '../fineTune';
 
 const p = { brightness: 0, sharpness: 0, contrast: 0 };
@@ -29,6 +30,43 @@ function sample(mode = '', shift = 0) {
   return { evaluate, corrected, raw, flags, clean, meta };
 }
 describe('LC-1.2', () => {
+  it('scores native worker candidates without replacing the active compensated preview', async () => {
+    const { raw, flags, corrected, meta } = sample();
+    const port = { postMessage: vi.fn(), onmessage: undefined as unknown as (event: { data: object }) => void };
+    vi.stubGlobal('self', port);
+    try {
+      await import('../fineTune.worker');
+      const send = (data: object) => {
+        port.onmessage({ data });
+        return port.postMessage.mock.calls.at(-1)![0];
+      };
+      send({ type: 'open', pixels: raw, flags, meta, neighbors: [] });
+      const patch = corrected.filter((_, i) => flags[i] === 7);
+      const original = send({ type: 'render', sequence: 1, params: p, patch });
+      const trial = send({ type: 'rank', sequence: 2, params: { ...p, brightness: -95 } });
+      expect(trial.rating.after).toBeGreaterThan(trial.rating.before);
+      expect(trial.rating.after).toBe(original.quality.rating.after);
+      expect(send({ type: 'rank', sequence: 3, params: { ...p, brightness: 4095 } }).rating).toBeUndefined();
+      expect(send({ type: 'render', sequence: 4, params: p, reuse: true }).quality.rating.after).toBe(trial.rating.after);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+  it('ranks only full, safe improvements with preserved detail', () => {
+    const { evaluate, raw, corrected } = sample();
+    const base = evaluate(raw, p).rating;
+    const good = evaluate(corrected, { ...p, brightness: -95 }).rating;
+    expect(eligibleScore(base, good)).toBe(true);
+    expect(eligibleScore(good, good)).toBe(false);
+    expect(eligibleScore(base, { ...good, partial: true })).toBe(false);
+    expect(eligibleScore(base, evaluate(corrected, p, 1).rating)).toBe(false);
+    good.items[4].after!.score = 0;
+    expect(eligibleScore(base, good)).toBe(false);
+  });
+  it('never silently clips validated choices or repeats a candidate', () => {
+    const alt = { ...p, brightness: -16 };
+    expect(shortlist(p, [alt, alt, { ...p, brightness: 61 }, { ...p, contrast: 101 }], 60)).toEqual([p, alt]);
+  });
   it.each([[1, 95], [2, 95], [2, -95], [3, 95]])('checks a %i px missed band with %i DN offset', (width, delta) => {
     const { raw, flags, meta, corrected } = sample();
     for (let y = 32 - width; y < 128 + width; y++) for (let x = 32 - width; x < 608 + width; x++) {

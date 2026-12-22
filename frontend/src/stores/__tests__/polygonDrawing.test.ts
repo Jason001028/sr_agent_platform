@@ -47,6 +47,15 @@ beforeEach(async () => {
 });
 afterEach(() => { app.unmount(); root.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
+it('preserves the zoomed PAN centre when the residual picker changes toolbar height', () => {
+  store.view = {scale: 4, ox: -320, oy: -160};
+  store.pickingBand = true;
+  store.setCanvasSize(800, 560);
+  expect(store.view).toMatchObject({scale: 4, ox: -320, oy: -180});
+  store.setCanvasSize(800, 600);
+  expect(store.view).toMatchObject({scale: 4, ox: -320, oy: -160});
+});
+
 it.each([
   ['rect', 1], ['polygon', 1], ['rect', .75], ['polygon', .75],
 ] as const)('draws %s within one preview cell at %s native scale', (tool, scale) => {

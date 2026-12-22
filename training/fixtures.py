@@ -68,6 +68,11 @@ class Fixture:
             return ok(dict(goal_id="B99", status="started"))
         if name == "search_scenes":
             return ok(dict(count=0, results=[], source="fixture"))
+        if name == "production_report" and args.get("action") == "count":
+            from datetime import date, timedelta
+            end = date.fromisoformat(args["end_date"])
+            return ok(dict(action="count", start=(end-timedelta(days=args.get("days",1)-1)).isoformat(),
+                           end=end.isoformat(), total=0, counts={}, missing_days=[]))
         if name == "prepare_sr_fine_tune":
             return ok(dict(preview=True, parameters=args))
         if name in ("manage_collection", "control_viewer"):

@@ -42,21 +42,27 @@ def prepare_pair(body, resolve):
     pan = pan.resolve()
     nosr_names = {p.resolve() for p in scene_search.nosr_candidates(directory, pan)}
     nosr_names.add((directory / (directory.name + "_NOSR.tif")).resolve())
-    if pan not in paths or not any(p in nosr_names for p in paths if p != pan):
+    target = pan
+    if pan not in paths:
+        ori = scene_search.kf_ori_candidates(directory, pan)
+        target = next((path for path in paths if path in ori), pan)
+    if target not in paths or not any(p in nosr_names for p in paths if p != target):
         raise image_diff.DiffError("LTD仅接受经场景命名契约确认的 PAN 本体与 NOSR")
-    reference_side = "B" if paths[0] == pan else "A"
+    target_role = "pan" if target == pan else "ori"
+    reference_side = "B" if paths[0] == target else "A"
     refs = []
     for path, spec in zip(paths, specs):
         info = preview_jpg.probe_tiff(path)
         revision = preview_jpg.source_revision(path)
         if not spec.get("sourceRevision") or spec["sourceRevision"] != revision:
             raise image_diff.DiffError("影像修订缺失或已改变，请重新加载影像")
-        role = "pan" if path == pan else "nosr"
+        role = target_role if path == target else "nosr"
         refs.append({"path": str(path), "width": info["W"], "height": info["H"],
                      "revision": revision, "image_key": resource_identity(path)["image_key"],
                      "tourIdentity": image_identity(path, directory.as_posix(), role)})
     try:
-        batch_difference.validate_pair(refs[0 if reference_side == "B" else 1], refs[1 if reference_side == "B" else 0])
+        primary, reference = refs if reference_side == "B" else refs[::-1]
+        batch_difference.validate_pair(primary, reference, target_role=target_role)
     except ValueError as e:
         raise image_diff.DiffError(str(e)) from e
     return specs, paths, refs, reference_side

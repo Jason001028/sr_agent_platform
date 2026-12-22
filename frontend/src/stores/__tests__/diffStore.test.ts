@@ -380,8 +380,26 @@ function configureAutoViewer() {
   })) }));
 }
 
-async function readyAuto() {
+async function readyAuto(kf = false) {
   configureAutoViewer();
+  if (kf) {
+    const v = mocks.viewer;
+    for (const [i, role] of ['ori', 'nosr', 'pan'].entries()) {
+      const r = v.recs[i];
+      r.sceneDir = '/production/JL1KF02B01_PMS01_001_L1_PAN';
+      r.tourIdentity.role = role;
+      r.stageKind = ['product', 'nosr', 'input'][i];
+      r.name = ['PAN_ori.tif', 'PAN_NOSR.tif', 'PAN.tif'][i];
+      r.maskRois = [];
+    }
+    v.activate = vi.fn(async (id: number) => {
+      v.activeId = id;
+      v.activeRec = v.recs.find((r: any) => r.id === id);
+    });
+    mocks.siblings.mockImplementation(async () => ({ items: [], tourItems: v.recs.map((r: any) => ({
+      id:r.sceneId, exists:true, srcRev:r.srcRev, W:r.W, H:r.H, kind:r.stageKind, tourIdentity:r.tourIdentity,
+    })) }));
+  }
   mocks.api.mockImplementation(async (_cfg, req) => {
     const r = fakeResult();
     r.imageA = { ...r.imageA, ...req.image_a };
@@ -668,6 +686,44 @@ describe('automatic polygon staging and identity isolation', () => {
     })) });
     expect(await d.autoDraw()).toBe(false);
     expect(d.error).toContain('源文件');
+    expect(v.addMaskPolygonBatch).not.toHaveBeenCalled();
+  });
+
+  it('loads a lazy PAN card when KF ori and NOSR finish analysis', async () => {
+    const v = mocks.viewer;
+    v.recs[2].thumb = undefined;
+    v.recs[2].card = {};
+    const d = await readyAuto(true);
+    expect(v.ensureCardPixels).toHaveBeenCalledWith(3);
+    expect(d.smartPairReason).toBe('');
+    expect(d.nativeRefineReason).toBe('');
+  });
+
+  it('uses the KF ori contour on the verified sibling PAN only', async () => {
+    const d = await readyAuto(true);
+    const v = mocks.viewer;
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
+    expect(d.autoDrawReason).toBe('');
+    expect(await d.autoDraw()).toBe(true);
+    await vi.waitFor(() => expect(v.addMaskPolygonBatch).toHaveBeenCalledOnce());
+    const [id, polygons] = v.addMaskPolygonBatch.mock.calls[0];
+    expect(id).toBe(3);
+    expect(polygons[0].autoDiff.image_id).toBe(3);
+    expect(v.recs[0].maskRois).toEqual([]);
+    expect(v.recs[1].maskRois).toEqual([]);
+  });
+
+  it('refuses a different PAN grid, foreign scene and unverified KF siblings', async () => {
+    const d = await readyAuto(true);
+    const v = mocks.viewer, pan = v.recs[2], scene = pan.sceneDir;
+    pan.W++;
+    expect(d.autoDrawReason).toContain('像素尺寸不同');
+    pan.W--;
+    pan.sceneDir = '/other';
+    expect(d.autoDrawReason).toContain('同景');
+    pan.sceneDir = scene;
+    mocks.siblings.mockResolvedValueOnce({ items: [], tourItems: [] });
+    expect(await d.autoDraw()).toBe(false);
     expect(v.addMaskPolygonBatch).not.toHaveBeenCalled();
   });
 

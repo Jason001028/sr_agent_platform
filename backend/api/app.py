@@ -3426,6 +3426,7 @@ def create_app() -> FastAPI:
                       for stem in dict.fromkeys([body.stem, scene_dir.name])
                       for tail in ("_old", "_old_latest", "_old_2")
                       for ext in (".tif", ".tiff")]
+            fixed += [("ori", p) for p in scene_search.kf_ori_candidates(scene_dir, body)]
             # Read only explicitly opened Scene IDs, never enumerate a directory.
             # Classification reuses the production stage contract, not card labels.
             if len(known) > 32:

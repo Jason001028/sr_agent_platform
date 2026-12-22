@@ -150,7 +150,8 @@ def evaluate(windows, params, pivot, upper, nodata, normalizer, *, seam_weight=.
                 texture_loss_proxy_dn=texture_loss, clipped_fraction=clipping)
 
 
-def optimize(train, holdout, current, pivot, upper, nodata=(), checkpoint=lambda: None, *, seam_weight=.20):
+def optimize(train, holdout, current, pivot, upper, nodata=(), checkpoint=lambda: None, *, seam_weight=.20,
+             alternatives=None, manual_windows=None):
     reference = np.concatenate([w.reference for w in train])
     normalizer = max(8., float(np.subtract(*np.percentile(reference, [75, 25]))) / 4)
     initial = fit(train, pivot)
@@ -181,21 +182,34 @@ def optimize(train, holdout, current, pivot, upper, nodata=(), checkpoint=lambda
             candidate((center[0] + brightness, max(MIN_AUTO_SHARPNESS, center[1] + sharpness),
                        center[2] + contrast))
     best = min(cache, key=score)
-    validation = {key: measure(holdout, params)
+    validation = {key: measure(manual_windows if key == 'current_manual' and manual_windows else holdout, params)
                   for key, params in (('neutral', NEUTRAL), ('current_manual', current), ('recommended', best))}
     baselines = [(validation[key]['score'], params) for key, params in
                  (('neutral', NEUTRAL), ('current_manual', current)) if validation[key]]
     tested = validation['recommended']
     improved = bool(baselines and tested and tested['score'] < min(baselines)[0] * .98)
-    if improved:
+    def wins_holdout(params):
         comparison = min(baselines)[1]
         wins = 0
-        for window in holdout:
-            before = measure([window], comparison)
-            after = measure([window], best)
+        for index, window in enumerate(holdout):
+            source = manual_windows[index] if manual_windows and comparison == current else window
+            before = measure([source], comparison)
+            after = measure([window], params)
             if after is not None and (before is None or after['score'] < before['score']):
                 wins += 1
-        improved = wins * 2 >= len(holdout)
+        return wins * 2 >= len(holdout)
+
+    improved = improved and wins_holdout(best)
+    if improved and alternatives is not None:
+        # Keep the original NOSR gate for every option sent for local ranking.
+        for params in sorted(cache, key=score)[:6]:
+            if params in (best, current, NEUTRAL) or not cache[params]:
+                continue
+            checkpoint()
+            trial = measure(holdout, params)
+            if (trial and trial['score'] < min(baselines)[0] * .98
+                    and trial['score'] <= tested['score'] * 1.05 and wins_holdout(params)):
+                alternatives.append(dict(zip(KEYS, params)))
     if not improved:
         best = current if validation['current_manual'] else NEUTRAL
         validation['recommended'] = validation['current_manual'] or validation['neutral']

@@ -21,6 +21,34 @@ vi.mock('../../stores/queue.js', async (original) => ({
 }));
 import QueuePage from '../../pages/QueuePage.vue';
 
+it('replots completed iterative rounds even if the recursive arm failed', async () => {
+  viewer.autoSubmission = true;
+  state.queue = reactive({ tasks: [], list: vi.fn(), connect: vi.fn(), disconnect: vi.fn() });
+  const pinia = createPinia();
+  const root = document.createElement('div');
+  const app = createApp(QueuePage).use(pinia);
+  const experiments = useExperiments(pinia);
+  experiments.jobs.push({ job: '104', source: '/GF/PAN.tif', directory: '/results', finished: true,
+    counts: { iterative: 1, recursive: 1 }, rows: [
+      { mode: 'recursive', index: 1, state: 'FAILED', output: '', error: 'OOM' },
+      { mode: 'iterative', index: 1, state: 'COMPLETED', output: 'round1.tif' },
+    ] });
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
+    job: '105', report_for: '104', rounds: [1], rows: [], finished: true,
+  }))));
+  try {
+    app.mount(root);
+    await nextTick();
+    root.querySelector<HTMLButtonElement>('.experiment-head button')!.click();
+    await vi.waitFor(() => expect(root.textContent).toContain('迭代补图 · 来源 #104'));
+    expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body)).report_for).toBe('104');
+  } finally {
+    app.unmount();
+    vi.unstubAllGlobals();
+    localStorage.clear();
+  }
+});
+
 it('offers paired tests only in manual mode and keeps a failed round in the message center', async () => {
   state.queue = reactive({ tasks: [], list: vi.fn(), connect: vi.fn(), disconnect: vi.fn(),
     draft: { from: 'viewer', lq_path: '/DiskArray/GF' } });
@@ -64,6 +92,20 @@ it('offers paired tests only in manual mode and keeps a failed round in the mess
     expect(Object.keys(localStorage).filter(k => k.startsWith('sr-experiments:'))
       .some(k => JSON.parse(localStorage.getItem(k)!).includes('31'))).toBe(false);
     expect(useMessageCenterStore(pinia).messages[0].reason).toBe('空间不足');
+    const sweep = root.querySelectorAll<HTMLInputElement>('.qp-form input[type=checkbox]')[1];
+    sweep.checked = true;
+    sweep.dispatchEvent(new Event('change'));
+    await nextTick();
+    const path = root.querySelector<HTMLInputElement>('.qp-form input[placeholder="/DiskArray/…"]')!;
+    path.value = '/DiskArray/results';
+    path.dispatchEvent(new Event('input'));
+    await nextTick();
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ job: '32', rows: [], finished: true })));
+    root.querySelector<HTMLButtonElement>('.qp-submit-row button')!.click();
+    await vi.waitFor(() => expect(useExperiments(pinia).jobs[0]?.job).toBe('32'));
+    expect(JSON.parse(String(vi.mocked(fetch).mock.calls[1][1]?.body))).toEqual({
+      lq_path: '/DiskArray/GF', dn_sweep: true, output_dir: path.value, model: model.value,
+    });
   } finally {
     vi.unstubAllGlobals();
     viewer.autoSubmission = true;

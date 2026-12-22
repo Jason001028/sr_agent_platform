@@ -8,11 +8,11 @@
   },
   "variant": {
     "path": "SR_code/variants/code_0817_prod_slurm.py",
-    "sha256": "8e5bbfdeac9bf6d8512b94ec9f9713b36929604ebe37ac8b02b041f3dcd1b41b"
+    "sha256": "fad404a8a2ead00e173f033bd0473971d2ee70c9ff1909598f792f4c2bf9ecac"
   },
   "diff": {
     "path": "SR_code/variants/code_0817_prod_slurm.diff",
-    "sha256": "14040849f7c427e611efcce1c94553794c55622764c4101f48f094bb833bdf82"
+    "sha256": "0a53ff0869b6957d850981f7db8bdeafae4d841f68cb352ad5e82c3a5397ecfb"
   },
   "edits": [
     {

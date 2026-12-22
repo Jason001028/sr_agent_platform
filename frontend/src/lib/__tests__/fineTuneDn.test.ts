@@ -2,6 +2,27 @@ import { expect, it } from 'vitest';
 import { prepareFineTune, previewFade, roundDn } from '../fineTuneDn';
 import type { FineTuneMeta } from '../fineTune';
 
+it('matches backend DN vectors across scale switches and excludes a bright mask hole', () => {
+  const meta = { box: [0,0,33,17], region: [0,0,33,17], black: 0, white: 4095,
+    pivot: 2000, upper: 65535, nodata: null } as FineTuneMeta;
+  const pixels = Uint16Array.from({ length: 33*17 }, (_, i) => 2000 + Math.round(200*Math.cos((i%33)*Math.PI/8)));
+  const flags = new Uint8Array(pixels.length).fill(7);
+  flags[278] = 1;
+  pixels[278] = 65535;
+  const sample = prepareFineTune(pixels, flags, meta);
+  for (const [sharpScale, sharpness, expected] of [
+    [7, 100, [2004,2092,65535,2204,2221,2205,2156]],
+    [15, 100, [2003,2106,65535,2248,2267,2248,2188]],
+    [15, -100, [1997,2048,65535,2122,2133,2122,2094]],
+    [7, -100, [1996,2062,65535,2166,2179,2165,2126]],
+    [3, 100, [2000,2103,65535,2180,2208,2192,2146]],
+  ] as const) {
+    const dn = pixels.slice();
+    sample.render({ brightness: 0, contrast: 0, sharpScale, sharpness }, undefined, false, dn);
+    expect([...dn.slice(276,283)]).toEqual(expected);
+  }
+});
+
 it('paints only the exterior from frozen UInt16 samples without accumulating across toggles', () => {
   const meta = { rectangle: true, box: [100, 200, 16, 12], region: [102, 208, 12, 4],
     black: 60000, white: 60255, upper: 65535, nodata: 0 } as FineTuneMeta;

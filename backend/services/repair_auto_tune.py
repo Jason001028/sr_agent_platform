@@ -58,6 +58,17 @@ def read_windows(pixels, flags, meta, nosr, grid, gdal, checkpoint=lambda: None)
             reference[fine_tune.array(validity, lr) == 0] = np.nan
         window = make_window(pixels[crop], flags[crop], detail[crop], reference, grid.scale, origin)
         if window is not None:
+            # Only held-out windows need additional detail bands. Read the halo
+            # from the frozen PAN crop, never from another GDAL request.
+            if 'scale_windows' in meta and len(windows) % 4 == 0:
+                halo = np.s_[max(0, y-7):y+h+7, max(0, x-7):x+w+7]
+                valid = (flags[halo] & (fine_tune.MASK | fine_tune.VALID)) == (fine_tune.MASK | fine_tune.VALID)
+                inside = np.zeros_like(valid)
+                dy, dx = min(7, y), min(7, x)
+                inside[dy:dy+h, dx:dx+w] = target[y:y+h, x:x+w]
+                for scale, group in meta['scale_windows'].items():
+                    band_detail = fine_tune.block_advanced.scaled_detail(pixels[halo], valid, inside, scale)
+                    group.append(window._replace(detail=band_detail))
             windows.append(window)
     if len(windows) < 2:
         raise fine_tune.FineTuneConflict('有效掩码样本不足，无法划分独立验证窗口')
@@ -96,12 +107,14 @@ def check_reference(binding):
     return {'available': True}
 
 
-def load_samples(binding, center, polygon, checkpoint):
+def load_samples(binding, center, polygon, checkpoint, current_scale=None):
     started = time.monotonic()
     checkpoint()
     nosr_path, nosr_identity = reference_source(binding)
     checkpoint()
     pixels, flags, meta = fine_tune.frozen_window(binding, center, polygon)
+    if current_scale is not None:
+        meta = dict(meta, scale_windows={7: [], 15: []}, current_scale=current_scale)
     checkpoint()
     gdal = fine_tune._gdal()
     with fine_tune.raster(binding.body) as pan, fine_tune.raster(nosr_path) as nosr:
@@ -115,10 +128,43 @@ def score_samples(samples, current, checkpoint):
     started = time.monotonic()
     checkpoint()
     nodata = () if meta['nodata'] is None else (meta['nodata'],)
+    alternatives = []
+    manual_windows = meta.get('scale_windows', {}).get(meta.get('current_scale'), windows[::4])
     best, improved, quality = optimize([w for i, w in enumerate(windows) if i % 4 != 0],
-                                      windows[::4], current, meta['pivot'], meta['upper'], nodata, checkpoint)
+                                      windows[::4], current, meta['pivot'], meta['upper'], nodata, checkpoint,
+                                      alternatives=alternatives, manual_windows=manual_windows)
+    if improved and meta.get('scale_windows'):
+        reference = np.concatenate([w.reference for i, w in enumerate(windows) if i % 4])
+        norm = max(8., np.subtract(*np.percentile(reference, [75, 25])) / 4)
+        validation = quality['holdout']
+        baseline, comparison = min((validation[k]['score'], p) for k, p in
+                                   [('neutral', NEUTRAL), ('current_manual', current)] if validation[k])
+        limit = validation['recommended']['score'] * 1.05
+        def measure(group, p):
+            return evaluate(group, p, meta['pivot'], meta['upper'], nodata, norm)
+        scaled = []
+        for scale, group in meta['scale_windows'].items():
+            trial = []
+            for sharp in ({best[1], round(best[1] / 2)} if best[1] else (-8, 8)):
+                if not sharp:
+                    continue
+                checkpoint()
+                p = (best[0], sharp, best[2])
+                q = measure(group, p)
+                if not q or q['clipped_fraction'] or q['score'] >= baseline * .98 or q['score'] > limit:
+                    continue
+                wins = 0
+                for src, dst in zip(manual_windows if comparison == current else windows[::4], group):
+                    before, after = measure([src], comparison), measure([dst], p)
+                    if after and (not before or after['score'] < before['score']):
+                        wins += 1
+                if wins * 2 >= len(group):
+                    trial.append((q['score'], p))
+            if trial:
+                scaled.append(dict(zip(KEYS, min(trial)[1]), sharpScale=scale))
+        alternatives = (scaled + alternatives)[:5]
     return dict(recommended=dict(zip(KEYS, best)), improved=improved, quality=quality,
-                sample_pixels=sum(w.raw.size for w in windows), windows=len(windows),
+                alternatives=alternatives, sample_pixels=sum(w.raw.size for w in windows), windows=len(windows),
                 read_ms=read_ms, optimize_ms=round((time.monotonic() - started) * 1000))
 
 

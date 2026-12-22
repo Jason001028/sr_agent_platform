@@ -351,7 +351,26 @@ def _suggest(sample, current, smart=False, neighbors=(), checkpoint=lambda: None
             and manual['detail']+manual['contrast'] <= best['detail']+best['contrast']+.02):
         return finish(NORMAL)
     params = best['params']
-    return finish(f"已根据周边影像完成调参，亮度 {params['brightness']:+d} DN。" + (CLIPPED if saturated else ''), params)
+    result = finish(f"已根据周边影像完成调参，亮度 {params['brightness']:+d} DN。" + (CLIPPED if saturated else ''), params)
+    if validate and not legacy:
+        scaled = []
+        if meta.get('searchScales'):
+            for scale in (7, 15):
+                strengths = (params['sharpness'], round(params['sharpness']/2)) if params['sharpness'] else (-8, 8)
+                trials = [simulate(dict(params, sharpScale=scale, sharpness=s))[0]
+                          for s in dict.fromkeys(strengths) if s]
+                eligible = [row for row in trials if safe(row) and score(row) <= score(best)*1.05
+                            and score(row) < score(baseline) and row['center'] <= best['center']+.5
+                            and row['seam'] <= best['seam']+.5]
+                if eligible:
+                    scaled.append(min(eligible, key=score)['params'])
+        result['alternatives'] = scaled + [
+            row['params'] for row in sorted(stats['candidates'], key=score)
+            if 'sharpScale' not in row['params'] and row['params'] not in (ZERO, current, params) and safe(row)
+            and score(row) <= score(best) * 1.05 and score(row) < score(baseline)
+            and row['center'] <= best['center'] + .5 and row['seam'] <= best['seam'] + .5
+        ][:3]
+    return result
 
 
 

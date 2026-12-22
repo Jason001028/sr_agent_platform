@@ -14,6 +14,7 @@
  */
 import { computed, markRaw, ref, shallowReactive, shallowRef, watch } from 'vue';
 import { defineStore } from 'pinia';
+import { importFamily } from '../lib/importTypes';
 import { materializePreviewPixels, useViewerStore } from './viewer';
 import { loadSrConfig } from '../lib/scene.js';
 import { apiDiffAnalyze, apiSceneSiblings } from '../lib/api.js';
@@ -387,6 +388,8 @@ export const useDiffStore = defineStore('diff', () => {
   function roleOf(r: ViewerRec | null): DiffRole | null {
     if (!r || r.stageKind === 'mask') return null;
     if (r.stageKind === 'nosr') return 'nosr';
+    if (r.tourIdentity?.role === 'ori' || (r.stageKind === 'product'
+      && (r.stageLabel?.toLowerCase() === 'ori' || /(?:^|_)ori\.tiff?$/i.test(r.name)))) return 'ori';
     if (r.stageKind === 'product') {
       return (r.stageLabel ?? '').toLowerCase() === 'old' ? 'old' : 'sr';
     }
@@ -676,11 +679,20 @@ export const useDiffStore = defineStore('diff', () => {
   });
   const alignmentNote = computed(() => analysisPairNote(aRec.value, bRec.value));
   const flickerPairReason = computed(() => precisePairReason(aRec.value, bRec.value));
+  function kfOriPair(a?: ViewerRec | null, b?: ViewerRec | null) {
+    if (!a || !b || !sceneKeyOf(a) || sceneKeyOf(a) !== sceneKeyOf(b)) return null;
+    const scene = sceneKeyOf(a).split(/[/\\]/).pop()!;
+    if (importFamily(scene) !== 'KF' || /_MSS$/i.test(scene)) return null;
+    const role = (r: ViewerRec) => r.tourIdentity?.role ?? roleOf(r);
+    const [ori, nosr] = role(a) === 'ori' ? [a, b] : [b, a];
+    return role(ori) === 'ori' && role(nosr) === 'nosr' ? { ori, nosr } : null;
+  }
+
   const smartPairReason = computed(() => {
     const a = aRec.value, b = bRec.value;
     if (!a || !b) return '请选择 PAN 与 NOSR';
     const roles = [a.tourIdentity?.role ?? roleOf(a), b.tourIdentity?.role ?? roleOf(b)];
-    if (!roles.includes('pan') || !roles.includes('nosr')) return 'LTD需要 PAN 本体与 NOSR；不能使用 old 或 SR 产物代替';
+    if (!kfOriPair(a, b) && (!roles.includes('pan') || !roles.includes('nosr'))) return 'LTD需要 PAN 本体与 NOSR，KF 也可使用同景 ori 与 NOSR';
     if (smartPrecision.value !== 'preview' && (!a.sceneId || !b.sceneId || !a.srcRev || !b.srcRev)) return '原始 DN 分析需要可访问的盘阵影像与源版本';
     const groupA=sceneKeyOf(a),groupB=sceneKeyOf(b);
     const sequenceA=a.tourIdentity?.sequence, sequenceB=b.tourIdentity?.sequence;
@@ -692,6 +704,8 @@ export const useDiffStore = defineStore('diff', () => {
     if (smartPairReason.value) return smartPairReason.value;
     const a=aRec.value, b=bRec.value;
     if (!a?.sceneId || !b?.sceneId || !a.srcRev || !b.srcRev) return '原图精检需要可访问的 PAN/NOSR 源 TIFF 与版本';
+    const pair = kfOriPair(a, b);
+    if (pair) return pair.ori.id === a.id ? '' : '原图精检请将 ori 选为 A、NOSR 选为 B';
     if ((a.tourIdentity?.role ?? roleOf(a)) !== 'pan') return '原图精检请将 PAN 本体选为 A、NOSR 选为 B';
     return '';
   });
@@ -747,13 +761,45 @@ export const useDiffStore = defineStore('diff', () => {
     const ordinal = rec ? viewer.sceneOrdinalOf?.(rec) ?? 0 : 0;
     return { groupKey, groupLabel: messageGroupLabel(groupKey, ordinal) };
   }
+  const kfDrawPair = computed(() => {
+    const res = result.value;
+    return res && kfOriPair(viewer.recs.find(r => r.id === res.imageA.id),
+                             viewer.recs.find(r => r.id === res.imageB.id));
+  });
   const autoTarget = computed(() => {
     const res = result.value;
     if (!res) return null;
+    const pair = kfDrawPair.value;
+    if (pair) {
+      const pans = viewer.recs.filter(r => sceneKeyOf(r) === sceneKeyOf(pair.ori)
+        && r.stageKind === 'input' && (!r.tourIdentity || r.tourIdentity.role === 'pan'));
+      return pans.length === 1 ? pans[0] : null;
+    }
     // kind=input is the server's body identity. A tour certificate is optional
     // on normal opening paths, but an explicit conflicting role is not ignored.
     return viewer.recs.find(r => [res.imageA.id, res.imageB.id].includes(r.id)
       && r.stageKind === 'input' && (!r.tourIdentity || r.tourIdentity.role === 'pan')) ?? null;
+  });
+  // The PAN may be a lazy sidebar card that was never selected as A or B.
+  watch(result, async res => {
+    const pair = kfDrawPair.value;
+    if (!res?.autoMask || !pair || !pair.ori.sceneId || agentRepairSettings.value.water_only) return;
+    const target = autoTarget.value;
+    try {
+      if (target) {
+        if (!target.thumb && target.card && !target.pending) await viewer.ensureCardPixels(target.id);
+        return;
+      }
+      const current = () => result.value === res && !stale.value;
+      const siblings = await apiSceneSiblings(loadSrConfig(), pair.ori.sceneId, undefined, true);
+      const pans = siblings.tourItems?.filter(i => i.exists && i.kind === 'input'
+        && i.tourIdentity?.role === 'pan' && i.W === pair.ori.W && i.H === pair.ori.H);
+      if (current() && pans?.length === 1 && !autoTarget.value) {
+        await viewer.loadTourImage(pans[0], siblings, current);
+      }
+    } catch {
+      if (result.value === res) notice.value = '同景 PAN 预览未载入，请打开 PAN 后再自动绘制';
+    }
   });
   function highlightProfile() {
     const auto = result.value?.autoMask;
@@ -780,7 +826,9 @@ export const useDiffStore = defineStore('diff', () => {
     }
     if (!res) return AUTO_DRAW_GUIDANCE.analyze;
     if (stale.value) return AUTO_DRAW_GUIDANCE.stale;
-    if (target && viewer.activeId !== res.imageA.id && viewer.activeId !== res.imageB.id) return AUTO_DRAW_GUIDANCE.mismatch;
+    const pair = kfDrawPair.value;
+    if (pair && !target) return '请打开同景唯一的 PAN 本体，再将 ori 与 NOSR 的差异绘制到 PAN';
+    if (target && !(pair && viewer.activeId === target.id) && viewer.activeId !== res.imageA.id && viewer.activeId !== res.imageB.id) return AUTO_DRAW_GUIDANCE.mismatch;
     if (res.method === 'smart' && res.source !== 'source-roi') return AUTO_DRAW_GUIDANCE.refine;
     if (!auto) return '当前服务未提供自动绘制数据，请升级服务并重新分析';
     if (autoSourceError.value) return autoSourceError.value;
@@ -788,13 +836,17 @@ export const useDiffStore = defineStore('diff', () => {
     if (!target.thumb || (!target.src && !target.previewPixelsDeferred) || target.pending || !target.sceneId || !target.srcRev) return 'PAN 本体源文件或预览不可用';
     const a = viewer.recs.find(r => r.id === res.imageA.id);
     const b = viewer.recs.find(r => r.id === res.imageB.id);
-    const reason = res.method === 'smart' ? smartPairReason.value : precisePairReason(a, b);
+    if (pair && (target.W !== pair.ori.W || target.H !== pair.ori.H)) return 'ori 与 PAN 像素尺寸不同，无法直接绘制';
+    const reason = pair ? precisePairReason(target, pair.ori) || precisePairReason(target, pair.nosr)
+      : res.method === 'smart' ? smartPairReason.value : precisePairReason(a, b);
     if (reason) return '影像身份不一致：' + reason;
-    const source = auto.sources?.find(s => s.image_id === target.id);
-    if (!source?.transform || source.pixel_key !== pixelKey(target.id)
-      || source.scene_id !== target.sceneId || source.source_revision !== target.srcRev
-      || source.source_size[0] !== target.W || source.source_size[1] !== target.H
-      || (target.tourIdentity && (target.tourIdentity.width !== target.W || target.tourIdentity.height !== target.H))) return '源影像身份或尺寸已改变，请重新分析';
+    for (const r of pair ? [pair.ori, pair.nosr] : [target]) {
+      const source = auto.sources?.find(s => s.image_id === r.id);
+      if (!source?.transform || source.pixel_key !== pixelKey(r.id)
+        || source.scene_id !== r.sceneId || source.source_revision !== r.srcRev
+        || source.source_size[0] !== r.W || source.source_size[1] !== r.H
+        || (r.tourIdentity && (r.tourIdentity.width !== r.W || r.tourIdentity.height !== r.H))) return '源影像身份或尺寸已改变，请重新分析';
+    }
     if (auto.coordinate_space !== 'analysis_pixel' || auto.analysis_size[0] !== res.analysisGrid.width
       || auto.analysis_size[1] !== res.analysisGrid.height) return '分析网格不一致，请重新分析';
     if (viewer.pendingPts?.length || viewer.pendingRect) return '请先完成或取消当前手绘草稿';
@@ -831,7 +883,7 @@ export const useDiffStore = defineStore('diff', () => {
         || p.points.length > (auto.geometry_policy === 'adaptive-4to6-v1' ? 6 : 24) || p.vertex_count !== p.points.length) continue;
       if (p.coordinate_space !== 'analysis_pixel' || p.analysis_size[0] !== auto.analysis_size[0]
         || p.analysis_size[1] !== auto.analysis_size[1]) continue;
-      const projected = p.source_polygons?.find(s => s.image_id === target.id);
+      const projected = p.source_polygons?.find(s => s.image_id === (kfDrawPair.value?.ori.id ?? target.id));
       if (!projected || projected.coordinate_space !== 'source_pixel' || projected.coverage_ratio !== 1
         || !projected.drawable) continue;
       const sourceVertices = projected.points.length;
@@ -926,7 +978,7 @@ export const useDiffStore = defineStore('diff', () => {
         .map(p => [p.region_id, p]));
       const geometry = (p: OwnedPoly) => byId.get(p.autoDiff!.region_id)!;
       const bounds = (p: OwnedPoly) => {
-        const points = geometry(p).source_polygons.find(s => s.image_id === target.id)!.points;
+        const points = geometry(p).source_polygons.find(s => s.image_id === (kfDrawPair.value?.ori.id ?? target.id))!.points;
         const xs = points.map(([x]) => x), ys = points.map(([, y]) => y);
         return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
       };
@@ -950,6 +1002,8 @@ export const useDiffStore = defineStore('diff', () => {
     autoDrawPhase.value = '核对影像…';
     error.value = ''; notice.value = '';
     const inputs = directWater ? [target] : [res!.imageA.id, res!.imageB.id].map(id => viewer.recs.find(r => r.id === id)!);
+    const projectedPair = directWater ? null : kfDrawPair.value;
+    if (projectedPair) inputs.push(target);
     async function validateFiles() {
       // Existing read-only, named-sibling endpoint: no scan, preview generation,
       // mask write or SR. Check again after animation to catch source replacement.
@@ -964,6 +1018,19 @@ export const useDiffStore = defineStore('diff', () => {
       } finally {
         clearTimeout(timeout);
         if (autoValidation === controller) autoValidation = null;
+      }
+      if (projectedPair) {
+        const evidence = (r: ViewerRec) => siblings.tourItems?.find(i =>
+          i.exists && (i.id === r.sceneId || i.aliases?.includes(r.sceneId!)))?.tourIdentity;
+        const pan = evidence(target);
+        for (const [r, role] of [[projectedPair.ori, 'ori'], [projectedPair.nosr, 'nosr']] as const) {
+          const sibling = evidence(r);
+          if (autoTarget.value?.id !== target.id || !pan || pan.role !== 'pan' || sibling?.role !== role
+            || precisePairReason({ ...target, tourIdentity: { ...pan, id: target.id } },
+                                 { ...r, tourIdentity: { ...sibling, id: r.id } })) {
+            throw new AutoMaskSourceChanged('无法确认同景 PAN、ori 和 NOSR 的身份或配准，请核对影像');
+          }
+        }
       }
       for (const r of inputs) {
         const item = [...(siblings.tourItems ?? []), ...siblings.items].find(i => (i.id === r.sceneId || i.aliases?.includes(r.sceneId!)) && i.exists);
@@ -1582,7 +1649,7 @@ export const useDiffStore = defineStore('diff', () => {
     const body = (r: ViewerRec) => r.stageKind === 'input' && (!r.tourIdentity || r.tourIdentity.role === 'pan');
     const nosr = (r: ViewerRec) => (r.tourIdentity?.role ?? roleOf(r)) === 'nosr';
     const productionPair = (target: ViewerRec, reference: ViewerRec) =>
-      body(target) && nosr(reference) && target.W >= reference.W && target.H >= reference.H
+      (body(target) || kfOriPair(target, reference)?.ori.id === target.id) && nosr(reference) && target.W >= reference.W && target.H >= reference.H
       && (target.W > reference.W || target.H > reference.H);
     const workbench = method.value === 'ssim' && scope.value === 'common'
       && !!(a.sceneId && b.sceneId && a.srcRev && b.srcRev)
@@ -2301,7 +2368,7 @@ export const useDiffStore = defineStore('diff', () => {
     nextRegion: (step:number) => { const list=orderedRegions.value; if(!list.length)return;
       const index=list.findIndex(r=>r.id===selectedId.value); void locateRegion(list[(index+step+list.length)%list.length].id); },
     restoreView: () => { for(const p of savedViews??[]) if(viewer.panes.some(q=>q.side===p.side&&q.rec?.id===p.id)) viewer.setPaneView(p.side,{...p.view}); savedViews=null; },
-    autoDrawApproval, setAutoDrawApproval, autoDrawing, autoPreparing, autoDrawPhase, autoDrawReason, autoDrawRefusal, autoDraw, cancelAutoDraw, autoReviewBusy, reviewAutoRegion,
+    kfDrawPair, autoDrawApproval, setAutoDrawApproval, autoDrawing, autoPreparing, autoDrawPhase, autoDrawReason, autoDrawRefusal, autoDraw, cancelAutoDraw, autoReviewBusy, reviewAutoRegion,
     // 面板
     open, resultVisible, opacity, openPanel, closePanel, busy, error, notice,
     method, sensitivity, scope, display, feather, minAreaPx, advanced, toneWeight,

@@ -2012,6 +2012,8 @@ export const useViewerStore = defineStore('viewer', () => {
   /* ---------------- 设置浮层 ---------------- */
 
   const settingsOpen = ref(false);
+  const dnSweep = ref(false);
+  const dnOutput = ref('');
   const singleSrUInt16 = ref(false);
   const singleSrModel = ref('');
   const autoSubmission = ref(isAutoSubmissionEnabled());
@@ -5247,7 +5249,23 @@ export const useViewerStore = defineStore('viewer', () => {
 
   function setCanvasSize(w: number, h: number) {
     stopViewAnim();
+    // The band picker can wrap the toolbar. Keep the same image point at
+    // each pane centre when this changes the available canvas height.
+    const keep = (pickingBand.value || bandTarget.value) && canvasSize.value.w && canvasSize.value.h
+      ? panes.value.slice() : undefined;
     canvasSize.value = { w, h };
+    if (keep && w && h) {
+      if (split.value) splitRatio.value = clampSplitRatio(splitRatio.value, w);
+      for (const pane of keep) {
+        const rect = rectForSide(pane.side);
+        const v = { ...pane.view, ox: pane.view.ox + (rect.w-pane.rect.w)/2,
+          oy: pane.view.oy + (rect.h-pane.rect.h)/2 };
+        if (compareMode.value === 'flicker') view.value = v;
+        else setSideView(pane.side, v);
+      }
+      renderTick.value++;
+      return;
+    }
     if (compareMode.value === 'flicker') {
       fit();
       renderTick.value++;
@@ -6280,7 +6298,7 @@ export const useViewerStore = defineStore('viewer', () => {
     if (!json) return;
     const blob = new Blob([JSON.stringify(json, null, 2)], { type: 'application/json' });
     downloadBlob(blob, rec.name.replace(/\.tiff?$/i, '') + '.mask.json');
-    showToast('已导出掩码 JSON（' + polys.length + ' 个区域）。运行：python -m backend.services.mask <json文件> 掩码.tif 掩膜中心点坐标.txt；或直接点工具栏「生成掩码」在浏览器直出');
+    showToast('已导出掩码 JSON（' + polys.length + ' 个区域）。运行：python -m backend.services.mask <json文件> 掩码.tif 掩膜中心点坐标.txt');
   }
 
   function adaptiveMaskIndices(rois: Poly[]): Set<number> {
@@ -6362,6 +6380,13 @@ export const useViewerStore = defineStore('viewer', () => {
     srBusy.value = true;
     if (autoSubmission.value) {
       try {
+        if (dnSweep.value) {
+          const { useExperiments } = await import('./srExperiments');
+          const experiments = useExperiments();
+          const job = await experiments.submitSweep(rec.lqPath, singleSrModel.value, dnOutput.value);
+          messages.showReceipt(job ? '已提交五档 DN 试验 #' + job.job + '，请在任务管理查看' : experiments.error || '正在提交', 'sr-draft');
+          return;
+        }
         // Capture this scene before awaiting; later selection changes cannot change this request.
         const body = formToSubmit({ ...defaultForm(), model: singleSrModel.value, normalize_uint16: singleSrUInt16.value, lq_path: rec.lqPath });
         if (rec.serverSourceVerified && rec.sceneId) body.scene_id = rec.sceneId;
@@ -7161,7 +7186,7 @@ export const useViewerStore = defineStore('viewer', () => {
     ctxRailOpen, ctxRailPrevOpen, setCtxRailOpen,
     activeSceneId, openSceneSibling,
     // 设置浮层（右上角）：对比模式后台预取开关 + 本地预览缓存
-    settingsOpen, setSettingsOpen, singleSrUInt16, singleSrModel, autoSubmission, setAutoSubmission,
+    settingsOpen, setSettingsOpen, dnSweep, dnOutput, singleSrUInt16, singleSrModel, autoSubmission, setAutoSubmission,
     cmpPrefetchOn, setCmpPrefetch, prefetchNote,
     previewCacheStats, clearPreviewCache, previewCacheRev,
     // 侧舱 ROI 选择 / 确定性统计

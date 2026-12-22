@@ -46,13 +46,18 @@
  
      # ---- input discovery + meta ----
      sr_previous_step = util.check_sr_previous_step(lq_path)
-@@ -159,10 +181,25 @@
+@@ -159,10 +181,30 @@
  
      assert img_abs_path is not None, "L1 PAN.tif file not found."
      img_name = osp.basename(img_abs_path)
 -    max_DN = (2 << (int(util.get_cfg_value(meta_abs_path, "DataBits")) - 1)) - 1
 +    import xml.etree.ElementTree as ET
-+    if ET.parse(sfsr_config_file).findtext("NormalizeUInt16") == "1":
++    cfg = ET.parse(sfsr_config_file)
++    if cfg.findtext("ExperimentMaxDN") is not None:
++        max_DN = int(cfg.findtext("ExperimentMaxDN"))
++        if not 1 <= max_DN <= 65535:
++            raise ValueError("Invalid ExperimentMaxDN")
++    elif cfg.findtext("NormalizeUInt16") == "1":
 +        max_DN = 65535
 +    else:
 +        max_DN = (2 << (int(util.get_cfg_value(meta_abs_path, "DataBits")) - 1)) - 1
@@ -73,7 +78,7 @@
          exit(0)
  
      # ---- logger ----
-@@ -290,24 +327,39 @@
+@@ -290,24 +332,39 @@
      # TRT engine is fixed-input -> forced batch=1.
      BATCH = 1
  
@@ -128,7 +133,7 @@
      checkpoint('warmup')
  
      # ---- mini-batch parallel worker ----
-@@ -474,7 +526,7 @@
+@@ -474,7 +531,7 @@
          return acc['sr'], acc['fill'], acc['pt']
  
      # ---- tile loop ----
@@ -137,7 +142,7 @@
      tile_rows = ((tl_obj["ori_ht"] + tl_obj["wrap_top"] + tl_obj["wrap_btm"]) // t_ht)
      tile_cols = ((tl_obj["ori_wd"] + tl_obj["wrap_lt"] + tl_obj["wrap_rt"]) // t_wd)
  
-@@ -511,9 +563,23 @@
+@@ -511,9 +568,23 @@
          tiles_skip_count = len(bicubic_tiles)
          t_precomp = time.perf_counter() - t_pre
  
@@ -163,7 +168,7 @@
  
              def _bicubic_worker(key, grid):
                  lq_tile = img_ori_wrap[grid[0]:grid[1], grid[2]:grid[3]]
-@@ -560,6 +626,7 @@
+@@ -560,6 +631,7 @@
  
      else:
          # full-image SR: all tiles through GPU worker
@@ -171,7 +176,7 @@
          all_tiles = []
          for key in tile_grid_dict.keys():
              row, col = map(int, key.split("_"))
-@@ -596,40 +663,44 @@
+@@ -596,40 +668,44 @@
          del img_ori_wrap, models
      checkpoint('release_inference')
  
@@ -249,7 +254,7 @@
  
      util.update_meta_gsd(osp.join(lq_path, osp.basename(lq_path) + "_meta.xml"))
      util.update_meta_integrationtime(osp.join(lq_path, osp.basename(lq_path) + "_meta.xml"))
-@@ -694,25 +765,26 @@
+@@ -694,25 +770,26 @@
  
      tl_info = {}
  

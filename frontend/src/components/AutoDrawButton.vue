@@ -140,7 +140,7 @@ function run() {
       data-press="auto-draw"
       :aria-disabled="drawing"
       :aria-busy="drawing"
-      :title="drawing ? diff.autoDrawPhase || '自动绘制进行中' : diff.autoDrawReason || (agentRepairSettings.water_only ? '将当前 PAN 的整景水域加入可编辑掩码' : '将符合条件的区域加入可编辑掩码')"
+      :title="drawing ? diff.autoDrawPhase || '自动绘制进行中' : diff.autoDrawReason || (agentRepairSettings.water_only ? '将当前 PAN 的整景水域加入可编辑掩码' : diff.kfDrawPair ? '将 ori 与 NOSR 的差异绘制到同景 PAN 本体' : '将符合条件的区域加入可编辑掩码')"
       @click="run"
     >
       <img

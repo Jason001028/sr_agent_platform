@@ -3,15 +3,16 @@ import { ref } from 'vue';
 import { experimentRequest, HttpError, loadSrConfig, queueUrl } from '../lib/api';
 import { useMessageCenterStore } from './messageCenter';
 
-type Mode = 'recursive' | 'iterative';
-export const armNames = { recursive: '递归超分', iterative: '迭代超分' };
+type Mode = 'sweep' | 'recursive' | 'iterative';
+export const armNames = { sweep: "归一化回填", recursive: '递归超分', iterative: '迭代超分' };
 export interface DN {
   width: number; height: number; minimum: number; maximum: number; mean: number; std: number;
 }
 interface Experiment {
+  report_for?: string; rounds?: number[]; region_source?: string; overview?: string; roi_count?: number; report?: string; levels?: number[];
   job: string; normalize_uint16?: boolean; model?: string; source: string; directory: string; counts: Partial<Record<Mode, number>>;
   finished: boolean; executor?: string; phase?: string; cancelled?: boolean; error?: string; baseline?: DN;
-  rows: { mode: Mode; gpu?: number; index: number; state: 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
+  rows: { level?: number; delta?: number; mode: Mode; gpu?: number; index: number; state: 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
           output: string; stats?: DN; error?: string }[];
 }
 
@@ -105,19 +106,32 @@ export const useExperiments = defineStore('srExperiments', () => {
   }
   function stop() { window.clearInterval(timer); }
 
+  async function replot(job: Experiment) {
+    const result = await send(job.source, { report_for: job.job });
+    if (!result) issues.value[job.job] = error.value;
+    else delete issues.value[job.job];
+  }
+  async function submitSweep(lq_path: string, model: string, output_dir: string) {
+    if (!output_dir.trim()) { error.value = '请填写已有的结果目录'; return; }
+    return send(lq_path, { dn_sweep: true, output_dir, ...(model ? { model } : {}) });
+  }
   async function submit(lq_path: string, recursive: number, iterative: number, model = "Espan3.pth", normalize_uint16 = false) {
+    return send(lq_path, { recursive, iterative, model, normalize_uint16 });
+  }
+  async function send(lq_path: string, options: object) {
     if (busy.value) return;
     busy.value = true;
     error.value = '';
     try {
-      const job = await experimentRequest<Experiment>('', { lq_path, recursive, iterative, model, normalize_uint16 });
+      const job = await experimentRequest<Experiment>('', { lq_path, ...options });
       accept(job);
       if (!job.finished) pending.add(job.job);
       persist();
+      return job;
     } catch (e) {
       error.value = String(e);
       warn('submit', lq_path || '未选择目录', error.value);
     } finally { busy.value = false; }
   }
-  return { jobs, stopping, issues, dismiss, cancel, busy, error, start, stop, submit, poll };
+  return { jobs, stopping, issues, dismiss, cancel, busy, error, start, stop, submit, submitSweep, replot, poll };
 });

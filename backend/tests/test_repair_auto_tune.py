@@ -7,6 +7,41 @@ import pytest
 from backend.services import fine_tune, repair_auto_tune as auto
 
 
+@pytest.mark.parametrize('scale,strength,expected', [
+    (7, 100, [2004,2092,65535,2204,2221,2205,2156]),
+    (15, 100, [2003,2106,65535,2248,2267,2248,2188]),
+    (7, -100, [1996,2062,65535,2166,2179,2165,2126]),
+    (15, -100, [1997,2048,65535,2122,2133,2122,2094]),
+])
+def test_scale_native_dn_with_mask_hole(scale, strength, expected):
+    pixels = np.tile((2000 + np.round(200*np.cos(np.arange(33)*np.pi/8))).astype('uint16'), (17, 1))
+    flags = np.full(pixels.shape, 7, np.uint8)
+    flags[8, 14] = 1
+    pixels[8, 14] = 65535
+    result = fine_tune.adjust(pixels, flags, dict(pivot=2000, upper=65535, nodata=None),
+                              dict(brightness=0, contrast=0, sharpness=strength, sharpScale=scale))
+    assert result[8, 12:19].tolist() == expected
+
+
+def test_multiscale_holdout_uses_actual_manual_band():
+    y, x = np.indices((98, 98))
+    raw = (1700 + 70*np.sin(x*.4) + 50*np.cos(y*.2)).astype(np.uint16)
+    reference = raw[1:-1, 1:-1].reshape(48, 2, 48, 2).mean(axis=(1, 3)) + 30
+    original, flags = window(raw, reference)
+    mask = flags == 7
+    groups = {}
+    for scale in (7, 15):
+        detail = fine_tune.block_advanced.scaled_detail(raw, mask, mask, scale)
+        groups[scale] = [original._replace(detail=detail)] * 2
+    meta = dict(pivot=1700, upper=4095, nodata=None, current_scale=15, scale_windows=groups)
+    current = (0, 30, 0)
+    result = auto.score_samples(([original]*8, meta, None, None, 0), current, lambda: None)
+    assert result['improved']
+    norm = max(8., np.subtract(*np.percentile(np.tile(original.reference, 6), [75, 25])) / 4)
+    assert result['quality']['holdout']['current_manual'] == auto.evaluate(groups[15], current, 1700, 4095, (), norm)
+    assert len(result['alternatives']) <= 5
+
+
 def window(pixels, reference, scale=2):
     flags = np.full(pixels.shape, fine_tune.MASK | fine_tune.VALID, dtype=np.uint8)
     flags[1:-1, 1:-1] |= fine_tune.SELECTED
@@ -57,7 +92,19 @@ def test_recommendation_improves_held_out_synthetic_windows(terrain, expected):
         reference[16:18, :4] += 1800  # isolated contradictory samples
         sample, _ = window(raw, reference)
         windows.append(sample)
-    result, improved, quality = auto.optimize(windows[2:], windows[:2], (5, 0, 0), 1800, 4095)
+    alternatives = []
+    result, improved, quality = auto.optimize(windows[2:], windows[:2], (5, 0, 0), 1800, 4095,
+                                             alternatives=alternatives)
+    if terrain == 'water':
+        assert alternatives
+    for option in alternatives:
+        params = tuple(option[key] for key in auto.KEYS)
+        assert params not in (result, (5, 0, 0), auto.NEUTRAL)
+        reference = np.concatenate([w.reference for w in windows[2:]])
+        scale = max(8., np.subtract(*np.percentile(reference, [75, 25])) / 4)
+        trial = auto.evaluate(windows[:2], params, 1800, 4095, (), scale)
+        assert trial['score'] <= quality['holdout']['recommended']['score'] * 1.05
+        assert trial['score'] < quality['holdout']['current_manual']['score'] * .98
     assert improved
     assert abs(result[0] - expected[0]) <= 2
     assert abs(result[2] - expected[2]) <= 1
@@ -113,12 +160,16 @@ def test_sample_limit_is_applied_before_nosr_reads():
     pixels = np.full((1472, 1472), 1000, dtype=np.uint16)
     flags = np.full_like(pixels, fine_tune.VALID, dtype=np.uint8)
     flags[96:-96, 96:-96] |= fine_tune.MASK | fine_tune.SELECTED
-    windows = auto.read_windows(pixels, flags, {'box': (0, 0, 1472, 1472)},
+    groups = {7: [], 15: []}
+    windows = auto.read_windows(pixels, flags, {'box': (0, 0, 1472, 1472), 'scale_windows': groups},
                                 SimpleNamespace(GetRasterBand=lambda _: nosr),
                                 auto.ReferenceGrid((2., 2.), (0., 0.), (736, 736)),
                                 SimpleNamespace(GMF_ALL_VALID=1))
     assert 2 <= len(windows) == len(nosr.reads) <= 24
     assert mask.reads == nosr.reads
+    for group in groups.values():
+        assert len(group) == len(windows[::4])
+        assert all(np.all(w.detail == 0) for w in group)
     assert max(max(width, height) for _, _, width, height in nosr.reads) <= 48
 
 

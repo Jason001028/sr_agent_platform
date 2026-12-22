@@ -4,7 +4,7 @@ import '../styles/task-feedback.css';
 import AppIcon from './AppIcon.vue';
 import type { QueueSubmitResult } from '../lib/api';
 import { receiptKind, submissionUnknown } from '../lib/submissionFeedback';
-const props = defineProps<{ submit: () => Promise<QueueSubmitResult | undefined>; disabled?: boolean; title?: string; compact?: boolean; navigateOnly?: boolean }>();
+const props = defineProps<{ submit: () => Promise<QueueSubmitResult | undefined>; disabled?: boolean; title?: string; compact?: boolean; navigateOnly?: boolean; idleLabel?: string }>();
 const emit = defineEmits<{ accepted: [id: number, fresh: boolean]; query: [] }>();
 const state = ref('idle');
 const message = ref('');
@@ -92,7 +92,7 @@ window.addEventListener('scroll', positionCard, true);
             <AppIcon v-else name="square-chart-gantt" :size="15" tint />
           </span>
           <span v-if="!compact || state !== 'submitting'">{{ state === 'submitting' ? '正在提交…' : state === 'accepted'
-            ? (existing ? '已关联任务' : compact ? '已提交' : '已加入队列') : state === 'unknown' ? '结果待确认' : '提交 SR' }}</span>
+            ? (existing ? '已关联任务' : compact ? '已提交' : '已加入队列') : state === 'unknown' ? '结果待确认' : (idleLabel || '提交 SR') }}</span>
         </span>
       </button>
     </span>

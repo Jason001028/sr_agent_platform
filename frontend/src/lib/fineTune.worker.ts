@@ -10,7 +10,7 @@ let currentClipped: number | undefined;
 let currentPatch: Uint16Array | undefined;
 self.onmessage = (event: MessageEvent<
   { type: 'open'; neighbors?:FineTuneBlock[]; originalOnly?: boolean; meta: FineTuneMeta; pixels: Uint16Array; flags: Uint8Array }
-  | { type: 'render'; sequence: number; clipped?: number; params: FineTuneParams; patch?: Uint16Array; reuse?: boolean; fade?: boolean }
+  | { type: 'render' | 'rank'; sequence: number; clipped?: number; params: FineTuneParams; patch?: Uint16Array; reuse?: boolean; fade?: boolean }
 >) => {
   const message = event.data;
   if (message.type === 'open') {
@@ -28,6 +28,14 @@ self.onmessage = (event: MessageEvent<
     const before = prepared.before.slice();
     self.postMessage({ type: 'open', before, contour: prepared.contour,
       boundaryBefore: prepared.boundaryBefore }, { transfer: [before.buffer] });
+  } else if (message.type === 'rank') {
+    // Do not replace the active preview or its cached compensated patch.
+    const native = raw.slice();
+    const result = prepared.render(message.params, message.patch, false, native);
+    const clipped = Math.max(result.clipped, message.clipped ?? 0);
+    const rating = !result.invalid && !clipped && result.changed
+      ? evaluate?.(native, message.params, clipped).rating : undefined;
+    self.postMessage({ type: 'rank', sequence: message.sequence, rating });
   } else {
     if (!message.reuse) {
       currentPatch = message.patch;

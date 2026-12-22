@@ -3,7 +3,7 @@
  * Toolbar.vue — 顶部工具栏（tif-viewer.html #toolbar 直译）
  * ------------------------------------------------------------------
  * 选影像（multiple，tif/tiff/jpg/jpeg）/ 拉伸下拉 / 像素定位 X/Y + 按钮 /
- * 预览下采样档位拖动条 / 绘制掩码 toggle / 生成掩码 / 提交 SR。
+ * 预览下采样档位拖动条 / 绘制掩码 toggle / 保存掩码到盘阵 / 提交 SR。
  * 最小原型删去了 HTML 的「输出目录」三态按钮与「自动JPG」勾选（前端不再导出 JPG）。
  */
 import { computed, ref, nextTick, onBeforeUnmount, onMounted } from 'vue';
@@ -367,9 +367,6 @@ function onPick(e: Event) {
           绘制掩码
         </button>
       </div>
-      <button type="button" class="btn" :disabled="store.busy" @click="store.genMask()">
-        生成掩码
-      </button>
       <span class="tb-diff-actions">
         <DiffLocateButton ref="diffLocate" />
         <AutoDrawButton @show-candidates="diffLocate?.showCandidates($event)" />
@@ -392,8 +389,8 @@ function onPick(e: Event) {
       <div class="tb-end-actions">
         <!-- 提交 SR：工具栏里**唯一**的实心主按钮，且只在真正可提交时才呈现这个权重
              （`srReady` 是业务判据，不是 class 判出来的）；不可提交时落到禁用样式。 -->
-        <SRSubmitFeedback compact :submit="store.submitSr" :navigate-only="!store.autoSubmission"
-          :disabled="store.srBusy || !srReady" :title="intermediate ? roTitle : store.autoSubmission ? ('使用' + (store.singleSrModel || '默认参数') + (store.singleSrUInt16 ? ' · 方案 C（65535）' : '') + ' 提交 SR，任务回执将在此显示') : '带入当前场景，在任务管理选择修复或 GF 全局超分本地测试'"
+        <SRSubmitFeedback compact :idle-label="store.autoSubmission && store.dnSweep ? 'DN 试验' : undefined" :submit="store.submitSr" :navigate-only="!store.autoSubmission || store.dnSweep"
+          :disabled="store.srBusy || !srReady" :title="intermediate ? roTitle : store.autoSubmission && store.dnSweep ? '提交五档 DN 试验，原图不变' : store.autoSubmission ? ('使用' + (store.singleSrModel || '默认参数') + (store.singleSrUInt16 ? ' · 方案 C（65535）' : '') + ' 提交 SR，任务回执将在此显示') : '带入当前场景，在任务管理选择修复或 GF 全局超分本地测试'"
           @accepted="submissionAccepted" @query="queue.list()" />
 
         <!-- 设置（右上角浮层）：对比模式后台预取开关 + 本地预览缓存的行与清空。

@@ -132,8 +132,18 @@ def batch(suites, split, cfg, out, *, smoke=False, source=None):
             cfg.llm_timeout,
             smoke,
             catalog.manifest(),
-            {p.name: p.read_text(encoding="utf8") for p in ROOT.glob("*.py")},
-            (ROOT.parent / "backend/agent/loop.py").read_text(encoding="utf8"),
+            {
+                name: (ROOT / name).read_text(encoding="utf8")
+                for name in (
+                    "rollout.py",
+                    "tasks.py",
+                    "fixtures.py",
+                    "replay.py",
+                    "verifier.py",
+                    "evaluate.py",
+                )
+            },
+            Path(run_loop.__code__.co_filename).read_text(encoding="utf8"),
         ]
     )
     manifest = out / "manifest.json"
@@ -154,6 +164,7 @@ def batch(suites, split, cfg, out, *, smoke=False, source=None):
             encode(
                 dict(
                     fingerprint=fingerprint,
+                    suites_hash=digest(suites),
                     split=split,
                     smoke=smoke,
                     model=cfg.llm_model,

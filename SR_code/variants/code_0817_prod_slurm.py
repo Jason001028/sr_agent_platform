@@ -182,7 +182,12 @@ def main():
     assert img_abs_path is not None, "L1 PAN.tif file not found."
     img_name = osp.basename(img_abs_path)
     import xml.etree.ElementTree as ET
-    if ET.parse(sfsr_config_file).findtext("NormalizeUInt16") == "1":
+    cfg = ET.parse(sfsr_config_file)
+    if cfg.findtext("ExperimentMaxDN") is not None:
+        max_DN = int(cfg.findtext("ExperimentMaxDN"))
+        if not 1 <= max_DN <= 65535:
+            raise ValueError("Invalid ExperimentMaxDN")
+    elif cfg.findtext("NormalizeUInt16") == "1":
         max_DN = 65535
     else:
         max_DN = (2 << (int(util.get_cfg_value(meta_abs_path, "DataBits")) - 1)) - 1

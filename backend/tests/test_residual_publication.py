@@ -13,6 +13,62 @@ from backend.services.preview_jpg import source_revision
 from backend.tests.test_fine_tune import pan_scene
 
 
+def test_brush_publishes_only_the_last_preview(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from backend.api import fine_tune as api
+    pan = tmp_path / 'pan.tif'
+    binding = SimpleNamespace(body=pan, polygon_only=True)
+    pixels = np.full((256, 320), 1200, np.uint16)
+    pixels[130, 180] = 1550
+    flags = np.full(pixels.shape, 7, np.uint8)
+    meta = dict(rectangle=True, box=[0,0,320,256], region=[0,0,320,256], upper=4095, nodata=0)
+    writes = []
+    def transact(*args, **kwargs):
+        writes.append(kwargs['prepared'][0][0][1])
+        return dict(revision='new', undo_available=True)
+    monkeypatch.setattr(api, 'source_revision', lambda _: 'old')
+    monkeypatch.setattr(api, 'scene_id_abs', lambda _: 'scene')
+    monkeypatch.setattr(tune, 'published_body', lambda _: pan)
+    monkeypatch.setattr(tune, 'read_state', lambda _: {'pending':False})
+    monkeypatch.setattr(tune, 'describe', lambda *_: {})
+    monkeypatch.setattr(tune, 'bind_compression_block', lambda *_: binding)
+    monkeypatch.setattr(tune, 'assert_binding', lambda _: None)
+    monkeypatch.setattr(tune, 'frozen_window', lambda *_: (pixels, flags, meta))
+    monkeypatch.setattr(tune, 'transact', transact)
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.heavy_work = HeavyWork()
+        app.state.store = None
+        try:
+            yield
+        finally:
+            await app.state.heavy_work.close()
+    app = FastAPI(lifespan=lifespan)
+    app.include_router(fine_tune_router(lambda _: pan))
+    with TestClient(app) as client:
+        def post(action, **data):
+            return client.post('/api/fine-tune/'+action, json=data)
+        def binary(action, **data):
+            response = post(action, **data)
+            assert response.status_code == 200, response.content[:180]
+            end = 4+int.from_bytes(response.content[:4], 'little')
+            return json.loads(response.content[4:end]), response.content[end:]
+        opened, _ = binary('open', scene_id='pan', revision='old', compression_block=True,
+                           center=[0,0], polygon=[[0,0],[319,0],[319,255],[0,255]])
+        assert opened['residualBrush']
+        params = dict(token=opened['token'], brightness=0, contrast=0, sharpness=0)
+        options = dict(params, texture=True, include_detected=False, sensitivity=50, width=8,
+                       direction='auto', stamps=[[180,130,5]])
+        first, _ = binary('residual', strength=50, **options)
+        last, data = binary('residual', strength=100, **options)
+        assert last['changed'] == 1
+        assert post('apply', candidate=first['candidate'], **params).status_code == 409
+        assert not writes
+        assert post('apply', candidate=last['candidate'], **params).status_code == 200
+        assert len(writes) == 1 and writes[0][130,180] == 1200
+        assert np.array_equal(writes[0].ravel(), np.frombuffer(data,'<u2',pixels.size,pixels.nbytes))
+
+
 @pytest.mark.parametrize('joint', [False, True, 'edge'], ids=['T17', 'T18', 'T18-edge'])
 def test_residual_transaction(pan_scene, joint, monkeypatch):
     pan, _, before, _, _, store = pan_scene

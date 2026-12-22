@@ -27,6 +27,8 @@ import { armNames, useExperiments, type DN } from '../stores/srExperiments';
 
 const viewer = useViewerStore();
 const experiments = useExperiments();
+const sweep = ref(false);
+const outputDir = ref('');
 const testing = ref(false);
 const experimentModel = ref('Espan3.pth');
 const experimentUInt16 = ref(false);
@@ -178,6 +180,7 @@ const lqCandidates = computed(() => {
 
 function syncFormFromDraft(d: QueueDraft): void {
   testing.value = false;
+  sweep.value = false;
   const fromTask = d.from === 'task';
   Object.assign(f, {
     model: fromTask ? '' : viewer.singleSrModel || '',
@@ -269,9 +272,13 @@ onUnmounted(() => {
     <!-- 提交表单（目录由场景带入或从历史目录选；确认才提交） -->
     <section v-if="showForm" class="qp-form">
       <label v-if="!viewer.autoSubmission" class="qp-cell check">
-        <input v-model="testing" type="checkbox" />本地测试 · GF 全局超分对照实验
+        <input v-model="testing" type="checkbox" />本地测试 · 全局超分或 DN 回填试验
       </label>
-      <p v-if="localTest" class="qp-draft-tip">
+      <label v-if="localTest" class="qp-cell check">
+        <input type="checkbox" v-model="sweep" />五档 DN 回填试验（保留原图）
+      </label>
+      <p v-if="localTest && sweep" class="qp-draft-tip">使用相同的当前 PAN、NOSR 和场景掩码，关闭补偿，按 DataBits 上下各两级独立测试。GF07（12 位）为 1023、2047、4095、8191、16383，KF02（14 位）为 4095、8191、16383、32767、65535。保存 5 张全景 TIF、地块总览及逐地块 DN 剖面图。按八邻域分区，忽略不足 16 个掩码像素的区域。</p>
+      <p v-else-if="localTest" class="qp-draft-tip">
         <template v-if="recursive === 0">仅运行迭代组（GPU 2），跳过 GPU 1。</template>
         <template v-else>递归组使用 GPU 1，与迭代组（GPU 2）并行。递归每轮宽高翻倍，像素量最高为原图的 {{ 4 ** recursive }} 倍。</template>
         从当前 PAN 开始，不使用掩码，不覆盖原图。迭代每轮超分后用双三次插值还原尺寸。
@@ -301,6 +308,10 @@ onUnmounted(() => {
               <option v-for="weight in SR_WEIGHTS" :key="weight">{{ weight }}</option>
             </select>
           </label>
+          <label v-if="sweep" class="qp-cell wide">已有结果目录（服务器）
+            <input v-model.trim="outputDir" placeholder="/DiskArray/…" />
+          </label>
+          <template v-else>
           <label class="qp-cell check wide">
             <input type="checkbox" v-model="experimentUInt16" data-e2e="experiment-uint16" />
             方案 C · 按 16 位归一化（65535），关闭时按 DataBits
@@ -311,6 +322,7 @@ onUnmounted(() => {
           <label class="qp-cell">迭代超分轮数 · DN（1–20）
             <input v-model.number="iterative" type="number" min="1" max="20" />
           </label>
+          </template>
         </template>
         <template v-else>
         <label class="qp-cell wide">
@@ -353,7 +365,8 @@ onUnmounted(() => {
       </div>
       <div class="qp-submit-row">
         <template v-if="localTest">
-          <button class="btn" :disabled="experiments.busy" @click="experiments.submit(f.lq_path, recursive, iterative, experimentModel, experimentUInt16)">{{ recursive === 0 ? "提交迭代测试" : "提交两组本地测试" }}</button>
+          <button v-if="sweep" class="btn" :disabled="experiments.busy || !outputDir || !f.lq_path" @click="experiments.submitSweep(f.lq_path, experimentModel, outputDir)">提交五档 DN 试验</button>
+          <button v-else class="btn" :disabled="experiments.busy" @click="experiments.submit(f.lq_path, recursive, iterative, experimentModel, experimentUInt16)">{{ recursive === 0 ? "提交迭代测试" : "提交两组本地测试" }}</button>
           <span v-if="experiments.error" class="qp-err" role="alert">{{ experiments.error }}</span>
         </template>
         <SRSubmitFeedback v-else :submit="openSubmit" @accepted="onAccepted" @query="queue.list()" />
@@ -367,21 +380,34 @@ onUnmounted(() => {
         <b>本地测试 #{{ job.job }} · {{ job.cancelled ? '已停止' : job.finished
           ? (job.error || job.rows.some(r => r.error) ? '异常结束' : '已完成')
           : job.executor === 'PENDING' ? '排队中' : job.phase || (job.rows.length ? '执行中' : '等待首轮') }}</b>
+        <button v-if="job.finished && job.rows.some(r => r.mode === 'iterative' && r.state === 'COMPLETED')"
+          type="button" class="btn ghost mini" :disabled="experiments.busy || experiments.jobs.some(j => j.report_for === job.job && !j.finished)"
+          title="读取原图快照和已完成轮次，使用当前场景掩码，无掩码时取中心区域，不重新推理"
+          @click="experiments.replot(job)">补绘迭代对照图</button>
         <button v-if="job.finished" type="button" class="btn ghost mini" @click="experiments.dismiss(job.job)">关闭</button>
         <button v-else type="button" class="btn ghost mini" :disabled="experiments.stopping.has(job.job)"
           @click="experiments.cancel(job.job)">{{ experiments.stopping.has(job.job) ? '正在停止…' : '停止试验' }}</button>
       </div>
       <p v-if="experiments.issues[job.job]" class="qp-err">{{ experiments.issues[job.job] }}</p>
+      <p v-if="job.report_for">迭代补图 · 来源 #{{ job.report_for }} · 第 {{ job.rounds?.join('、') }} 轮 {{ job.region_source }}</p>
+      <p v-if="job.levels">归一化分母 {{ job.levels.join('、') }}</p>
       <p v-if="job.normalize_uint16">方案 C · 16 位归一化（65535）</p>
       <p v-if="job.model">预训练权重 {{ job.model }}</p>
       <p>原图 {{ job.source }} <span v-if="job.baseline">{{ dnText(job.baseline) }}</span></p>
       <p>结果目录 {{ job.directory }}</p>
+      <template v-if="job.overview">
+        <p>地块总览（{{ job.roi_count }} 处） {{ job.overview }}</p>
+        <p>逐地块剖面图 {{ job.directory }}/profiles/</p>
+        <p>地块 DN 统计 {{ job.directory }}/summary.json</p>
+      </template>
+      <p v-else-if="job.report">剖面图 {{ job.report }}</p>
       <p v-if="job.error" class="qp-err">{{ job.error }}</p>
       <div v-for="row in job.rows" :key="row.mode + row.index" class="round">
         <b>{{ armNames[row.mode] }}{{ row.gpu != null ? " · GPU " + row.gpu : "" }} {{ row.index }}/{{ job.counts[row.mode] }} · {{ roundState[row.state] }}</b>
+        <span v-if="row.level">分母 {{ row.level }} {{ row.delta != null ? ' · 剖面均值变化 ' + row.delta.toFixed(3) + ' DN' : '' }}</span>
         <span v-if="row.stats">{{ dnText(row.stats) }} · 均值变化 {{ (row.stats.mean - job.baseline!.mean).toFixed(3) }} DN</span>
         <span v-if="row.error" class="qp-err">{{ row.error }}</span>
-        <code v-if="row.stats">{{ row.output }}</code>
+        <code v-if="row.stats || row.state === 'COMPLETED'">{{ row.output }}</code>
       </div>
     </section>
     <!-- 任务表 -->
@@ -482,7 +508,7 @@ onUnmounted(() => {
 .btn.mini { height: 24px; padding: 0 10px; font-size: 12px; }
 
 /* 提交表单：白色卡片 */
-.experiment-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.experiment-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .experiment { font-size: 13px; overflow-wrap: anywhere; }
 .round { display: flex; flex-wrap: wrap; gap: 6px 16px; padding: 9px 0; border-top: 1px solid var(--ink-faint); }
 .round code { width: 100%; color: var(--ink-sub); }

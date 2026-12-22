@@ -57,7 +57,7 @@ function cardFor(row: SceneRow, family: ImportFamily, dir: string, kind: SceneOp
     suffix = undefined;
   }
   if (type === 'ori' || type === 'cloud') {
-    kind ??= 'product';
+    kind = 'product';
     suffix = type;
   }
   const lqPath = kind === 'input' && resolved?.sr_capable ? dir : null;

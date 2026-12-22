@@ -71,7 +71,7 @@ def sample_grid(path, width, height, shape, config):
     return np.where(valid, result, 0).astype(np.float32), valid
 
 
-def validate_pair(target, reference):
+def validate_pair(target, reference, *, target_role="pan"):
     from backend.services import batch_detector as reader
     width, height = contracts.image_size(target)
     rw, rh = contracts.image_size(reference)
@@ -81,7 +81,7 @@ def validate_pair(target, reference):
     if pan.parent.resolve() != nosr.parent.resolve():
         raise contracts.DetectionError("PAN/NOSR 不属于同一生产场景")
     _check_grid_aspect(width, height, rw, rh)
-    identities = [image_identity(p, pan.parent.as_posix(), role) for p, role in ((pan,"pan"),(nosr,"nosr"))]
+    identities = [image_identity(p, pan.parent.as_posix(), role) for p, role in ((pan,target_role),(nosr,"nosr"))]
     for frozen, actual in zip((target, reference), identities):
         old = frozen.get("tourIdentity") or {}
         if old and (old.get("role") != actual["role"] or old.get("sequence") != actual["sequence"]):

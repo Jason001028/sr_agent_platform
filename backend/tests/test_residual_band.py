@@ -1,8 +1,44 @@
 import numpy as np
 import pytest
-from backend.services.residual_band import detect, blend
+from backend.services.residual_band import detect, blend, texture_fill
 
 BOX = (16, 16, 224, 128)
+
+
+def test_brush_respects_roi_holes_zero_strength_and_overlapping_stamps():
+    src = np.full((80, 128), 1200, dtype=np.uint16)
+    src[37:43] = 1450
+    src[40, 50] = 0
+    stamps = [(x, 40, 8) for x in range(10, 121, 3)]
+    def preview(points):
+        return texture_fill(src, src != 0, (16, 16, 96, 48), None, points, False, 4095)
+    candidate = preview(stamps)
+    out, stats = blend(src, candidate, 100, 0)
+    assert stats['changed'] and out[40, 50] == 0
+    assert np.array_equal(out[:, :16], src[:, :16])
+    assert np.array_equal(out[:, 112:], src[:, 112:])
+    assert np.array_equal(blend(src, candidate, 0, 0)[0], src)
+    assert np.array_equal(blend(src, preview(stamps*2), 100, 0)[0], out)
+    assert np.abs(out[37:43, 32:48].astype(float)-1200).mean() < 3
+    assert not blend(src, preview([]), 100, 0)[1]['changed']
+
+
+def test_fusion_reduces_coarse_line_contrast_without_touching_distant_pixels():
+    clean, src, mask = scene(8, 3, -120)
+    valid = src > 0
+    detection = detect(src, valid, BOX, sensitivity=90)
+    out, stats = blend(src, texture_fill(src, valid, BOX, detection, [], True, 4095), 100, 0)
+    assert stats['count'] and np.array_equal(out[:60], src[:60])
+    def coarse_error(a):
+        return abs((a.astype(float)-clean).reshape(20,8,32,8).mean(axis=(1,3))).max()
+    assert coarse_error(out) < .25 * coarse_error(src)
+
+
+def test_brush_rejects_missing_reference_and_invalid_radius():
+    src = np.ones((10, 10), dtype=np.uint16)
+    for radius in (0, 49, 20):
+        with pytest.raises(ValueError):
+            texture_fill(src, src > 0, (0, 0, 10, 10), None, [(5,5,radius)], False, 4095)
 
 
 def scene(case, width=2, delta=-120):

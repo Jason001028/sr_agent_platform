@@ -206,6 +206,18 @@ def test_square_and_no_new_nodata():
     assert not bt.suggest((p,f,m),bt.ZERO,True)['improved']
 
 
+def test_multiscale_candidates_are_simulated_and_validated():
+    from scripts.texture_cases import fixture
+    sample, _ = fixture(.8, -.35, 120)
+    sample[2]['searchScales'] = True
+    result = bt.suggest(sample, bt.ZERO, True)
+    trials = result['quality']['candidates']
+    assert {t['params'].get('sharpScale', 3) for t in trials} == {3, 7, 15}
+    for p in result['alternatives']:
+        row = next(t for t in trials if t['params'] == p)
+        assert not (row['clipped'] or row['outside'] or row['nodata'])
+
+
 @pytest.mark.parametrize("gain,detail", [(g,s) for g in (.8,1.2) for s in (-.35,.35)])
 @pytest.mark.parametrize("delta", [0,120,240,-120])
 def test_joint_texture_and_batch(gain, detail, delta):

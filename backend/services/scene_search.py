@@ -119,6 +119,14 @@ def is_gf07_scene(dir_path) -> bool:
     return bool(_GF07_SCENE_RE.match(Path(dir_path).name))
 
 
+def kf_ori_candidates(directory, body):
+    directory = Path(directory)
+    if not re.match(r"^(?:JL\d+)?KF\d", directory.name, re.I):
+        return []
+    stems = dict.fromkeys((body.stem + "_ori", directory.name + "_ori", "PAN_ori", "ori"))
+    return [directory / (stem + ext) for stem in stems for ext in (".tif", ".tiff")]
+
+
 def gf07_pan_body(dir_path) -> Optional[Path]:
     d = Path(dir_path)
     pan = d / "PAN.tif"

@@ -90,7 +90,17 @@ export function evaluator(raw: Uint16Array, flags: Uint8Array, meta: FineTuneMet
       const inside = Array.from({ length: size }, () => [] as number[]),
         outside = inside.map(() => [] as number[]);
       columns: for (let k = s; k < end; k++) {
-        const i = start + k * step;
+        // An SR selection can be inset from the ROI. Follow each scanline
+        // to its first editable pixel, keeping both strips inside the crop.
+        let i = start + k * step;
+        if (!meta.rectangle) {
+          let offset = 0;
+          while (offset < depth && !(flags[i] & 4)) {
+            offset++;
+            i += inward;
+          }
+          if (depth - offset < size) continue;
+        }
         for (let r = 0; r < size; r++) {
           const j = i - (r + 1) * inward;
           if (!(flags[i + r * inward] & 4) || flags[j] !== 1 || excluded[j] || raw[j] >= meta.upper || !raw[j])

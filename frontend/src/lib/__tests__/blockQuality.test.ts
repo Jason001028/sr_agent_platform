@@ -40,6 +40,16 @@ function sample(w = 48, h = 24, offset = 120, padding = 12) {
   return { W, raw, flags, meta, params, run };
 }
 describe('PAN consistency v1', () => {
+  it('samples the selected SR boundary inside a larger ROI and ignores empty scanlines', () => {
+    const { meta, run } = sample(48, 48, 120, 32);
+    meta.region = [128, 228, 56, 56];
+    const q = run();
+    // The last 8-column segment has only 4 valid columns, below the 65% threshold.
+    expect(q.coverage).toBeCloseTo(100 * 44 / 56);
+    expect(q.metrics[0].before).toBe(120);
+    expect(q.metrics[0].after).toBe(0);
+    expect(profile(q).some(p => p.before === 1120 && p.after === 1000)).toBe(true);
+  });
   it.each([120, -120, 240])('measures signed steps and exact correction %i', (d) => {
     const { run, meta } = sample(8, 8, d);
     const q = run();

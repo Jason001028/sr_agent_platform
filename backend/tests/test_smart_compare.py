@@ -28,6 +28,23 @@ def pair(tmp_path):
     return paths, body, lambda sid: paths[int(sid)]
 
 
+def test_kf_ori_and_nosr_analysis(pair, tmp_path):
+    paths, body, resolve = pair
+    scene = tmp_path / "JL1KF02B01_PMS01_001_L1_PAN"
+    scene.mkdir()
+    for i, tail in enumerate(("_ori", "_NOSR")):
+        paths[i] = paths[i].rename(scene / (scene.name + tail + ".tif"))
+        spec = body["image_a" if not i else "image_b"]
+        spec.update(name=paths[i].name, sourceRevision=preview_jpg.source_revision(paths[i]))
+    assert smart_compare.prepare_pair(body, resolve)[2][0]["tourIdentity"]["role"] == "ori"
+    assert smart_compare.analyze_grid(body, resolve)["sourceIdentity"]["referenceSide"] == "B"
+    body["image_a"], body["image_b"] = body["image_b"], body["image_a"]
+    assert smart_compare.prepare_pair(body, resolve)[3] == "A"
+    paths[0] = paths[0].rename(scene / (scene.name + "_old.tif"))
+    with pytest.raises(image_diff.DiffError):
+        smart_compare.prepare_pair(body, resolve)
+
+
 def test_source_grid_compare_and_identity(pair):
     paths, body, resolve = pair
     with patch.object(smart_compare.batch_difference, 'sample_grid', wraps=smart_compare.batch_difference.sample_grid) as sample:

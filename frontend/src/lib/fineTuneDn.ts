@@ -96,6 +96,49 @@ export function previewFade(pixels: Uint16Array, flags: Uint8Array, meta: FineTu
 }
 
 // Native mask membership also defines the halo used by the Python adapter.
+// Match block_advanced.scaled_detail. Keep only a sliding band of horizontal
+// sums and weights. Delaying normalization avoids bias around holes and edges.
+const kernels = {
+  7: [1, 6, 15, 20, 15, 6, 1],
+  15: [1, 4, 10, 22, 43, 70, 92, 102, 92, 70, 43, 22, 10, 4, 1],
+};
+function scaledDetail(pixels: Uint16Array, flags: Uint8Array, width: number, scale: 7 | 15) {
+  const weights = kernels[scale], radius = scale >> 1, height = pixels.length / width;
+  const sums = new Float64Array(width * scale), counts = new Uint16Array(sums.length);
+  const result = new Float64Array(pixels.length);
+  for (let row = 0; row < height + radius; row++) {
+    if (row < height) {
+      const slot = (row % scale) * width;
+      for (let x = 0; x < width; x++) {
+        let sum = 0, count = 0;
+        for (let u = Math.max(0, x-radius); u <= Math.min(width-1, x+radius); u++) {
+          const i = row * width + u;
+          if ((flags[i] & (VALID | MASK)) !== (VALID | MASK)) continue;
+          const weight = weights[u-x+radius];
+          sum += pixels[i] * weight;
+          count += weight;
+        }
+        sums[slot+x] = sum;
+        counts[slot+x] = count;
+      }
+    }
+    const y = row - radius;
+    if (y < 0) continue;
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x;
+      if (!(flags[i] & SELECTED)) continue;
+      let sum = 0, count = 0;
+      for (let v = Math.max(0, y-radius); v <= Math.min(height-1, row); v++) {
+        const j = (v % scale) * width + x, weight = weights[v-y+radius];
+        sum += sums[j] * weight;
+        count += counts[j] * weight;
+      }
+      if (count) result[i] = pixels[i] - sum / count;
+    }
+  }
+  return result;
+}
+
 export function prepareFineTune(pixels: Uint16Array, flags: Uint8Array, meta: FineTuneMeta) {
   const [, , width, height] = meta.box;
   const before = grayPixels(pixels, flags, meta.black, meta.white);
@@ -131,7 +174,14 @@ export function prepareFineTune(pixels: Uint16Array, flags: Uint8Array, meta: Fi
   }
   const contour = maskOutline(flags, width, height);
   const boundaryBefore = count ? sum / count : null;
+  let cached: { scale: number; detail: Float64Array } | undefined;
   function render(params: FineTuneParams, patch?: Uint16Array, fade = false, native?: Uint16Array) {
+    const scale = params.sharpness ? params.sharpScale ?? 3 : 3;
+    let band: Float64Array = detail;
+    if (scale !== 3) {
+      if (cached?.scale !== scale) cached = { scale, detail: scaledDetail(pixels, flags, width, scale) };
+      band = cached.detail;
+    }
     const after = before.slice();
     let clipped = 0;
     let boundary = 0, invalid = false, changed = 0;
@@ -141,7 +191,7 @@ export function prepareFineTune(pixels: Uint16Array, flags: Uint8Array, meta: Fi
       let dn: number;
       let rounded = 0;
       if (!patch || native) {
-        let value = pixels[i] + detail[i] * (params.sharpness / 100);
+        let value = pixels[i] + band[i] * (params.sharpness / 100);
         if (params.contrast) value = meta.pivot + (value - meta.pivot) * (1 + params.contrast / 100);
         rounded = roundDn(value + params.brightness);
       }

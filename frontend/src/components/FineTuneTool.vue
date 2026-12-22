@@ -9,6 +9,7 @@ import { restoreNote, type StagedBlock, type RestoreRegion } from '../lib/fineTu
 import ResidualBand from './ResidualBand.vue';
 import LiveScore from './LiveScore.vue';
 import { compactScore, scoreSummary as summarizeScores } from '../lib/liveScore';
+import { completeScore, eligibleScore, shortlist } from '../lib/tuneRanking';
 import QualityExport from './QualityExport.vue';
 import type { Report } from '../lib/qualityReport';
 import QualityCharts from './QualityCharts.vue';
@@ -81,6 +82,8 @@ watch(quality,()=>{
 });
 const metric=ref(0), warningsOnly=ref(false);
 const recommendation=shallowRef<FineTuneParams>();
+const ranked = ref(false);
+const priorParams = shallowRef<FineTuneParams>();
 const evaluated=computed(()=>rows.value.flatMap(r=>r.quality&&!r.pending?[r.quality]:[]));
 const scoreSummary=computed(()=>summarizeScores(evaluated.value.map(q=>q.rating)));
 const unionCount=computed(()=>unionChanged(evaluated.value));
@@ -246,6 +249,8 @@ watch([
 const scopedToRoi = ref(false);
 let sourceId = 0;
 const smoothing = ref(false);
+const comparison = ref<InstanceType<typeof FineTuneComparison>>();
+const smoothView = shallowRef<ReturnType<InstanceType<typeof FineTuneComparison>['snapshotView']>>();
 const restoring = ref(false);
 const regions = shallowRef<RestoreRegion[]>([]);
 
@@ -325,6 +330,7 @@ function commitExtra(f: Extra, e: Event) {
 }
 function resetAdvanced() { Object.assign(params, { gamma: 1, midTexture: 0, denoise: 0 }); }
 function reset() {
+  delete params.sharpScale;
   Object.assign(params, { brightness: 0, sharpness: 0, contrast: 0 });
   if (props.compressionBlock) resetAdvanced();
 }
@@ -347,10 +353,12 @@ function close() {
   overviewScroll=0;
   warningsOnly.value=drawing.value=border.value=false;
   showLine.value=true;
-  border.value=!!props.compressionBlock;
+  border.value=true;
   stretch.value=undefined;
   analysis.value=false;
   recommendation.value=undefined;
+  priorParams.value=undefined;
+  ranked.value=false;
   quality.value=line.value=point.value=undefined;
   generation++;
   review.clear();
@@ -431,6 +439,77 @@ async function checkReference(token: string) {
   }
 }
 
+let rankSequence = 0;
+async function rankOptions(seed: FineTuneParams, alternatives: FineTuneParams[], signal: AbortSignal) {
+  // Realignment opens a new worker. Its first render defines the baseline.
+  if (rendering.value) {
+    await new Promise<void>(resolve => {
+      const stop = watch(rendering, pending => { if (!pending) finish(); });
+      function finish() {
+        stop();
+        signal.removeEventListener('abort', finish);
+        resolve();
+      }
+      signal.addEventListener('abort', finish);
+    });
+    signal.throwIfAborted();
+    if (error.value) throw new Error(error.value);
+  }
+  const base = quality.value?.rating;
+  const engine = worker;
+  const session = meta.value;
+  if (!base || !completeScore(base) || !engine || !session || rendering.value || invalid.value ||
+      advanced.value || fade.value || regions.value.length || confirmMedium.value ||
+      (props.compressionBlock && (selectedBlockIndices.value.length !== 1 || selectedBlockIndices.value[0] !== 0))) {
+    tuneStatus.value += ' · 仅使用原算法建议，未进行完整评分比较';
+    return seed;
+  }
+  const choices = shortlist(seed, alternatives, brightnessLimit.value);
+  let best: FineTuneParams | undefined;
+  let high = base.after!;
+  let first: number | undefined;
+  for (const [index, candidate] of choices.entries()) {
+    signal.throwIfAborted();
+    tuneStatus.value = `评分寻优 ${index + 1}/${choices.length} · 当前最高 ${high} 分`;
+    const edgePreview = enabled.value
+      ? await previewEdges(session.token, candidate, [availableBlocks.value[0]], false, signal, availableBlocks.value)
+      : undefined;
+    signal.throwIfAborted();
+    const report = edgePreview?.result.reports[0];
+    if (edgePreview && (!report || report.invalid || report.failed || report.skipped || report.clipped)) continue;
+    const sequence = ++rankSequence;
+    const rating = await new Promise<Quality['rating'] | undefined>((resolve, reject) => {
+      function clean() {
+        engine!.removeEventListener('message', receive);
+        engine!.removeEventListener('error', fail);
+        signal.removeEventListener('abort', fail);
+      }
+      function fail() { clean(); reject(new Error('候选评分中断')); }
+      function receive({ data }: MessageEvent) {
+        if (data.type !== 'rank' || data.sequence !== sequence) return;
+        clean();
+        resolve(data.rating);
+      }
+      engine.addEventListener('message', receive);
+      engine.addEventListener('error', fail);
+      signal.addEventListener('abort', fail);
+      const patch = edgePreview?.patch;
+      engine.postMessage({ type: 'rank', sequence, params: { ...candidate }, patch }, patch ? [patch.buffer] : []);
+    });
+    if (!rating) continue;
+    if (!index) first = rating.after ?? undefined;
+    if (eligibleScore(base, rating) && rating.after! > high) {
+      high = rating.after!;
+      best = candidate;
+    }
+  }
+  tuneStatus.value = best
+    ? `调参前 ${base.after} 分 · 首次建议 ${first ?? '不可用'} · 最优 ${high} 分`
+    : '没有通过细节检查且得分更高的候选，保留当前参数。';
+  ranked.value = !!best;
+  return best;
+}
+
 async function autoTune() {
   if (!meta.value?.token || !tuneAvailable.value || busy.value || tuning.value) return;
   const request = new AbortController();
@@ -439,8 +518,11 @@ async function autoTune() {
   error.value = '';
   tuneStatus.value = '正在分析当前修复区域…';
   try {
+    const searchScales = !!meta.value.multiScale && !advanced.value && !regions.value.length &&
+      !fade.value && !confirmMedium.value && selectedBlockIndices.value.length <= 1;
     const result = await suggestFineTune(meta.value.token, { ...params }, request.signal,
-      props.compressionBlock ? { smart: !!enabled.value, block: initialBlock, neighbors: availableBlocks.value.slice(1) } : undefined);
+      props.compressionBlock ? { smart: !!enabled.value, block: initialBlock, neighbors: availableBlocks.value.slice(1) } : undefined,
+      searchScales);
     if (request.signal.aborted) return;
     if (props.compressionBlock) {
       tuneStatus.value = result.message ?? '已根据周边影像完成分析';
@@ -465,19 +547,35 @@ async function autoTune() {
       }
       const step = size <= 150 ? 50 : 100;
       if (size > sliderLimit.value) sliderLimit.value = Math.ceil(size / step) * step;
-      recommendation.value={ ...result.recommended, ...advancedValues(params) };
-      if (advanced.value) tuneStatus.value += ' 已保留手动高级调整。';
-      showSuggestion(result.recommended);
     } else if (result.improved) {
       const brightness = Math.max(-brightnessLimit.value, Math.min(brightnessLimit.value, result.recommended.brightness));
       tuneStatus.value = brightness === result.recommended.brightness
         ? `已填入建议 · ${result.windows} 个样窗，可继续调整`
         : `亮度建议超出 ±${brightnessLimit.value} DN，已按边界填入，请核对预览。`;
-      showSuggestion({ ...result.recommended, brightness });
+      if (brightness !== result.recommended.brightness && quality.value && completeScore(quality.value.rating)) {
+        tuneStatus.value = '建议超出亮度范围，保留当前参数。';
+        tuning.value = false;
+        return;
+      }
+      result.recommended = { ...result.recommended, brightness };
     } else {
       tuneStatus.value = '未找到稳定改善的参数，保留当前值。';
       tuning.value = false;
+      return;
     }
+    ranked.value = false;
+    recommendation.value = priorParams.value = undefined;
+    const chosen = await rankOptions(result.recommended, result.alternatives ?? [], request.signal);
+    if (request.signal.aborted) return;
+    if (!chosen) { tuning.value = false; return; }
+    priorParams.value = { sharpScale: 3, ...params };
+    if (meta.value.multiScale) {
+      chosen.sharpScale ??= 3;
+      if (chosen.sharpness) tuneStatus.value += ` · ${chosen.sharpScale}×${chosen.sharpScale}`;
+    }
+    recommendation.value = props.compressionBlock ? { ...chosen, ...advancedValues(params) } : chosen;
+    if (advanced.value) tuneStatus.value += ' 已保留手动高级调整。';
+    showSuggestion(recommendation.value);
   } catch (err) {
     if (request.signal.aborted) return;
     error.value = err instanceof Error ? err.message : String(err);
@@ -662,7 +760,7 @@ async function inspect(row: ReviewRow) {
   rendering.value = false;
   confirmMedium.value = row.confirm;
   sliderLimit.value = Math.max(60, Math.ceil(Math.abs(row.params.brightness) / 50) * 50);
-  Object.assign(params, row.params, advancedValues(row.params));
+  Object.assign(params, { sharpScale: 3 }, row.params, advancedValues(row.params));
   await loadDetail(++generation, () => review.read(row));
 }
 
@@ -687,7 +785,7 @@ async function restore() {
   const row = current.value!;
   if (!row.recommended) return;
   smart.value = row.recommendedSmart ?? row.smart;
-  Object.assign(params, row.recommended, advancedValues(row.recommended));
+  Object.assign(params, { sharpScale: 3 }, row.recommended, advancedValues(row.recommended));
   confirmMedium.value = false;
   await nextTick();
   row.manual = false;
@@ -736,6 +834,7 @@ async function loadDetail(ticket: number, load: () => ReturnType<typeof openFine
     rendering.value = true;
     worker = new Worker(new URL('../lib/fineTune.worker.ts', import.meta.url), { type: 'module' });
     worker.onmessage = ({ data }) => {
+      if (data.type === 'rank') return;
       if (ticket !== generation) return;
       if (data.type === 'open') {
         before.value = after.value = data.before;
@@ -777,7 +876,7 @@ async function loadDetail(ticket: number, load: () => ReturnType<typeof openFine
       stopWorker();
     };
     const neighbors=props.compressionBlock?JSON.parse(JSON.stringify((current.value ? rows.value.map(r => r.block) : availableBlocks.value).filter(b=>
-      JSON.stringify(b.polygon)!==JSON.stringify((current.value?.block??availableBlocks.value[0])?.polygon)))):undefined;
+      JSON.stringify(b.polygon)!==JSON.stringify((current.value?.block??availableBlocks.value[0])?.polygon)))):[];
     worker.postMessage({ type: 'open', ...sample, neighbors }, current.value ? [] : [sample.pixels.buffer]);
   } catch (err) {
     if (ticket === generation) {
@@ -840,12 +939,13 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
     :joint="{meta, regions, params:{...params,edge_compensation:!!enabled,confirm:confirmMedium,block:current?.block,neighbors:current?rows.map(r=>r.block):availableBlocks}}"
     @accept="regions=$event" @close="restoring=false"/>
   <ResidualBand v-if="smoothing && meta && quality?.rating.risk"
+    :initial-view="smoothView"
     :target="{id: sourceId, scene_id: meta.scene_id, center:[0,0]}"
     :joint="{meta, risk:quality.rating.risk.box, params:{...params, candidate:edge?.candidate, edge_compensation:!!enabled}}"
     @close="smoothing=false" @saved="close"/>
   <Teleport to="body">
     <button v-if="adding" class="review-resume" @click="finishAdding">完成补选 · 返回批量复核</button>
-    <dialog v-if="active" ref="dialog" class="fine-dialog" :class="{ mapping: onCanvas, reviewing: current, analysis, block: compressionBlock }" :aria-labelledby="titleId"
+    <dialog v-if="active" ref="dialog" class="fine-dialog" :class="{ mapping: onCanvas, reviewing: current, analysis, block: true }" :aria-labelledby="titleId"
       @cancel.prevent="confirming ? confirming = false : onCanvas ? returnToList() : close()" @keydown.stop>
       <div v-if="onCanvas" class="review-map">
         <div v-if="overlay" class="review-layer" :style="overlay.style">
@@ -865,19 +965,19 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
           <button :class="{chosen:listing}" :disabled="!!listing||rendering||opening" @click="changeBlock()">整批概览</button>
         </div>
         <button class="qreturn" @click="analysis=false;drawing=false;dialog?.scrollTo(0,0)">返回调参</button>
-        <QualityExport v-if="preview" :report="preview" :validate="validatePreview" :disabled="loading||opening||rendering||invalid||drawing||(!listing&&(!shown||!!error))"/>
+        <QualityExport v-if="compressionBlock && preview" :report="preview" :validate="validatePreview" :disabled="loading||opening||rendering||invalid||drawing||(!listing&&(!shown||!!error))"/>
       </header>
       <header v-else v-show="!onCanvas" class="fine-head">
         <h2 :id="titleId">{{ title }}</h2>
-        <small v-if="compressionBlock" class="status-chip">预览 · 未写入</small>
+        <small class="status-chip">预览 · 未写入</small>
         <button v-if="compressionBlock && meta?.rectangle && !listing" class="outline-toggle local-open"
           :disabled="busy||opening||tuning||rendering||fade||(!current && selectedBlockIndices.length>1)" @click="restoring=true">局部还原 {{regions.length||''}}</button>
         <select v-if="current" aria-label="切换压缩块" :value="current.id" :disabled="rendering||opening||loading||fade" @change="changeBlock(rows.find(r=>r.id===($event.target as HTMLSelectElement).value))">
           <option v-for="r in rows" :key="r.id" :value="r.id" :disabled="!r.before">压缩块 {{r.id}}</option>
         </select>
-        <button v-if="compressionBlock && meta" class="outline-toggle" :aria-pressed="border" @click="border=!border">⛶ 选区轮廓</button>
+        <button v-if="meta" class="outline-toggle" :aria-pressed="border" @click="border=!border">⛶ 选区轮廓</button>
         <span v-if="listing" class="review-title">批量复核 · {{ rows.length }} 块</span>
-        <button v-if="compressionBlock && (meta||listing)" class="qenter" :disabled="busy||opening||fade||tuning||confirming" @click="analysis=true;dialog?.scrollTo(0,0)">质量分析</button>
+        <button v-if="meta||listing" class="qenter" :disabled="busy||opening||fade||tuning||confirming" @click="analysis=true;dialog?.scrollTo(0,0)">质量分析</button>
         <button type="button" aria-label="关闭" :disabled="busy || confirming" @click="close">×</button>
       </header>
       <section v-if="analysis && listing">
@@ -952,7 +1052,7 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
         <div v-if="analysis" class="qtools">
           <select v-if="current" :value="current.id" :disabled="rendering||loading" @change="changeBlock(rows.find(r=>r.id===($event.target as HTMLSelectElement).value))">
             <option v-for="r in rows" :key="r.id" :value="r.id" :disabled="!r.before">压缩块 {{r.id}}</option>
-          </select><b v-else>压缩块 01</b>
+          </select><b v-else>{{ compressionBlock ? '压缩块 01' : '超分微调区域' }}</b>
           {{meta.region[2]}} × {{meta.region[3]}} px · PAN · {{rendering?'更新中':quality?.reference?'同源参考':'参考不足'}}
           <button style="margin-left:auto" :class="{chosen:border}" @click="border=!border">选区轮廓</button>
           <button :class="{chosen:showLine}" @click="showLine=!showLine;drawing=false">↕ 剖面线</button>
@@ -968,10 +1068,10 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
         <p v-else-if="meta.mask_complete === false" class="fine-scope" role="status">
           原超分掩码超出单次微调范围，本次仅应用于轮廓内的掩码区域。
         </p>
-        <FineTuneComparison :block="compressionBlock" :focus-box="previousLine?quality?.rating.risk?.box:undefined" v-model:line="line" v-model:drawing="drawing" :analysis="analysis" :point="point" :show-line="showLine" :border="border" :width="meta.box[2]" :height="meta.box[3]" :before="displayPair?.[0]??before" :after="displayPair?.[1]??highlighted" :contour="outline" />
-        <LiveScore v-if="compressionBlock" :key="current?.id??meta.revision" v-model:expanded="scoreExpanded"
+        <FineTuneComparison ref="comparison" block :focus-box="previousLine?quality?.rating.risk?.box:undefined" v-model:line="line" v-model:drawing="drawing" :analysis="analysis" :point="point" :show-line="showLine" :border="border" :width="meta.box[2]" :height="meta.box[3]" :before="displayPair?.[0]??before" :after="displayPair?.[1]??highlighted" :contour="outline" />
+        <LiveScore :key="current?.id??meta.revision" v-model:expanded="scoreExpanded"
           :smooth="!regions.length && !current && meta.rectangle && !invalid && !tuning && selectedBlockIndices.length <= 1"
-          @smooth="smoothing=true"
+          @smooth="smoothView=comparison?.snapshotView();smoothing=true"
           :score="quality?.rating" :pending="rendering" :located="!!previousLine" @locate="locateRisk"
           :unavailable="fade?'框外渐弱仅预览，关闭后评分':error?'候选不可用':''"/>
         <div v-if="analysis" class="qsliders">
@@ -994,8 +1094,18 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
             <output v-else class="fine-value" :for="'fine-' + field.key">{{ signed((sliderMotion ?? params)[field.key]) }} %</output>
           </div>
           <div class="fine-reset">
+            <label v-if="meta.multiScale" class="scale-control" title="手动调整柔化和锐化的范围。单区域一键调参会自动比较通过验证的尺度。">
+              作用尺度
+              <select aria-label="柔化与锐化作用尺度" :value="params.sharpScale ?? 3"
+                @change="params.sharpScale = Number(($event.target as HTMLSelectElement).value) as 3 | 7 | 15">
+                <option value="3">精细 3×3</option>
+                <option value="7">标准 7×7</option>
+                <option value="15">宽域 15×15</option>
+              </select>
+            </label>
             <button v-if="meta.undo_available && !current" type="button" @click="publish(true)">撤销微调</button>
-            <button v-if="compressionBlock && !current && recommendation" type="button" @click="Object.assign(params, recommendation)">恢复推荐</button>
+            <button v-if="!current && priorParams" type="button" @click="Object.assign(params, priorParams)">恢复调参前</button>
+            <button v-if="!current && recommendation" type="button" @click="Object.assign(params, recommendation)">{{ ranked ? '恢复最优' : '恢复推荐' }}</button>
             <button type="button" @click="reset">{{ compressionBlock ? '重置全部' : '重置' }}</button>
           </div>
         </fieldset>
@@ -1027,6 +1137,7 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
         </fieldset>
         <QualityCharts v-if="analysis&&shown&&!rendering&&!invalid&&!error" v-model:point="point" :q="shown"/>
         <p v-else-if="analysis && rendering">更新中…</p>
+        <p v-else-if="analysis && !error && !invalid" role="status">暂无可用的 DN 剖面数据</p>
         <div v-if="analysis&&shown" class="qtools">
           显示拉伸
           <label v-for="(value,i) in [shown.meta.black,shown.meta.white]" :key="i">{{i?'白场':'黑场'}}
@@ -1167,6 +1278,8 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
 .fine-footer .fine-auto:hover:not(:disabled){background:var(--tb-primary-hover);transform:translateY(-1px);box-shadow:0 7px 15px color-mix(in srgb,var(--tb-primary) 22%,transparent),0 3px 0 var(--tb-primary-hover),inset 0 1px 0 #ffffff35}
 .fine-footer .fine-auto:active:not(:disabled){transform:translateY(1px) scale(.975);box-shadow:0 2px 5px color-mix(in srgb,var(--tb-primary) 16%,transparent),0 1px 0 var(--tb-primary-hover),inset 0 2px 4px color-mix(in srgb,var(--nav-bg) 44%,transparent);transition-duration:var(--motion-sr-press,100ms)}
 .fine-auto-status{color:var(--tb-muted);font-size:12px}
+.scale-control{display:inline-flex;align-items:center;gap:6px;margin-right:auto;font-size:13px}
+.scale-control select{font:inherit;color:inherit;border:1px solid var(--tb-border);border-radius:5px;background:var(--surface);padding:4px}
 .block:not(.analysis) :deep(.fine-images){height:clamp(200px,calc(100vh - 626px),460px)}
 @media(min-width:1050px){
   .advanced-body>div{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px}
@@ -1190,7 +1303,7 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
 .fine-value{display:flex;justify-content:center;align-items:center;min-height:28px;gap:3px;padding:0 5px;border-radius:8px;background:var(--tb-active-bg);font-size:15px;font-variant-numeric:tabular-nums;text-align:center}
 .fine-value input{min-width:0;width:49px;border:0;appearance:textfield;background:transparent;color:inherit;text-align:right;font:inherit}
 .fine-value input::-webkit-inner-spin-button{appearance:none}
-.fine-reset{display:flex;justify-content:flex-end;gap:12px}
+.fine-reset{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:12px}
 .fine-reset button{border:0;background:transparent;color:var(--accent-ink);font:inherit;font-size:12px;cursor:pointer;padding:3px}
 .fine-error{color:#982f28;margin:9px 0 0;font-size:13px}
 .fine-footer{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:10px;border-top:1px solid var(--tb-border);margin-top:12px;padding-top:12px}

@@ -44,7 +44,7 @@ export function importType(name: string, directory: string, kind?: StageKind | n
   if (kind === 'mask' || stem === 'pan_mask' || (scene && [scene + '_mask', scene + '_pan_mask'].includes(stem))) {
     return 'mask';
   }
-  if (stem === 'pan_ori') return 'nosr';
+  if (stem === 'pan_ori') return scene && importFamily(scene) === 'KF' ? 'ori' : 'nosr';
   if (kind === 'input') return 'input';
   const aux = /^(?:(.+)[_-])?(ori|cloud)$/.exec(stem);
   if (aux && (!aux[1] || aux[1] === scene || aux[1] === `${scene}_pan` || /^(pan|mss)$/.test(aux[1]))) {

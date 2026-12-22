@@ -302,7 +302,7 @@ EDITS = [
     (
         "E17",
         '    max_DN = (2 << (int(util.get_cfg_value(meta_abs_path, "DataBits")) - 1)) - 1',
-        '    import xml.etree.ElementTree as ET\n    if ET.parse(sfsr_config_file).findtext("NormalizeUInt16") == "1":\n        max_DN = 65535\n    else:\n        max_DN = (2 << (int(util.get_cfg_value(meta_abs_path, "DataBits")) - 1)) - 1',
+        '    import xml.etree.ElementTree as ET\n    cfg = ET.parse(sfsr_config_file)\n    if cfg.findtext("ExperimentMaxDN") is not None:\n        max_DN = int(cfg.findtext("ExperimentMaxDN"))\n        if not 1 <= max_DN <= 65535:\n            raise ValueError("Invalid ExperimentMaxDN")\n    elif cfg.findtext("NormalizeUInt16") == "1":\n        max_DN = 65535\n    else:\n        max_DN = (2 << (int(util.get_cfg_value(meta_abs_path, "DataBits")) - 1)) - 1',
         1,
     ),
 ]

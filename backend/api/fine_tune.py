@@ -53,6 +53,7 @@ class QualityCheck(SessionRequest):
 
 
 class Advanced(BaseModel):
+    sharpScale: Literal[3, 7, 15] = 3
     gamma: StrictFloat = Field(1., ge=.5, le=2.)
     midTexture: StrictInt = Field(0, ge=-100, le=100)
     denoise: StrictInt = Field(0, ge=0, le=100)
@@ -82,6 +83,9 @@ class ApplyRequest(SessionRequest, Advanced):
 
 
 class ResidualRequest(ApplyRequest):
+    texture: StrictBool = False
+    include_detected: StrictBool = True
+    stamps: list[tuple[StrictInt, StrictInt, StrictInt]] = Field(default_factory=list, max_length=4096)
     direction: Literal['auto', 'horizontal', 'vertical']
     sensitivity: StrictInt = Field(ge=0, le=100)
     width: StrictInt = Field(ge=1, le=16)
@@ -114,6 +118,7 @@ class IndependentRequest(SessionRequest):
 
 
 class AutoRequest(ApplyRequest):
+    searchScales: StrictBool = False
     adaptive: StrictBool = False
     block: BlockSelection | None = None
     smart: StrictBool = False
@@ -267,7 +272,7 @@ def fine_tune_router(resolve):
             remember_window(token, req.polygon, (pixels, flags, meta))
         if req.compression_block:
             meta = {**meta, 'image_name': body.name}
-        metadata = json.dumps({**meta, **tune.describe(body, state),
+        metadata = json.dumps({**meta, **tune.describe(body, state), 'multiScale': True, 'residualBrush': True,
                                'scene_id': scene_id_abs(body), 'token': token}).encode('utf-8')
         # Align the first UInt16 to a four-byte boundary.
         metadata += b' ' * (-len(metadata) % 4)
@@ -287,6 +292,8 @@ def fine_tune_router(resolve):
                 and -100 <= req.sharpness <= 100 and -100 <= req.contrast <= 100):
             raise ValueError('微调参数超出范围')
         params = dict(brightness=req.brightness, sharpness=req.sharpness, contrast=req.contrast)
+        if req.sharpScale != 3 and req.sharpness:
+            params['sharpScale'] = req.sharpScale
         if not isinstance(req, AutoRequest) and (req.gamma != 1 or req.midTexture or req.denoise):
             params.update(gamma=req.gamma, midTexture=req.midTexture, denoise=req.denoise,
                           edge_compensation=req.edge_compensation)
@@ -449,7 +456,10 @@ def fine_tune_router(resolve):
             raise ValueError('搜索范围超出预览窗口')
         params = parameters(req, upper)
         slot = req.token, tuple(polygon)
-        signature = (req.candidate, params, search, req.direction, req.sensitivity, req.width)
+        signature = (req.candidate, params, search, req.direction, req.sensitivity, req.width,
+                     req.texture, req.include_detected, req.stamps)
+        if not req.texture and (req.stamps or not req.include_detected):
+            raise ValueError('笔刷需要纹理融合模式')
         with guard:
             parent = candidates.get(slot)
             prior = residuals.get(req.token)
@@ -465,9 +475,15 @@ def fine_tune_router(resolve):
                 raise ValueError('高级调整需要准确预览')
             elif any(params.values()):
                 current = tune.adjust(pixels, flags, meta, params)
-            original = pixels if req.search else tune.previous_window(binding, meta['box'])
-            detection = residual_band.detect(current, (flags & tune.VALID) != 0, search,
-                                             req.direction, req.sensitivity, req.width, upper, original)
+            valid = (flags & tune.VALID) != 0
+            detection = None
+            if req.include_detected:
+                original = pixels if req.search else tune.previous_window(binding, meta['box'])
+                detection = residual_band.detect(current, valid, search,
+                                                 req.direction, req.sensitivity, req.width, upper, original)
+            if req.texture:
+                detection = residual_band.texture_fill(current, valid, search, detection, req.stamps,
+                                                       req.include_detected, upper)
         result, stats = residual_band.blend(current, detection, req.strength, meta['nodata'])
         changed = int(np.count_nonzero(result != pixels))
         outside = int(np.count_nonzero((result != current) & ((flags & tune.SELECTED) == 0)))
@@ -653,6 +669,8 @@ def fine_tune_router(resolve):
                                             aligned['polygon'], background=True, cancel_unobserved=True)
                 read_ms = round((time.monotonic() - started) * 1000)
                 suggest = block_alignment.suggest if req.adaptive else block_tuning.suggest
+                if req.searchScales:
+                    sample = (*sample[:2], dict(sample[2], searchScales=True))
                 result = await work.score(handle, suggest, sample, parameters(req, upper),
                                           req.smart, neighbors, checkpoint)
                 if 'directions' in result:
@@ -667,8 +685,9 @@ def fine_tune_router(resolve):
                     result['aligned'] = aligned
                 await work.resolve(handle, tune.assert_binding, binding)
                 return dict(result, read_ms=read_ms)
+            scale_args = (req.sharpScale,) if req.searchScales or req.sharpScale != 3 else ()
             samples = await work.run(handle, repair_auto_tune.load_samples, binding, center, polygon,
-                                     checkpoint, background=True, cancel_unobserved=True)
+                                     checkpoint, *scale_args, background=True, cancel_unobserved=True)
             result = await work.score(handle, repair_auto_tune.score_samples, samples,
                                       (req.brightness, req.sharpness, req.contrast), checkpoint)
             _, _, nosr_path, nosr_identity, _ = samples
