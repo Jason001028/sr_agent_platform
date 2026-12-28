@@ -1,0 +1,9 @@
+{
+  "strategy": "qlora",
+  "epochs": 1,
+  "learning_rate": 0.00005,
+  "max_length": 4096,
+  "gradient_accumulation_steps": 8,
+  "save_steps": 50,
+  "max_steps": -1
+}

@@ -571,6 +571,7 @@ sr_agent_platform/
 ### 6.3 需求与规划（`docs/planning/`）
 
 离线训练环境交付见 [Qwen 离线训练与量化 Agent 任务书](planning/qwen-offline-delivery.md)。
+训练、断点续训和微调前后评测见 [Phase 3A / 3B 内网首次 SFT 验收](planning/sft-experiments.md)。
 
 | 文档 | 内容 |
 |---|---|
