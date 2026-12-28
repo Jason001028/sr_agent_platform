@@ -1,5 +1,7 @@
 # sr_agent_platform — 项目导航
 
+> **默认开发规则（高优先级）**：本仓库的开发规划与代码实现默认使用 `karpathy-guidelines` skill，无需用户重复指定。规划时明确假设与验收标准，开发时优先采用简单方案，只修改与任务直接相关的代码，并验证结果。
+
 > **真机命令**：给用户粘贴到终端执行的命令一律整理成**单行**。多行粘贴、heredoc 和续行会被终端截断。Python 使用 `-c "..."`，用分号连接语句。`find` 的多条件使用 `\( ... -o ... \)` 连成一行。
 
 > **内网机 sr-api Python**：使用 `/opt/sr-venv/bin/python`。systemd 单元通过同一 venv 的 `/opt/sr-venv/bin/uvicorn` 启动，注释标为 Python 3.9。运行后端探针或检查 API 依赖时，直接使用该解释器的绝对路径。登录 shell 中的裸 `python` 曾解析到系统 Python 2.7。详见 [部署路径记录](docs/status/config_locations.md)。
