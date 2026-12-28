@@ -102,6 +102,7 @@ def build(source, out, suites, dev_fraction=0.1):
         task = tasks[key]
         if (
             c["fingerprint"] != manifest["fingerprint"]
+            or (manifest.get("scoring") and c.get("scoring") != manifest["scoring"])
             or c["model"] != manifest["model"]
             or c["split"] != "train"
             or c["smoke"] is not False

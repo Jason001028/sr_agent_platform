@@ -133,36 +133,57 @@ def score_samples(samples, current, checkpoint):
     best, improved, quality = optimize([w for i, w in enumerate(windows) if i % 4 != 0],
                                       windows[::4], current, meta['pivot'], meta['upper'], nodata, checkpoint,
                                       alternatives=alternatives, manual_windows=manual_windows)
-    if improved and meta.get('scale_windows'):
+    if meta.get('scale_windows') and (improved or quality['holdout']['current_manual']):
         reference = np.concatenate([w.reference for i, w in enumerate(windows) if i % 4])
         norm = max(8., np.subtract(*np.percentile(reference, [75, 25])) / 4)
         validation = quality['holdout']
         baseline, comparison = min((validation[k]['score'], p) for k, p in
                                    [('neutral', NEUTRAL), ('current_manual', current)] if validation[k])
-        limit = validation['recommended']['score'] * 1.05
         def measure(group, p):
             return evaluate(group, p, meta['pivot'], meta['upper'], nodata, norm)
-        scaled = []
-        for scale, group in meta['scale_windows'].items():
-            trial = []
-            for sharp in ({best[1], round(best[1] / 2)} if best[1] else (-8, 8)):
-                if not sharp:
-                    continue
-                checkpoint()
-                p = (best[0], sharp, best[2])
-                q = measure(group, p)
-                if not q or q['clipped_fraction'] or q['score'] >= baseline * .98 or q['score'] > limit:
-                    continue
-                wins = 0
-                for src, dst in zip(manual_windows if comparison == current else windows[::4], group):
-                    before, after = measure([src], comparison), measure([dst], p)
-                    if after and (not before or after['score'] < before['score']):
-                        wins += 1
-                if wins * 2 >= len(group):
-                    trial.append((q['score'], p))
-            if trial:
-                scaled.append(dict(zip(KEYS, min(trial)[1]), sharpScale=scale))
-        alternatives = (scaled + alternatives)[:5]
+        base_group = manual_windows if comparison == current else windows[::4]
+        prior = [measure([w], comparison) for w in base_group]
+        groups = {3: windows[::4], **meta['scale_windows']}
+        seen = {(3, best)} if improved else set()
+        seen.update((3, tuple(a[k] for k in KEYS)) for a in alternatives)
+
+        def offer(scale, p):
+            b, s, c = p
+            if not s:
+                scale = 3
+            if ((scale, p) in seen or abs(b) > meta['upper'] or not MIN_AUTO_SHARPNESS <= s <= 100
+                    or abs(c) > 100 or len(alternatives) >= 31):
+                return
+            seen.add((scale, p))
+            checkpoint()
+            group = groups[scale]
+            q = measure(group, p)
+            # The PAN score may rank near neighbours differently. Keep the
+            # absolute NOSR improvement and per-window validation gates.
+            if not q or q['clipped_fraction'] or q['score'] >= baseline * .98:
+                return
+            wins = 0
+            for before, dst in zip(prior, group):
+                after = measure([dst], p)
+                if after and (not before or after['score'] < before['score']):
+                    wins += 1
+            if wins * 2 >= len(group):
+                alternatives.append(dict(zip(KEYS, p), sharpScale=scale))
+
+        b, s, c = best
+        for scale in (7, 15):
+            for sharp in (s, round(s/2)) if s else (-8, 8):
+                if sharp:
+                    offer(scale, (b, sharp, c))
+        for step in (1, 2, 4, 8):
+            for sign in (-1, 1):
+                d = sign * step
+                offer(3, (b+d, s, c))
+                offer(3, (b, s, c+d))
+                offer(3, (b, s+2*d, c))
+        for db in (-2, 2):
+            for dc in (-4, 4):
+                offer(3, (b+db, s, c+dc))
     return dict(recommended=dict(zip(KEYS, best)), improved=improved, quality=quality,
                 alternatives=alternatives, sample_pixels=sum(w.raw.size for w in windows), windows=len(windows),
                 read_ms=read_ms, optimize_ms=round((time.monotonic() - started) * 1000))

@@ -95,6 +95,21 @@ def test_attachment_count_is_server_owned_and_projection_is_pure():
     assert 'A.tif' in wire[1]['content'][-1]['text']
 
 
+def test_nosr_guidance_uses_latest_message_and_needs_no_attachment():
+    value = validate_snapshot({'version': 1, 'current': {'id': 1, 'name': 'GF07_NOSR.tif', 'stage': 'nosr'},
+                               'agent_repair_settings': {'inspection_only': True}}, 0)
+    messages = [{'role': 'system', 'content': 'base'},
+                {'role': 'user', 'content': '请质检并修复', 'viewer_snapshot': value}]
+    wire = project_messages(messages)
+    policy = wire[0]['content']
+    observed = json.loads(wire[1]['content'][-1]['text'].split('\n', 1)[1])
+    assert observed['repair_context']['current']['stage'] == 'nosr'
+    assert 'NOSR 参考影像' in policy and '视觉证据不足' not in policy
+    assert 'prepare_repair' not in policy and 'auto_tune_sr_result' not in policy
+    messages.append({'role': 'user', 'content': '微调', 'viewer_snapshot': snap('PAN.tif')})
+    assert 'auto_tune_sr_result' in project_messages(messages)[0]['content']
+
+
 def test_loop_persistence_switch_and_resume(tmp_path):
     store = Store(tmp_path / 'test.db')
     sid = store.create_session()

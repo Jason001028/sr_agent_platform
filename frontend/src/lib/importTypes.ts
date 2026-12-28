@@ -1,10 +1,10 @@
-import type { StageKind } from './stage';
+import { gfProductionImageLabel, type StageKind } from './stage';
 
 export const IMPORT_TYPES = [
   { key: 'input', label: '原图（本体）', description: '场景的原始输入影像' },
   { key: 'product', label: 'SR 产物', description: '当前超分结果' },
   { key: 'nosr', label: 'NOSR', description: '未超分对照影像' },
-  { key: 'ori', label: 'ori', description: '匹配 ori 命名的伴随影像' },
+  { key: 'ori', label: 'ori', description: 'KF 系列为 MTFC 处理前的影像，可能已经超分' },
   { key: 'cloud', label: 'cloud', description: '匹配 cloud 命名的伴随影像' },
   { key: 'mask', label: '掩码', description: '场景关联的掩码文件' },
   { key: 'old', label: 'old 旧版', description: '旧版超分结果' },
@@ -27,6 +27,13 @@ export function importFamily(name: string): ImportFamily | null {
 
 // An entry point hint only. The resolver verifies the source before siblings are requested.
 export const SHORT_IMPORT_TIFF = /^(?:(?:PAN|MSS)(?:_[a-z0-9]+)*|ori|cloud)\.tiff?$/i;
+
+export function cardFileName(name: string, kind?: StageKind | null, sceneDir?: string | null): string {
+  if (importFamily(name) !== 'GF' || !/_PAN\.tiff?$/i.test(name)) return name;
+  // Local TIFFs and restored discovery cards may not have a resolved stage yet.
+  if (kind == null || kind === 'input') return 'PAN.tif';
+  return kind === 'product' && gfProductionImageLabel(name, sceneDir) === '最终产物' ? 'PAN.tif' : name;
+}
 
 export function importSerial(name: string): ImportSerial {
   const fields = name.replace(/\.tiff?$/i, '').split(/[_\s]+/);

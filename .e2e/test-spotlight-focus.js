@@ -64,8 +64,13 @@ const frames = (page) => page.evaluate(() => new Promise((resolve) => {
       await nextTick();
     });
     await delay(420);                    // 让 250ms 的窗口移动跑完
+    const plain = await page.evaluate(() => window.spotlightTest.inspect());
+    assert.equal(plain.mode, 'none');
+    assert.equal(plain.layerPresent, false);
+    await page.evaluate(() => window.spotlightTest.store.setSpotlightMode('frosted'));
+    await delay(420);
     const sel = await page.evaluate(() => window.spotlightTest.inspect());
-    assert.equal(sel.mode, 'frosted', '默认档应为柔焦毛玻璃');
+    assert.equal(sel.mode, 'frosted');
     assert.equal(sel.layerPresent, true);
     assert.equal(sel.focusIds.length, 2, '一景两张卡都进聚焦窗口');
     assert.equal(sel.holeCount, 1, '相邻两张卡合成一个镂空窗口');

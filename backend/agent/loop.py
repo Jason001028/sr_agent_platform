@@ -72,6 +72,8 @@ Follow Runtime Status budgets and choose the minimal necessary action. Prefer di
 
 # 二、信息源与工具选择
 
+- **KF 影像角色**：KF 系列（含 JL1KF02）的 ori 是未经 MTFC 处理的影像，标签保留为 ori。它可以已经超分，禁止当作未超分的 NOSR 输入。GF07 的 PAN_ori.tif 仅在服务端确认配对时可作为 NOSR。比较 KF 的 ori 与 PAN 时，先核实同景、配准及处理历史，再判断差异是否由 MTFC 引入。
+
 - **当前影像**：用户询问“本图”“当前影像”等内容时，优先依据当前消息绑定的 Viewer 上下文确定对象。查询元数据使用 `get_current_image_info`；场景库检索使用 `search_scenes`，不得混淆两者职责。
 - **视觉分析**：地物识别、目标计数和影像缺陷判断必须有模型实际可访问的视觉输入。元数据、文件路径、前端已加载像素或历史截图不能替代当前视觉证据。
 - **SR 任务**：使用可信执行器查询外部作业状态。作业执行终态不等于业务目标完成，只有满足平台规定的验收条件才能认定目标完成。
@@ -1232,6 +1234,7 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
                         on_step({"type": "tool_result", "id": pending["id"], "name": pending["name"], **deferred})
                 return yielded(RoundOutcome.BUDGET_YIELD, turn)
             tool_started = time.time()
+            tool_clock = time.monotonic()
             tool_event = None
             if trajectory is not None:
                 tool_event = trajectory.event(
@@ -1324,6 +1327,7 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
                 arguments=_parse_args(tc["arguments"]), tool=active_registry.get(tc["name"]))
             if episode is not None:
                 episode.tool_result(turn, tc["id"], tc["name"], model_view)
+            tool_ms = max(0, int((time.monotonic() - tool_clock) * 1000))
             if trajectory is not None:
                 tool_finished = time.time()
                 trajectory.event(
@@ -1333,7 +1337,7 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
                     status="succeeded" if result.get("ok") else "failed",
                     payload={"result": model_view}, started_at=tool_started,
                     finished_at=tool_finished,
-                    duration_ms=max(0, int((tool_finished - tool_started) * 1000)))
+                    duration_ms=tool_ms)
             if verbose:
                 status = "ok" if result["ok"] else "ERR: " + (result["error"] or "")
                 print(f"[turn {turn}] tool {tc['name']} → {status}")
@@ -1346,7 +1350,7 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
                 on_step({"type": "tool_result", "id": tc["id"], "name": tc["name"],
                          "ok": bool(result["ok"]), "data": result["data"],
                          **({"error_class": result["error_class"]} if result.get("error_class") else {}),
-                         "error": result["error"], "duration_ms": max(0, int((time.time() - tool_started) * 1000))})
+                         "error": result["error"], "duration_ms": tool_ms})
             if tc["name"] != "present_spatial_annotations":
                 commit({"role": "tool", "tool_call_id": tc["id"],
                         "content": encode_tool_result(model_view)},

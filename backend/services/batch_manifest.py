@@ -422,7 +422,7 @@ def import_manifest(*, data: Optional[bytes] = None, text: Optional[str] = None,
                     product: Optional[str] = None, mode: str = "demo",
                     sources: Optional[list[dict]] = None, strategy: str = "automatic",
                     detection_method: str = "absdiff", smart_options: Optional[dict] = None,
-                    tone_weight: bool = False, skip_completed: bool = False,
+                    classify_ssim: bool = False, tone_weight: bool = False, skip_completed: bool = False,
                     mask_draw_strategy: str = "fine", workbench_ssim: bool = False) -> dict:
     """Freeze a QC TXT import; no Goal is created here."""
     if data is not None:
@@ -530,6 +530,8 @@ def import_manifest(*, data: Optional[bytes] = None, text: Optional[str] = None,
             if workbench_ssim and detection_method == "ssim":
                 from backend.services.batch_difference import WORKBENCH_SSIM
                 item["config"]["detection"]["version"] = WORKBENCH_SSIM
+                if classify_ssim is True:
+                    item["config"]["detection"]["classify_ssim"] = True
                 if mask_draw_strategy == "efficient":
                     item["config"]["detection"].update(
                         preview_div=8, max_edge=1024, min_area_px=32)
@@ -549,7 +551,7 @@ def import_manifest(*, data: Optional[bytes] = None, text: Optional[str] = None,
             "strategy": strategy,
             "skip_completed": skip_completed,
             "mask_draw_strategy": mask_draw_strategy,
-            "detection": {"method":detection_method,"tone_weight":tone_weight,"mask_draw_strategy":mask_draw_strategy},
+            "detection": {"method":detection_method,**({"classify_ssim":True} if classify_ssim else {}),"tone_weight":tone_weight,"mask_draw_strategy":mask_draw_strategy},
             "max_inflight_sr_jobs": 3 if mode == "demo" else 1,
             "max_prepared_items": 3,
             "detection_concurrency": 2,

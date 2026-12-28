@@ -78,6 +78,7 @@ import { fineTuneCompare as fetchFineTunePair, fineTuneCompareDisplay, FineTuneR
 import type { RepairCompensationBounds, RepairCompensationKey, RepairCompensationSettings, SceneResolveResult, SceneSibling, SceneSiblings } from '../lib/api.js';
 import { classifyImages, imageKindOf, isZeroLengthImageFile,
   zeroLengthImageMessage } from '../lib/imageFiles.js';
+import { joinBase } from '../lib/scene.js';
 import type { SceneOpenMeta, SceneRow } from '../lib/scene.js';
 import { sourceFingerprint, localPreviewBudget, localTiffPreviewEdge, LARGE_LOCAL_TIFF_BYTES } from '../lib/local_preview.js';
 import { LoadControl, isLoadAbort } from '../lib/loadControl';
@@ -1135,6 +1136,39 @@ export const useViewerStore = defineStore('viewer', () => {
   const activeRec = computed<ViewerRec | null>(() =>
     recs.value.find((r) => r.id === activeId.value) || null,
   );
+
+  const gifKey = 'sr.loadingGif';
+  function gifPosition(axis: string) {
+    const key = gifKey + axis;
+    const saved = Number(typeof localStorage === 'undefined' ? 25 : localStorage.getItem(key) ?? 25);
+    const value = ref(Number.isInteger(saved) && saved >= 0 && saved <= 100 ? saved : 25);
+    watch(value, n => localStorage.setItem(key, String(n)));
+    return value;
+  }
+  const gifX = gifPosition('X');
+  const gifY = gifPosition('Y');
+  const loadingGif = ref(typeof localStorage !== 'undefined' && localStorage.getItem(gifKey) === '1');
+  const gifDiv = computed(() => {
+    const rec = activeRec.value;
+    return rec ? previewRequestDiv(rec, rec.stageKind, rec.previewPanSize) : null;
+  });
+  watch(loadingGif, enabled => localStorage.setItem(gifKey, enabled ? '1' : '0'));
+  watch(() => {
+    if (!loadingGif.value) return null;
+    const rec = activeRec.value;
+    return rec?.thumb && !rec.previewOnly && rec.sceneId
+      ? JSON.stringify([rec.sceneId, rec.srcRev, gifX.value, gifY.value, gifDiv.value]) : null;
+  }, (key, _, cleanup) => {
+    if (!key) return;
+    const id = encodeURIComponent(activeRec.value!.sceneId!);
+    const url = joinBase(loadSrConfig().apiBase, `/api/scenes/${id}/loading-gifs?div=${gifDiv.value}&x=${gifX.value}&y=${gifY.value}`);
+    const timer = setTimeout(() => {
+      void fetch(url, { method: 'POST' }).then(response => {
+        if (!response.ok) console.warn('GIF 导出请求失败', response.status);
+      }).catch(error => console.warn('GIF 导出请求失败', error));
+    }, 500);
+    cleanup(() => clearTimeout(timer));
+  });
 
   const fineTuneCompare = shallowRef<{ id: number; version: string; before: TileSource; after: TileSource;
     stats: Awaited<ReturnType<typeof fetchAssetTileStats>> } | null>(null);
@@ -7186,7 +7220,7 @@ export const useViewerStore = defineStore('viewer', () => {
     ctxRailOpen, ctxRailPrevOpen, setCtxRailOpen,
     activeSceneId, openSceneSibling,
     // 设置浮层（右上角）：对比模式后台预取开关 + 本地预览缓存
-    settingsOpen, setSettingsOpen, dnSweep, dnOutput, singleSrUInt16, singleSrModel, autoSubmission, setAutoSubmission,
+    settingsOpen, setSettingsOpen, loadingGif, gifDiv, gifX, gifY, dnSweep, dnOutput, singleSrUInt16, singleSrModel, autoSubmission, setAutoSubmission,
     cmpPrefetchOn, setCmpPrefetch, prefetchNote,
     previewCacheStats, clearPreviewCache, previewCacheRev,
     // 侧舱 ROI 选择 / 确定性统计

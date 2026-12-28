@@ -37,6 +37,9 @@ onBeforeUnmount(()=>document.removeEventListener('pointerdown',outside));
       </button>
       <div class="method-row"><span>检测方法</span><strong>结构差异 SSIM</strong></div>
       <div class="method-row"><label for="agent-mask-draw-strategy">掩码绘制策略</label><select id="agent-mask-draw-strategy" v-model="settings.mask_draw_strategy" data-e2e="agent-mask-draw-strategy" aria-label="掩码绘制策略"><option value="fine">精细</option><option value="balanced">均衡</option><option value="efficient">效率</option></select><small class="strategy-note">{{ strategyNote }}</small></div>
+      <button data-e2e="agent-classify-ssim" class="setting-row" type="button" role="switch" :aria-checked="!!settings.classify_ssim" @click="settings.classify_ssim=!settings.classify_ssim">
+        <span><b>SSIM 模糊筛选（实验）</b><small>读取原始 DN，仅保留高置信模糊，关闭高亮补画。建议先仅质检。</small></span><LayerSwitch :selected="!!settings.classify_ssim" />
+      </button>
       <button class="setting-row" type="button" role="switch" :aria-checked="settings.tone_weight" @click="settings.tone_weight=!settings.tone_weight">
         <span><b>非线性归因权重</b><small>用于候选排序与热力图，不改变掩码阈值</small></span><LayerSwitch :selected="settings.tone_weight" />
       </button>

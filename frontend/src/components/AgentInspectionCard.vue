@@ -72,7 +72,7 @@ async function onJump(row: InspectionRow) {
     // 只是渲染结果不该带上它。
     const { jumpToInspectionScene } = await import('../lib/inspectionJump');
     const settings = repair.value ? { repair: true, bounds: row.bbox }
-      : { method: props.data?.detection_method, toneWeight: props.data?.tone_weight,
+      : { method: props.data?.detection_method, classifySsim: props.data?.classify_ssim, toneWeight: props.data?.tone_weight,
         revisions: row.source_revisions, drawStrategy: props.data?.mask_draw_strategy };
     await jumpToInspectionScene(row.name, row.scene_url ?? row.images?.pan ?? row.images?.nosr, settings);
   } finally {

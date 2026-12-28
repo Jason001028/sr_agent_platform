@@ -227,8 +227,8 @@ describe('遮罩模式', () => {
   afterEach(() => { vi.unstubAllGlobals(); });
 
   it('三档齐全，默认档排在第一个', () => {
-    expect(SPOTLIGHT_MODE_OPTIONS.map((o) => o.value)).toEqual(['frosted', 'dim', 'none']);
-    expect(readSpotlightMode()).toBe('frosted');
+    expect(SPOTLIGHT_MODE_OPTIONS.map((o) => o.value)).toEqual(['none', 'frosted', 'dim']);
+    expect(readSpotlightMode()).toBe('none');
   });
 
   it('存取往返；未知值 / 坏数据回落默认', () => {
@@ -237,7 +237,7 @@ describe('遮罩模式', () => {
     expect(localStorage.getItem(SPOTLIGHT_MODE_KEY)).toBe('dim');
     expect(readSpotlightMode()).toBe('dim');
     localStorage.setItem(SPOTLIGHT_MODE_KEY, 'blue');
-    expect(readSpotlightMode()).toBe('frosted');
+    expect(readSpotlightMode()).toBe('none');
     localStorage.setItem(SPOTLIGHT_MODE_KEY, 'none');
     expect(readSpotlightMode()).toBe('none');
   });
@@ -247,7 +247,7 @@ describe('遮罩模式', () => {
       getItem() { throw new Error('denied'); },
       setItem() { throw new Error('denied'); },
     });
-    expect(readSpotlightMode()).toBe('frosted');
+    expect(readSpotlightMode()).toBe('none');
     expect(() => saveSpotlightMode('dim')).not.toThrow();
   });
 

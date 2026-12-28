@@ -26,11 +26,14 @@ from backend.services.preview_jpg import source_revision
 from backend.services.raster_window import _gdal, _raster_io
 
 MAX_REGION_EDGE = 1280
-MAX_REGION_PIXELS = MAX_REGION_EDGE ** 2
-MAX_MASK_WINDOW_EDGE = 4096
-MAX_BLOCK_PIXELS = 4096 ** 2
+NATIVE_WINDOW_SIDE = 4096
+MAX_BLOCK_PIXELS = NATIVE_WINDOW_SIDE ** 2
 MAX_BLOCK_PREVIEW_EDGE = 16384
 CONTEXT = 96
+# Original SR masks use the native preview budget. MAX_REGION_EDGE applies
+# only to an explicitly supplied local polygon.
+MAX_REGION_PIXELS = MAX_BLOCK_PIXELS
+MAX_MASK_WINDOW_EDGE = MAX_BLOCK_PREVIEW_EDGE - 2 * CONTEXT
 BLOCK = 1024
 
 
@@ -289,6 +292,8 @@ def mask_region(mask, size, center):
     x_near = np.clip(cx, x_edges[:-1], x_edges[1:] - 1)
     y_near = np.clip(cy, y_edges[:-1], y_edges[1:] - 1)
     x_distance, y_distance = (x_near - cx) ** 2, (y_near - cy) ** 2
+    occupied_x = np.zeros(mw, dtype=bool)
+    occupied_y = np.zeros(mh, dtype=bool)
     band = mask.GetRasterBand(1)
     left, top, right, bottom = size[0], size[1], 0, 0
     nearest = None
@@ -301,6 +306,8 @@ def mask_region(mask, size, center):
             if not rows.size:
                 continue
             cols = np.flatnonzero(active.any(axis=0))
+            occupied_x[x + cols] = True
+            occupied_y[y + rows] = True
             left = min(left, int(x_edges[x + cols[0]]))
             right = max(right, int(x_edges[x + cols[-1] + 1]))
             top = min(top, int(y_edges[y + rows[0]]))
@@ -316,15 +323,40 @@ def mask_region(mask, size, center):
         raise FineTuneConflict('原修复掩码中没有可微调的像元')
 
     width, height = right - left, bottom - top
-    if max(width, height) <= MAX_MASK_WINDOW_EDGE and width * height <= MAX_REGION_PIXELS:
+    if max(width, height) <= NATIVE_WINDOW_SIDE and width*height <= MAX_REGION_EDGE**2:
         return (left, top, width, height), True
 
-    w, h = min(width, MAX_MASK_WINDOW_EDGE), min(height, MAX_MASK_WINDOW_EDGE)
-    w = min(w, max(MAX_REGION_EDGE, MAX_REGION_PIXELS // h))
-    h = min(h, MAX_REGION_PIXELS // w)
+    # Do not turn distant islands into a single long edit across empty PAN.
+    # Keep a continuous stripe intact even when it spans many mask tiles.
+    def span(occupied, edges, anchor):
+        indices = np.flatnonzero(occupied)
+        gaps = np.flatnonzero(edges[indices[1:]] - edges[indices[:-1]+1] >= 2*CONTEXT)
+        starts = edges[indices[np.r_[0, gaps+1]]]
+        ends = edges[indices[np.r_[gaps, len(indices)-1]]+1]
+        k = np.searchsorted(ends, anchor, side='right')
+        return int(starts[k]), int(ends[k])
+
+    left, right = span(occupied_x, x_edges, nearest[0])
+    top, bottom = span(occupied_y, y_edges, nearest[1])
+    complete = right-left == width and bottom-top == height
+    width, height = right-left, bottom-top
+    if max(width,height) <= MAX_MASK_WINDOW_EDGE and width*height <= MAX_REGION_PIXELS:
+        if complete:
+            return (left, top, width, height), True
+        w, h = width, height
+    else:
+        # Preserve the short axis whenever possible. The long axis must
+        # leave room for the native scoring halo on both sides.
+        w = min(width, MAX_MASK_WINDOW_EDGE, MAX_REGION_PIXELS // min(height,NATIVE_WINDOW_SIDE))
+        h = min(height, MAX_MASK_WINDOW_EDGE, MAX_REGION_PIXELS // w)
     x = min(max(left, nearest[0] - w // 2), right - w)
     y = min(max(top, nearest[1] - h // 2), bottom - h)
-    return (x, y, w, h), False
+    # X/Y projections can include other islands. Remove empty margins so
+    # the scoring denominator follows the actual local mask.
+    local = native_mask(mask, (x,y,w,h), size)
+    cols = np.flatnonzero(local.any(axis=0))
+    rows = np.flatnonzero(local.any(axis=1))
+    return (x+int(cols[0]), y+int(rows[0]), int(np.ptp(cols))+1, int(np.ptp(rows))+1), False
 
 
 def edit_region(mask, size, center, polygon):

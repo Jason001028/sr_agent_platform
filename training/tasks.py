@@ -18,6 +18,8 @@ def digest(value):
 
 def registry():
     result = bind_registry(default_registry(), None)
+    from backend.tools.repair import inspection_tool
+    result.register(inspection_tool({}, None, None))
     for tool in tools(None, None):
         result.register(tool)
     return result

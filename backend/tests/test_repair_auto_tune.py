@@ -39,7 +39,11 @@ def test_multiscale_holdout_uses_actual_manual_band():
     assert result['improved']
     norm = max(8., np.subtract(*np.percentile(np.tile(original.reference, 6), [75, 25])) / 4)
     assert result['quality']['holdout']['current_manual'] == auto.evaluate(groups[15], current, 1700, 4095, (), norm)
-    assert len(result['alternatives']) <= 5
+    assert 6 <= len(result['alternatives']) <= 31
+    for option in result['alternatives']:
+        group = groups.get(option.get('sharpScale'), [original]*2)
+        trial = auto.evaluate(group, tuple(option[k] for k in auto.KEYS), 1700, 4095, (), norm)
+        assert trial['score'] < .98*min(result['quality']['holdout'][k]['score'] for k in ('neutral','current_manual'))
 
 
 def window(pixels, reference, scale=2):
@@ -114,6 +118,13 @@ def test_recommendation_improves_held_out_synthetic_windows(terrain, expected):
     else:
         assert result[1] == 0
     assert quality['holdout']['recommended']['residual_dn'] < quality['holdout']['current_manual']['residual_dn']
+
+
+def test_dn_only_preserves_existing_detail_settings():
+    raw = np.full((34, 34), 1200, dtype=np.uint16)
+    sample, _ = window(raw, np.full((16, 16), 1217))
+    result, improved, _ = auto.optimize([sample], [sample], (3, 8, 4), 1200, 4095)
+    assert improved and result == (17, 8, 4)
 
 
 def test_no_gain_and_clipping_are_reported():

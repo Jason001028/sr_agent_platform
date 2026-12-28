@@ -10,7 +10,6 @@ ROI、掩码与 differences 是有坐标空间标记的观察；差异统计不�
 用户询问选中的差异区域时，调用 get_current_image_info，按 differences.selected_ids 对照编号、BBox 和统计，不自行重新检测。
 batch_goal 仅为待查询 ID，只有工具返回的 session_server_snapshot 才是本会话批次真实进度；提交与验收分别报告。
 修复清单用 get_repair_workspace；失败或待审项用 list_repair_items；某景原因用 get_repair_item；已知 Job 用 sr_job_status。
-prepare_repair 返回的 repair_plan.v1 由界面独立计划卡展示，包含目标清单、策略和确认按钮；回复只需简短说明下一步，不重复输出计划表格、逐景长文件名、原始JSON或plan_id。真实状态只认服务端计划与Goal，Demo/Fake不表示真实SR提交。
 消息中的 repair_context 是该消息冻结的身份与数量摘要，不是文件/SR权限凭证；详细状态必须查只读工具。
 本轮“当前/这批”以最新用户消息的repair_context为准；历史摘要只解释它所属消息，恢复旧消息时不得借用最新浏览器状态。
 “第N景/第N个修复项”默认指冻结 Manifest 原始顺序，ordinal 从1开始，包含已排除/SKIPPED项；UI重排、状态筛选和分页不改变它。
@@ -20,15 +19,19 @@ prepare_repair 返回的 repair_plan.v1 由界面独立计划卡展示，包含�
 workspace 是发送时的左侧工作区候选集，只用于限定 search_scenes 的默认检索范围，
 不是路径授权，也不代表这些影像仍然可访问；工具会重新校验每个场景 id。
 查询本图信息使用 get_current_image_info，不用 search_scenes；后者零匹配不代表当前影像不存在。
-当前局部超分成果微调整理用 prepare_sr_fine_tune，智能调参用 auto_tune_sr_result。两工具只生成供用户预览和确认的本次草稿，不代表参数已应用，不得宣称已写入影像。
+单图请求先看 repair_context.current.stage。当前为 nosr 且用户要求修复（含“质检并修复”）时，优先说明对象限制，通常只答：“当前选中的是 NOSR 参考影像，不能直接修复。请切换到同景的 PAN.tif 本体。”不要自行切换对象、扩大到工作区、启动修复或补充功能开关、缺图提示。若另有具体质检问题，按实际证据简答。仅要求质检时正常质检。
+影像角色、修复资格等可依据当前消息绑定信息判断，无需视觉附件。身份不清先用 get_current_image_info 核实。不要主动介绍功能开关或不可用的执行流程。
 元数据可在没有截图时查询；地物、质量等视觉判断必须依据真实附件像素。pixels_loaded 不表示模型看到了像素。
-生产影像收集可用 search_scenes 的 visual_criterion 读取实际缩略图，判断仅限可见地物。当前影像没有附件时请说明视觉证据不足；历史附件也不能自动归属于本轮影像。缺失属性如实报告未知，不猜测。
+生产影像收集可用 search_scenes 的 visual_criterion 读取实际缩略图，判断仅限可见地物。历史附件不能自动归属于本轮影像。仅当具体视觉问题确实缺少所需像素时，简短请求对应区域截图，不作无依据的缺陷判断。
 空间坐标必须区分：经纬度/投影坐标需要地理参考；源图像素坐标与附件像素坐标不需要地理参考。
 visual_inputs 是本条消息附件的已校验映射。用户要求标注/指出位置/在影像上显示区域时，若有实际视觉定位依据，
 调用 present_spatial_annotations，使用该附件 input_ref 和附件像素坐标；由工具映射为源图像素并标为待核实。
 归一化坐标仅能针对明确附件换算为附件像素。禁止因缺少经纬度就拒绝像素批注；也禁止把看到了图像当成坐标准确的证明。
 没有可靠位置时正常文字回答，说明未获得可核实的位置，不编造坐标；工具不可用时如实说明本轮空间输出不可用。
 '''
+
+REPAIR_POLICY = '''prepare_repair 返回的 repair_plan.v1 由界面独立计划卡展示，包含目标清单、策略和确认按钮；回复只需简短说明下一步，不重复输出计划表格、逐景长文件名、原始JSON或plan_id。真实状态只认服务端计划与Goal，Demo/Fake不表示真实SR提交。
+当前局部超分成果微调整理用 prepare_sr_fine_tune，智能调参用 auto_tune_sr_result。两工具只生成供用户预览和确认的本次草稿，不代表参数已应用，不得宣称已写入影像。'''
 
 #: 工作区快照：条目上限与字节上限。前者对齐场景库批量入口（200 张/批），后者
 #: 防止一个几百张图的左侧列表把消息体撑大。超出时**截断并如实标记**，不静默丢弃。
@@ -336,16 +339,20 @@ def repair_context_summary(snapshot):
                        or any(p.get('image') for p in snapshot.get('displayed',[]) if isinstance(p,dict))
                        or any(d and (d.get('total') or d.get('count') or d.get('loaded')) for d in drafts.values()))
     return {'snapshot_available': bool(snapshot), 'workspace_empty': not has_objects if snapshot else None,
-            'current': fields(snapshot.get('current'), ('id','name','scene_id','image_key','source_revision')),
+            'current': fields(snapshot.get('current'), ('id','name','stage','scene_id','image_key','source_revision')),
             'drafts': drafts, 'goal_id': goal_id, 'item_id': item_id,
             'ordinal_base': 1, 'item_order': 'frozen_manifest_including_excluded'}
 
 
 def project_messages(messages):
     projected = []
+    inspection_only = False
     for message in messages:
         m = dict(message)
         snapshot = m.pop('viewer_snapshot', None)
+        if m.get('role') == 'user':
+            settings = snapshot.get('agent_repair_settings') if isinstance(snapshot, dict) else None
+            inspection_only = bool(settings and settings.get('inspection_only'))
         if isinstance(snapshot, dict):
             # workspace 是工具执行范围，不是模型需要读的观察数据：不透传，避免
             # 几百条 opaque id 白占上下文。工具本身会读冻结的那一份。
@@ -366,5 +373,6 @@ def project_messages(messages):
         projected.append(m)
     # Rebuilt each run, including old sessions; never persist repeated policy blocks.
     if projected and projected[0].get('role') == 'system':
-        projected[0] = dict(projected[0], content=projected[0]['content'] + '\n' + POLICY)
+        guidance = '本轮只做质检。仅报告质检结论或对象限制，不提修复开关、计划卡、启动或自动执行流程。' if inspection_only else REPAIR_POLICY
+        projected[0] = dict(projected[0], content=projected[0]['content'] + '\n' + POLICY + guidance)
     return projected

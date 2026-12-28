@@ -1,4 +1,4 @@
-import { makeScore, scoreStrip } from './liveScore';
+import { makeScore, scoreStrip, stripCenters } from './liveScore';
 import type { FineTuneMeta, FineTuneParams, FineTuneBlock } from './fineTune';
 
 export const labels = ['亮度偏差', '边界跳变', '对比度偏差', '纹理偏差'];
@@ -26,15 +26,7 @@ function stats(d: Uint16Array, rows: number[][], step: number, stride: number) {
   const energy = [0, 0];
   let n = 0;
   const kernel = [1, 4, 6, 4, 1];
-  for (let y = 2; y < rows.length - 2; y++)
-    for (const i of rows[y]) {
-      if (
-        !rows[y].includes(i - 2 * step) ||
-        !rows[y].includes(i + 2 * step) ||
-        !rows[y].includes(i - step) ||
-        !rows[y].includes(i + step)
-      )
-        continue;
+    for (const i of stripCenters(rows, step, 2)) {
       let small = 0,
         large = 0;
       for (let a = -2; a <= 2; a++)
@@ -80,38 +72,63 @@ export function evaluator(raw: Uint16Array, flags: Uint8Array, meta: FineTuneMet
     ['左', first, W, 1, h, w, x - ox],
     ['右', first + w - 1, W, -1, h, w, W - x + ox - w],
   ] as const) {
-    const size = Math.min(12, depth);
     for (let s = 0; s < length; s += 48) {
+      let size = Math.min(12, depth);
       total++;
-      const end = Math.min(length, s + 48),
-        base = start + s * step;
+      const end = Math.min(length, s + 48);
       possible += end - s;
-      if (room < size || size < 4) continue;
+      if (size < 4) continue;
+      const clearance: number[] = [];
       const inside = Array.from({ length: size }, () => [] as number[]),
         outside = inside.map(() => [] as number[]);
       columns: for (let k = s; k < end; k++) {
         // An SR selection can be inset from the ROI. Follow each scanline
         // to its first editable pixel, keeping both strips inside the crop.
         let i = start + k * step;
+        let offset = 0;
         if (!meta.rectangle) {
-          let offset = 0;
           while (offset < depth && !(flags[i] & 4)) {
             offset++;
             i += inward;
           }
           if (depth - offset < size) continue;
         }
+        if (room + offset < size) continue;
         for (let r = 0; r < size; r++) {
           const j = i - (r + 1) * inward;
           if (!(flags[i + r * inward] & 4) || flags[j] !== 1 || excluded[j] || raw[j] >= meta.upper || !raw[j])
             continue columns;
         }
+        clearance.push(room + offset);
         for (let r = 0; r < size; r++) {
           inside[r].push(i + r * inward);
           outside[r].push(i - (r + 1) * inward);
         }
       }
       if (inside[0].length < Math.max(4, (end - s) * 0.65)) continue;
+      // At 45° a 7x7 footprint needs 13 depths. Keep the original 12
+      // for narrow regions and when a wider reference would hit a hole.
+      const edge = inside[0];
+      if (!meta.rectangle && size === 12 && depth >= 16 &&
+          edge.some((i,c) => c && i-edge[c-1] !== step)) {
+        const extra = [12,13,14,15].map(r => edge.map(i => i+r*inward));
+        const outer = [13,14,15,16].map(r => edge.map(i => i-r*inward));
+        const keep = clearance.map((n,c) => n>=32 && depth-(n-room)>=16 &&
+          extra.every(row => flags[row[c]] & 4) && outer.every(row => {
+            const i=row[c];
+            return flags[i]===1 && !excluded[i] && raw[i]>0 && raw[i]<meta.upper;
+          }));
+        if (keep.filter(Boolean).length >= Math.max(4, .65*(end-s))) {
+          inside.push(...extra);
+          outside.push(...outer);
+          for (let c=keep.length-1;c>=0;c--) if (!keep[c]) {
+            clearance.splice(c,1);
+            for (const row of inside) row.splice(c,1);
+            for (const row of outside) row.splice(c,1);
+          }
+          size = 16;
+        }
+      }
       // A slightly undersized rectangle can leave a coherent line in the
       // exterior. Keep the intercept anchored at the actual mask boundary.
       function fit(skip: number) {
@@ -133,7 +150,7 @@ export function evaluator(raw: Uint16Array, flags: Uint8Array, meta: FineTuneMet
         }
         return { rows, bg, slope, intercept, noise, skip };
       }
-      const reference = fit(0) ?? (size === 12 ? fit(1) ?? fit(2) : undefined);
+      const reference = fit(0) ?? (size >= 12 ? fit(1) ?? fit(2) : undefined);
       if (!reference) continue;
       const { rows, bg, slope, intercept, noise, skip } = reference;
       used += inside[0].length;
@@ -156,15 +173,26 @@ export function evaluator(raw: Uint16Array, flags: Uint8Array, meta: FineTuneMet
       }
       const before=measure(raw);
       const started=performance.now();
-      const virtual=room>=size*2?rows.map(r=>r.map(i=>i-size*inward)):undefined;
-      const complete=virtual?.every(r=>r.every(i=>flags[i]===1 && !excluded[i] && raw[i]>0 && raw[i]<meta.upper));
-      strips.push(scoreStrip(raw,inside,rows,complete?virtual:undefined,step,inward,name,bg.spread,intercept,meta,before.width,skip));
+      // Calibrate on matched columns. A missing far reference must not
+      // discard a whole segment or hide a risk on the near boundary.
+      const paired = clearance.map((room, c) => room >= 2*size && rows.every(row => {
+        const i = row[c] - size*inward;
+        return flags[i] === 1 && !excluded[i] && raw[i] > 0 && raw[i] < meta.upper;
+      }));
+      const count = paired.filter(Boolean).length;
+      let calibration;
+      if (count >= Math.max(4, .65*(end-s))) {
+        const near = count === paired.length ? rows : rows.map(row => row.filter((_,c) => paired[c]));
+        const far = near.map(row => row.map(i => i-size*inward));
+        calibration = { near, far, spread: near === rows ? bg.spread : stats(raw,near,step,inward).spread };
+      }
+      strips.push(scoreStrip(raw,inside,rows,calibration,step,inward,name,bg.spread,intercept,meta,before.width,skip));
       setupMs+=performance.now()-started;
       const at = inside[0][inside[0].length >> 1];
       const col = at % W, row = Math.floor(at / W);
       segments.push({
         section: step === 1 ? [col,0,col,H-1] : [0,row,W-1,row],
-        location: name + ' (' + (ox + (base % W)) + ',' + (oy + Math.floor(base / W)) + ')',
+        location: name + ' (' + (ox + col) + ',' + (oy + row) + ')',
         measure,
         noise: Math.max(1, noise * 2),
         before,

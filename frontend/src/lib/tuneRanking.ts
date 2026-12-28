@@ -27,5 +27,5 @@ export function shortlist(seed: FineTuneParams, alternatives: FineTuneParams[], 
         Math.abs(p.brightness) > limit || Math.abs(p.sharpness) > 100 || Math.abs(p.contrast) > 100) return false;
     seen.add(key);
     return true;
-  }).slice(0, 6);
+  }).slice(0, 32);
 }

@@ -15,7 +15,7 @@ const forbidden = [], metrics = [];
 const readOnlyPosts = new Set([
   '/api/fine-tune/compare', '/api/fine-tune/eligibility', '/api/repair-restore/eligibility',
 ]);
-let calls = 0, legacy = false;
+let calls = 0, legacy = false, recording;
 function analyze(body) {
   return new Promise((resolve, reject) => {
     const child = spawn(python, ['-c',
@@ -32,6 +32,12 @@ const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
     res.setHeader('Content-Type', 'application/json');
+    if (url.pathname.endsWith('/demo-gif')) {
+      const chunks=[];
+      for await(const chunk of req) chunks.push(chunk);
+      recording=Buffer.concat(chunks);
+      res.end(JSON.stringify({path:'Demo/Canvas.gif'}));return;
+    }
     if (url.pathname === '/api/diff/analyze') {
       calls++; let raw = ''; for await (const chunk of req) raw += chunk;
       const result = await analyze(JSON.parse(raw));
@@ -115,6 +121,49 @@ let browser;
       window.manual=JSON.stringify(v.activeRec.maskRois);d.resultVisible=false;d.display='regions';
       window.renderBefore=v.renderTick;window.panId=v.activeId;
     });
+    if (process.env.SR_TRACE_DEMO) {
+      await page.evaluate(()=>stores.v.setSettingsOpen(true));
+      await page.waitForSelector('.demo-toggle');
+      await page.click('.demo-toggle');
+      await page.select('.demo-options select','Canvas');
+      await page.select('.demo-options > label:nth-of-type(5) select','5');
+      await page.select('.motion-row select','trace');
+      assert.equal(await page.$eval('.demo-start',b=>b.disabled),false,
+        await page.evaluate(()=>document.querySelector('.demo-warning')?.textContent));
+      await page.click('.demo-start');
+      await page.waitForFunction(()=>stores.v.toast.includes('Canvas.gif')||stores.v.toast.includes('录制失败'),{timeout:15000});
+      assert(recording,await page.evaluate(()=>stores.v.toast));
+      assert(await page.evaluate(()=>JSON.stringify(stores.v.activeRec.maskRois)===manual &&
+        !stores.d.autoDrawing && !stores.d.autoPreparing && !stores.d.resultVisible && stores.d.display==='regions'));
+      await fs.promises.mkdir(artifacts,{recursive:true});
+      const check=spawnSync(python,['-c',`
+import sys
+from PIL import Image,ImageSequence
+from backend.api.demo_gif import encode
+with open(sys.argv[1],"wb") as out:
+    encode(sys.stdin.buffer.read(),out,20)
+with Image.open(sys.argv[1]) as gif:
+    frames=[(frame.info['duration'],frame.convert('RGB').resize((160,120))) for frame in ImageSequence.Iterator(gif)]
+    assert sum(t for t,_ in frames)==5000
+    import numpy as np
+    elapsed=0
+    heat=np.asarray(frames[0][1],dtype=float)
+    for duration,frame in frames:
+        delta=np.abs(np.asarray(frame)-heat).mean()
+        if delta>0.1:
+            assert 900<=elapsed<=1200 and delta>5, (elapsed,delta)
+            break
+        elapsed+=duration
+    else:
+        raise AssertionError('missing heatmap cut')
+    assert frames[0][1].tobytes()!=frames[-1][1].tobytes()
+    assert len(set(f.tobytes() for _,f in frames))>5
+    print("frames",len(frames))
+`,path.join(artifacts,'trace.gif')],{input:recording,cwd:root});
+      assert.equal(check.status,0,check.stderr.toString());
+      console.log(check.stdout.toString());
+      assert.deepEqual(errors,[]);assert.deepEqual(forbidden,[]);
+    }
     await page.click('[data-e2e=auto-mask-draw]');
     await page.waitForFunction(()=>!!stores.d.autoDrawing || !!stores.d.error);
     assert.equal(await page.evaluate(()=>stores.d.error),'', JSON.stringify(await page.evaluate(()=>({
@@ -218,7 +267,7 @@ let browser;
     assert.match(await page.$eval('[data-e2e=auto-mask-draw]',e=>e.title),/请重新执行差异分析/);
     await page.click('[data-e2e=auto-mask-draw]');
     await page.waitForSelector('.diff-popover');
-    await page.waitForFunction(() => document.querySelector('.toast')?.textContent === '请重新执行差异分析');
+    await page.waitForSelector('.mc-title[title="请重新执行差异分析"]');
     await page.keyboard.press('Escape');
     await page.evaluate(()=>{stores.v.recs[0].srcRev='fixture-v1';stores.d.clearResults();});
     assert.equal(await page.evaluate(()=>stores.v.recs[0].maskRois.length),count,'clear analysis preserves mask');

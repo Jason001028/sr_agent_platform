@@ -203,6 +203,17 @@ def _task_state(state, task: dict, *, active_snapshot=None) -> tuple[str, bool, 
              "prev_state": prev,
              "ok": state_name in ("PENDING", "RUNNING", "COMPLETED"),
              "error": reason if state_name == "FAILED" else "state=UNKNOWN" if state_name == "UNKNOWN" else None}
+    if state_name == "COMPLETED":
+        params = task.get("params") or {}
+        body_name = params.get("repair_body_name")
+        if not body_name and params.get("lq_path"):
+            try:
+                body = scene_search.body_path(params["lq_path"])
+                body_name = body.name if body and body.is_file() else None
+            except OSError:
+                logging.getLogger(__name__).warning("Cannot resolve SR body for task %s", task_id)
+        if body_name and body_name.lower() == "pan.tif":
+            frame["sc_reminder"] = True
     # 帧必须带上这次写库的时间戳（updated_at + 耗时用的 started_at/finished_at）。
     # 只推 state 的话，客户端手上的还是上一次 GET 的快照，耗时列要么退化成「0 秒」
     # （2026-09-17 真机），要么停在上一次运行的数字上。写库成功才带：写失败时库里
@@ -719,6 +730,7 @@ def get_messages(session_id: str, request: Request, request_id: Optional[str] = 
         sess = _session_or_404(state, session_id)
         run = state.store.get_agent_run(_chat_run_id(session_id, request_id)) if request_id else None
         wire_msgs = state.store.get_messages(session_id)
+        durations = state.store.tool_durations(session_id)
     # tool 行要还原工具名：先扫一遍建立 assistant tool_calls id → name 映射
     name_of_call = {}
     for wire in wire_msgs:
@@ -743,6 +755,17 @@ def get_messages(session_id: str, request: Request, request_id: Optional[str] = 
     projected = [_project_message(seq, wire, name_of_call)
                  for seq, wire in enumerate(wire_msgs, start=1)
                  if wire["role"] in ("user", "assistant", "tool")]
+    # Some providers reuse call IDs across turns. Only pair complete groups in order.
+    receipts = {}
+    for msg in projected:
+        if msg["role"] == "tool":
+            receipts.setdefault((msg.get("tool_call_id"), msg.get("tool_name")), []).append(msg)
+    for key, group in receipts.items():
+        times = durations.get(key, [])
+        if len(times) == len(group):
+            for msg, ms in zip(group, times):
+                if ms is not None:
+                    msg["duration_ms"] = ms
     return {"session_id": session_id, "status": sess["status"], "messages": projected,
             **({"run": {key: run[key] for key in ("run_id", "status", "error")} if run else None}
                if request_id else {})}

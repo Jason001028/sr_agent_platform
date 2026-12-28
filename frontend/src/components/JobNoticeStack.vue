@@ -34,10 +34,20 @@ function detach(element: Element) {
       <button type="button" class="task-feedback-close" aria-label="关闭任务提醒"
         :data-e2e="'job-notice-close-' + n.kind" @click="notices.dismiss(n.id)">×</button>
     </div>
+    <div v-if="notices.scTasks.length" key="sc" class="task-feedback-card" data-e2e="sc-reminder">
+      <span class="task-feedback-symbol" aria-hidden="true">!</span>
+      <div class="task-feedback-copy">
+        <strong>PAN.tif 超分完成，请提交生产至 SC</strong>
+        <p class="sc-note">后续需在实际软件中替换修复结果，请先完成 SC 提交。</p>
+        <p :title="notices.scTasks.join('、')">任务 #{{ notices.scTasks.join('、#') }}</p>
+      </div>
+      <button type="button" class="task-feedback-close" aria-label="关闭 SC 提交提醒" @click="notices.dismissSc()">×</button>
+    </div>
   </TransitionGroup>
 </template>
 
 <style scoped>
+.task-feedback-copy .sc-note{white-space:normal}
 .jn-stack{position:fixed;right:18px;bottom:18px;z-index:40;display:flex;flex-direction:column;gap:8px;width:min(320px,calc(100vw - 36px));pointer-events:none}
 .jn-viewer{bottom:76px}
 .jn-stack .task-feedback-card{transform-origin:bottom right}

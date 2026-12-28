@@ -9,6 +9,7 @@
  * 不会重新发包（见 stores/diff.ts）。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import DefectReview from './DefectReview.vue';
 import { useDiffStore } from '../stores/diff';
 import { useViewerStore } from '../stores/viewer';
 import { DIFF_THRESHOLD_PRESETS } from '../lib/diffLocate';
@@ -287,13 +288,21 @@ onBeforeUnmount(() => {
 
         <section v-if="diff.method !== 'smart'" class="diff-section" aria-label="候选复核">
           <div class="diff-section-title">候选复核</div>
+          <label v-if="diff.method === 'ssim'" class="diff-toggle">
+            <span>原始 DN 模糊筛选（实验）</span>
+            <input v-model="diff.classifySsim" class="diff-switch" type="checkbox" role="switch" />
+            <LayerSwitch :selected="diff.classifySsim" />
+          </label>
+          <p v-if="diff.method === 'ssim' && diff.classifySsim" class="diff-note">仅同景服务端整景。只放行高置信模糊，禁用高亮补画。切换后请重新分析。</p>
+          <DefectReview v-if="diff.result?.defects && !diff.stale" :report="diff.result.defects" :mask="diff.result.binaryMask" />
           <label class="diff-toggle">
             <span>亮度归因权重（非线性）</span>
             <input v-model="diff.toneWeight" class="diff-switch" type="checkbox" role="switch"
               aria-label="亮度归因权重" data-e2e="diff-tone-weight" />
             <LayerSwitch :selected="diff.toneWeight" />
           </label>
-          <p class="diff-note">
+          <p v-if="diff.method === 'ssim' && diff.classifySsim" class="diff-note">亮度权重仅影响排序与显示，分类准入使用原始 DN。</p>
+          <p v-else class="diff-note">
             开启后按原始灰度带、提亮方向与平坦度逐像素连续调权：热力图强度乘以局部权重
             （滑动窗口随分析网格自适应），候选同时按复核权重重排、轮廓由冷到暖。
             只影响显示与排序，不改差异数值、面积和掩码资格；灰度取显示层，不是原始 DN。

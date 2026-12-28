@@ -15,6 +15,7 @@
  */
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
+import { readTabState, writeTabState } from '../lib/tabState';
 import type { JobNotice, JobNoticeDraft } from '../lib/notices.js';
 
 /** 同屏最多几条：再多就压住影像了。超出的从**旧的**开始挤掉。 */
@@ -26,6 +27,17 @@ const FIRED_MAX = 500;
 
 export const useNoticesStore = defineStore('notices', () => {
   const items = ref<JobNotice[]>([]);
+  const scKey = 'sr.pendingScTasks.v1';
+  const saved = readTabState<number[]>(scKey);
+  const scTasks = ref(Array.isArray(saved) ? saved.filter(Number.isSafeInteger) : []);
+  function remindSc(id: number) {
+    if (!scTasks.value.includes(id)) scTasks.value.push(id);
+    writeTabState(scKey, scTasks.value);
+  }
+  function dismissSc() {
+    scTasks.value = [];
+    writeTabState(scKey, null);
+  }
   /** 已经提醒过的业务键（见文件头「去重」）。 */
   const fired = ref<Set<string>>(new Set());
   const timers = new Map<number, ReturnType<typeof setTimeout>>();
@@ -86,6 +98,7 @@ export const useNoticesStore = defineStore('notices', () => {
 
   /** 清空（含计时器）。**去重键不清**：清空的是屏上的条，不是「这条已提醒过」。 */
   function clear(): void {
+    dismissSc();
     for (const item of items.value) clearTimer(item.id);
     items.value = [];
   }
@@ -96,5 +109,5 @@ export const useNoticesStore = defineStore('notices', () => {
     fired.value = new Set();
   }
 
-  return { items, push, pause, resume, dismiss, clear, reset };
+  return { items, scTasks, remindSc, dismissSc, push, pause, resume, dismiss, clear, reset };
 });

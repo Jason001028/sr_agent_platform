@@ -172,7 +172,7 @@ export interface ViewerHook {
   litIds: () => number[];
   /** 点亮次数（每次点行 +1）。**看它才知道「又点了一次同一行」也重放了动画**。 */
   litTick: () => number;
-  /** 场景聚焦遮罩档位（默认 frosted；持久化在 localStorage['sr.viewer.spotlightMode']）。 */
+  /** 场景聚焦遮罩档位（默认 none；持久化在 localStorage['sr.viewer.spotlightMode']）。 */
   spotlightMode: () => import('../lib/spotlight.js').SpotlightMode;
   /** 切档位（等价设置浮层里的三选一）。 */
   setSpotlightMode: (m: import('../lib/spotlight.js').SpotlightMode) => void;

@@ -34,6 +34,7 @@ import ImagePickerDialog from './ImagePickerDialog.vue';
 import AppIcon from './AppIcon.vue';
 import LayerSwitch from './LayerSwitch.vue';
 import SettingsOptionSlider from './SettingsOptionSlider.vue';
+import DemoRecorder from './DemoRecorder.vue';
 import TilePerformance from './TilePerformance.vue';
 
 const store = useViewerStore();
@@ -163,7 +164,10 @@ function onKey(e: KeyboardEvent) {
 const panelTop = ref<number>();
 function positionPanel() {
   const button = document.querySelector<HTMLElement>('[data-e2e="set-open"]');
-  if (button) panelTop.value = button.getBoundingClientRect().bottom + 8;
+  if (!button) return;
+  // A wrapped toolbar can otherwise leave only a few rows of settings visible.
+  const anchor = button.getBoundingClientRect().bottom + 8;
+  panelTop.value = anchor > window.innerHeight / 3 ? Math.max(12, window.innerHeight - 640) : anchor;
 }
 watch(() => store.settingsOpen, open => { if (open) positionPanel(); }, { flush: 'post' });
 onMounted(() => {
@@ -298,6 +302,26 @@ onUnmounted(() => {
             </select>
             <span class="set-note">刷新页面后恢复服务端默认配置，不影响批量修复和本地测试。</span>
           </label>
+        </section>
+        <section class="set-section" aria-labelledby="set-demo-title">
+          <h3 id="set-demo-title">演示与素材</h3>
+          <div id="demo-settings"></div>
+          <button type="button" class="set-switch" role="switch" :aria-checked="store.loadingGif"
+            @click="store.loadingGif = !store.loadingGif">
+            加载策略 GIF 导出
+            <LayerSwitch :selected="store.loadingGif" />
+          </button>
+          <template v-if="store.loadingGif">
+            <div class="set-note">条带采样与全局降采样跟随预览请求档位<span v-if="store.gifDiv">（当前每边 ÷{{ store.gifDiv }}）</span>，底图受平台限制，最长边 8192 像素、最多 3200 万像素。</div>
+            <label class="set-row">放大中心 · 横向（距左边） {{ store.gifX }}%
+              <input type="range" min="0" max="100" step="1" v-model.number="store.gifX" />
+            </label>
+            <label class="set-row">放大中心 · 纵向（距顶部） {{ store.gifY }}%
+              <input type="range" min="0" max="100" step="1" v-model.number="store.gifY" />
+            </label>
+            <div class="set-note">位置保存在本机。停止调整后自动更新当前生产影像的三张放大图。靠近边缘时，取景框会向内移动以保留完整画面。</div>
+          </template>
+          <div v-if="store.loadingGif" class="set-note">加载组按后台读取和成像耗时播放，完成后停留 2 秒，不包含网络和浏览器显示时间。放大组保留 6 秒演示。同目录切换影像会更新这组文件。</div>
         </section>
         <section class="set-section" aria-labelledby="set-files-title">
           <h3 id="set-files-title">影像导入</h3>
@@ -441,6 +465,7 @@ onUnmounted(() => {
       </div>
     </div>
   </template>
+  <DemoRecorder />
   <ImagePickerDialog ref="imagePicker" @browse="browseImages" />
   <input ref="fileInput" type="file" accept=".tif,.tiff,.jpg,.jpeg,.png" multiple hidden @change="pickImages" />
 </template>
@@ -568,6 +593,7 @@ onUnmounted(() => {
 .set-note code { padding: 0 3px; border-radius: 3px; background: var(--surface-2); font-family: var(--font-mono); }
 .set-out { padding: 5px 8px; border-radius: 6px; background: var(--tb-active-bg); }
 .set-row-cache { flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.set-row input[type=range] { accent-color: var(--tb-primary); }
 .set-num { font-weight: 400; font-variant-numeric: tabular-nums; }
 .set-clear {
   display: inline-flex;

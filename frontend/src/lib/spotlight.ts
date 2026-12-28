@@ -22,9 +22,9 @@ export const SPOTLIGHT_MODE_KEY = 'sr.viewer.spotlightMode';
 export const SPOTLIGHT_MODE_OPTIONS: readonly {
   value: SpotlightMode; label: string; hint: string;
 }[] = [
-  { value: 'frosted', label: '柔焦毛玻璃', hint: '雾白遮罩 + 3px 背景模糊（默认）' },
+  { value: 'none', label: '无遮罩', hint: '不铺遮罩，只保留选中图组的描边（默认）' },
+  { value: 'frosted', label: '柔焦毛玻璃', hint: '雾白遮罩 + 3px 背景模糊' },
   { value: 'dim', label: '柔和暗化', hint: '深松绿半透明遮罩，不做模糊' },
-  { value: 'none', label: '无遮罩', hint: '不铺遮罩，只保留选中图组的描边' },
 ];
 
 /** 聚焦窗口移动时长（与 style.css 的 `--motion-spotlight` 同值，测试钉住）。 */
@@ -45,13 +45,13 @@ export function isSpotlightMode(v: unknown): v is SpotlightMode {
   return v === 'frosted' || v === 'dim' || v === 'none';
 }
 
-/** 读持久化的模式；没存过 / 存坏了都回默认的柔焦毛玻璃。 */
+/** 未设置或读取失败时默认无遮罩。 */
 export function readSpotlightMode(): SpotlightMode {
   try {
     const saved = localStorage.getItem(SPOTLIGHT_MODE_KEY);
-    return isSpotlightMode(saved) ? saved : 'frosted';
+    return isSpotlightMode(saved) ? saved : 'none';
   } catch {
-    return 'frosted';
+    return 'none';
   }
 }
 

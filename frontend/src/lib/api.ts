@@ -478,6 +478,7 @@ export interface HistoryMsg {
   tool_calls?: { id?: string; name: string; arguments: Record<string, unknown> }[] | null;
   tool_name?: string | null;
   tool_call_id?: string;
+  duration_ms?: number;
   ok?: boolean;
   error_class?: string;
 }
@@ -534,6 +535,7 @@ export type ChatSseEvent =
     老后端不发，写库失败时也不发 —— 缺省时前端保留本地快照。 */
 export interface JobUpdateEvent {
   type: 'job_update';
+  sc_reminder?: boolean;
   task_id: number;
   job_id: number;
   state: string;
@@ -2025,6 +2027,7 @@ export async function apiPrepareRepair(body: {
   strategy?: 'automatic' | 'review';
   detection_method?: 'absdiff' | 'ssim' | 'smart';
   mask_draw_strategy?: 'fine' | 'balanced' | 'efficient';
+  classify_ssim?: boolean;
   tone_weight?: boolean;
   smart_options?: unknown;
   mask_policy?: 'auto' | 'auto_diff' | 'existing';

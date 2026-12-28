@@ -88,7 +88,7 @@ it('清空暂存区：收藏的卡留下，聚焦里属于它的 id 也留下', 
 
 it('档位持久化：写 localStorage，未知值回落默认', async () => {
   const store = useViewerStore();
-  expect(store.spotlightMode).toBe('frosted');
+  expect(store.spotlightMode).toBe('none');
   store.setSpotlightMode('dim');
   expect(localStorage.getItem(SPOTLIGHT_MODE_KEY)).toBe('dim');
   await nextTick();

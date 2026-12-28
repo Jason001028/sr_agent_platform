@@ -159,7 +159,15 @@ export interface MorphologyStages {
   final: MorphologyStageStats;
 }
 
+export interface DefectReport {
+  counts: Record<string, number>;
+  classes: string[];
+  cells: Array<{ x:number; y:number; kind:string; reason:string; valid:number; nativeRatio?:number; referencePatches?:number; confidence?:number; blur?:number; noise?:number; structure?:number; artifact?:number; offset?:number; widthRatio?:number }>;
+  cellSize:number; truncated:boolean; rawPixels:number; acceptedPixels:number; rawMask:string; classMap:string;
+}
+
 export interface DiffResult {
+  defects?: DefectReport;
   sourceIdentity?: { referenceSide: 'A' | 'B'; registration: string;
     images: {id: number | null; sceneId: string; revision: string; resource: string; role: string}[] };
   algorithmVersion?: string;
@@ -231,6 +239,7 @@ export interface DiffRequest {
   closeKernel?: number;
   ssimWindow?: number;
   ssimGaussian?: boolean;
+  classifySsim?: boolean;
   toneWeight?: boolean;
   maxEdge?: number;
   roi?: { x: number; y: number; w: number; h: number } | null;

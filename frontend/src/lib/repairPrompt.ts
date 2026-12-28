@@ -20,5 +20,5 @@ export function buildAgentRepairPrompt(settings: AgentRepairSettings = agentRepa
   const instruction = settings.inspection_only ? AGENT_INSPECTION_PROMPT
     : all ? AGENT_REPAIR_ALL_PROMPT : AGENT_REPAIR_PROMPT;
   return instruction
-    + `\n本条消息设置：检测方法=结构差异 SSIM；掩码绘制策略=${MASK_DRAW_LABELS[settings.mask_draw_strategy]}（${settings.mask_draw_strategy}）；非线性归因权重=${settings.tone_weight?'开启':'关闭'}；自动跳过已有 PAN 备份的景=${settings.skip_completed?'开启':'关闭'}${launch}。`;
+    + `\n本条消息设置：检测方法=结构差异 SSIM；掩码绘制策略=${MASK_DRAW_LABELS[settings.mask_draw_strategy]}（${settings.mask_draw_strategy}）；${settings.classify_ssim?'原始 DN 模糊筛选=开启；':''}非线性归因权重=${settings.tone_weight?'开启':'关闭'}；自动跳过已有 PAN 备份的景=${settings.skip_completed?'开启':'关闭'}${launch}。`;
 }

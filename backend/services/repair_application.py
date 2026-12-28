@@ -607,6 +607,7 @@ def prepare_repair(
     skip_completed: bool = False,
     raster_runner=None,
     workbench_ssim: bool = False,
+    classify_ssim: bool = False,
 ) -> dict:
     """Validate targets and persist a confirmable repair plan.  No SR side effect."""
     mode = str(mode or "demo").strip().lower()
@@ -679,6 +680,7 @@ def prepare_repair(
             raise RepairError("mode does not match the frozen manifest")
         mode = frozen_mode
         frozen_config = manifest.get("config") or {}
+        classify_ssim=(frozen_config.get("detection") or {}).get("classify_ssim") is True
         tone_weight=bool((frozen_config.get('detection') or {}).get('tone_weight',False))
         skip_completed=bool(frozen_config.get('skip_completed',False))
         frozen_draw=str(frozen_config.get('mask_draw_strategy') or mask_draw_strategy).strip().lower()
@@ -724,7 +726,7 @@ def prepare_repair(
                 text="", mode=mode, sources=sources, strategy=strategy,
                 detection_method=import_detection,
                 smart_options=smart_options,tone_weight=tone_weight,skip_completed=skip_completed,
-                mask_draw_strategy=mask_draw_strategy, workbench_ssim=workbench_ssim)
+                mask_draw_strategy=mask_draw_strategy, workbench_ssim=workbench_ssim, classify_ssim=classify_ssim)
         except batch_manifest.ManifestError as exc:
             raise RepairError(str(exc)) from exc
         try:
@@ -736,7 +738,7 @@ def prepare_repair(
     policy = {"mask_policy": mask_policy, "strategy_policy": strategy,
               "detection_method": plan_detection, "tone_weight": tone_weight,
               "auto_approve_mask": auto_approve_mask,
-              "reuse_detection": {"draw": mask_draw_strategy, "workbench": bool(workbench_ssim),
+              "reuse_detection": {**({"classify_ssim": True} if classify_ssim else {}), "draw": mask_draw_strategy, "workbench": bool(workbench_ssim),
                                   "smart": smart_options or {}}}
     if mode == "production" and not manifest_ref and not skip_completed:
         excluded = {e["line"] for e in normalized_exclusions}

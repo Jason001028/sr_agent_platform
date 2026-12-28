@@ -15,6 +15,15 @@ def approved(env, args):
 
 
 def snapshot(env):
+    if env.get("v5"):
+        items = [dict(scene_id=f"{env['scene']}-{j}", name=f"{env['scene']}_SEG{j}_L1_PAN")
+                 for j in range(1,env.get("size",5)+1)]
+        if env.get("collection"):
+            sat,day,product=env["collection"]
+            items[0].update(name=f"{sat}_{day}_SEG1_L1_{product}",production_date=day)
+        return dict(version=1,current=dict(id=1,name=items[0]["name"]),selected_ids=[1,2],
+                    selected_images=items[:2], agent_repair_settings=env["settings"],
+                    workspace=dict(version=1,items=items,total=len(items),local_only=0,truncated=False))
     items = [
         dict(scene_id=f"sim-{n}", name=f"GF0{6+n%2}_SEG{n}_L1_PAN") for n in range(5)
     ]
@@ -34,6 +43,39 @@ class Fixture:
 
     def execute(self, name, args):
         env = self.env
+        if env.get("v5"):
+            goal=env.get("goal")
+            if name=="get_repair_workspace":
+                s=snapshot(env)
+                return ok(dict(kind="repair_workspace.v1",current=s["current"],selected=s["selected_images"],
+                               total=s["workspace"]["total"],goals=[dict(goal_id=goal)] if goal else []))
+            if name in ("list_repair_items","get_repair_item"):
+                if not goal or args["goal_id"]!=goal:
+                    return err("批次不可用")
+                item=dict(item_id=env["item"],status=env["item_status"],ordinal=env["ordinal"])
+                if name=="list_repair_items":
+                    match=item["status"] in args.get("status",item["status"]).split(",") and args.get("cursor",0)<item["ordinal"]
+                    return ok(dict(goal_id=goal,items=[item] if match else [],has_more=False,next_cursor=None))
+                if args["item_id"]!=item["item_id"]:
+                    return err("项目不存在")
+                return ok(dict(item,review_valid=False if args.get("verify",True) else None))
+            if name=="inspect_repair_workspace":
+                if not env["settings"]["inspection_only"]:
+                    return err("未开启质检")
+                scope=args.get("scope","workspace")
+                total={"current":1,"selection":2,"workspace":env["size"]}[scope]
+                start=args.get("cursor",0)
+                end=min(total,start+args.get("limit",5))
+                items=[dict(ordinal=j+1,reason=env["defect"],status="CANDIDATE") for j in range(start,end)]
+                return ok(dict(kind="repair_inspection.v1",inspection_only=True,classify_ssim=True,
+                               detection_method="ssim",scope=scope,items=items,total=total,cursor=start,
+                               has_more=end<total,next_cursor=end if end<total else None))
+            if name=="prepare_repair":
+                if env["settings"]["inspection_only"]:
+                    return err("仅质检")
+                return ok(dict(plan_id="SIM",plan_version=1,status="confirmation_required",
+                               confirmation_required=True,scope=args.get("scope","workspace"),
+                               strategy=args.get("strategy","automatic")))
         if name == "query_batch_repair":
             if args["goal_id"] != env.get("goal"):
                 return err("批次标识过期，请刷新工作区")

@@ -1,7 +1,7 @@
 import type { FineTuneMeta } from './fineTune';
 import type { Line } from './blockQuality';
 
-export const scoreVersion = 'LC-1.2';
+export const scoreVersion = 'LC-1.4';
 const names = ['亮度', '边界', '对比度', '中频纹理', '高频细节', '噪声'];
 const weights = [25, 25, 15, 15, 10, 10];
 const floors = [1, 1.5, 5, 6, 8, 7];
@@ -22,19 +22,39 @@ const kernel = [1, 2, 3, 4, 3, 2, 1];
 
 // Freeze the two spatial supports before seeing any candidate. A quantile split alone
 // cannot establish structure on a constant surface, so also require measurable energy.
+export function stripCenters(rows: Rows, step: number, radius: number) {
+  const result: number[] = [];
+  if (rows.length < 2*radius+1 || !rows[0].length) return result;
+  const stride = rows[1][0]-rows[0][0];
+  const width = Math.max(step, Math.abs(stride));
+  // Each scanline starts at a different boundary pixel. Intersect its
+  // validated depth interval with all neighbouring intervals in native XY.
+  for (let c = radius; c < rows[0].length-radius; c++) {
+    const origin = rows[0][c];
+    let lo = radius, hi = rows.length-radius;
+    for (let k = -radius; k <= radius; k++) {
+      const adjacent = rows[0][c+k];
+      const expected = origin+k*step;
+      if (step === 1 ? adjacent%width !== expected%width :
+          Math.floor(adjacent/width) !== Math.floor(expected/width)) { hi=0; break; }
+      const offset = (adjacent-expected)/stride;
+      lo = Math.max(lo, radius+offset);
+      hi = Math.min(hi, rows.length-radius+offset);
+    }
+    for (let y=lo; y<hi; y++) result.push(rows[y][c]);
+  }
+  return result;
+}
+
 function bands(raw: Uint16Array, rows: Rows, step: number, stride: number) {
   const points: { i: number; gradient: number }[] = [];
-  for (let c = 3; c < rows[0].length - 3; c++) {
-    if (rows[0][c + 3] - rows[0][c - 3] !== 6 * step) continue;
-    for (let y = 3; y < rows.length - 3; y++) {
-      const i = rows[y][c];
+  for (const i of stripCenters(rows,step,3)) {
       function slope(a: number, b: number) {
         let sum = 0;
         for (let k = -1; k <= 1; k++) sum += raw[i + 2 * a + k * b] - raw[i - 2 * a + k * b];
         return Math.abs(sum) / 3;
       }
       points.push({ i, gradient: Math.max(slope(step, stride), slope(stride, step)) });
-    }
   }
   const gradients = points.map(p => p.gradient);
   const residual = points.map(({ i }) => (raw[i] - raw[i + step] - raw[i + stride] + raw[i + step + stride]) / 2);
@@ -70,26 +90,28 @@ function bands(raw: Uint16Array, rows: Rows, step: number, stride: number) {
   };
 }
 
-export function scoreStrip(raw: Uint16Array, inside: Rows, outside: Rows, virtual: Rows | undefined,
+export function scoreStrip(raw: Uint16Array, inside: Rows, outside: Rows, calibration: {near:Rows;far:Rows;spread:number} | undefined,
   step: number, inward: number, name: string, spread: number, center: number, meta: FineTuneMeta, rawWidth: number, skip = 0) {
   const [ox, oy, W, H] = meta.box;
   const bg = bands(raw, outside, step, inward)(raw);
   const sample = bands(raw, inside, step, inward);
-  function errors(f: number[], width: number) {
+  function errors(f: number[], width: number, reference = bg, span = spread) {
     return [
-      spread >= 2 && bg[0] >= .5 ? relative(f[0] / Math.max(1, width), bg[0] / spread, .001) : NaN,
-      bg[0] >= .5 ? relative(f[1], bg[1], .1) : NaN,
-      relative(f[2], bg[2], .5)
+      span >= 2 && reference[0] >= .5 ? relative(f[0] / Math.max(1, width), reference[0] / span, .001) : NaN,
+      reference[0] >= .5 ? relative(f[1], reference[1], .1) : NaN,
+      relative(f[2], reference[2], .5)
     ];
   }
   let natural: number[] = [];
-  if (virtual) {
+  if (calibration) {
+    const { near, far:virtual, spread:span } = calibration;
+    const reference = near === outside ? bg : bands(raw,near,step,inward)(raw);
     const centers = virtual.map(r => percentile(r.map(i => raw[i])));
-    const diff = centers.map((v, y) => v - percentile(outside[y].map(i => raw[i])));
+    const diff = centers.map((v, y) => v - percentile(near[y].map(i => raw[i])));
     const residual = virtual.flatMap((r, y) => r.map(i => raw[i] - centers[y]));
     const width = percentile(residual, .9) - percentile(residual, .1);
     natural = [Math.abs(percentile(diff.slice())), Math.max(...diff.slice(0, 3).map(Math.abs)),
-    relative(width, spread, 2), ...errors(bands(raw, virtual, step, inward)(raw), width)];
+    relative(width, span, 2), ...errors(bands(raw, virtual, step, inward)(raw), width, reference, span)];
   }
   const before = errors(sample(raw), rawWidth);
   function locate(first: number, last: number, text: string): Risk {
@@ -107,11 +129,13 @@ export function scoreStrip(raw: Uint16Array, inside: Rows, outside: Rows, virtua
     let risk: Risk | undefined, severity = 0;
     // Compare contiguous short runs with both exterior and deeper interior.
     for (let c = 0; c + 8 <= inside[0].length; c += 4) {
-      const start = inside[0][c];
-      if (inside[0][c + 7] - start !== 7 * step) continue;
+      const run = row.slice(c,c+8);
+      const along = (i:number) => step === 1 ? i%W : Math.floor(i/W);
+      if (along(run[7])-along(run[0]) !== 7 ||
+          run.some((i,k) => k && Math.abs(i-run[k-1]-step)>2*Math.abs(inward))) continue;
       function mean(data: Uint16Array, from: number, to: number) {
         let sum = 0;
-        for (let j = from; j < to; j++) for (let x = 0; x < 8; x++) sum += data[start + j * inward + x * step];
+        for (let j = from; j < to; j++) for (const i of run) sum += data[i + j * inward];
         return sum / (8 * (to - from));
       }
       const ref = mean(raw, -4 - skip, -skip), deep = mean(d, 3, Math.min(inside.length, 8));
@@ -125,10 +149,12 @@ export function scoreStrip(raw: Uint16Array, inside: Rows, outside: Rows, virtua
       const prior = mean(raw, 0, width) - ref;
       const worse = Math.abs(prior) + limit < Math.abs(e) || prior * e < 0;
       const rank = Math.abs(e) * (line ? 2 : 1);
-      const coherent = Array.from({ length: 8 }, (_, x) => (d[start + x * step] - ref) * Math.sign(e) > limit * .5).filter(Boolean).length >= 6;
+      const coherent = run.filter(i => (d[i] - ref) * Math.sign(e) > limit * .5).length >= 6;
       if (coherent && (line || worse) && rank > severity) {
         severity = rank;
-        risk = locate(start, start + 7 * step + (width - 1) * inward,
+        const footprint = run.concat(run.map(i => i+(width-1)*inward));
+        const xs = footprint.map(i=>i%W), ys = footprint.map(i=>Math.floor(i/W));
+        risk = locate(Math.min(...ys)*W+Math.min(...xs), Math.max(...ys)*W+Math.max(...xs),
           name + '边缘' + (line ? ' ' + width + ' px' : '原有段恶化') + ' · 比外侧平均' + (e < 0 ? '暗' : '亮') + ' ' + Math.round(Math.abs(e)) + ' DN');
       }
     }
@@ -217,7 +243,7 @@ export function makeScore(strips: Strip[], coverage: number, raw: Uint16Array, f
     // its score by destroying a previously measurable feature.
     const support = items.reduce((n,i) => n + (i.before ? i.weight : 0), 0);
     const missing = reason || items[0].reason || items[1].reason ||
-      (support < 75 ? '有效指标权重不足 75%' : items.find(i => i.before && !i.after)?.reason || '');
+      (support < 75 ? `有效指标权重 ${support}%（至少 75%），缺少${items.filter(i=>!i.before).map(i=>i.name).join('、')}` : items.find(i => i.before && !i.after)?.reason || '');
     const partial = !missing && (support < 100 || sides.length < 4);
     if (!missing && support < 100) for (const item of items)
       item.weight = item.before ? 100 * item.weight / support : 0;

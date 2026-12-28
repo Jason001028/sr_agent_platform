@@ -137,6 +137,20 @@ class RepairApplicationTest(unittest.TestCase):
         self.assertEqual(self.store._db().execute('SELECT COUNT(*) FROM repair_plans').fetchone()[0],0)
         self.assertEqual(self.store._db().execute('SELECT COUNT(*) FROM agent_goals').fetchone()[0],0)
 
+    def test_classified_inspection_uses_frozen_workbench(self):
+        prefs = dict(inspection_only=True, classify_ssim=True, detection_method='ssim')
+        snapshot = validate_snapshot(dict(version=1, workspace=self.workspace(self.scene(291)),
+                                          agent_repair_settings=prefs))
+        registry = bind_registry(build_builtin_registry(), snapshot, store=self.store,
+                                 session_id=self.session_id, raster_runner=lambda fn: fn())
+        result = registry.get('inspect_repair_workspace').run()
+        self.assertTrue(result['ok'], result)
+        self.assertTrue(result['data']['classify_ssim'])
+        row = result['data']['items'][0]
+        self.assertEqual(row['status'], 'no_candidate', row)
+        self.assertIn('差异网格 0 格', row['reason'])
+        self.assertIsNone(registry.get('prepare_repair'))
+
     def test_inspection_reports_scenes_excluded_before_detection(self):
         valid, skipped, missing = (self.scene(i) for i in (191, 192, 193))
         (skipped[0] / 'PAN_old_latest.tif').write_bytes(b'existing')

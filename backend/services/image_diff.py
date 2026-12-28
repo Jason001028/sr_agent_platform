@@ -574,6 +574,8 @@ def analyze_arrays(
     blur: bool = True,
     open_kernel: int = 5,
     close_kernel: int = 7,
+    classify_ssim: bool = False,
+    native_gradient=None,
     ssim_window: int = 7,
     ssim_gaussian: bool = False,
     roi: Optional[dict] = None,
@@ -646,6 +648,7 @@ def analyze_arrays(
     a = np.where(valid, a, 0.0).astype(np.float32)
     b = np.where(valid, b, 0.0).astype(np.float32)
 
+    dn_pair = (a, b) if classify_ssim and method == "ssim" else None
     # 同一灰度范围归一化（绝不对两张图分别自动拉伸）。
     if method != "smart":
         a, b = _shared_normalize(a, b, valid)
@@ -737,6 +740,13 @@ def analyze_arrays(
         mask = closed_mask & valid
         stage_masks = (raw_mask, opened_mask, closed_mask)
 
+    defects = None
+    if dn_pair is not None:
+        from backend.services.ssim_defects import classify
+        sl = np.s_[y0:y1, x0:x1]
+        gate, defects = classify(dn_pair[0][sl], dn_pair[1][sl], valid, raw_mask,
+                                 native_gradient, cancel_check)
+        mask &= gate
     labels, regions = _regions(mask, diff)
     kept = _pick_regions(regions, min_area)
     priority_weights = {}
@@ -874,6 +884,7 @@ def analyze_arrays(
             "scaleB": list(scale_b) if scale_b else [1.0, 1.0],
         },
         "differenceMap": _b64_png((diff8 * 255.0).round().astype(np.uint8)),
+        **({"defects": dict(defects, acceptedPixels=int(final_mask.sum()))} if defects else {}),
         "binaryMask": _b64_png(mask8),
         "validityMap": _b64_png(np.where(valid, 255, 0).astype(np.uint8)),
         "regions": out_regions,
@@ -893,6 +904,7 @@ def analyze_arrays(
             "openKernel": open_k,
             "closeKernel": close_k,
             "ssimWindow": _odd_kernel(ssim_window, 7, "SSIM 窗口"),
+            **({"defectCounts": defects["counts"], "classifySsim": True} if defects else {}),
             "ssimGaussian": bool(ssim_gaussian),
             "backend": "scipy+skimage" if (method == "ssim" and _skimage_ssim is not None) else "scipy",
         },

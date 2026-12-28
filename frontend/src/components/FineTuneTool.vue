@@ -440,7 +440,7 @@ async function checkReference(token: string) {
 }
 
 let rankSequence = 0;
-async function rankOptions(seed: FineTuneParams, alternatives: FineTuneParams[], signal: AbortSignal) {
+async function rankOptions(seed: FineTuneParams, alternatives: FineTuneParams[], signal: AbortSignal, localOnly=false) {
   // Realignment opens a new worker. Its first render defines the baseline.
   if (rendering.value) {
     await new Promise<void>(resolve => {
@@ -461,10 +461,15 @@ async function rankOptions(seed: FineTuneParams, alternatives: FineTuneParams[],
   if (!base || !completeScore(base) || !engine || !session || rendering.value || invalid.value ||
       advanced.value || fade.value || regions.value.length || confirmMedium.value ||
       (props.compressionBlock && (selectedBlockIndices.value.length !== 1 || selectedBlockIndices.value[0] !== 0))) {
+    if (localOnly) {
+      tuneStatus.value = '无法完整评分，保留当前参数。';
+      return;
+    }
     tuneStatus.value += ' · 仅使用原算法建议，未进行完整评分比较';
     return seed;
   }
   const choices = shortlist(seed, alternatives, brightnessLimit.value);
+  let rejected = 0, reason = '', evaluated = 0;
   let best: FineTuneParams | undefined;
   let high = base.after!;
   let first: number | undefined;
@@ -497,15 +502,21 @@ async function rankOptions(seed: FineTuneParams, alternatives: FineTuneParams[],
       engine.postMessage({ type: 'rank', sequence, params: { ...candidate }, patch }, patch ? [patch.buffer] : []);
     });
     if (!rating) continue;
-    if (!index) first = rating.after ?? undefined;
+    evaluated++;
+    if (candidate === seed && !localOnly) first = rating.after ?? undefined;
     if (eligibleScore(base, rating) && rating.after! > high) {
       high = rating.after!;
       best = candidate;
+    } else if (rating.after != null && rating.after > Math.max(high, rejected, base.before!)) {
+      rejected = rating.after;
+      reason = rating.warnings[0] || (completeScore(rating) ? '纹理或高频细节下降超过 3 分' : '仅部分评分');
     }
+    if (high === 100) break;
   }
   tuneStatus.value = best
-    ? `调参前 ${base.after} 分 · 首次建议 ${first ?? '不可用'} · 最优 ${high} 分`
-    : '没有通过细节检查且得分更高的候选，保留当前参数。';
+    ? `调参前 ${base.after} 分 · ${first == null ? '' : '首次建议 '+first+' 分 · '}已评估 ${evaluated} 组，最高合格分 ${high}`
+    : `已评估 ${evaluated} 组，未找到合格改善，保留当前参数。`;
+  if (rejected > high) tuneStatus.value += ` · ${rejected} 分未采用（${reason}）`;
   ranked.value = !!best;
   return best;
 }
@@ -552,20 +563,19 @@ async function autoTune() {
       tuneStatus.value = brightness === result.recommended.brightness
         ? `已填入建议 · ${result.windows} 个样窗，可继续调整`
         : `亮度建议超出 ±${brightnessLimit.value} DN，已按边界填入，请核对预览。`;
-      if (brightness !== result.recommended.brightness && quality.value && completeScore(quality.value.rating)) {
-        tuneStatus.value = '建议超出亮度范围，保留当前参数。';
-        tuning.value = false;
-        return;
+      if (brightness !== result.recommended.brightness && !(quality.value && completeScore(quality.value.rating))) {
+        result.recommended = { ...result.recommended, brightness };
       }
-      result.recommended = { ...result.recommended, brightness };
-    } else {
+    } else if (!result.alternatives?.length) {
       tuneStatus.value = '未找到稳定改善的参数，保留当前值。';
       tuning.value = false;
       return;
     }
     ranked.value = false;
     recommendation.value = priorParams.value = undefined;
-    const chosen = await rankOptions(result.recommended, result.alternatives ?? [], request.signal);
+    const alternatives = result.alternatives ?? [];
+    const chosen = await rankOptions(result.improved ? result.recommended : alternatives[0],
+      result.improved ? alternatives : alternatives.slice(1), request.signal, !result.improved);
     if (request.signal.aborted) return;
     if (!chosen) { tuning.value = false; return; }
     priorParams.value = { sharpScale: 3, ...params };
@@ -1066,7 +1076,10 @@ onBeforeUnmount(() => { review.clear(); generation++; stopAutoTune(); stopWorker
           本次仅应用于选中 ROI 内的原修复掩码像元。
         </p>
         <p v-else-if="meta.mask_complete === false" class="fine-scope" role="status">
-          原超分掩码超出单次微调范围，本次仅应用于轮廓内的掩码区域。
+          局部微调 · 原掩码范围过大或存在远处分区。本次仅调整当前窗口（{{meta.region[2]}} × {{meta.region[3]}}）内的 {{meta.count.toLocaleString()}} 个有效掩码像元。
+        </p>
+        <p v-else-if="meta.mask_complete" class="fine-scope" role="status">
+          已覆盖完整超分掩码 · {{meta.region[2]}} × {{meta.region[3]}} 原图像素 · {{meta.count.toLocaleString()}} 个有效掩码像元
         </p>
         <FineTuneComparison ref="comparison" block :focus-box="previousLine?quality?.rating.risk?.box:undefined" v-model:line="line" v-model:drawing="drawing" :analysis="analysis" :point="point" :show-line="showLine" :border="border" :width="meta.box[2]" :height="meta.box[3]" :before="displayPair?.[0]??before" :after="displayPair?.[1]??highlighted" :contour="outline" />
         <LiveScore :key="current?.id??meta.revision" v-model:expanded="scoreExpanded"

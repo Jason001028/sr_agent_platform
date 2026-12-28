@@ -17,6 +17,7 @@ import type { ComponentPublicInstance } from 'vue';
 import { useViewerStore } from '../stores/viewer';
 import { useBatchGoalStore } from '../stores/batchGoal';
 import type { ViewerRec } from '../stores/viewer';
+import { cardFileName } from '../lib/importTypes';
 import { useChatStore } from '../stores/chat.js';
 import { useChatShot } from '../composables/useChatShot.js';
 import { useSidebarMotion } from '../composables/useSidebarMotion';
@@ -587,7 +588,7 @@ function linkTitle(rec: ViewerRec): string {
               <span v-else class="scn" :title="rec.sceneDir && !rec.previewOnly ? SCENE_TITLE : '服务端缓存 JPG；业务关联与预览独立'">{{ rec.sceneDir && !rec.previewOnly ? '盘阵' : '服务端 JPG' }}</span>
               <span v-if="rec.sceneDir" class="ord" :title="ORD_TITLE">{{ store.sceneOrdinalOf(rec) }}</span>
               <span v-if="rec.sceneDir && rec.stageLabel" class="stage" :class="rec.stageKind">{{ rec.stageLabel }}</span>
-            </template><span class="fname">{{ rec.name }}</span>
+            </template><span class="fname">{{ cardFileName(rec.name, rec.stageKind, rec.sceneDir) }}</span>
           </div>
           <!-- 占位卡保留同一行高度，加载完成后再显示悬停提示。 -->
           <div class="meta">{{ rec.pending ? '—' : imageMetaText(rec) }}</div>

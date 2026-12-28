@@ -36,6 +36,9 @@ def classify(samples, gaps):
     for row in samples:
         for key in row["findings"]:
             advisory = key in ADVISORY
+            if key == "radiometric_bias" and row.get("radiometry"):
+                dn = row["radiometry"]
+                advisory = abs(dn["median_bias_dn"]) <= 1.25 * dn["tolerance_dn"]
             entries = advisories if advisory else findings
             entries.append({"type": key, "severity": "low" if advisory else "high",
                             "region_id": row["region_id"], "window": row["window"]})
@@ -44,6 +47,16 @@ def classify(samples, gaps):
     return {"verdict": verdict, "findings": findings, "advisories": advisories, "evidence_gaps": gaps,
             "repairability": "POSTPROCESS_CANDIDATE" if tunable else "NONE",
             "calibration": "adaptive_native_dn", "samples": samples}
+
+
+def _preview_box(core, size):
+    """Keep narrow mask fragments visible in context without enlarging the QC sample."""
+    x0, y0, x1, y1 = core
+    edge = min(effect.WINDOW_EDGE, max(96, x1 - x0, y1 - y0))
+    w, h = min(edge, size[0]), min(edge, size[1])
+    x = min(max(0, (x0 + x1 - w) // 2), size[0] - w)
+    y = min(max(0, (y0 + y1 - h) // 2), size[1] - h)
+    return x, y, x + w, y + h
 
 
 def _thumbnails(before, after, valid):
@@ -110,13 +123,15 @@ def _assess(files, regions, size, reference, read, metrics, compensation):
             if row["new_invalid_pixels"]:
                 row["findings"].append("invalid_dn")
             samples.append(row)
-            blocking = any(key not in ADVISORY for key in row["findings"])
+            blocking = bool(classify([row], [])["findings"])
             if evidence and (evidence["finding"] or not blocking):
                 continue
-            before, valid, _ = read(files["backup"], core)
-            after, after_valid, _ = read(files["output"], core)
-            if (valid & after_valid).any():
-                evidence = {"region_id": row["region_id"], "bbox": list(core),
+            preview = _preview_box(core, size)
+            before, valid, _ = read(files["backup"], preview)
+            after, after_valid, _ = read(files["output"], preview)
+            inside = np.s_[core[1]-preview[1]:core[3]-preview[1], core[0]-preview[0]:core[2]-preview[0]]
+            if (valid[inside] & after_valid[inside]).any():
+                evidence = {"region_id": row["region_id"], "bbox": list(preview),
                             "finding": blocking,
                             "images": _thumbnails(before, after, valid & after_valid)}
         if len(samples) == region_count:
@@ -174,8 +189,7 @@ def _recommend(gdal, model, files, reference, qc, read, current, pivot):
     if len(windows) < 2:
         return {"reason": "insufficient_raw_model_samples", "logical_model_bytes": read_bytes}
     params, improved, scores = tune.optimize(
-        [w for i, w in enumerate(windows) if i % 4], windows[::4], current, pivot, upper, nodata,
-        seam_weight=0.)
+        [w for i, w in enumerate(windows) if i % 4], windows[::4], current, pivot, upper, nodata)
     return {"params": params if improved else None, "scores": scores,
             "windows": len(windows), "logical_model_bytes": read_bytes}
 
@@ -274,7 +288,8 @@ def assess_candidate(gdal, path, record, body, nosr, mask, model, candidate, com
                 boxes = effect._sample_boxes(box, repair_sr._size(ds)) if box and len(box) == 4 else []
                 if not boxes:
                     continue
-                dn, valid, meta, amount = effect.read_gdal_window(ds, boxes[0], gdal)
+                preview = _preview_box(boxes[0], repair_sr._size(ds))
+                dn, valid, meta, amount = effect.read_gdal_window(ds, preview, gdal)
                 metrics["gdal_logical_dn_bytes"] += amount
                 if valid.any():
                     record["evidence"] = {"kind": "baseline", "region_id": region.get("candidate_id"),

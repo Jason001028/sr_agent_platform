@@ -633,6 +633,10 @@ class TestChat(PlatformBase):
         types = [event["event_type"] for event in body["events"]]
         self.assertIn("tool_execution_start", types)
         self.assertIn("tool_execution_end", types)
+        timing = next(e for e in body["events"] if e["event_type"] == "tool_execution_end")
+        history = c.get(f"/api/chat/sessions/{sid}/messages").json()["messages"]
+        receipt = next(m for m in history if m["role"] == "tool")
+        self.assertEqual(receipt["duration_ms"], timing["duration_ms"])
         self.assertEqual(body["events"][-1]["event_type"], "run_end")
 
     def test_chat_history_recovers_exact_request_and_deduplicates_post(self):
@@ -819,7 +823,7 @@ class TestQueue(PlatformBase):
         self.assertEqual(self._submit(c, model="Espan3.pth", options_yml="other").status_code, 400)
         configs = {}
         with mock.patch("backend.services.run_sr.DEFAULT_OPTIONS_YML", str(template)):
-            for model in ("Espan2-50-newSRv3.pth", "Espan2-50w-newSRv4p2.pth"):
+            for model in ("Espan2-50-newSRv3.pth", "Espan2-50w-newSRv4p2.pth", "Espan2-40w-newSRv4-261221.pth"):
                 weight = template.parent / model
                 weight.write_bytes(b"test")
                 response = self._submit(c, model=model)
@@ -827,7 +831,7 @@ class TestQueue(PlatformBase):
                 job = response.json()
                 self.assertEqual(self._task(c, job["task_id"])["params"]["model"], model)
                 configs[Path(ET.parse(job["config_xml"]).findtext("OPT"))] = weight
-        self.assertEqual(len(configs), 2)
+        self.assertEqual(len(configs), 3)
         for path, weight in configs.items():
             self.assertEqual(yaml.safe_load(path.read_text(encoding="utf8")),
                              {"max_dn": 16383, "path": {"pretrain_model_G": weight.as_posix()}})
@@ -1186,12 +1190,15 @@ class TestQueue(PlatformBase):
                 self.assertIsNotNone(fresh)         # 写回后的整行，给调用方用
                 return sse_events(await asyncio.wait_for(q.get(), 1))
 
-            frames = asyncio.run(scenario())
+            with mock.patch("backend.api.platform.scene_search.body_path", return_value=mock.Mock(name="pan")) as body:
+                body.return_value.name = "PAN.tif"
+                frames = asyncio.run(scenario())
 
         self.assertEqual(len(frames), 1)
         ev = frames[0]
         self.assertEqual(ev["type"], "job_update")
         self.assertEqual(ev["state"], "COMPLETED")
+        self.assertTrue(ev["sc_reminder"])
         # 帧里的值 = 库里刚写进去的那些（客户端据此算耗时，不能是另一个数）
         row = app.state.store.get_sr_task_by_id(tid)
         for col in ("updated_at", "started_at", "finished_at"):

@@ -1207,6 +1207,16 @@ class Store:
                 "started_at": started_at, "finished_at": finished_at,
                 "duration_ms": duration_ms, "payload": payload, "created_at": now}
 
+    def tool_durations(self, session_id: str) -> dict:
+        rows = self._db().execute(
+            "SELECT tool_call_id, tool_name, duration_ms FROM trajectory_events "
+            "WHERE session_id = ? AND event_type = 'tool_execution_end' "
+            "AND tool_call_id IS NOT NULL ORDER BY seq", (session_id,))
+        durations = {}
+        for call_id, name, ms in rows:
+            durations.setdefault((call_id, name), []).append(ms)
+        return durations
+
     def list_trajectory_events(self, session_id: str, *, run_id: Optional[str] = None,
                                limit: int = 500, offset: int = 0) -> list[dict]:
         where = "session_id = ?"

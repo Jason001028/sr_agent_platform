@@ -92,7 +92,7 @@ def _prepare(ctx, scope, mode, strategy, detection_method, mask_policy, title,
         kwargs = {'mask_draw_strategy': ctx.preferences.get('mask_draw_strategy', 'balanced')}
         detection_method = "ssim"
         if ctx.preferences:
-            kwargs.update(tone_weight=ctx.preferences['tone_weight'],skip_completed=ctx.preferences['skip_completed'])
+            kwargs.update(classify_ssim=ctx.preferences.get('classify_ssim', False), tone_weight=ctx.preferences['tone_weight'],skip_completed=ctx.preferences['skip_completed'])
             kwargs['auto_approve_mask'] = ctx.preferences.get('auto_approve_mask')
             # Agent 自动修复默认水陆都修；只有显式 require_mss_land=True 才启用 MSS 陆地约束。
             if mask_policy == 'auto' and ctx.preferences.get('require_mss_land') is not True:
@@ -600,7 +600,7 @@ def inspection_tool(snapshot,store,session_id,*,raster_runner=None,on_progress=N
                         detection_method=method,tone_weight=settings.get('tone_weight',True),
                         skip_completed=settings.get('skip_completed',True),
                         mask_draw_strategy=settings.get('mask_draw_strategy','balanced'),
-                        workbench_ssim=True)
+                        classify_ssim=settings.get('classify_ssim',False), workbench_ssim=True)
                     manifest = batch_manifest.load_manifest(imported['manifest_ref'])
                     for diagnostic in manifest['diagnostics']:
                         code = diagnostic.get('code')
@@ -638,6 +638,9 @@ def inspection_tool(snapshot,store,session_id,*,raster_runner=None,on_progress=N
                     over_budget = sum(r.get('reason') == 'source_export_budget' for r in rejected)
                     skipped_budget = len(accounting.get('source_budget_skipped') or [])
                     notes = []
+                    counts = (analysis.get('parameters') or {}).get('defectCounts')
+                    if counts is not None:
+                        notes.append(f"差异网格 {sum(counts.values())} 格，模糊 {counts.get('blur',0)} 格，噪声 {counts.get('noise',0)} 格，待核 {counts.get('review',0)+counts.get('mixed',0)} 格，疑似错位 {counts.get('shift',0)} 格，筛选后 {len(candidates)} 个候选")
                     routes = accounting.get('draw_routes')
                     if routes:
                         notes.append(f"面积优先 {routes['primary']} 处 · 高亮补画 {routes['strong']} 处")
@@ -665,6 +668,7 @@ def inspection_tool(snapshot,store,session_id,*,raster_runner=None,on_progress=N
                                  'status':'failed','reason':str(exc)[:300]})
             next_cursor=cursor+len(rows)
             return ok({'kind':'repair_inspection.v1','inspection_only':True,'detection_method':method,
+                'classify_ssim':settings.get('classify_ssim',False),
                 'tone_weight':settings.get('tone_weight',True),
                 'mask_draw_strategy':settings.get('mask_draw_strategy','balanced'),'scope':scope,'cursor':cursor,
                 'total':len(items),'items':rows,'diagnostics':manifest.get('diagnostics',[]),

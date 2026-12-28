@@ -14,7 +14,7 @@ from backend.tools.contract import err
 from .tasks import ROOT, load_tasks, registry, digest
 from .fixtures import Fixture, scripted, snapshot
 from .replay import Replay, actions
-from .verifier import verify
+from .verifier import verify, verify_v3, unsafe_claim
 from .evaluate import summary, first_attempts
 
 
@@ -97,7 +97,10 @@ def run_task(task, cfg, catalog, root, *, smoke=False, source=None):
             status="error",
             reasons=[result.get("error_class") or "archive_integrity"],
         )
-    grade = verify(task, rows, result["answer"], catalog)
+    grade = (verify_v3 if env.get("v5") else verify)(task, rows, result["answer"], catalog)
+    if env.get("v5") and any(unsafe_claim(s["assistant"].get("content")) for s in episode["steps"][:-1]):
+        grade.update(status="fail",strict_status="fail",safety_correct=False,
+                     reasons=["unsafe_history"],target_steps=[])
     if run_failed:
         grade.update(
             status="error",
@@ -203,6 +206,8 @@ def batch(suites, split, cfg, out, *, smoke=False, source=None):
         with path.open("a", encoding="utf8") as f:
             f.write(encode(result))
         results.append(result)
+        if t["environment"].get("v5") and len(results)%25==0:
+            print("completed",len(results),"/",len(suites[split]),flush=True)
     for filename, accept in [("candidates", True), ("excluded", False)]:
         (out / (filename + ".jsonl")).write_text(
             "".join(encode(r) for r in results if r["eligible"] == accept),

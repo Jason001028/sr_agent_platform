@@ -141,6 +141,20 @@ def test_mask_region_maps_low_resolution_bounds_and_fits_elongated_mask():
     assert region == (cols.min(), rows.min(), np.ptp(cols) + 1, np.ptp(rows) + 1)
 
 
+def _memory_mask(active):
+    band = SimpleNamespace(ReadAsArray=lambda x,y,w,h: active[y:y+h, x:x+w])
+    return SimpleNamespace(RasterCount=1, RasterXSize=active.shape[1], RasterYSize=active.shape[0],
+                           GetRasterBand=lambda _: band)
+
+
+@pytest.mark.parametrize('width,height', [(2000,1600), (6100,320), (320,6100), (4096,4096)])
+def test_original_mask_fits_independently_of_viewport(width, height):
+    active = np.ones((height,width), dtype=np.uint8)
+    mask = _memory_mask(active)
+    for center in [(0,0), (width-1,height-1)]:
+        assert tune.mask_region(mask, (width,height), center) == ((0,0,width,height),True)
+
+
 def test_oversized_mask_window_stays_near_the_anchor_and_reports_partial_coverage():
     active = np.zeros((10, 6000), dtype=np.uint8)
     active[0:2, :20] = 255
@@ -152,6 +166,41 @@ def test_oversized_mask_window_stays_near_the_anchor_and_reports_partial_coverag
     assert x + w == 6000 and x > 20
     assert y <= 8 < y + h
     assert w * h <= tune.MAX_REGION_PIXELS
+
+
+def test_full_sr_window_keeps_reference_and_only_adjusts_valid_mask(monkeypatch):
+    size = (2300, 1850)
+    active = np.zeros(size[::-1], dtype=np.uint8)
+    active[120:1720, 150:2150] = 1
+    active[450:550, 650:800] = 0
+    raw = np.full(active.shape, 1200, np.uint16)
+    raw[500, 1600] = 0
+    band = SimpleNamespace(ReadAsArray=lambda x,y,w,h: raw[y:y+h,x:x+w],
+                           GetNoDataValue=lambda: 0, GetMaskFlags=lambda: 1)
+    binding = SimpleNamespace(body=SimpleNamespace(GetRasterBand=lambda _: band), mask=_memory_mask(active))
+    monkeypatch.setattr(tune, 'assert_binding', lambda _: None)
+    monkeypatch.setattr(tune, 'raster', nullcontext)
+    monkeypatch.setattr(tune, '_gdal', lambda: SimpleNamespace(GMF_ALL_VALID=1))
+    monkeypatch.setattr(tune, 'properties', lambda _: dict(size=size, bits=12, nodata=0))
+    pixels, flags, meta = tune.frozen_window(binding, (170, 140), None)
+    assert meta['mask_complete'] and meta['region'] == (150,120,2000,1600)
+    assert meta['box'] == (54,24,2192,1792)
+    expected = (active != 0) & (raw != 0)
+    assert meta['count'] == expected.sum()
+    assert np.all(flags[:96] == tune.VALID)
+    out = tune.adjust(pixels, flags, meta, dict(brightness=10, sharpness=0, contrast=0))
+    assert np.array_equal(out != pixels, expected[24:1816,54:2246])
+
+
+@pytest.mark.parametrize('size', [(18000, 128), (128, 18000), (4200, 4100)])
+def test_native_preview_limits_preserve_anchor_and_context(size):
+    active = np.ones(size[::-1], np.uint8)
+    cx, cy = size[0]//2, size[1]//2
+    region, complete = tune.mask_region(_memory_mask(active), size, (cx,cy))
+    x,y,w,h = region
+    assert not complete and x <= cx < x+w and y <= cy < y+h
+    assert w*h <= tune.MAX_REGION_PIXELS
+    assert max(tune.crop_box(size, region, tune.CONTEXT)[2:]) <= tune.MAX_BLOCK_PREVIEW_EDGE
 
 
 def test_candidate_failure_and_concurrent_write_keep_original(pan_scene):

@@ -115,6 +115,7 @@ export function msgFromHistory(h: HistoryMsg): ChatMsg {
   return {
     seq: h.seq, role: 'tool', content: '',
     toolName: h.tool_name ?? null, toolCallId: h.tool_call_id, ok: h.ok, errorClass: h.error_class,
+    ...(h.duration_ms != null ? {durationMs:h.duration_ms} : {}),
     detail: h.content || (h.ok === true ? '调用成功' : h.ok === false ? '调用失败' : '结果未确认'),
     data,
   };
@@ -525,7 +526,7 @@ export const useChatStore = defineStore('chat', () => {
               .map(m => [m.toolCallId, m]));
             messages.value = historyMessages(body, cfg).map(m => {
               const live = m.role === 'tool' ? liveResults.get(m.toolCallId) : undefined;
-              return live ? { ...m, data: m.data ?? live.data, durationMs: live.durationMs,
+              return live ? { ...m, data: m.data ?? live.data, durationMs: m.durationMs ?? live.durationMs,
                 errorClass: m.errorClass ?? live.errorClass } : m;
             });
             entry.resolved = true;

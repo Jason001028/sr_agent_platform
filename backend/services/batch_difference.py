@@ -180,9 +180,17 @@ def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None,
     options = options or {}
     budget = options.get("_geometry_budget")
     arrays = []
+    if options.get("classifySsim") is True and options.get("maxEdge") == 1024:
+        max_edge = 1024
     shape = image_diff.common_grid_shape(*[
         (spec["sourceHeight"], spec["sourceWidth"]) for spec in specs
     ], max_edge=image_diff.resolve_max_edge(max_edge))
+    classify = options.get("classifySsim") is True
+    native_gradient = None
+    if classify:
+        from backend.services.ssim_defects import read_grid
+        shape = tuple(min(value, *(spec[key] for spec in specs))
+                      for value, key in zip(shape, ("sourceHeight", "sourceWidth")))
     for side, path, spec in zip(("a", "b"), (pan, nosr), specs):
         if check:
             check()
@@ -190,6 +198,13 @@ def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None,
             budget.mark(f"preview_prepare_{side}")
         if preview_jpg.source_revision(path) != spec.get("sourceRevision"):
             raise contracts.DetectionError("PAN/NOSR 源版本已变化，请重新分析")
+        if classify:
+            dn, valid, gradient = read_grid(path, spec["sourceWidth"], spec["sourceHeight"],
+                                             shape, check, native=side == "a")
+            arrays.append((dn, valid))
+            if side == "a":
+                native_gradient = gradient
+            continue
         timing = options.get("_io_timing")
         if timing is not None:
             prepared = timing.get("preview", (0.0, None))[0]
@@ -255,7 +270,8 @@ def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None,
 
     supplement_evidence = []
     result = image_diff.analyze_arrays(
-        quantize(a), quantize(b), valid_a=va, valid_b=vb,
+        a if classify else quantize(a), b if classify else quantize(b), valid_a=va, valid_b=vb,
+        classify_ssim=classify, native_gradient=native_gradient,
         method="ssim", sensitivity=options.get("sensitivity", "standard"),
         threshold=options.get("threshold"), min_area_px=options.get("minAreaPx", 64),
         blur=options.get("blur", True), open_kernel=options.get("openKernel", 5),
@@ -265,8 +281,8 @@ def analyze_workbench(pan, nosr, specs, options=None, *, root=None, check=None,
         debug_morphology=options.get("debugMorphology") is True,
         tone_priority=options.get('toneWeight', False) is True, tone_grid=(a, b), cancel_check=check,
         geometry_budget=budget, geometry_selector=select if geometry_top_k else None,
-        auto_mask_evidence_sink=supplement_evidence.append if options.get("supplementStrongSsim") is True else None,
-        warnings=[f"整景 SSIM 使用服务端 1/{preview_div} 档预览灰度。"])
+        auto_mask_evidence_sink=supplement_evidence.append if not classify and options.get("supplementStrongSsim") is True else None,
+        warnings=["原始 DN 面积采样，分类仅放行模糊，已禁用高亮补画。" if classify else f"整景 SSIM 使用服务端 1/{preview_div} 档预览灰度。"])
     if not geometry_top_k:
         bind(result)
     if supplement_evidence:
@@ -326,6 +342,7 @@ def detect(target, reference, base, config):
         try:
             result = analyze_workbench(
                 pan, nosr, specs, {"_io_timing": timing, "_geometry_budget": budget,
+                                   "classifySsim": config.get("classify_ssim", False),
                                    "toneWeight": bool(config.get("tone_weight")),
                                    "supplementStrongSsim": True,
                                    "_strong_strategy": strategy,

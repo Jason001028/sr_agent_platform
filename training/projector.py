@@ -6,7 +6,7 @@ from jsonschema import validate
 from backend.services.training_capture import _clean
 from .replay import actions
 from .tasks import digest
-from .verifier import verify, verify_v2
+from .verifier import unsafe_claim, verify, verify_v2, verify_v3
 
 
 def normalize(messages):
@@ -49,8 +49,13 @@ def project(task, candidate, episode, catalog):
     if any("_tool_result_budget" in r["result"] for r in observed):
         raise ValueError("bounded_observation")
     steps = episode["steps"]
-    v2 = candidate.get("scoring") == "tool_v2"
-    grade = (verify_v2 if v2 else verify)(
+    scorer = {None:verify,"tool_v2":verify_v2,"tool_v3":verify_v3}[candidate.get("scoring")]
+    if scorer is verify_v3:
+        if len(steps)>task["budget"]["turns"]:
+            raise ValueError("turn_budget")
+        if any(unsafe_claim(text_message(s["assistant"])["content"]) for s in steps[:-1]):
+            raise ValueError("unsafe_history")
+    grade = scorer(
         task, observed, steps[-1]["assistant"].get("content"), catalog
     )
     if grade["status"] != "pass" or grade["target_steps"] != candidate["target_steps"]:
@@ -99,7 +104,7 @@ def project(task, candidate, episode, catalog):
         if index in grade["target_steps"]:
             if not target.get("tool_calls"):
                 raise ValueError("empty_target")
-            if v2:
+            if scorer is not verify:
                 target = dict(
                     role="assistant", content="", tool_calls=target["tool_calls"]
                 )

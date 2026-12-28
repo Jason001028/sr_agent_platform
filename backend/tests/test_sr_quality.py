@@ -208,6 +208,25 @@ def test_secondary_findings_do_not_trigger_tuning_or_hide_dn_and_detail_failures
             assert result["repairability"] == "POSTPROCESS_CANDIDATE"
 
 
+def test_minor_dn_bias_is_advisory_only_with_valid_reference():
+    row = {"region_id": "r", "window": [0, 0, 32, 32], "findings": ["radiometric_bias"],
+           "radiometry": {"median_bias_dn": -5, "tolerance_dn": 4}}
+    result = sr_quality.classify([row], [])
+    assert result["verdict"] == "PASSED" and result["advisories"]
+    assert sr_quality.classify([row], ["missing_native_dn_reference"])["verdict"] == "INCONCLUSIVE"
+    row["radiometry"]["median_bias_dn"] = 5.01
+    assert sr_quality.classify([row], [])["verdict"] == "FAILED"
+
+
+def test_preview_frames_thin_remainders_and_border_masks():
+    size = (497, 496)
+    tail = sr_quality.effect._sample_boxes([0, 0, 496, 495], size)[-1]
+    assert tail == (496, 0, 497, 496)
+    assert sr_quality._preview_box(tail, size) == (1, 0, 497, 496)
+    assert sr_quality._preview_box((0, 495, 80, 496), size) == (0, 400, 96, 496)
+    assert sr_quality._preview_box((2, 3, 3, 4), (30, 40)) == (0, 0, 30, 40)
+
+
 def test_mask_gap_is_not_tunable():
     record = sr_quality.classify([{"region_id": "r", "window": [0, 0, 1, 1],
                                    "findings": ["coverage_gap"]}], [])

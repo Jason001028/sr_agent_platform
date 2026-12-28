@@ -397,6 +397,7 @@ export const useQueueStore = defineStore('queue', () => {
     if (ev.type !== 'job_update') return;
     if (ev.state === 'COMPLETED' || ev.state === 'FAILED') scheduleList();
     tasks.value = mergeJobUpdate(tasks.value, ev);
+    if (ev.state === 'COMPLETED' && ev.sc_reminder) useNoticesStore().remindSc(ev.task_id);
     // 终态 → 右下角提醒（去重与文案在 lib/notices + stores/notices）。
     // **行可能不在列表里**（订阅是应用级常驻的，这次会话可能还没 GET 过队列）——
     // jobNotice 允许 task 传 null，只报 task_id，不编目录名。

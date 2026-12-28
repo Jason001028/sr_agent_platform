@@ -19,6 +19,7 @@ export interface AgentRepairSettings {
   inspection_only: boolean;
   detection_method: 'absdiff' | 'ssim' | 'smart';
   mask_draw_strategy: MaskDrawStrategy;
+  classify_ssim?: boolean;
   tone_weight: boolean;
   skip_completed: boolean;
   require_mss_land: boolean;
@@ -38,6 +39,7 @@ export function normalizeAgentRepairSettings(value: Partial<AgentRepairSettings>
     detection_method:['absdiff','ssim','smart'].includes(value.detection_method??'')?value.detection_method!:defaults.detection_method,
     mask_draw_strategy:MASK_DRAW_STRATEGIES.includes(value.mask_draw_strategy as MaskDrawStrategy)
       ?value.mask_draw_strategy as MaskDrawStrategy:defaults.mask_draw_strategy,
+    ...(value.classify_ssim === true ? {classify_ssim:true} : {}),
     tone_weight:typeof value.tone_weight==='boolean'?value.tone_weight:defaults.tone_weight,
     skip_completed:typeof value.skip_completed==='boolean'?value.skip_completed:defaults.skip_completed,
     require_mss_land:value.require_mss_land===true&&value.water_only!==true,

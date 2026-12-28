@@ -295,6 +295,7 @@ export const useDiffStore = defineStore('diff', () => {
   const feather = ref<DiffFeather>('light');
   /** 亮度归因权重：连续非线性先验，只影响候选排序与轮廓冷暖，不改差异数值。默认开启。 */
   const toneWeight = ref(true);
+  const classifySsim = ref(false);
   const minAreaPx = ref(64);
   const advanced = ref<DiffAdvanced>({ ...DEFAULT_ADVANCED });
   const aId = ref<number | null>(null);
@@ -654,7 +655,7 @@ export const useDiffStore = defineStore('diff', () => {
   function currentKey(): string {
     return JSON.stringify({
       a: aId.value, b: bId.value, method: method.value, sensitivity: sensitivity.value,
-      scope: scope.value, minArea: minAreaPx.value, advanced: advanced.value,
+      scope: scope.value, minArea: minAreaPx.value, ...(method.value === 'ssim' && classifySsim.value ? {classifySsim:true} : {}), advanced: advanced.value,
       smart: method.value === 'smart' || parallelCompare.value ? [smartOptions.value, smartPrecision.value, parallelCompare.value] : null,
       pa: pixelKey(aId.value), pb: pixelKey(bId.value),
     });
@@ -826,6 +827,7 @@ export const useDiffStore = defineStore('diff', () => {
     }
     if (!res) return AUTO_DRAW_GUIDANCE.analyze;
     if (stale.value) return AUTO_DRAW_GUIDANCE.stale;
+    if (res.method === 'ssim' && classifySsim.value && !res.defects) return '当前结果未经模糊筛选，请重新分析整景。';
     const pair = kfDrawPair.value;
     if (pair && !target) return '请打开同景唯一的 PAN 本体，再将 ori 与 NOSR 的差异绘制到 PAN';
     if (target && !(pair && viewer.activeId === target.id) && viewer.activeId !== res.imageA.id && viewer.activeId !== res.imageB.id) return AUTO_DRAW_GUIDANCE.mismatch;
@@ -941,7 +943,32 @@ export const useDiffStore = defineStore('diff', () => {
     return polys.filter((_, i) => ranks[i].some(rank => chosen.has(rank)));
   }
 
-  async function autoDraw(regionIds?: string[]): Promise<boolean> {
+  const traceReason = computed(() => {
+    if (agentRepairSettings.value.water_only) return '仅修复水面使用栅格选区，无法回放多边形描边';
+    if (autoDrawReason.value) return autoDrawReason.value;
+    if (autoTarget.value?.id !== viewer.activeId) return '请先选中本景 PAN 本体';
+    if (!heatLayer.value) return '请先生成差异热力图';
+    return '';
+  });
+
+  async function tracePreview() {
+    if (traceReason.value) throw Error(traceReason.value);
+    const target = autoTarget.value!;
+    const thumb = target.thumb!;
+    const heat = heatLayer.value!;
+    const coverage = gridCoverageToThumb(result.value!, thumb.width, thumb.height);
+    const polygons: OwnedPoly[] = [];
+    const ok = await prepareAutoDraw(undefined, polygons);
+    if (!ok || !polygons.length || viewer.activeId !== target.id || target.thumb !== thumb || heatLayer.value !== heat)
+      throw Error(error.value || '自动绘制预览已取消或分析发生变化');
+    return { polygons, heat, coverage };
+  }
+
+  function autoDraw(regionIds?: string[]): Promise<boolean> {
+    return prepareAutoDraw(regionIds);
+  }
+
+  async function prepareAutoDraw(regionIds?: string[], preview?: OwnedPoly[]): Promise<boolean> {
     const refusal = autoDrawRefusal(regionIds);
     if (refusal) { error.value = refusal; return false; }
     const waterOnly = agentRepairSettings.value.water_only;
@@ -949,6 +976,7 @@ export const useDiffStore = defineStore('diff', () => {
     // 仅修复水面 = 整景水体栅格直接转成 water_rows 掩码。MSS 映射到 PAN 网格的水体
     // 已经逐像素分类，不再按候选多边形矢量化、审批、再栅格化；regionIds 只影响
     // 差异候选的显示，不改变水体范围。
+    if (preview && waterOnly) return false;
     const directWater = waterOnly;
     const requireReview = autoDrawApproval.value;
     const res = result.value, auto = res?.autoMask;
@@ -1136,6 +1164,11 @@ export const useDiffStore = defineStore('diff', () => {
           || viewer.pendingPts?.length || viewer.pendingRect) return false;
         if (!polygons.length) throw new Error('经 MSS 校验，候选中没有可绘制的陆地区域');
       }
+      // Recording ends at validated geometry. Never enter editing, approval or commit.
+      if (preview) {
+        for (const polygon of polygons) preview.push(polygon);
+        return true;
+      }
       autoDrawPhase.value = '定位绘制区域…';
       autoActivating = true;
       try { if (viewer.activeId !== target.id) await viewer.activate(target.id); }
@@ -1243,7 +1276,12 @@ export const useDiffStore = defineStore('diff', () => {
         reportAutoDrawError(e);
       }
       return false;
-    } finally { if (epoch === autoEpoch) autoPreparing.value = false; }
+    } finally {
+      if (epoch === autoEpoch) {
+        autoPreparing.value = false;
+        if (preview) autoDrawPhase.value = '';
+      }
+    }
   }
   watch(() => [agentRepairSettings.value.require_mss_land, agentRepairSettings.value.water_only, agentRepairSettings.value.water_safety_px], () => {
     if (autoPreparing.value || autoDrawing.value) cancelAutoDraw();
@@ -1604,6 +1642,10 @@ export const useDiffStore = defineStore('diff', () => {
         }
       }
     }
+    if (method.value === 'ssim' && classifySsim.value && parallelCompare.value) {
+      error.value = '请先关闭三法对照再使用模糊筛选。';
+      return false;
+    }
     if (method.value === 'smart' || parallelCompare.value) return analyzeSmart();
     clearComparison();
     cancelAutoDraw();
@@ -1655,6 +1697,10 @@ export const useDiffStore = defineStore('diff', () => {
       && !!(a.sceneId && b.sceneId && a.srcRev && b.srcRev)
       && !!sceneKeyOf(a) && sceneKeyOf(a) === sceneKeyOf(b)
       && (productionPair(a, b) || productionPair(b, a));
+    if (method.value === 'ssim' && classifySsim.value && !workbench) {
+      error.value = '模糊筛选需要服务端同景 PAN / NOSR，请选择共同范围或关闭筛选。';
+      return false;
+    }
     if (workbench && nosr(a)) {
       [a, b] = [b, a];
     }
@@ -1709,7 +1755,8 @@ export const useDiffStore = defineStore('diff', () => {
       };
       const req: DiffRequest = {
         precision: workbench ? 'workbench-ssim' : undefined,
-        supplementStrongSsim: workbench || undefined,
+        classifySsim: workbench && classifySsim.value || undefined,
+        supplementStrongSsim: workbench && !classifySsim.value || undefined,
         autoMask: true,
         debugMorphology: isDeveloperMode(),
         autoMaskGeometryPolicy: 'adaptive-4to6-v1',
@@ -1724,7 +1771,7 @@ export const useDiffStore = defineStore('diff', () => {
         ssimWindow: advanced.value.ssimWindow,
         ssimGaussian: advanced.value.ssimGaussian,
         toneWeight: method.value === 'ssim' ? toneWeight.value : undefined,
-        maxEdge: MAX_CANVAS_EDGE,
+        maxEdge: workbench && classifySsim.value && options?.inspectionDrawStrategy === 'efficient' ? 1024 : MAX_CANVAS_EDGE,
         image_a: specA,
         image_b: specB,
       };
@@ -1748,6 +1795,16 @@ export const useDiffStore = defineStore('diff', () => {
         return false;
       }
       // 归因统计始终附在结果上：开关默认开启，关闭/打开都要立即可用，不再重算。
+      if (workbench && classifySsim.value) {
+        if (!res.defects) throw new Error('服务端未返回分类结果，已停止加载。');
+        const { width:w, height:h } = res.analysisGrid;
+        toneSource.value = null;
+        toneMap.value = null;
+        inspectionDrawStrategy.value = options?.inspectionDrawStrategy;
+        applyResult(res, key, {w,h}, fullRect(w,h));
+        installLayers(layers);
+        return true;
+      }
       attachPreviewTone(res,
         { gray: ca.gray, valid: ca.valid, w: scopeRect.w, h: scopeRect.h },
         { gray: cb.gray, valid: cb.valid, w: scopeRect.w, h: scopeRect.h },
@@ -2250,10 +2307,10 @@ export const useDiffStore = defineStore('diff', () => {
   }
 
   /** TifCanvas 按 pane 的 rec 取显示层；坐标已换算到该 rec 的缩略图。 */
-  function layerFor(rec: ViewerRec | null): DiffLayer | null {
+  function layerFor(rec: ViewerRec | null, includeHidden = false): DiffLayer | null {
     const res = result.value;
     if (autoDrawing.value) return null;
-    if (viewer.overlayMasterVisible === false || !resultVisible.value || !res || !rec?.thumb) return null;
+    if ((!includeHidden && (!viewer.overlayMasterVisible || !resultVisible.value)) || !res || !rec?.thumb) return null;
     if (stale.value && res.method === 'smart') return null;
     if (rec.id !== res.imageA.id && rec.id !== res.imageB.id) return null;
     if (!heatLayer.value || !maskLayer.value) return null;
@@ -2368,10 +2425,10 @@ export const useDiffStore = defineStore('diff', () => {
     nextRegion: (step:number) => { const list=orderedRegions.value; if(!list.length)return;
       const index=list.findIndex(r=>r.id===selectedId.value); void locateRegion(list[(index+step+list.length)%list.length].id); },
     restoreView: () => { for(const p of savedViews??[]) if(viewer.panes.some(q=>q.side===p.side&&q.rec?.id===p.id)) viewer.setPaneView(p.side,{...p.view}); savedViews=null; },
-    kfDrawPair, autoDrawApproval, setAutoDrawApproval, autoDrawing, autoPreparing, autoDrawPhase, autoDrawReason, autoDrawRefusal, autoDraw, cancelAutoDraw, autoReviewBusy, reviewAutoRegion,
+    traceReason, tracePreview, kfDrawPair, autoDrawApproval, setAutoDrawApproval, autoDrawing, autoPreparing, autoDrawPhase, autoDrawReason, autoDrawRefusal, autoDraw, cancelAutoDraw, autoReviewBusy, reviewAutoRegion,
     // 面板
     open, resultVisible, opacity, openPanel, closePanel, busy, error, notice,
-    method, sensitivity, scope, display, feather, minAreaPx, advanced, toneWeight,
+    method, sensitivity, scope, display, feather, minAreaPx, advanced, toneWeight, classifySsim,
     aId, bId, aRec, bRec, pairOptions, compatible, setPair,
     recommendedPair, ensurePair, selectPairFromActive,
     // 分析

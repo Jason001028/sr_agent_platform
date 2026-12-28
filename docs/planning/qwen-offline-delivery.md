@@ -2,7 +2,7 @@
 
 ## 给执行 Agent 的提示词
 
-请在外网工作目录 `G:\Qwen3.8-finetune` 审计现有交付物，补齐两套模型、训练环境、量化工具和可复用的离线依赖库。按下文顺序实际构建、测试、打包并生成内网操作手册。目标是一次跨网后，内网人员无需访问镜像源，即可从本地运行 4B LoRA、验证 9B 和 27B、合并适配器并量化为 GGUF。最终目标是完成 27B 参数高效微调。
+请在家用台式机的外网工作目录 `E:\Qwen3.8-finetune` 审计现有交付物，补齐两套模型、训练环境、量化工具和可复用的离线依赖库。按下文顺序实际构建、测试、打包并生成内网操作手册。目标是一次跨网后，内网人员无需访问镜像源，即可从本地运行 4B LoRA、验证 9B 和 27B、合并适配器并量化为 GGUF。最终目标是完成 27B 参数高效微调。
 
 保留原文件，在 `releases/<版本号>/` 新建交付目录。只把该版本的完整目录传入内网。先核算可用空间，避免重复复制权重。不得覆盖原环境、修改生产服务、上传业务数据或把令牌写入交付物。遇到阻塞时保留日志，继续独立模块。没有内网或 GPU 时交付真机脚本并标记待验证。禁止把下载成功、导入成功写成训练通过。
 
@@ -20,6 +20,14 @@
 ## 2. 先审计，再构建
 
 ### 2.1 沿用现有构建方式
+
+家用台式机统一使用 E 盘存放模型、原始脚本、离线依赖及最终交付包。WSL2 默认路径为 `/mnt/e/Qwen3.8-finetune`。构建前在 WSL2 Bash 中核实挂载和容量，若缺少已有 27B 权重或旧包，先核对实际存放位置，避免重复下载。
+
+```bash
+export SFT_ROOT="$(wslpath -u 'E:\Qwen3.8-finetune')" && test -d "$SFT_ROOT" && df -h "$SFT_ROOT" / && docker system df
+```
+
+Docker 将 `$SFT_ROOT/scripts` 只读挂载到 `/scripts`，将预先创建的 `$SFT_ROOT/releases/<版本号>` 读写挂载到 `/out`。适配旧脚本中相对路径读取的 check.py 和 install.sh。Conda 环境及 CUDA 编译临时文件留在 Linux 原生文件系统。单独检查 WSL2 和 Docker 虚拟磁盘所在盘的余量，E 盘工作目录不会自动改变虚拟磁盘位置。
 
 外网在 Windows 上通过 WSL2 启动 Docker，使用 manylinux2014 x86_64 容器构建。内网直接运行迁移后的 Linux 环境，无需安装 Docker、WSL2 或新的 Conda。交付时保存 Dockerfile、镜像摘要、启动命令、挂载路径、Miniconda 安装器版本与校验值。
 
@@ -120,6 +128,16 @@ sha256sum -c SHA256SUMS
 首先跑文本工具调用。冻结视觉编码器和投影层，LoRA 仅覆盖语言模型，检查可训练参数名。初始 rank 16、alpha 32、batch 1、梯度检查点开启。2048 仅作冒烟起点，统计实际模板长度，不能截掉目标动作。27B 根据资源选择 BF16 分片或 NF4 QLoRA，量化分片另行验证。若恢复多模态推理，必须另测视觉投影兼容性和实际图片输入。
 
 业务数据沿用现有 Dataset Builder 的 next_action 样本和消息级监督。固定 30 题按场景隔离，不得进入训练、调参或量化校准。使用 Fixture 或 Replay 避免真实生产副作用。上报任务成功数/总数、工具选择、参数、审批、超时和失败类别，附时延、吞吐及显存。跨版本模型差异不能仅归因于参数量。
+
+### 6.1 V2 单卡两步试训
+
+将项目代码另行同步到内网，不改已经封包的 V2 目录。确认 install_qlora.sh 的 GPU 验收通过、GPU 3 空闲，在项目根目录执行。以下示例假设模型已复制到 SSD，Dataset Builder 的 manifest.json、train.jsonl 和 dev.jsonl 位于 datasets/pilot。根据实际位置替换路径，每次使用新的输出目录。
+
+```bash
+ROOT=/run/media/root/SSD/workspace/wangrz/sr-sft; ENV_DIR="$ROOT/envs/20261222-v2/qlora"; env -u PYTHONHOME -u PYTHONPATH PYTHONNOUSERSITE=1 PATH="$ENV_DIR/bin:/usr/bin:/bin" LD_LIBRARY_PATH="$(find "$ENV_DIR/lib/python3.10/site-packages/nvidia" -type d -name lib | paste -sd: -):$ENV_DIR/lib" "$ENV_DIR/bin/python" -m training.qlora --gpu 3 --model "$ROOT/models/Qwen3.5-4B" --dataset "$ROOT/datasets/pilot" --output "$ROOT/outputs/4b-smoke-01"
+```
+
+入口复用 training.export_swift.preflight 和 MS-SWIFT 4.6.2 的 swift.cli.sft。仅训练 train.jsonl，默认长度 4096，超长样本会被跳过。核对日志中的有效样本量、实际量化设置、可训练层和 loss。成功时输出 checkpoint-2，检查标准 LoRA 初始化下 B 权重非零且所有适配器张量有限。后续仍需独立验证重载、续训和评测。该入口不负责多卡或正式长训练。
 
 ## 7. 最终回报格式
 

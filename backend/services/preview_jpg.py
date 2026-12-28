@@ -500,7 +500,7 @@ def _strip_tables(path, endian, scalars, arrays):
     return strip_ints(_TAG_OFFS, "StripOffsets"), strip_ints(_TAG_BYTES, "StripByteCounts")
 
 
-def sample_strips(path, endian, scalars, arrays, max_edge: int, *, output_shape=None, source_nodata=None):
+def sample_strips(path, endian, scalars, arrays, max_edge: int, *, output_shape=None, source_nodata=None, progress=None):
     """Sparse-sample band 1 of an uncompressed strip TIFF to <=max_edge.
 
     Returns stretched uint8 grayscale (ph, pw). Raises PreviewError when the
@@ -581,6 +581,8 @@ def sample_strips(path, endian, scalars, arrays, max_edge: int, *, output_shape=
                 if arr.size < W * stride:
                     raise PreviewError("条带宽度小于图像宽度")
                 out[i] = arr[col_idx]
+                if progress is not None and ((i-start+1) % 32 == 0 or i+1 == end):
+                    progress(start + ((i-start)//32)*32, i+1, ph)
 
     n_rows = len(row_idx)
     read_threads = preview_read_threads.get()

@@ -174,6 +174,13 @@ def optimize(train, holdout, current, pivot, upper, nodata=(), checkpoint=lambda
 
     candidate(NEUTRAL)
     candidate(current)
+    # Estimate the offset independently of contrast and preserve existing detail settings.
+    residuals = []
+    for w in train:
+        values, _, _ = repair_sr.compensate_dn(w.raw, w.detail, pivot, *current, 0, upper)
+        residuals.append(w.reference - cell_means(values.astype(np.float64), w))
+    offset = current[0] + round(float(np.median(np.concatenate(residuals))))
+    dn_only = [candidate((offset + delta, current[1], current[2])) for delta in (0, -1, 1)]
     for sharpness in (MIN_AUTO_SHARPNESS, -16, -8, 0, 8, 16, 32, 50):
         candidate((initial[0], sharpness, initial[2]))
     for step in (max(2, round(normalizer / 8)), 1):
@@ -200,6 +207,18 @@ def optimize(train, holdout, current, pivot, upper, nodata=(), checkpoint=lambda
         return wins * 2 >= len(holdout)
 
     improved = improved and wins_holdout(best)
+    # Prefer a brightness-only correction within 5% of the validated loss.
+    # Never trade clipping or a failed holdout for a simpler edit.
+    for params in sorted(dn_only, key=score):
+        if not baselines or not cache[params] or cache[params]['clipped_fraction']:
+            continue
+        trial = measure(holdout, params)
+        if (trial and not trial['clipped_fraction'] and trial['score'] < min(baselines)[0] * .98
+                and (not improved or trial['score'] <= tested['score'] * 1.05)
+                and wins_holdout(params)):
+            best, improved, tested = params, True, trial
+            validation['recommended'] = trial
+            break
     if improved and alternatives is not None:
         # Keep the original NOSR gate for every option sent for local ranking.
         for params in sorted(cache, key=score)[:6]:

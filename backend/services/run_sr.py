@@ -242,7 +242,7 @@ def repair_request(params: dict) -> dict:
     return result
 
 
-WEIGHTS = ("Espan3.pth", "Espan2-50-newSRv3.pth", "Espan2-50w-newSRv4p2.pth")
+WEIGHTS = ("Espan3.pth", "Espan2-50-newSRv3.pth", "Espan2-50w-newSRv4p2.pth", "Espan2-40w-newSRv4-261221.pth")
 
 
 def options_for_model(model):

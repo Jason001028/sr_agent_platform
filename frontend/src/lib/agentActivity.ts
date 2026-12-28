@@ -442,7 +442,7 @@ function collectInspectionReports(segment: ActivityStep[], active: boolean) {
     const cursor = page.cursor ?? args?.cursor ?? (typeof page.next_cursor === 'number'
       ? page.next_cursor - items.length : total - items.length);
     if (typeof cursor !== 'number' || !Number.isSafeInteger(cursor) || cursor < 0 || cursor + items.length > total) continue;
-    const key = JSON.stringify([page.scope ?? args?.scope ?? 'workspace', page.detection_method, page.tone_weight, total]);
+    const key = JSON.stringify([page.scope ?? args?.scope ?? 'workspace', page.detection_method, page.tone_weight, page.classify_ssim, total]);
     let run = current.get(key);
     if (!run || cursor === 0 && (run.rows.has(0) || run.total === 0)) {
       run = { key, pages: [], rows: new Map(), final: false, data: page, total };

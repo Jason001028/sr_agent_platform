@@ -1587,6 +1587,8 @@ def create_app() -> FastAPI:
         score_runner=lambda fn: asyncio.run_coroutine_threadsafe(
             app.state.heavy_work.score(fn), app.state.heavy_work.loop).result(),
     )
+    from backend.api.demo_gif import router as demo_gif_router
+    app.include_router(demo_gif_router)
     app.include_router(platform_router)
     # Durable goals are opt-in for callers; mounting the read/write API is
     # backward compatible and the worker only advances persisted goals.
@@ -2915,6 +2917,17 @@ def create_app() -> FastAPI:
         raise HTTPException(
             status_code=503,
             detail=f"预览在生成与读取之间被并发改写，请重试：{last}")
+
+    @app.post("/api/scenes/{scene_id}/loading-gifs", status_code=202)
+    def loading_gifs(scene_id: str, div: int = 4, x: int = Query(25, ge=0, le=100),
+                     y: int = Query(25, ge=0, le=100)):
+        from backend.services.loading_gifs import enqueue
+        source = paths.scene_id_to_abs(scene_id, root)
+        if source.suffix.lower() not in (".tif", ".tiff"):
+            raise HTTPException(415, "GIF export requires a production TIFF")
+        if div not in PREVIEW_DIVISORS:
+            raise HTTPException(422, "Invalid preview divisor")
+        return {"queued": enqueue(source, (x, y), div)}
 
     @app.get("/api/scenes/{scene_id}/preview-drop")
     async def preview_drop(scene_id: str, request: Request, div: int = Query(2)):

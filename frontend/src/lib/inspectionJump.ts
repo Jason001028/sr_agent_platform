@@ -59,7 +59,7 @@ export function sceneRefFromPreviewUrl(url?: string | null): InspectionSceneRef 
  * 只驱动查看器与差异定位。
  */
 export async function jumpToInspectionScene(name: string, imageUrl?: string | null, settings?: {
-  method?: unknown; toneWeight?: unknown;
+  method?: unknown; toneWeight?: unknown; classifySsim?: unknown;
   revisions?: [string, string];
   drawStrategy?: unknown;
   repair?: boolean; bounds?: [number, number, number, number];
@@ -160,13 +160,14 @@ export async function jumpToInspectionScene(name: string, imageUrl?: string | nu
       return msg;
     }
     diff.sensitivity = 'standard';
-    diff.minAreaPx = 64;
+    diff.minAreaPx = settings?.classifySsim === true && settings.drawStrategy === 'efficient' ? 32 : 64;
     diff.advanced = { ...DEFAULT_ADVANCED };
   }
 
   if (diff.busy) diff.cancelAnalysis();
   const method = settings?.method;
   diff.method = method === 'absdiff' || method === 'smart' ? method : 'ssim';
+  diff.classifySsim = settings?.classifySsim === true;
   diff.toneWeight = typeof settings?.toneWeight === 'boolean' ? settings.toneWeight : true;
   const methodLabel = inspectionMethodLabels[diff.method];
   // 质检使用整景共同覆盖范围。

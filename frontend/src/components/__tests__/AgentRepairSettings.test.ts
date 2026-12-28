@@ -10,7 +10,12 @@ afterEach(()=>{app.unmount();root.remove();document.querySelectorAll('.settings-
 it('opens one compact panel, saves switches and chooses the inspection instruction',async()=>{
  root.querySelector<HTMLButtonElement>('button')!.click();await nextTick();
  const panel=document.querySelector<HTMLElement>('.settings-panel')!;
- expect(panel.querySelectorAll('[role=switch]')).toHaveLength(6);
+ expect(panel.querySelectorAll('[role=switch]')).toHaveLength(7);
+ const classify=panel.querySelector<HTMLButtonElement>('[data-e2e=agent-classify-ssim]')!;
+ expect(classify.getAttribute('aria-checked')).toBe('false');
+ classify.click();await nextTick();
+ expect(JSON.parse(localStorage.getItem(AGENT_REPAIR_SETTINGS_KEY)!).classify_ssim).toBe(true);
+ expect(buildAgentRepairPrompt()).toContain('原始 DN 模糊筛选=开启');
  const maskSwitch=panel.querySelector<HTMLButtonElement>('[data-e2e=agent-auto-approve-mask]')!;
  expect(maskSwitch.getAttribute('aria-checked')).toBe('true');
  maskSwitch.click();await nextTick();

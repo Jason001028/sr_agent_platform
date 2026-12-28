@@ -71,6 +71,7 @@ it('offers paired tests only in manual mode and keeps a failed round in the mess
     expect(root.textContent).not.toContain('mask_path');
     const model = root.querySelector<HTMLSelectElement>('[data-e2e="experiment-model"]')!;
     expect(model.value).toBe('Espan3.pth');
+    expect(Array.from(model.options, option => option.value)).toContain('Espan2-40w-newSRv4-261221.pth');
     model.value = 'Espan2-50-newSRv3.pth';
     model.dispatchEvent(new Event('change'));
     const normalize = root.querySelector<HTMLInputElement>('[data-e2e="experiment-uint16"]')!;
