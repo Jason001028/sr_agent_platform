@@ -25,6 +25,7 @@ PARAMS = dict(scope="library", production_date="2026-12-07", satellite="GF07", p
 def sources(monkeypatch):
     temp = tempfile.TemporaryDirectory(dir=".", prefix="p")
     tmp_path = Path(temp.name).resolve()
+    monkeypatch.setenv("SR_SEARCH_SESSIONS_DIR", str(tmp_path / "sessions"))
     monkeypatch.setenv("SR_TEMP_PREVIEWS_ROOT", str(tmp_path / "cache"))
     for k, v in allowed_roots_env(tmp_path).items():
         monkeypatch.setenv(k, v)
@@ -319,3 +320,95 @@ def test_report_history_retains_breakdown_without_serials():
     row = _project_message(2, dict(role='tool', tool_call_id='report',
                            content=json.dumps(dict(ok=True, data=data))), {'report':'production_report'})
     assert row['data'] == {k:v for k,v in data.items() if k != 'serials'}
+
+def test_resume_three_times_without_repeat(sources, monkeypatch):
+    images = set()
+
+    def reject(messages):
+        image = messages[0]["content"][2]["image_url"]["url"]
+        assert image not in images
+        images.add(image)
+        return '[[1,false,"农田"]]'
+
+    params = dict(PARAMS, visual_criterion="机场", limit=2, random_order=True)
+    for i in range(4):
+        data = _run(dict(params, budget=1), hidden_dirs=set(), vision_chat=reject)["data"]
+        assert data["status"] == "budget_reached"
+        assert data["remaining"] == 5 - i
+        assert data["collection_trace"]["judged"] == i + 1
+        params = dict(resume_id=data["resume_id"])
+        monkeypatch.setattr(prod, "candidates", lambda *a: pytest.fail("rescanned"))
+    assert len(images) == 4
+
+
+def test_production_metadata_before_vision(sources):
+    params = dict(PARAMS, sensor="pms", date_from="2026-12-06", date_to="2026-12-06",
+                  query="_0002_", visual_criterion="机场")
+    result = _run(params, hidden_dirs=set(), vision_chat=lambda _: '[[1,true,"机场"]]')
+    assert result["data"]["results"][0]["scene_id"] == scene_id_abs(sources[1])
+    for change in [dict(sensor="SAR"), dict(date_from="2026-12-07", date_to="2026-12-08"),
+                   dict(date_from="2026-12-04", date_to="2026-12-05")]:
+        data = _run(dict(params, **change), hidden_dirs=set(), vision_chat=lambda _: pytest.fail("vision"))["data"]
+        assert data["count"] == 0 and data["collection_trace"]["filtered"] == 1
+    assert not _run(dict(params, unverified="云量小于5%"), hidden_dirs=set())["ok"]
+
+
+def test_pause_then_add_from_reserve(sources):
+    def pause(event):
+        if event["state"] == "analyzing":
+            assert prod.pause(event["token"])
+
+    data = prod.collect(dict(PARAMS, limit=1, visual_criterion="机场"), set(), {}, None,
+                        pause, lambda _: pytest.fail("paused"))
+    assert data["status"] == "paused" and data["remaining"] == 6
+    args = dict(resume_id=data["resume_id"])
+    first = prod.collect(args, set(), {}, None, chat=lambda _: json.dumps([[i, True, "机场"] for i in range(1, 5)]))
+    assert first["count"] == 1
+    second = prod.collect(dict(args, additional=2), set(), {}, None, chat=lambda _: pytest.fail("repeat"))
+    assert second["total_matched"] == 3
+    assert [r["scene_id"] for r in second["results"]] == list(map(scene_id_abs, sources[1:3]))
+
+
+def test_resume_latest_in_chat(sources, tmp_path):
+    store = Store(tmp_path / "chat.db")
+    sid = store.create_session()
+    args = dict(PARAMS, budget=1, limit=2, visual_criterion="机场")
+    events = []
+
+    def chat(messages, tools):
+        if not tools:
+            return {"content": '[[1,true,"机场"]]'}
+        return dict(finish_reason="tool_calls", content=None, tool_calls=[
+            dict(id="next" if "resume_id" in args else "first", name="search_scenes", arguments=json.dumps(args))])
+
+    try:
+        run_loop(cfg(), "找两景", store=store, session_id=sid, chat=chat, on_step=events.append)
+        args = dict(resume_id="latest", budget=1)
+        result = run_loop(cfg(), "继续找", resume=True, store=store, session_id=sid, chat=chat, on_step=events.append)
+        assert "累计命中 2/2" in result["answer"]
+        results = [e["data"] for e in events if e["type"] == "tool_result"]
+        assert results[0]["resume_id"] == results[1]["resume_id"]
+        assert results[0]["results"] != results[1]["results"]
+    finally:
+        store.close()
+
+
+def test_failed_batch_retries_only_unfinished(sources):
+    def fail(messages):
+        raise RuntimeError("offline")
+
+    first = prod.collect(dict(PARAMS, limit=2, visual_criterion="机场"), set(), {}, None, chat=fail)
+    assert first["status"] == "failed" and first["remaining"] == 6
+    resumed = prod.collect(dict(resume_id=first["resume_id"], budget=1), set(), {}, None,
+                           chat=lambda _: '[[1,true,"机场"]]')
+    assert resumed["results"][0]["scene_id"] == scene_id_abs(sources[0])
+    assert resumed["collection_trace"]["batches"] == 2
+
+
+def test_resume_rechecks_hidden_and_preserves_filters(sources):
+    first = prod.collect(dict(PARAMS, sensor="PMS", limit=3, budget=1), set(), {}, None)
+    args = dict(resume_id=first["resume_id"])
+    assert not _run(dict(args, sensor="SAR"), hidden_dirs=set())["ok"]
+    data = _run(args, hidden_dirs={prod.scenes.dir_key(sources[1].parent)})["data"]
+    assert data["status"] == "target_reached"
+    assert [row["scene_id"] for row in data["results"]] == list(map(scene_id_abs, sources[2:4]))

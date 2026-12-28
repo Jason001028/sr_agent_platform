@@ -490,8 +490,10 @@ function collectionGroup(step: ActivityStep): ActivityGroup | undefined {
     const status = trace.state;
     const invalid = step.state === 'failed' || status === 'failed';
     const active = busy ? 'running' : invalid ? 'failed' : step.state;
-    const filters = [args?.satellite, args?.product ?? (args?.scope === 'repair' ? '' : 'PAN'),
-      args?.query, args?.visual_criterion, '目标 ' + trace.target + ' 景'].filter(Boolean);
+    const applied = trace.filters ?? args;
+    const filters = [applied?.satellite, applied?.sensor, trace.product ?? args?.product ?? (args?.scope === 'repair' ? '' : 'PAN'),
+      applied?.date_from && '成像自 ' + applied.date_from, applied?.date_to && '成像至 ' + applied.date_to,
+      applied?.query, trace.criterion ?? args?.visual_criterion, '目标 ' + trace.target + ' 景'].filter(Boolean);
     add('criteria', '检索条件', filters.join(' · '));
     if (trace.workspace) add('workspace', '核对已有影像', trace.workspace + ' 张关联卡片',
       status === 'deduplicating' ? active : 'success');
@@ -503,6 +505,7 @@ function collectionGroup(step: ActivityStep): ActivityGroup | undefined {
     if (located) {
       const scanning = status === 'scanning' || (!trace.visual && busy) || (busy && status === 'missing');
       const scan = [trace.satellites && trace.satellites + ' 个卫星目录', trace.segments && trace.segments + ' 段',
+        trace.filtered && '条件排除 ' + trace.filtered + ' 景', trace.incomplete && '文件不完整 ' + trace.incomplete + ' 景',
         '已查 ' + trace.checked + ' 景', busy && trace.satellite].filter(Boolean).join(' · ');
       add('scan', feedback ? '关联需求影像' : '扫描分景目录', scan, scanning ? active : 'success');
       if (trace.excluded) add('exclude', '排除重复或隐藏影像', trace.excluded + ' 景');
@@ -523,12 +526,12 @@ function collectionGroup(step: ActivityStep): ActivityGroup | undefined {
     }
     if (!busy) {
       const reasons: Record<string,string> = { target_reached:'达到目标', exhausted:'候选已查完',
-        cancelled:'已停止', budget_reached:'达到候选上限', failed:'筛选失败' };
+        paused:'已暂停，可继续找', cancelled:'已停止', budget_reached:'达到候选上限', failed:'筛选失败' };
       const label = invalid ? (status === 'failed' ? '筛选失败' : '检索失败') : reasons[status] ?? (step.state === 'interrupted' ? '检索中断' : '筛选结束');
       const elapsed = trace.elapsed_ms != null ? (trace.elapsed_ms / 1000).toFixed(1) + ' 秒' : '';
       add('result', label, ['命中 ' + trace.matched + ' 景', elapsed, trace.note].filter(Boolean).join(' · '),
         invalid ? 'failed' : step.state);
-      if (trace.note || status === 'cancelled' || status === 'budget_reached') steps[steps.length - 1].attention = trace.note || label;
+      if (trace.note || status === 'paused' || status === 'cancelled' || status === 'budget_reached') steps[steps.length - 1].attention = trace.note || label;
     }
   }
   if (receipt) {

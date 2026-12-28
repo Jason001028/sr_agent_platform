@@ -793,6 +793,14 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
     # Internal associations stay in storage, never in provider wire fields.
     messages = [{k: v for k, v in m.items() if k not in {"goal_run_id", "goal_id", "clarification_id"}}
                 for m in messages]
+    latest_search = None
+    for message in reversed(messages):
+        if message.get("role") == "tool":
+            payload = _parse_args(message.get("content"))
+            trace = payload.get("collection_trace") or {}
+            if isinstance(trace, dict) and trace.get("resume_id"):
+                latest_search = trace["resume_id"]
+                break
     messages = project_messages(messages)
     if durable and messages and messages[0].get("role") == "system":
         messages[0] = dict(messages[0], content=messages[0]["content"] + "\n" + CLARIFICATION_POLICY)
@@ -1262,8 +1270,12 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
                     result = active_registry.invoke(tc["name"], tc["arguments"])
                 elif tc["name"] == "search_scenes" and (
                         latest_user.get("viewer_snapshot") or
-                        set(_parse_args(tc["arguments"])) & {"production_date", "visual_criterion", "remove_positions"}):
-                    result = call_tool(tc["name"], tc["arguments"], registry=active_registry, allowed_names=allowed_names)
+                        set(_parse_args(tc["arguments"])) & {"production_date", "visual_criterion", "remove_positions", "resume_id", "unverified"}):
+                    arguments = tc["arguments"]
+                    args = _parse_args(arguments)
+                    if args.get("resume_id") == "latest" and latest_search:
+                        arguments = json.dumps({**args, "resume_id": latest_search})
+                    result = call_tool(tc["name"], arguments, registry=active_registry, allowed_names=allowed_names)
                 elif registry is None and tc["name"] not in {
                         "read_tool_result", "get_current_image_info",
                         "present_spatial_annotations", "prepare_batch_repair",
@@ -1289,17 +1301,25 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
             collection_trace = None
             if tc["name"] == "search_scenes" and not durable and not result.get("ok"):
                 args = _parse_args(tc["arguments"])
-                if args.get("production_date") or args.get("visual_criterion"):
+                if any(args.get(k) for k in ("production_date", "visual_criterion", "resume_id", "unverified")):
                     collection_answer = "检索未完成，已停止本轮筛选。" + str(result.get("error") or "")
             if tc["name"] == "search_scenes" and isinstance(result.get("data"), dict):
                 collection_trace = result["data"].pop("collection_trace", None)
                 if collection_trace and not durable:
                     data = result["data"]
                     reason = data.get("warning") or {
-                        "cancelled": "已停止收集", "target_reached": "已达到目标",
+                        "paused": "已暂停", "cancelled": "已停止收集", "target_reached": "已达到目标",
                         "exhausted": "候选已查完", "budget_reached": "达到候选上限"
                     }.get(collection_trace["state"], "筛选结束")
                     collection_answer = f"{reason}。已查 {data['scanned']} 景，命中 {data['count']} 景。"
+                    if data.get("resume_id"):
+                        collection_answer += f"累计命中 {data['total_matched']}/{data['target']} 景。"
+                        if collection_trace.get("incomplete"):
+                            collection_answer += f"文件不完整 {collection_trace['incomplete']} 景。"
+                        if collection_trace["state"] in ("paused", "cancelled", "budget_reached", "failed"):
+                            collection_answer += "可说“继续找”从断点恢复。"
+                        if data["criterion"]:
+                            collection_answer += "视觉条件仅按缩略图判断。"
                     if data["missing"] or data["uncertain"]:
                         collection_answer += f"其中缺图或灰度不足 {data['missing']} 景，无法确认 {data['uncertain']} 景。"
                     if not data["count"]:
@@ -1376,7 +1396,7 @@ def run_loop(cfg=None, prompt=None, *, max_turns=8, system_prompt=DEFAULT_SYSTEM
                                       "tool_call_count": len(tool_calls)})
 
         if turn_stop.stopped():
-            return conclude("已停止当前回合，保留已完成的操作。")
+            return conclude(collection_answer or "已停止当前回合，保留已完成的操作。")
         if collection_answer:
             return conclude(collection_answer)
 

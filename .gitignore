@@ -51,3 +51,5 @@ work/evidence-benchmark.json
 work/dn1218
 .e2e/repair-evidence-preview.png
 work/agent-bench*/
+
+production_sessions/

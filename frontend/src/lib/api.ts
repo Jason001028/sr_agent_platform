@@ -504,13 +504,16 @@ export type CollectionRow = {
 export type CollectionProgress = {
   phase: 'collection'; state: string; token: string; row?: CollectionRow;
   checked: number; matched: number; target: number;
+  filters?: { satellite?: string; sensor?: string; date_from?: string; date_to?: string; query?: string }; product?: string;
+  resume_id?: string; discovered?: number; remaining?: number; judged?: number;
+  missing?: number; filtered?: number; incomplete?: number; budget?: number; criterion?: string;
   day?: string; workspace?: number; satellites?: number; satellite?: string; segments?: number; feedback?: number;
   excluded?: number; visual?: boolean; loaded?: number; batches?: number; fallback?: boolean;
   elapsed_ms?: number;
 };
 export type CollectionResult =
   | { source: 'production'; results: CollectionRow[]; import_cards: boolean; criterion: string;
-      warning?: string; stopped?: boolean; budget_reached?: boolean }
+      warning?: string; status?: string; stopped?: boolean; budget_reached?: boolean }
   | { source: 'remove_cards'; scene_ids: string[] };
 
 export type ChatSseEvent =

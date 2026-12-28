@@ -2748,6 +2748,10 @@ def create_app() -> FastAPI:
             result["row"]["thumbnail_url"] = f"/api/scenes/{scene_id}/collection-thumb"
         return discovery_grant(result, src)
 
+    @app.post("/api/scene-collection/{token}/pause")
+    def pause_collection(token: str):
+        return {"stopped": production_search.pause(token)}
+
     @app.post("/api/scene-collection/{token}/stop")
     def stop_collection(token: str):
         return {"stopped": production_search.stop(token)}

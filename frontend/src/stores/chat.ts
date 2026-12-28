@@ -234,7 +234,7 @@ export function reduceChatSse(
       if (ev.name === 'search_scenes') {
         const result = ev.data as CollectionResult | null;
         const note = !ev.ok ? ev.error : result?.source === 'production'
-          ? result.warning || (result.stopped ? '已停止，保留已匹配结果' : result.budget_reached ? '达到候选上限' : '') : '';
+          ? result.warning || (result.status === 'paused' ? '已暂停，可继续找' : result.stopped ? '已停止，保留已匹配结果' : result.budget_reached ? '达到候选上限' : '') : '';
         msgs = msgs.map(m => !m.toolCalls?.some(c => c.id === ev.id && c.collection) ? m : {
           ...m, toolCalls: m.toolCalls.map(c => c.id !== ev.id || !c.collection ? c : {
             ...c, collection: { ...c.collection, done: true, note: note || undefined },

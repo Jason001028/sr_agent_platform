@@ -39,6 +39,8 @@ from backend.services import store as store_mod
 from .contract import Tool, err, ok, tool
 
 _DESC = (
+    "继续找/恢复生产检索只传 resume_id=latest，沿用原目标和导入设置；再找N景加 additional=N，最多再查N景加 budget=N。"
+    "生产日期与成像日期不同。精确云量、地理范围无法核实，用 unverified 说明；少云等外观条件可写入 visual_criterion。"
     "收集生产影像用 scope=library、production_date=today/yesterday/YYYY-MM-DD、satellite=GF07、product=PAN、limit=目标景数。"
     "收集/添加到左侧传 import_cards=true，纯查询不要传。地物筛选用 visual_criterion（如农田），不要放进 query。"
     "明确移除左侧第N张已关联影像时用 scope=workspace,remove_positions=[N]，从1开始。"
@@ -81,17 +83,21 @@ _PARAMS = {
         },
         "date_from": {
             "type": "string",
-            "description": "日期下界（含当天），格式 YYYY-MM-DD；省略或空串不限制下界，指定后排除日期未知的场景。",
+            "description": "成像日期下界（含当天），格式 YYYY-MM-DD；省略或空串不限制下界，指定后排除日期未知的场景。",
         },
         "date_to": {
             "type": "string",
-            "description": "日期上界（含当天），格式 YYYY-MM-DD；省略或空串不限制上界，指定后排除日期未知的场景。",
+            "description": "成像日期上界（含当天），格式 YYYY-MM-DD；省略或空串不限制上界，指定后排除日期未知的场景。",
         },
         "limit": {
             "type": "integer", "minimum": 1, "maximum": 500, "default": 20,
             "description": "results 的条数上限，1..500，省略为 20（导入卡片时为 500）；count 仍是匹配总数，模型收到的结果还可能受结果预算截断。",
         },
         "random_order": {"type": "boolean", "description": "随机收集时传 true，随机候选顺序，保留地物条件"},
+        "resume_id": {"type": "string", "description": "latest 或历史生产检索返回的 resume_id"},
+        "additional": {"type": "integer", "minimum": 1, "maximum": 500, "description": "在已命中数量上追加，视觉最多100"},
+        "budget": {"type": "integer", "minimum": 1, "maximum": 500, "description": "本轮最多检查候选景数"},
+        "unverified": {"type": "string", "description": "无法验证的条件，向用户说明后等待调整"},
         "production_date": {"type": "string", "description": "按生产日定向检索，独立于成像日"},
         "product": {"type": "string", "enum": ["PAN", "MSS"], "description": "生产产品类型，默认 PAN"},
         "visual_criterion": {"type": "string", "maxLength": 200, "description": "仅需观察生产缩略图时填入地物条件"},
@@ -195,7 +201,21 @@ def _run(params: dict, *, workspace=None, hidden_dirs=None,
         date_from = params.get("date_from")
         date_to = params.get("date_to")
         limit = int(params.get("limit", 20))
-        scope = params.get("scope") or "workspace"
+        scope = params.get("scope") or ("library" if params.get("resume_id") else "workspace")
+        if params.get("production_date") or params.get("resume_id"):
+            unknown = set(params) - set(_PARAMS["properties"])
+            if unknown:
+                return err("无法验证以下条件：" + "、".join(sorted(unknown)))
+        if params.get("unverified"):
+            return err("无法验证以下条件，请调整后重试：" + str(params["unverified"]))
+        if params.get("resume_id") and scope != "library":
+            return err("续搜仅用于生产检索")
+        if params.get("additional") and not params.get("resume_id"):
+            return err("追加数量需要续搜编号")
+        if "budget" in params and not (params.get("production_date") or params.get("resume_id")):
+            return err("候选预算仅用于生产检索")
+        if date_from and date_to and date_from > date_to:
+            return err("成像起始日期不能晚于结束日期")
     except (KeyError, TypeError, ValueError) as e:
         return err(f"bad params: {e}")
 
@@ -254,8 +274,8 @@ def _run(params: dict, *, workspace=None, hidden_dirs=None,
             return ok(collect(params, hidden, workspace, root, progress, vision_chat, feedback))
         except (PathDeniedError, OSError, ValueError, TypeError) as exc:
             return err(f"需求筛选失败：{exc}")
-    if params.get("production_date") or params.get("visual_criterion") or params.get("import_cards"):
-        if scope != "library" or not params.get("production_date"):
+    if params.get("resume_id") or params.get("production_date") or params.get("visual_criterion") or params.get("import_cards"):
+        if scope != "library" or not (params.get("production_date") or params.get("resume_id")):
             return err("生产检索请设置 scope=library 和 production_date")
         from backend.services.production_search import collect
         try:
@@ -292,7 +312,7 @@ def _run(params: dict, *, workspace=None, hidden_dirs=None,
     # library：显式扩大范围，或消息里根本没有工作区快照（CLI / REST / 旧消息）。
     try:
         result = svc.search_scenes(
-            root, query=query, satellite=satellite,
+            root, query=query, satellite=satellite, sensor=sensor,
             date_from=date_from, date_to=date_to, limit=limit,
             exclude_dirs=hidden)
     except Exception as e:  # noqa: BLE001 — contract boundary

@@ -28,10 +28,10 @@ const rows = computed(() => {
   const matched = props.trace.rows.filter(r => r.state === 'matched');
   return matched.slice(0, 4);
 });
-async function stop() {
+async function stop(action: 'stop' | 'pause') {
   stopping.value = true;
   try {
-    const response = await fetch(apiUrl(loadSrConfig(), '/api/scene-collection/' + props.trace.token + '/stop'), { method: 'POST' });
+    const response = await fetch(apiUrl(loadSrConfig(), '/api/scene-collection/' + props.trace.token + '/' + action), { method: 'POST' });
     if (!response.ok || !(await response.json()).stopped) throw new Error();
   } catch { note.value = '未收到停止回执'; stopping.value = false; }
 }
@@ -44,10 +44,17 @@ function locate(row: CollectionRow) {
 </script>
 
 <template>
-  <section v-if="busy || (compact ? rows.length : trace.rows.length)" class="collection" :class="{ compact }">
+  <section v-if="busy || trace.resume_id || (compact ? rows.length : trace.rows.length)" class="collection" :class="{ compact }">
     <header>
       <span v-if="busy">{{ stopping ? '正在停止' : '命中 ' + trace.matched + '/' + trace.target + ' 景' }}</span>
-      <button v-if="busy && trace.token" :disabled="stopping" @click="stop">停止</button>
+      <span v-if="trace.resume_id && trace.discovered != null">
+        {{ trace.day }} · {{ trace.criterion || '生产影像' }} · 候选 {{ trace.discovered }} · 待查 {{ trace.remaining }}
+        <template v-if="trace.visual"> · 已判断 {{ trace.judged }} · 缺图 {{ trace.missing }}</template>
+        · 排除 {{ trace.excluded }} · 本轮 {{ trace.checked }}/{{ trace.budget }}
+      </span>
+      <progress v-if="trace.resume_id" :value="trace.matched" :max="trace.target" aria-label="目标完成进度" />
+      <button v-if="busy && trace.token && trace.resume_id" :disabled="stopping" @click="stop('pause')">暂停检索</button>
+      <button v-if="busy && trace.token" :disabled="stopping" @click="stop('stop')">{{ trace.resume_id ? '停止并保留结果' : '停止' }}</button>
       <button v-if="!compact && (trace.rows.length > rows.length || expanded)" @click="expanded = !expanded">{{ expanded ? '收起' : '查看候选（' + trace.rows.length + '）' }}</button>
     </header>
     <div class="strip">
@@ -75,6 +82,7 @@ function locate(row: CollectionRow) {
 .compact img { width: 32px; height: 32px; }
 em { font-style: normal; font-size: 11px; border-radius: 4px; padding: 1px 4px; color: #23577b; background: #dcefff; }
 header, button { display: flex; align-items: center; gap: 6px; }
+progress { width: 80px; height: 6px; accent-color: var(--accent-deep, #285b50); }
 header { flex-wrap: wrap; margin-bottom: 4px; }
 header span { margin-right: auto; }
 button { font: inherit; background: transparent; color: inherit; cursor: pointer; border: 0; padding: 3px; border-radius: 5px; }
