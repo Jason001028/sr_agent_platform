@@ -7,8 +7,9 @@ import subprocess
 import sys
 import time
 
-from .doctor import arguments
-from .experiment import fingerprint, offline, profile, quantization, read, save
+from .doctor import arguments, settings_for
+from .experiment import fingerprint, offline, quantization, read, save
+from .gpu_monitor import Monitor
 from .qlora import gpu_uuid, verify_adapter
 
 
@@ -60,9 +61,18 @@ def command(a, s):
     )
     if a.resume:
         opts["resume_from_checkpoint"] = a.resume
+    entry = ["swift.cli.sft"]
+    if getattr(a, "encoded", None):
+        entry = [
+            "training.swift_compat",
+            "--encoded",
+            str(a.encoded),
+            "--stage",
+            a.stage,
+        ]
     return (
         launch
-        + ["swift.cli.sft"]
+        + entry
         + [v for k, x in opts.items() for v in ("--" + k, str(x))]
         + quantization(s["strategy"])
     )
@@ -88,25 +98,9 @@ def train(a, cmd, previous):
         with (a.output / "training.log").open("ab") as log:
             with subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT) as proc:
                 try:
+                    monitor = Monitor(a.output / "gpu.jsonl", a.gpus)
                     while proc.poll() is None:
-                        try:
-                            rows = subprocess.check_output(
-                                [
-                                    "nvidia-smi",
-                                    "-i",
-                                    ",".join(map(str, a.gpus)),
-                                    "--query-gpu=index,memory.used",
-                                    "--format=csv,noheader,nounits",
-                                ],
-                                text=True,
-                                timeout=5,
-                            )
-                            for line in rows.splitlines():
-                                gpu, used = line.split(",")
-                                peaks = metrics["gpu_peak_mib"]
-                                peaks[gpu] = max(peaks.get(gpu, 0), int(used))
-                        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                            metrics["monitor_error"] = str(exc)
+                        monitor.tick(metrics)
                         try:
                             proc.wait(timeout=2)
                         except subprocess.TimeoutExpired:
@@ -129,6 +123,17 @@ def train(a, cmd, previous):
         history = info["log_history"]
         if step <= previous or step != info["max_steps"]:
             raise ValueError("Training did not reach a new final checkpoint")
+        if getattr(a, "encoded", None):
+            norms = [
+                float(row["grad_norm"])
+                for row in history
+                if "grad_norm" in row and row["step"] > previous
+            ]
+            if norms:
+                if not all(map(math.isfinite, norms)) or max(norms) <= 0:
+                    raise ValueError("Invalid gradient norms")
+                metrics["max_grad_norm"] = max(norms)
+            metrics["stage"] = a.stage
         for key in ("loss", "eval_loss"):
             values = [
                 float(row[key])
@@ -161,7 +166,9 @@ def main():
     a = p.parse_args()
     offline()
     a.model, a.dataset, a.output = (x.resolve() for x in (a.model, a.dataset, a.output))
-    s = profile(a.profile)
+    s = settings_for(a)
+    if a.encoded:
+        a.encoded = a.encoded.resolve()
     if a.resume:
         a.resume = a.resume.resolve()
     cmd = command(a, s)
@@ -176,6 +183,12 @@ def main():
         model_config=fingerprint(a.model / "config.json"),
         manifest=fingerprint(a.dataset / "manifest.json"),
     )
+    if a.encoded:
+        config.update(
+            encoded=str(a.encoded),
+            stage=a.stage,
+            cache_manifest=fingerprint(a.encoded / "manifest.json"),
+        )
     path = a.output / "config.json"
     previous = 0
     service = a.output / "baseline-service.json"
@@ -221,6 +234,7 @@ def main():
             ",".join(map(str, a.gpus)),
             "--output",
             str(a.output),
+            *(["--encoded", str(a.encoded), "--stage", a.stage] if a.encoded else []),
         ],
         check=True,
     )

@@ -93,22 +93,21 @@ PAN 局部修复部署契约见 [pan_repair_contract.md](../docs/sr_code/pan_rep
 ```bash
 cd frontend
 npm run build            # 产出 dist/（全离线，含 vue/router/pinia/vendor 三库）
-npm run package:offline  # 产出仓库根 release/ 下两个包（也可 -- build 先构建再打包）
+npm run package:offline  # 产出仓库根 release/ 下三个包（也可 -- build 先构建再打包）
 ```
 
-**前后端各一个包**，都产出到仓库根 `release/`，顶层**不带** `sr-agent-platform/` 前缀
-——真机是 `tar -xzf <包> -C $APP` 直接解进应用目录，多一层目录会解出 `$APP/dist-<日期>/`
-而不是覆盖 `$APP/dist/`：
+默认同步打包前端、后端、训练工具。内网更新使用 §5.5 的新版部署脚本。Training 包只包含代码、固定题集、配置、依赖清单与说明，复用已部署的 backend。
 
 ```
 release/
 ├── dist-<日期>-<时分>-<版本>.tar.gz       # 顶层 dist/    ← 前端产物（Vite base:'./'，相对路径，随便放哪）
+├── training-<日期>-<时分>-<版本>.tar.gz   # 由部署脚本安装到 training-runtime/
 └── backend-<日期>-<时分>-<版本>.tar.gz    # 顶层 backend/ ← FastAPI 场景 API（含 api/ + services/，已去 pycache/测试）
 ```
 
 > **机器配置模板不进包**（`nginx.conf` / `sr-api.service` / 本 README）：
 > 它们是机器配置模板，真机上已被手工 `sed` 成真实路径，进包解压会把真路径盖回出厂示例
-> （正是 §5.6 那类事故）。首次部署从仓库 `deploy/` 直接拷，见 §二；这两个包只用于
+> （正是 §5.6 那类事故）。首次部署从仓库 `deploy/` 直接拷，见 §二；这三个包只用于
 > 「已装好的机器换新版本」。打包脚本每次还会清掉 `release/` 里同族的旧包（`dist-*` /
 > `backend-*` / 历史 `sr-agent-platform-*`），无关文件不碰；清掉的清单会逐条打印。
 >
@@ -148,7 +147,7 @@ release/
    tar xzf dist-*.tar.gz    -C /data/www/sr-agent-platform     # → /data/www/sr-agent-platform/dist
    tar xzf backend-*.tar.gz -C /data/www/sr-agent-platform     # → /data/www/sr-agent-platform/backend
    # 首次安装还要把仓库 deploy/ 里的 nginx.conf / sr-api.service / requirements-api.txt 拷进来
-   # （这四份**不在包里**，理由见 §一）；换版本时只解上面两个包。
+   # （这四份**不在包里**，理由见 §一）；首次安装后按 §5.5 独立安装 Training，日常升级走部署脚本。
    ```
 
 3. **放 nginx 配置并生效**：
@@ -498,13 +497,30 @@ curl -s -o /dev/null -w '反代=%{http_code} ct=%{content_type}\n' \
 
 ### 5.5 走完整离线包发布时的等价动作
 
-上面是日常迭代（开发机直连 scp）。若按 §一 `npm run package:offline` 打 tar.gz 发布：
-两个包拷到 `<机器>:/tmp`（只换前端就只拷 `dist-*`，只换后端就只拷 `backend-*`），分别
-`tar -xzf <包> -C <APP>` 覆盖对应目录，前端 `systemctl reload nginx`、后端
-`systemctl restart sr-api`，动作同 §5.1/5.2，只是传输介质从 scp 换成整包。回滚 = 把改之前的
-那一版包再解一次（真机上现有的做法是留 `dist.bak.<日期>` / `backend.bak.<日期>.tar.gz`）。
-解压是**覆盖**而不是替换：旧版本留下的 `assets/<旧哈希>.js` 会一直躺在目录里（没人引用，
-无害），要清就手工清。
+开发机在 frontend 目录使用 Git Bash。全量构建可执行 `npm run package:offline -- build isolated`，输出在 release/bundle-日期-时分-版本 下。仅训练工具执行 `npm run package:offline -- training`，输出在 release/training-only 下。打包机需有 Python 3.6+。完整交付文件为 platform.zip 或 training-only.zip，内含同版部署脚本、SOP 和报告依赖清单。只需将所选 ZIP 解压到内网空目录，在该目录执行。APP 默认指向现有生产平台，其他安装位置请先设置 APP。
+
+全量预检查后，暂停提交并确认 SR 无活动作业，再执行第二条。新版 backend 包绑定 Training 包 SHA256，缺失或错配会在停服前拒绝。旧后端包保持原逻辑。训练代码在服务健康检查通过后切换。
+
+```bash
+bash deploy_v1.3_logo.sh --check
+CONFIRM_SR_IDLE=1 bash deploy_v1.3_logo.sh
+```
+
+独立更新仅需 training 包和新版脚本。以下两条命令不会重启服务，不安装依赖，也不会启动任务。请在训练任务间隙更新，避免长进程延迟导入新版代码。
+
+```bash
+bash deploy_v1.3_logo.sh --check-training
+bash deploy_v1.3_logo.sh --training-only
+```
+
+更新后回到平台根目录验证。COMMIT 记录打包时 HEAD，未提交内容以 SHA256SUMS 为准。代码目录由部署脚本管理，旧版本保存于 .training-backup.*/training-runtime。历史数据、实验和模型保存在外部 work 或独立目录。独立回退可用上一个完整 training 包重跑独立更新。
+
+```bash
+PYTHONPATH="$PWD/training-runtime:$PWD" /opt/sr-venv/bin/python -c "import training.verifier as v; print(v.__file__)"
+PYTHONPATH="$PWD/training-runtime:$PWD" /opt/sr-venv/bin/python training-runtime/weekend_v5.py --help
+```
+
+报告使用独立依赖环境，参考 training-runtime/docs/planning/phase3c.md。运行 `bash training-runtime/report.sh --check` 验证报告模块及中文字体，使用 REPORT_PY 和 REPORT_FONT 指定报告解释器与字体。仅输出经典配色的 SVG 素材，文件在输出目录的 figures/ 下，无需 Office 依赖。更新 PAN 单行修复图需全量部署。微调仍使用单独的 MS-SWIFT 解释器。
 
 ### 5.6 整包拷贝时代的操作纪律（2026-09-09 实测教训）
 

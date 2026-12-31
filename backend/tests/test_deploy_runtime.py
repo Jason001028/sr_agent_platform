@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
+import zipfile
 from threading import Thread
 import time
 from unittest.mock import patch
@@ -74,6 +75,13 @@ def test_update_archive_carries_dependencies_without_machine_templates(tmp_path,
         (fixture / directory).mkdir(parents=True, exist_ok=True)
     script = fixture / 'frontend/scripts/package-offline.sh'
     shutil.copyfile(REPO / 'frontend/scripts/package-offline.sh', script)
+    for pattern in ('training/*.py', 'training/*/*.yaml', 'training/*/*.jsonl', 'weekend*.py',
+                    'recover_weekend.py', 'rescore*.py', 'requirements-report.txt',
+                    'docs/planning/phase3c.md', 'docs/planning/sft-experiments.md', 'docs/planning/offline-sft-compat.md', 'deploy/sft/*.*', 'deploy/report.sh', 'release/deploy_v1.3_logo.sh'):
+        for src in REPO.glob(pattern):
+            target = fixture / src.relative_to(REPO)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, target)
     (fixture / 'frontend/dist/index.html').write_text('test', encoding='utf-8')
     (fixture / 'backend/api/app.py').write_text('# test', encoding='utf-8')
     for name in SR_FILES:
@@ -92,9 +100,21 @@ def test_update_archive_carries_dependencies_without_machine_templates(tmp_path,
         assert not list(fixture.glob('release/*.tar.gz'))
         return
     assert result.returncode == 0, result.stdout + result.stderr
+    with zipfile.ZipFile(fixture / 'release/platform.zip') as delivery:
+        assert delivery.testzip() is None
+        assert {'deploy_v1.3_logo.sh', 'SOP.md', 'SFT-SOP.md', 'requirements-report.txt'} <= set(delivery.namelist())
+        assert len([n for n in delivery.namelist() if n.endswith('.tar.gz')]) == 3
+        assert delivery.read('deploy_v1.3_logo.sh') == (REPO/'release/deploy_v1.3_logo.sh').read_bytes().replace(b'\r\n',b'\n')
+    train, = (fixture / 'release').glob('training-*.tar.gz')
+    with tarfile.open(train) as bundle:
+        assert {'training/verifier.py', 'training/report_assets.py', 'weekend_v5.py',
+                'training/unified.py', 'training/encoded_dataset.py', 'training/swift_compat.py',
+                'COMMIT', 'SHA256SUMS'} <= set(bundle.getnames())
+        assert not any('work/' in n or '__pycache__' in n for n in bundle.getnames())
     packages = list((fixture / 'release').glob('backend-*.tar.gz'))
     assert len(packages) == 1
     with tarfile.open(packages[0]) as archive:
+        assert archive.extractfile('backend/training.sha256').read().decode().strip() == hashlib.sha256(train.read_bytes()).hexdigest()
         assert 'backend/sr_agent.db' not in archive.getnames()
         assert archive.extractfile('backend/requirements-api.txt').read() == manifest
         assert 'jsonschema>=4.17,<4.18' in manifest.decode('utf-8')
@@ -108,6 +128,45 @@ def test_update_archive_carries_dependencies_without_machine_templates(tmp_path,
             path = 'SR_code/variants/' + name
             assert archive.extractfile(path).read() == (fixture / path).read_bytes()
         assert not any(name.endswith(('nginx.conf', 'sr-api.service')) for name in names)
+
+    driver = fixture / 'test.sh'
+    code = (REPO / 'release/deploy_v1.3_logo.sh').read_text(encoding='utf8')
+    code = code.replace('((EUID == 0)) || fail', 'true || fail')
+    code = code.replace('/var/lock/sr-agent-platform.deploy.lock', '"$ARCHIVE_DIR/deploy.lock"')
+    driver.write_bytes(b"flock() { return 0; }\n" + code.encode())
+    app = fixture / 'app'
+    for name in ('backend', 'dist', 'work'):
+        (app / name).mkdir(parents=True)
+    (app / 'work/results.jsonl').write_bytes(b'original')
+    env = dict(os.environ, APP=app.as_posix(), API_PY=Path(sys.executable).as_posix(),
+               ARCHIVE_DIR=train.parent.as_posix())
+
+    def invoke(flag):
+        return subprocess.run([bash_executable(), driver.as_posix(), flag], env=env,
+                              cwd=fixture, capture_output=True, timeout=30)
+
+    target = app / 'training-runtime'
+    check = invoke('--check-training')
+    assert check.returncode == 0, check.stderr
+    assert not target.exists()
+    for _ in range(2):
+        result = invoke('--training-only')
+        assert result.returncode == 0, result.stderr
+    for name in ('training/finetune.py','training/single_trace.py','training/figures.py','training/report_assets.py'):
+        assert (target/name).read_bytes() == (REPO/name).read_bytes()
+    assert (target/'report.sh').is_file()
+    subprocess.run([bash_executable(), script.as_posix(), 'training'], cwd=fixture, check=True, timeout=45)
+    with zipfile.ZipFile(fixture/'release/training-only/training-only.zip') as delivery:
+        assert delivery.testzip() is None
+        archives = [n for n in delivery.namelist() if n.endswith('.tar.gz')]
+        assert len(archives) == 1 and archives[0].startswith('training-')
+    assert next(app.glob('.training-backup.*/training-runtime/COMMIT')).exists()
+    with tarfile.open(train, 'w:gz') as bundle:
+        bundle.add(script, arcname='../escape')
+    assert invoke('--training-only').returncode != 0
+    assert not (app / 'escape').exists()
+    assert (target / 'training/finetune.py').is_file()
+    assert (app / 'work/results.jsonl').read_bytes() == b'original'
 
 
 @pytest.mark.parametrize('case', ['check', 'missing-sr-module', 'locked-db-precheck', 'success', 'second-sr-rename',

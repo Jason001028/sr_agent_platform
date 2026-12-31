@@ -514,9 +514,100 @@ def compensate_dn(values, detail, pivot, brightness, sharpness, contrast, lower,
     return shifted.astype(values.dtype), low, high
 
 
+def _row_sample(sample, x, y, baseline, generated, roi, replacement):
+    """Retain one bounded, aligned crop. Never mutate composition buffers."""
+    import numpy as np
+    count = int(np.count_nonzero(roi))
+    if count <= sample.get('count', 0):
+        return
+    # Anchor on an actual selected pixel, even on narrow or disconnected masks.
+    histogram = roi.sum(axis=1)
+    cy = int(histogram.argmax())
+    cols = np.flatnonzero(roi[cy])
+    cx = int(cols[len(cols) // 2])
+    h, w = roi.shape
+    size = min(640, h, w)
+    left = min(max(0, cx - size // 2), w - size)
+    top = min(max(0, cy - size // 2), h - size)
+    area = (slice(top, top + size), slice(left, left + size))
+    before = baseline[area].copy()
+    mask = roi[area].copy()
+    raw = before.copy()
+    raw[mask] = generated[area][mask]
+    final = before.copy()
+    # Replacement values are packed in row-major mask order.
+    selected = np.zeros_like(roi)
+    selected[area] = mask
+    final[mask] = replacement[selected[roi]]
+    sample.update(count=count, x=x + left, y=y + top, before=before,
+                  raw=raw, final=final, mask=mask)
+
+
+def _save_repair_row(directory, scene, sample):
+    """Self-contained SVG with lossless PNG tiles; no plotting stack on SR nodes."""
+    import numpy as np
+    import struct
+    import zlib
+    from xml.sax.saxutils import escape
+    from uuid import uuid4
+
+    def chunk(kind, payload):
+        return (struct.pack('>I', len(payload)) + kind + payload +
+                struct.pack('>I', zlib.crc32(kind + payload) & 0xffffffff))
+
+    def png(rgb):
+        h, w = rgb.shape[:2]
+        pixels = b''.join(b'\0' + row.tobytes() for row in rgb)
+        data = (b'\x89PNG\r\n\x1a\n' +
+                chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) +
+                chunk(b'IDAT', zlib.compress(pixels, 2)) + chunk(b'IEND', b''))
+        return base64.b64encode(data).decode('ascii')
+
+    before, raw, final, mask = (sample[k] for k in ('before', 'raw', 'final', 'mask'))
+    lo, hi = np.percentile(np.stack([before, raw, final]), [2, 98])
+    if hi <= lo:
+        lo, hi = float(before.min()), max(float(before.max()), float(final.max()), float(raw.max()))
+    hi = max(hi, lo + 1)
+
+    def gray(a):
+        u = np.clip((a.astype(float) - lo) * 255 / (hi - lo), 0, 255).astype('uint8')
+        return np.repeat(u[:, :, None], 3, axis=2)
+
+    overlay = gray(before)
+    overlay[mask] = overlay[mask] * 0.45 + np.array([10, 174, 156]) * 0.55
+    delta = np.abs(final.astype(float) - before.astype(float))
+    peak = float(delta.max())
+    heat = np.clip(delta / max(1, peak), 0, 1)
+    heat = (np.stack([np.minimum(1, 2 * heat), heat ** 2, heat ** 4], axis=2) * 255).astype('uint8')
+    tiles = [gray(before), overlay, np.repeat(mask[:, :, None], 3, axis=2).astype('uint8') * 255,
+             gray(raw), gray(final), heat]
+    labels = ['Original PAN', 'Write region', 'Applied mask', 'SR before compensation',
+              'Published PAN', 'Absolute change / DN']
+    parts = ['<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="3960" height="850" font-family="Arial,sans-serif">',
+             '<rect width="100%" height="100%" fill="#F5F8FA"/>',
+             '<text x="30" y="47" font-size="30" fill="#152C46">%s</text>' % escape(scene[:150])]
+    for i, (label, tile) in enumerate(zip(labels, tiles)):
+        x = 30 + i * 652
+        parts.append('<text x="%d" y="100" font-size="27" fill="#152C46"><tspan fill="#0AAE9C" font-weight="bold">%02d</tspan>   %s</text>' % (x, i + 1, label))
+        parts.append('<image x="%d" y="122" width="640" height="640" xlink:href="data:image/png;base64,%s"/>' % (x, png(tile)))
+    parts.append('<text x="30" y="816" fill="#152C46" font-size="26">ROI  (%d, %d)   /   %d px square      |      Shared stretch  %.2f - %.2f DN      |      Mask  %d px      |      Changed  %d px      |      Heat  0 - %.0f DN</text></svg>' %
+                 (sample['x'], sample['y'], len(mask), lo, hi, mask.sum(), np.count_nonzero(delta), peak))
+    folder = Path(directory) / time.strftime('%Y%m%d')
+    folder.mkdir(parents=True, exist_ok=True)
+    name = time.strftime('%H%M%S_') + re.sub('[^A-Za-z0-9_-]', '_', scene)[:100] + '_' + uuid4().hex[:12]
+    with tempfile.NamedTemporaryFile(dir=str(folder), delete=False) as file:
+        try:
+            file.write(''.join(parts).encode('utf8'))
+            file.close()
+            os.replace(file.name, str(folder / (name + '.svg')))
+        finally:
+            if os.path.exists(file.name):
+                os.unlink(file.name)
+
+
 def compose(gdal, pan, nosr, mask, model, destination, work, *, constrained=False,
             brightness_dn=0, sharpness_pct=0, contrast_pct=0, candidate_ready=False,
-            quality_pivot=False, verified_pivot=None, quality_mask_samples=False, verification_pool=None):
+            quality_pivot=False, verified_pivot=None, quality_mask_samples=False, verification_pool=None, row_sample=None):
     """Compose bounded blocks and verify the candidate.
 
     With verification_pool, return (stats, future). The caller must join the
@@ -724,6 +815,13 @@ def compose(gdal, pan, nosr, mask, model, destination, work, *, constrained=Fals
                 clipped_high += high
                 if any(np.any(replacement == value) for value in nodata_values):
                     raise ValueError('Repair compensation produced NoData inside the publication mask')
+            if row_sample is not None and not row_sample.get('failed'):
+                try:
+                    _row_sample(row_sample, x, y, baseline, generated, roi, replacement)
+                except Exception as exc:
+                    row_sample.clear()
+                    row_sample['failed'] = True
+                    print('Repair row capture skipped:', type(exc).__name__, file=sys.stderr)
             baseline[roi] = replacement
             write_start = time.monotonic()
             replacement_time += write_start - replacement_start
@@ -1124,10 +1222,14 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None, warm_idle=0):
         if pan_identity(body) != body_identity:
             raise ValueError('PAN changed before composition; nothing published')
         # Read the original in the compositor so GDAL sees its existing sidecars.
+        row_dir = os.getenv('SR_REPAIR_ROW_DIR')
+        if row_dir is None and os.path.isdir('/DiskArray/tmp/wangrz'):
+            row_dir = '/DiskArray/tmp/wangrz/trajectory/repair-rows'
+        sample = {} if row_dir else None
         composition = compose(gdal, body, nosr, full_mask, verdict.output, candidate, work,
                                constrained=proof is not None, brightness_dn=brightness_dn,
                                sharpness_pct=sharpness_pct, contrast_pct=contrast_pct,
-                               candidate_ready=True, **({'quality_pivot': True,
+                               candidate_ready=True, row_sample=sample, **({'quality_pivot': True,
                                    'quality_mask_samples': not quality['regions'],
                                    'verification_pool': copy_pool} if quality is not None else {}))
         publish_candidate = candidate
@@ -1142,10 +1244,12 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None, warm_idle=0):
                 nonlocal tuned_candidate
                 tuned_candidate = work / (body_stem + '_tuned.tif')
                 copy_candidate(candidate, tuned_candidate)
+                if sample is not None:
+                    sample.clear()
                 adjusted = compose(gdal, body, nosr, full_mask, verdict.output, tuned_candidate, work,
                                    constrained=proof is not None, brightness_dn=params[0],
                                    sharpness_pct=params[1], contrast_pct=params[2], candidate_ready=True,
-                                   quality_pivot=True, verified_pivot=initial_pivot)
+                                   quality_pivot=True, row_sample=sample, verified_pivot=initial_pivot)
                 return tuned_candidate, adjusted
 
             passed, assessed_compensation = sr_quality.assess_candidate(
@@ -1227,6 +1331,11 @@ def run(config, sr_script, gdal=None, execute=None, gpu_note=None, warm_idle=0):
                              **compensation)
                        + 'Run finished.\n', encoding='utf-8')
         repair_timing('write_receipt_and_log', started)
+        if sample and 'before' in sample:
+            try:
+                _save_repair_row(row_dir, body_stem, sample)
+            except Exception as exc:
+                print('Repair row export skipped:', type(exc).__name__, file=sys.stderr)
         return receipt
     finally:
         # Retain diagnostics and results while releasing private input aliases.

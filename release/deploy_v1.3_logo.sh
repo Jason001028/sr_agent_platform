@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # sr_agent_platform offline release: CentOS 7 + systemd + nginx
-# Usage: ./deploy_v1.3_logo.sh [--check]
+# Usage: ./deploy_v1.3_logo.sh [--check|--training-only|--check-training]
 # In the maintenance window, pause submissions and verify SR is idle,
 # then use CONFIRM_SR_IDLE=1 ./deploy_v1.3_logo.sh.
 # CLEAN_STALE_SR_BATCHES=1 previews stale review batches in --check
@@ -49,6 +49,77 @@ ready() {
   return 1
 }
 
+# Training is activated last, after all application checks. No model is loaded.
+stage_training() {
+  local packages=("$ARCHIVE_DIR"/training-*.tar.gz)
+  (("${#packages[@]}" == 1)) || fail 'Expected exactly one training-*.tar.gz'
+  if [[ -n "${1:-}" ]]; then
+    [[ "$(sha "${packages[0]}")" == "$(cat "$1")" ]] || fail 'Training/backend package mismatch'
+  fi
+  [[ ! -L "$APP/training-runtime" ]] || fail 'Refusing symlinked training-runtime'
+  if [[ -e "$APP/training-runtime" ]]; then
+    [[ -f "$APP/training-runtime/SHA256SUMS" ]] || fail 'Unmanaged training-runtime directory'
+  fi
+  "$API_PY" - "${packages[0]}" "$STAGE/training-runtime" <<'PYTRAIN'
+import hashlib, re, sys, tarfile
+from pathlib import Path
+dest = Path(sys.argv[2])
+dest.mkdir()
+required = {'COMMIT','training/__init__.py','weekend_v5.py','weekend_rollout.py',
+            'rescore_v3.py','rescore_weekend.py','recover_weekend.py','requirements-report.txt',
+            'training/tasks/train_v1.jsonl','training/benchmarks/repair_v1.jsonl'}
+required.update('training/'+n+'.py' for n in ('analytics','figures','report_assets','verifier',
+    'rollout','unified','dataset','label_audit','finetune','gpu_monitor','compare_eval'))
+hashes = {}
+with tarfile.open(sys.argv[1], 'r:gz') as archive:
+    for item in archive:
+        name = item.name
+        if not item.isfile() or not re.fullmatch(r'[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*(?:[.][A-Za-z0-9]+)?', name):
+            raise SystemExit('Unsafe training archive member: '+name)
+        path = dest/name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = archive.extractfile(item).read()
+        if name.endswith('.py'):
+            compile(data, name, 'exec')
+        with path.open('xb') as out:
+            out.write(data)
+        if name != 'SHA256SUMS':
+            hashes[name] = hashlib.sha256(data).hexdigest()
+expected = {line[66:]:line[:64] for line in (dest/'SHA256SUMS').read_text().splitlines()}
+# Pre-3D archives have no single-run chart imports or report launcher.
+if 'report.sh' in hashes or any(b'from .single_trace import' in (dest/name).read_bytes()
+                                for name in ('training/figures.py', 'training/report_assets.py')
+                                if name in hashes):
+    required.add('training/single_trace.py')
+if 'report.sh' in hashes:
+    required.add('docs/planning/phase3c.md')
+if 'training/encoded_dataset.py' in hashes or b'training.swift_compat' in (dest/'training/finetune.py').read_bytes():
+    required.update({'training/encoded_dataset.py', 'training/swift_compat.py', 'training/doctor.py',
+                     'training/profiles/lora_4b_10k.yaml', 'docs/planning/offline-sft-compat.md'})
+if hashes != expected or not required <= hashes.keys():
+    raise SystemExit('Training checksum mismatch or missing entry point')
+print('Training verified:',len(hashes),'files, source HEAD:',(dest/'COMMIT').read_text().strip())
+PYTRAIN
+  if [[ -f "$STAGE/training-runtime/report.sh" ]]; then
+    bash -n "$STAGE/training-runtime/report.sh"
+    say INFO "Report environment check after deployment: bash $APP/training-runtime/report.sh --check"
+  fi
+}
+
+activate_training() {
+  local target="$APP/training-runtime" previous
+  [[ -d "$STAGE/training-runtime" ]] || return 0
+  previous=$(mktemp -d "$APP/.training-backup.XXXXXX")
+  if [[ -d "$target" ]]; then
+    mv -T -- "$target" "$previous/training-runtime"
+    say INFO "Previous training code: $previous/training-runtime"
+  fi
+  if ! mv -T -- "$STAGE/training-runtime" "$target"; then
+    if [[ -d "$previous/training-runtime" ]]; then mv -T -- "$previous/training-runtime" "$target"; fi
+    fail 'Training activation failed'
+  fi
+}
+
 on_exit() {
   local status=$? part i temp restored=1
   trap - EXIT
@@ -91,7 +162,7 @@ on_exit() {
         say ALERT 'Rollback cannot be verified. Investigate sr-api immediately.' >&2
       fi
     fi
-    journalctl -u "$SERVICE" --since "$STARTED_AT" -n 80 --no-pager || true
+    [[ "$MODE" == --*training* ]] || journalctl -u "$SERVICE" --since "$STARTED_AT" -n 80 --no-pager || true
   fi
   for temp in ${SR_TEMPS[@]+"${SR_TEMPS[@]}"}; do rm -f -- "$temp" || true; done
   if [[ -n "$STAGE" && -d "$STAGE" ]]; then rm -rf -- "$STAGE"; fi
@@ -101,18 +172,28 @@ trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-[[ "$MODE" == deploy || "$MODE" == --check ]] || fail 'Usage: bash deploy_v1.3_logo.sh [--check]'
+[[ "$MODE" == deploy || "$MODE" == --check || "$MODE" == --training-only || "$MODE" == --check-training ]] || fail 'Usage: bash deploy_v1.3_logo.sh [--check|--training-only|--check-training]'
 ((EUID == 0)) || fail 'Run as root (sudo).'
 [[ -d "$APP" && -d "$APP/dist" && -d "$APP/backend" ]] || fail "Missing existing dist/backend in: $APP"
 [[ ! -L "$APP/dist" && ! -L "$APP/backend" ]] || fail 'Existing dist/backend must be real directories (not symlinks).'
 [[ -x "$API_PY" ]] || fail "API Python not found: $API_PY"
-for cmd in flock tar curl systemctl nginx journalctl mktemp mv install sha256sum; do
+for cmd in flock mktemp mv sha256sum; do
   command -v "$cmd" >/dev/null || fail "Command not found: $cmd"
 done
 exec 9>/var/lock/sr-agent-platform.deploy.lock
 flock -n 9 || fail 'Another deploy.sh instance is already running.'
 
 shopt -s nullglob
+if [[ "$MODE" == --training-only || "$MODE" == --check-training ]]; then
+  STAGE=$(mktemp -d "$APP/.deploy-stage.XXXXXX")
+  stage_training
+  if [[ "$MODE" == --training-only ]]; then activate_training; fi
+  say OK "$MODE complete. No service restart or training job."
+  exit 0
+fi
+for cmd in tar curl systemctl nginx journalctl install; do
+  command -v "$cmd" >/dev/null || fail "Command not found: $cmd"
+done
 dist_files=("$ARCHIVE_DIR"/dist-*.tar.gz)
 backend_files=("$ARCHIVE_DIR"/backend-*.tar.gz)
 ((${#dist_files[@]} == 1)) || fail "Expected exactly 1 dist-*.tar.gz; found ${#dist_files[@]} in $ARCHIVE_DIR"
@@ -172,6 +253,11 @@ STAGE=$(mktemp -d "$APP/.deploy-stage.XXXXXX")
 say INFO 'Unpacking dist/backend into isolated staging directory ...'
 tar --no-same-owner --no-same-permissions -xzf "$DIST_TAR" -C "$STAGE"
 tar --no-same-owner --no-same-permissions -xzf "$BACKEND_TAR" -C "$STAGE"
+if [[ -f "$STAGE/backend/training.sha256" ]]; then
+  stage_training "$STAGE/backend/training.sha256"
+else
+  say WARN 'Legacy backend package: training unchanged.'
+fi
 for i in "${!SR_NAMES[@]}"; do
   source="$STAGE/$SR_PATH/${SR_NAMES[i]}"
   [[ -s "$source" && -f "$source" && ! -L "$source" && "$(sha "$source")" == "${SR_HASH[i]}" ]] ||
@@ -554,6 +640,7 @@ systemctl is-active --quiet nginx || fail 'nginx stopped unexpectedly.'
 if [[ -n "$FRONTEND_URL" ]]; then
   curl -fsS --max-time 5 -o /dev/null "$FRONTEND_URL" || fail "Frontend HTTP check failed: $FRONTEND_URL"
 fi
+activate_training
 CHANGING=0
 STOPPING=0
 

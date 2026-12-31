@@ -19,9 +19,22 @@ def active(encoded):
     return [int(t) for t, s in zip(labels, scales) if t != -100 and s > 0]
 
 
-def inspect(row, encode, decode, limit):
-    original = encode(deepcopy(row))
+def inspect(row, encode, decode, limit, spans=None, *, original=None):
+    if original is None:
+        original = encode(deepcopy(row))
     ids = active(original)
+    if spans is not None:
+        scales = original.get("loss_scale")
+        start = None
+        for i, label in enumerate(original["labels"]):
+            on = label != -100 and (scales is None or scales[i] > 0)
+            if on and start is None:
+                start = i
+            if not on and start is not None:
+                spans.append([start, i])
+                start = None
+        if start is not None:
+            spans.append([start, len(original["labels"])])
     text = decode(ids) if ids else ""
     errors = []
     if len(original["input_ids"]) > limit:
@@ -43,6 +56,21 @@ def inspect(row, encode, decode, limit):
     return len(original["input_ids"]), len(ids), errors
 
 
+def encoder(model):
+    from swift import get_processor, get_template
+    from swift.dataset.preprocessor.core import MessagesPreprocessor
+
+    processor = get_processor(str(model.resolve()))
+    template = get_template(processor, loss_scale="last_round", max_length=None)
+    template.set_mode("train")
+    converter = MessagesPreprocessor()
+
+    def encode(row):
+        return template.encode(converter.preprocess(row))
+
+    return template, encode
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model", required=True, type=Path)
@@ -59,29 +87,24 @@ def main():
     os.environ.update(
         HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", MODELSCOPE_OFFLINE="1"
     )
-    from swift import get_processor, get_template
-    from swift.dataset.preprocessor.core import MessagesPreprocessor
     from importlib.metadata import version
 
     preflight(args.dataset)
-    processor = get_processor(str(args.model.resolve()))
-    template = get_template(processor, loss_scale="last_round", max_length=None)
-    template.set_mode("train")
-    converter = MessagesPreprocessor()
-
-    def encode(row):
-        return template.encode(converter.preprocess(row))
+    template, encode = encoder(args.model)
 
     stats = defaultdict(Counter)
     failures = []
+    examples = []
+    lengths = []
     for split in ("train", "dev"):
         with (args.dataset / (split + ".jsonl")).open(encoding="utf8") as f:
             for line, s in enumerate(f, 1):
                 row = json.loads(s)
                 tool = row["messages"][-1]["tool_calls"][0]["function"]["name"]
+                spans = []
                 try:
                     length, labels, errors = inspect(
-                        row, encode, template.safe_decode, args.max_length
+                        row, encode, template.safe_decode, args.max_length, spans
                     )
                 except (
                     TypeError,
@@ -91,6 +114,18 @@ def main():
                     RuntimeError,
                 ) as exc:
                     length, labels, errors = 0, 0, ["encode_" + type(exc).__name__]
+                lengths.append(
+                    dict(
+                        split=split, line=line, tool=tool, length=length, labels=labels
+                    )
+                )
+                if (
+                    length
+                    and not errors
+                    and len(examples) < 24
+                    and tool not in {e["tool"] for e in examples}
+                ):
+                    examples.append(dict(lengths[-1], spans=spans))
                 for key in (split, split + "/" + tool):
                     c = stats[key]
                     c.update(rows=1, tokens=length, supervised=labels)
@@ -107,6 +142,8 @@ def main():
         ),
         stats=stats,
         failures=failures,
+        examples=examples,
+        lengths=lengths,
     )
     with args.report.open("x", encoding="utf8") as f:
         json.dump(report, f, indent=2)

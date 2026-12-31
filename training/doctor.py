@@ -15,6 +15,7 @@ import traceback
 from .experiment import devices, offline, profile, read, save
 from .export_swift import preflight
 from .qlora import gpu_uuid
+from .encoded_dataset import STAGES, verify
 
 
 def arguments():
@@ -22,9 +23,23 @@ def arguments():
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--dataset", type=Path, required=True)
     p.add_argument("--profile", default="lora_4b")
+    p.add_argument("--encoded", type=Path)
+    p.add_argument("--stage", choices=["full", *STAGES], default="full")
     p.add_argument("--gpus", type=devices, required=True)
     p.add_argument("--output", type=Path, required=True)
     return p
+
+
+def settings_for(a):
+    settings = profile(a.profile)
+    if a.stage != "full":
+        if not a.encoded:
+            raise ValueError("Subset stages require --encoded")
+        steps = STAGES[a.stage][2]
+        settings.update(
+            max_steps=steps, save_steps=steps, gradient_accumulation_steps=1
+        )
+    return settings
 
 
 def model_files(model):
@@ -160,6 +175,13 @@ def diagnose(a, settings):
     check("weights", lambda: model_files(a.model))
     check("template", lambda: template(a.model))
     check("dataset", lambda: dataset(a.dataset))
+    if a.encoded:
+        check(
+            "encoded",
+            lambda: verify(
+                a.encoded, a.model, a.dataset, settings["max_length"], a.stage
+            ),
+        )
     check("cuda", lambda: cuda(a.gpus, quant))
     for cli in ("sft", "deploy"):
 
@@ -192,10 +214,15 @@ def diagnose(a, settings):
 
 def main():
     a = arguments().parse_args()
-    report = diagnose(a, profile(a.profile))
+    report = diagnose(a, settings_for(a))
     path = a.output / "environment.json"
     save(path, report)
     print(path, "failed:", [k for k, v in report["checks"].items() if not v["ok"]])
+    for name, item in report["checks"].items():
+        if not item["ok"]:
+            print(name, item["error"])
+        elif name == "encoded":
+            print(name, item["value"])
     return int(not report["ok"])
 
 

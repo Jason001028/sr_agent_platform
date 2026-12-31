@@ -136,7 +136,12 @@ class TestPanRepair(unittest.TestCase):
         self.config.write_text(build_config_xml({**self.params, 'repair_brightness_dn': 29,
                                                 'repair_sharpness_pct': 40, 'repair_contrast_pct': -50}),
                                encoding='utf-8')
-        receipt = self.run_repair()
+        dest = self.scene / "row"
+        with patch.dict(os.environ, SR_REPAIR_ROW_DIR=str(dest)):
+            receipt = self.run_repair()
+        row, = dest.glob("*/*.svg")
+        self.assertEqual(len(ET.parse(row).findall("{http://www.w3.org/2000/svg}image")), 6)
+        self.assertIn("Changed  1 px", row.read_text(encoding="utf8"))
         expected = np.full((8, 8), 77, dtype=np.uint16)
         expected[3, 3] = 128
         np.testing.assert_array_equal(tifffile.imread(self.pan), expected)
